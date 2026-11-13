@@ -1928,7 +1928,8 @@
           // footDyFromRestM <= 0.01 & footXzDriftM <= 0.02; apex feet
           // airborne (footDyFromRestM >> 0); mode = the solver branch.
           legQA: (() => {
-            const la = pose.debug().legAngles || {};
+            const dbgL = pose.debug();
+            const la = dbgL.legAngles || {};
             const out = {};
             for (const side of ['left', 'right']) {
               const a = la[side];
@@ -1936,6 +1937,13 @@
               out[side] = {
                 kneeFlexDeg: a.kneeFlex,
                 thighFlexDeg: a.thighFlexDeg,
+                // backward-knee gate (docs/SELF_ANIMATION.md): signed along
+                // character forward — kneeFwdM < 0 = knee BEHIND its
+                // hip-ankle line; thighPitchFwdDeg < 0 = thigh flexed
+                // backwards; ankleFwdOfKneeM < 0 = foot swung behind knee.
+                kneeFwdM: a.kneeFwdM,
+                thighPitchFwdDeg: a.thighPitchFwdDeg,
+                ankleFwdOfKneeM: a.ankleFwdOfKneeM,
                 footY: a.footWorld ? a.footWorld[1] : null,
                 footYFromGround: a.footWorld ? a.footWorld[1] : null,
                 footDyFromRestM: a.footDyRestM,
@@ -1943,7 +1951,29 @@
                 mode: ((pose.debug().autoLegSolve || {})[side] || {}).mode || null,
               };
             }
+            // crouch body language (docs/SELF_ANIMATION.md): spine pitch
+            // (+=forward lean) and the anticipation dip in meters
+            out.spinePitchFwdDeg = dbgL.spinePitchFwdDeg ?? null;
+            out.anticipM = dbgL.anticipM ?? 0;
             return out;
+          })(),
+          // rig snapshot for offline dense solver sweeps (node replay of
+          // legs.js): rest joints, rest lengths, character forward, and
+          // standing height (head top y - lower ankle y, world m).
+          bodyQA: (() => {
+            const lr = pose._legRest || {};
+            const hp = (n) => { const nd = motion._node(n);
+              return nd ? nd.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) : null; };
+            const head = hp('head');
+            const ankles = [lr.left?.ankle, lr.right?.ankle].filter(Boolean);
+            return {
+              legRest: lr,
+              worldForward: (pose.debug().worldForward) || null,
+              headWorld: head,
+              standingM: head && ankles.length
+                ? +(head[1] + 0.09 - Math.min(...ankles.map((a) => a[1]))).toFixed(4) : null,
+              hipsRestY: motion._restPos ? +motion._restPos.y.toFixed(4) : null,
+            };
           })(),
           headFootPx: headPx && footPx ? Math.round(footPx[1] - headPx[1]) : null,
           feetFromBottomPx: footPx ? Math.round(viewH() - footPx[1]) : null,

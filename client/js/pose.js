@@ -23,7 +23,8 @@
 // taken from motion, never re-derived, so both layers share one truth).
 
 import { solveTwoBoneIK, sub, add, mul, dot, len, dist, norm } from './ik.js';
-import { solveHopLegs, landingCushion, landingEff, tuckCurve, kneeBlendCurve } from './legs.js';
+import { solveHopLegs, landingCushion, landingEff, tuckCurve, kneeBlendCurve,
+         crouchDepth, anticipationCurve, HOP_LEGS } from './legs.js';
 import {
   sample as sampleKeyframes, clampAnimation, KF_BLEND, KEYFRAME_LIMITS,
   clampRelEuler,
@@ -328,11 +329,34 @@ export class PoseLayer {
       // effective hips_y curve (doc curve minus landing cushion, sink-rate
       // limited) and rate-limited tuck drive (deg) — same stateless
       // doc-time design; eff is a byte-exact pass-through for docs with
-      // no airborne rise.
-      eff: hasHipsY ? landingEff(anim) : null,
-      // rate-limited tuck drive (deg) — same stateless doc-time design
-      tuck: hasHipsY ? tuckCurve(anim) : null,
-      blend: hasHipsY ? kneeBlendCurve(anim) : null,
+      // no airborne rise. With MEASURED leg lengths (rig) the curve also
+      // gets the take-off anticipation crouch (docs/SELF_ANIMATION.md):
+      // hipsEff dips to the rig's own crouch geometry before each jump,
+      // and the push-off rise is capped in KNEE space so the lag can no
+      // longer snap-release at the ground line ("legs go backwards"
+      // flash, owner report). anticipDepth/anticip drive the matching
+      // torso lean + unkeyed arm swing below; docs without a rise: a==0.
+      ...(() => {
+        if (!hasHipsY) {
+          return { eff: null, tuck: null, blend: null,
+                   anticip: null, anticipDepth: 0, rig: null };
+        }
+        let rig = null;
+        for (const side of ['left', 'right']) {
+          const leg = this._legRest && this._legRest[side];
+          if (!leg || !(leg.l1 > 0.05 && leg.l2 > 0.05)) continue;
+          const rd = dist(leg.hip, leg.ankle);
+          if (!rig || rd < rig.restDist) rig = { l1: leg.l1, l2: leg.l2, restDist: rd };
+        }
+        const anticipDepth = rig ? crouchDepth(rig) : 0;
+        return {
+          eff: landingEff(anim, HOP_LEGS, rig),
+          tuck: tuckCurve(anim),
+          blend: kneeBlendCurve(anim, HOP_LEGS, rig),
+          anticip: anticipDepth > 0.02 ? anticipationCurve(anim, anticipDepth) : null,
+          anticipDepth, rig,
+        };
+      })(),
     };
   }
 
@@ -516,8 +540,8 @@ export class PoseLayer {
     // Docs without an airborne rise: c == 0 -> hipsEff == s.hips_y exactly.
     let hipsEff = s.hips_y;
     let tuckDeg = null, blendW = null;
+    const docT = k.anim.loop ? k.t : Math.min(k.t, dur);
     if (k.autoLegs && k.autoLegs.enabled && k.autoLegs.eff) {
-      const docT = k.anim.loop ? k.t : Math.min(k.t, dur);
       hipsEff = k.autoLegs.eff(docT);
       if (k.autoLegs.tuck) tuckDeg = k.autoLegs.tuck(docT) * e;
       if (k.autoLegs.blend) blendW = k.autoLegs.blend(docT) * e;
@@ -528,6 +552,14 @@ export class PoseLayer {
     // evaluate_custom_gates; docs without an airborne rise: hipsEff == doc).
     k.hipsEff = hipsEff;
     k.hipsDoc = Number.isFinite(s.hips_y) ? s.hips_y : 0;
+    // Take-off crouch envelope 0..1 (stateless doc time, same source as
+    // hipsEff): drives the matching torso lean + unkeyed arm swing so the
+    // crouch reads as a real load-up, not just folded knees.
+    const ad = k.autoLegs ? k.autoLegs.anticipDepth : 0;
+    const anticipA = (k.autoLegs && k.autoLegs.anticip)
+      ? k.autoLegs.anticip(docT) : 0;
+    k.anticip = anticipA;
+    const anticipEnv = ad > 0.02 ? Math.min(1, anticipA / ad) : 0;
     if (hipsEff || s.hips_y || k.hipsY) {
       const hips = m._node('hips');
       if (hips && m._restPos) {
@@ -540,6 +572,7 @@ export class PoseLayer {
     // so the feet stay pinned through the blend-in and both branches hit
     // exact rest as e -> 0 (the same 0.25 s envelope as every keyed bone).
     if (k.autoLegs && k.autoLegs.enabled) this._autoLegs(k, hipsEff * e, tuckDeg, blendW);
+    if (k.autoLegs) this._autoTorso(k, anticipEnv * e);
     const em = this.vrm.expressionManager;
     if (em) {
       for (const [name, v] of Object.entries(s.expression)) {
@@ -653,6 +686,58 @@ export class PoseLayer {
                                  thighFlexDeg: +sol.thighFlexDeg.toFixed(2) };
     }
     k.autoLegs.active = Object.keys(k.autoLegs.solve).length > 0;
+  }
+
+  /**
+   * Crouch body language (docs/SELF_ANIMATION.md anticipation crouch): at
+   * envelope env (0..1, stateless doc time — SAME design as the legs) the
+   * torso pitches FORWARD (spine, HOP_LEGS.leanDeg, inside the spine
+   * KEYFRAME_LIMITS +/-15 rule) and UNKEYED upper arms swing BACK
+   * (armBackDeg). Both are world arcs about the sagittal hinge axis
+   * PRE-MULTIPLYING the live WORLD quaternion (the rule _autoLegs proves:
+   * no Euler convention, works on mirrored rigs), written through
+   * _writeAutoLeg so a doc key always wins, the euler box clamps, and the
+   * final frame / _autoLegs zero path restore exact rest via
+   * k.autoLegs.bones.
+   */
+  _autoTorso(k, env) {
+    k.autoLegs.torso = k.autoLegs.torso || new Set();
+    if (!(env > 0.02)) {
+      if (k.autoLegs.torso.size) {              // env fell back to 0: exact rest
+        for (const bone of k.autoLegs.torso) {
+          const nb = this._kfBone(bone);
+          if (nb && !k.autoLegs.keyed.has(bone)) nb.node.quaternion.copy(nb.rest);
+        }
+        k.autoLegs.torso.clear();
+      }
+      return;
+    }
+    const m = this.motion, T = this.THREE;
+    const scene = m.vrm.scene;
+    scene.updateMatrixWorld(true);
+    const face = new T.Vector3(0, 0, 1)
+      .applyQuaternion(scene.getWorldQuaternion(new T.Quaternion()));
+    const fl = Math.hypot(face.x, face.z);
+    const fwd = fl > 1e-6 ? [face.x / fl, 0, face.z / fl] : [0, 0, 1];
+    const axis = new T.Vector3(fwd[2], 0, -fwd[0]).normalize(); // sagittal hinge
+    const pitch = (bone, deg) => {
+      const nb = this._kfBone(bone);
+      if (!nb || k.autoLegs.keyed.has(bone)) return;
+      const worldQ = nb.node.getWorldQuaternion(new T.Quaternion());
+      const parentQ = (nb.node.parent || scene)
+        .getWorldQuaternion(new T.Quaternion());
+      const q = new T.Quaternion().setFromAxisAngle(axis, deg * Math.PI / 180)
+        .multiply(worldQ);
+      if (this._writeAutoLeg(k, bone, parentQ.invert().multiply(q))) {
+        k.autoLegs.torso.add(bone);
+      }
+    };
+    pitch('spine', HOP_LEGS.leanDeg * env);     // torso pitches FORWARD
+    for (const side of ['left', 'right']) {
+      // DOWN bones: +angle about this axis swings them BACKWARD (mirror of
+      // the tuck's thigh-forward which uses a DOWN bone at a NEGATIVE angle)
+      pitch(`${side}UpperArm`, HOP_LEGS.armBackDeg * env);
+    }
   }
 
   // Write one auto-leg bone ABSOLUTELY (the solver already folded in the
@@ -976,6 +1061,18 @@ export class PoseLayer {
       if (!(la > 1e-9 && lb > 1e-9)) return null;
       return Math.acos(clamp(dot(a, b) / (la * lb), -1, 1)) * 180 / Math.PI;
     };
+    // character-forward (horizontal, world) — same sense _autoLegs uses —
+    // for the backward-knee gate (docs/SELF_ANIMATION.md): every metric
+    // below is signed against it, so a mirrored rig reads identically.
+    const fwd = (() => {
+      const q = m.vrm.scene.getWorldQuaternion(new T.Quaternion());
+      const f = new T.Vector3(0, 0, 1).applyQuaternion(q);
+      const fl = Math.hypot(f.x, f.z);
+      return fl > 1e-6 ? [f.x / fl, 0, f.z / fl] : [0, 0, 1];
+    })();
+    out.worldForward = fwd.map((v) => +v.toFixed(4));
+    const pitchFwd = (v) =>
+      +(Math.atan2(dot(v, fwd), -v[1]) * 180 / Math.PI).toFixed(2); // +=forward lean of the bone
     for (const side of ['left', 'right']) {
       const hip = wp(m._node(`${side}UpperLeg`));
       const knee = wp(m._node(`${side}LowerLeg`));
@@ -983,7 +1080,21 @@ export class PoseLayer {
       if (!hip || !knee || !ankle) continue;
       const th = sub(knee, hip), sh = sub(ankle, knee);
       const legR = this._legRest && this._legRest[side];
+      // knee offset from its hip->ankle line along character forward (m):
+      // NEGATIVE = the knee is BEHIND the hip-ankle line (backwards leg).
+      const line = sub(ankle, hip);
+      const lLen = len(line);
+      let kneeFwdM = null;
+      if (lLen > 1e-6) {
+        const u = mul(line, 1 / lLen);
+        const tt = clamp(dot(sub(knee, hip), u), 0, lLen);
+        const Pc = add(hip, mul(u, tt));
+        kneeFwdM = +dot(sub(knee, Pc), fwd).toFixed(4);
+      }
       out.legAngles[side] = {
+        kneeFwdM,                              // < 0 = knee behind hip-ankle line
+        thighPitchFwdDeg: pitchFwd(th),        // < 0 = thigh flexed backwards
+        ankleFwdOfKneeM: +dot(sh, fwd).toFixed(4), // < 0 = foot swung behind the knee
         thighBelowHoriz: +(90 - angDeg(th, [0, -1, 0])).toFixed(2),
         thighZ: +th[2].toFixed(4),
         kneeFlex: +angDeg(th, sh).toFixed(2),
@@ -999,6 +1110,18 @@ export class PoseLayer {
           ? +Math.hypot(ankle[0] - legR.ankle[0], ankle[2] - legR.ankle[2]).toFixed(4) : null,
       };
     }
+    // Crouch body-language QA: torso pitch about the sagittal hinge
+    // (+=forward, same fwd frame as above) and the anticipation envelope
+    // (meters of added hip dip at this doc time).
+    const spineN = m._node && m._node('spine');
+    if (spineN) {
+      const up = new T.Vector3(0, 1, 0)
+        .applyQuaternion(spineN.getWorldQuaternion(new T.Quaternion()));
+      out.spinePitchFwdDeg = +(Math.atan2(dot(up, fwd), up[1]) * 180 / Math.PI)
+        .toFixed(2);
+    }
+    const kk = this.kf;
+    out.anticipM = kk && Number.isFinite(kk.anticip) ? +kk.anticip.toFixed(4) : 0;
     if (this.sitState) {
       const s = this.sitState;
       out.sitEdge = this.sitState.edgePx ?? this.sitState.edgeWorldY;

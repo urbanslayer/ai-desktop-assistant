@@ -262,7 +262,7 @@ def lint_animation(doc: dict, clean: dict) -> list[str]:
         if max(hips_vals, default=0.0) < LINT_HOP_MIN_M:
             notes.append(f"hint: description says hop/jump but hips_y never "
                          f"reaches {LINT_HOP_MIN_M} m — a visible hop needs a "
-                         "crouch (~-0.08) then a rise (>=0.12); feet leave the "
+                         "crouch (~-0.12, hold ~0.2 s) then a rise (>=0.12); feet leave the "
                          "ground with the hips automatically")
         # hop SHAPE: a real jump crouches before it rises and absorbs the
         # landing after it (docs/SELF_ANIMATION.md: legs bend themselves, the
@@ -272,7 +272,7 @@ def lint_animation(doc: dict, clean: dict) -> list[str]:
             if not any(v <= LINT_HOP_DIP_M for v in hips_vals[:rises[0]]):
                 notes.append("hint: description says hop/jump and hips_y "
                              "rises, but nothing crouches first — dip to "
-                             "~-0.08 over ~0.2 s (hold ~0.1 s) before the "
+                             "~-0.12 over ~0.2 s (hold ~0.2 s) before the "
                              "rise; the player bends the legs for you, never "
                              "key legs for a hop")
             if not any(v <= LINT_HOP_DIP_M for v in hips_vals[rises[-1] + 1:]):

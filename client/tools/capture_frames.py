@@ -231,6 +231,37 @@ def evaluate_touch_gates(outdir):
 
 CUSHION_M = 0.09        # legs.js HOP_LEGS.cushion: max sink under the doc
 CUSHION_FLOOR = -0.14   # legs.js HOP_LEGS.cushionFloor: hipsEff floor
+ANTICIP_MAX = 0.26      # legs.js HOP_LEGS.anticipMax: crouch dip before a jump
+ANTICIP_FLOOR = -0.30   # legs.js HOP_LEGS.anticipFloor: hipsEff floor w/ crouch
+
+
+def landing_takeoffs(anim, hips_at):
+    """Python mirror of legs.js hopTakeoffs: times the 120 Hz-sampled
+    hips_y curve crosses UP through crossY starting a run whose peak is
+    >= riseMin (an airborne rise that begins inside the doc). Non-empty =
+    the player-side anticipation crouch fires (with a measured rig), so the
+    hipsEff bounds widen to the crouch floor."""
+    keys = anim.get("keyframes") or []
+    dur = float(anim.get("duration_s") or 0)
+    if dur <= 0 or len(keys) < 2:
+        return []
+    n = max(8, math.ceil(dur * 120))
+    dt = dur / n
+    ys = [hips_at(i * dt)[1] for i in range(n + 1)]
+    out, i = [], 0
+    while i <= n:
+        if ys[i] <= 0.01:
+            i += 1
+            continue
+        j = i
+        while j <= n and ys[j] > 0.01:
+            j += 1
+        if i > 0 and ys[i - 1] <= 0.01 and max(ys[i:j]) >= 0.05:
+            y0, y1 = ys[i - 1], ys[i]
+            u = (0.01 - y0) / (y1 - y0) if y1 > y0 else 0.0
+            out.append(max(0.0, (i - 1 + min(1.0, max(0.0, u))) * dt))
+        i = j + 1
+    return out
 
 
 def landing_touchdowns(anim, hips_at):
@@ -351,6 +382,7 @@ def evaluate_custom_gates(outdir, anims):
 
     prepped = {}
     tds = {}          # id(anim) -> python-detected touchdown times (see below)
+    tos = {}          # id(anim) -> python-detected take-off times (crouch fires)
     fails = 0
     frames = 0
     for j in sorted(Path(outdir).glob("*.json")):
@@ -438,6 +470,8 @@ def evaluate_custom_gates(outdir, anims):
         eff_qa = qa.get("hipsEff")
         if id(anim) not in tds:
             tds[id(anim)] = landing_touchdowns(anim, sample)
+        if id(anim) not in tos:
+            tos[id(anim)] = landing_takeoffs(anim, sample)
         if eff_qa is None:      # page without the export: raw-doc gate
             checks.append((f"hipsY={hips * blend:.3f}",
                            abs(got_hips - hips * blend) <= 0.011))
@@ -445,13 +479,47 @@ def evaluate_custom_gates(outdir, anims):
             eff = float(eff_qa)
             checks.append((f"hipsY=hipsEff*blend={eff * blend:.3f}",
                            abs(got_hips - eff * blend) <= 0.011))
-            if not tds[id(anim)]:
+            if not tds[id(anim)] and not tos[id(anim)]:
+                # no airborne rise anywhere: no cushion AND no anticipation
+                # crouch -> the eff curve must be a byte-exact pass-through.
                 checks.append(("hipsEff==doc", abs(eff - hips) <= 0.002))
             else:
                 checks.append(
                     ("hipsEff-in-cushion-bounds",
                      eff <= hips + 0.006
-                     and eff >= max(hips - CUSHION_M, CUSHION_FLOOR) - 0.006))
+                     and eff >= (max(hips - CUSHION_M, CUSHION_FLOOR)
+                                 if not tos[id(anim)] else
+                                 max(hips - CUSHION_M - ANTICIP_MAX,
+                                     ANTICIP_FLOOR)) - 0.006))
+        # Backward-knee gate (docs/SELF_ANIMATION.md "Hops bend the legs"):
+        # with a flexed knee (>10 deg) the knee must never sit BEHIND its
+        # hip-ankle line along character forward (kneeFwdM < 0), the thigh
+        # must never pitch backwards (< -5 deg), and the torso may not
+        # exceed the +/-15 deg spine euler box even with the crouch lean.
+        # Metrics are signed against the rig's measured world forward, so
+        # mirrored rigs read identically. legQA is emitted by the page for
+        # every custom-anim frame; absent = older page, skip.
+        lq = met.get("legQA") or {}
+        for side in ("left", "right"):
+            s_ = lq.get(side) or {}
+            kf_, fwd_, tp_ = (s_.get("kneeFlexDeg"), s_.get("kneeFwdM"),
+                              s_.get("thighPitchFwdDeg"))
+            if kf_ is not None and fwd_ is not None and kf_ > 10.0 and fwd_ < -0.003:
+                checks.append((f"{side}-knee-forward", False))
+                print(f"[custom-gate] {j.name} BACKWARD-KNEE {side}: "
+                      f"knee {fwd_ * 1000:.0f}mm BEHIND hip-ankle line at "
+                      f"flex {kf_:.0f}deg", flush=True)
+            elif kf_ is not None and fwd_ is not None:
+                checks.append((f"{side}-knee-forward", True))
+            if tp_ is not None and tp_ < -5.0:
+                checks.append((f"{side}-thigh-forward", False))
+                print(f"[custom-gate] {j.name} BACKWARD-THIGH {side}: "
+                      f"thigh pitch {tp_:.1f}deg", flush=True)
+            elif tp_ is not None:
+                checks.append((f"{side}-thigh-forward", True))
+        sp = lq.get("spinePitchFwdDeg")
+        if sp is not None:
+            checks.append(("spine-pitch-box", -3.0 <= sp <= 16.0))
         bad = [n for n, ok in checks if not ok]
         fails += len(bad)
         print(f"[custom-gate] {j.name} name={qa.get('name')} t={t:.3f} w={w:.2f} "

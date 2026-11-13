@@ -47,8 +47,8 @@ def _animation_doc_description() -> str:
                '{"t":1.9,"bones":{"spine":[0,0,-10],"upperChest":[0,0,-7],'
                '"head":[0,0,-12]}},'
                '{"t":2.0,"bones":{"leftUpperArm":[0,0,-60],"rightUpperArm":[0,0,60]},'
-               '"hips_y":-0.08},'
-               '{"t":2.2,"hips_y":-0.08},'
+               '"hips_y":-0.12},'
+               '{"t":2.2,"hips_y":-0.12},'
                '{"t":2.55,"bones":{"leftUpperArm":[0,-25,-50],'
                '"rightUpperArm":[0,-25,50]},"hips_y":0.14},'
                '{"t":2.9,"hips_y":0},'
@@ -77,8 +77,10 @@ def _animation_doc_description() -> str:
         "alternating per key (Y twists, not sway). HEAD: Z tilts ear-to-"
         "shoulder, X nods, Y turns. WAVE = one upperArm Z ±95 + lowerArm "
         "[0,-60,0], oscillate lowerArm Y -40..-90. HOP = legs bend "
-        "AUTOMATICALLY, never key them: crouch hips_y -0.08 over ~0.2 s "
-        "(hold ~0.1 s) → apex +0.12..0.15 ~0.3 s after takeoff → touchdown "
+        "AUTOMATICALLY, never key them: anticipate hips_y -0.12 ~0.2 s "
+        "(HOLD ~0.2 s; player deepens it + leans her; -0.08 reads as "
+        "nothing) → apex +0.12..0.15 ~0.3 s post-takeoff → "
+        "touchdown "
         "0 → landing dip -0.05 ~0.2 s → 0 (~1.5 s); arms may swing Y- "
         "forward on the rise. Start/end at "
         "rest. Expressions: happy angry "

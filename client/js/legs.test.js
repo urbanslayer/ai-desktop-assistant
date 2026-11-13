@@ -64,14 +64,19 @@ test('planted limits: a dip deeper than the knee can fold SINKS the foot', () =>
   assert.ok(Math.abs(s.anklePos[0] - REST.ankle[0]) < 0.05);
 });
 
-test('tuck: 95 deg knee at hips_y>=0.10, thigh=0.3*knee, toe 15 deg beyond shin', () => {
+test('tuck: 95 deg knee at hips_y>=0.10, thigh=thighFrac*knee (knee-lead), toe 15 deg beyond shin', () => {
   const s = solve(0.12);
   assert.equal(s.mode, 'tuck');
   assert.ok(Math.abs(s.kneeFlexDeg - HOP_LEGS.kneeDeg) < 7, `knee flex ${s.kneeFlexDeg} not ~${HOP_LEGS.kneeDeg}`);
-  assert.ok(Math.abs(s.thighFlexDeg - 0.3 * HOP_LEGS.kneeDeg) < 4.5, `thigh flex ${s.thighFlexDeg} not ~0.3*knee`);
-  // foot rides with the shin (shin swung BACK by thigh-knee) and points 15 deg further
+  // KNEE-LEAD tuck (thighFrac 0.55, was 0.30): the thigh drives UP so the
+  // shin folds UNDER the body. At 0.30 the shin swung ~35 cm BEHIND the
+  // knee through the whole flight — the owner's "legs go backwards".
+  assert.ok(Math.abs(s.thighFlexDeg - HOP_LEGS.thighFrac * HOP_LEGS.kneeDeg) < 4.5,
+    `thigh flex ${s.thighFlexDeg} not ~${HOP_LEGS.thighFrac}*knee`);
+  // foot rides under the body: shin net angle stays NEAR vertical (thigh up
+  // minus knee fold), never the old -66 deg backward trail
   const shinDeg = (s.thighAngle - HOP_LEGS.kneeDeg * deg) / deg;
-  assert.ok(shinDeg < -60 && shinDeg > -72, `shin swing ${shinDeg}`);
+  assert.ok(shinDeg > -50 && shinDeg < -30, `shin swing ${shinDeg}`);
   const pointDeg = (s.footArc.angle - s.shinAngle) / deg;
   assert.ok(Math.abs(pointDeg + 15) < 0.01, `foot point ${pointDeg} deg (want -15)`);
   // hips (and the whole chain) ride UP with the body: feet clearly airborne
@@ -79,6 +84,19 @@ test('tuck: 95 deg knee at hips_y>=0.10, thigh=0.3*knee, toe 15 deg beyond shin'
   // hinge axis: rotating DOWN about it swings FORWARD (+z) for facing +Z
   const swung = rotAxis([0, -1, 0], s.footArc.axis, 0.3);
   assert.ok(swung[2] > 0.2, 'sagittal axis sign wrong');
+  // backward-knee guard (the owner-report gate): the knee must lie
+  // FORWARD of the hip-ankle line along character forward (+z here).
+  {
+    const hip = [REST.hip[0], REST.hip[1] + 0.12, REST.hip[2]];  // hips lifted
+    const ak = s.anklePos, kn = s.kneePos;
+    const ul = Math.hypot(ak[0] - hip[0], ak[1] - hip[1], ak[2] - hip[2]);
+    const u = [(ak[0] - hip[0]) / ul, (ak[1] - hip[1]) / ul, (ak[2] - hip[2]) / ul];
+    const tt = Math.max(0, Math.min(ul,
+      (kn[0] - hip[0]) * u[0] + (kn[1] - hip[1]) * u[1] + (kn[2] - hip[2]) * u[2]));
+    const fwdOff = (kn[0] - (hip[0] + u[0] * tt)) * 0
+      + (kn[2] - (hip[2] + u[2] * tt));           // dot with +z forward
+    assert.ok(fwdOff > 0.005, `knee ${fwdOff.toFixed(3)} m BEHIND hip-ankle line`);
+  }
 });
 
 test('tuck: flex rises smoothly and caps at fullY', () => {

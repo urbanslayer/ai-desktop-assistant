@@ -181,6 +181,25 @@ def test_animation_doc_example_validates_and_lints_clean():
     assert A.lint_animation(clean, clean) == []
 
 
+def test_cookbook_and_lint_teach_the_deep_anticipation_crouch():
+    """Owner reference (docs/SELF_ANIMATION.md 'Hops bend the legs'): the
+    crouch-to-jump must be READABLE, so the cookbook and the lint hint both
+    recommend ~-0.12 held ~0.2 s (the player then deepens it to the rig's
+    own ~95 deg knee via take-off anticipation). A shallow -0.08 was what
+    the owner called 'not a real crouch'."""
+    from hub.tools import animation_tools as AT
+    text = AT._animation_doc_description()
+    assert "-0.12" in text and "HOLD ~0.2 s" in text
+    assert '"hips_y":-0.12}' in text            # the example teaches it too
+    doc = _hop_doc("a happy little hop", [0.0, 0.12, 0.0, -0.05, 0.0])
+    notes = A.lint_animation(doc, doc)
+    hint = [n for n in notes if "crouches first" in n]
+    assert hint and "-0.12" in hint[0] and "hold ~0.2 s" in hint[0]
+    # shape-detection threshold unchanged: a legacy -0.08 dip still counts
+    legacy = _hop_doc("bounce bounce", [0.0, -0.08, 0.14, 0.0, -0.05, 0.0])
+    assert A.lint_animation(legacy, legacy) == []
+
+
 def test_gesture_names_match_gestures_js():
     """The reserved built-in gesture list is parsed from client/js/gestures.js
     at test time: if the page ever renames/adds a gesture, this fails and the
