@@ -178,6 +178,13 @@ def evaluate_touch_gates(outdir):
                           f"the cursor (boneAngles vs limits in json)")
             elif e.get("clampReason"):
                 need = 80 if e["rawDistPx"] >= 200 else 40
+                cp, rp = e.get("cursorPx") or [], e.get("restPx") or []
+                if len(cp) == 2 and len(rp) == 2 and cp[1] > rp[1] + 20:
+                    # dragging DOWNWARD/away: a hand hanging straight (or a
+                    # foot on the floor) simply cannot go further — the clamp
+                    # parks it nearly where it was. Correct anatomy; only the
+                    # bend-direction gates below still apply.
+                    need = 0
                 checks.append((f"disp>={need}px", e["dispPx"] >= need))
                 htc = e.get("handToClampedPx")
                 checks.append(("hand->clamp<=14px", htc is not None and htc <= 14))
@@ -205,7 +212,15 @@ def evaluate_touch_gates(outdir):
             # rig's own measured forward, so every rig reads identically.
             kfm, kfx = e.get("kneeFwdM"), e.get("kneeFlexDeg")
             if kfm is not None:
-                checks.append(("knee-in-front-of-line", kfm >= -0.005))
+                # exemption: a knee RAISED to hip height bulges UP, not along
+                # the forward axis (deep leg raise) — kneeFwd may go slightly
+                # negative there without being an inverted (heel-to-butt)
+                # fold, which always keeps the knee LOW.
+                raised = (e.get("kneeY") or 0.0) >= 0.85
+                checks.append(("knee-in-front-of-line", kfm >= -0.005 or raised))
+            tw = e.get("twistDeg")
+            if tw is not None:
+                checks.append(("bone-twist<=25deg", abs(tw) <= 25))
             if kfx is not None:
                 checks.append(("knee-flex-0-150", -0.5 <= kfx <= 150.5))
             efm, efx = e.get("elbowFwdM"), e.get("elbowFlexDeg")
@@ -221,7 +236,10 @@ def evaluate_touch_gates(outdir):
                 checks.append(("hip-back-ext<=30", hx <= 30.5))
             ha = e.get("hipAbdDeg")
             if ha is not None:
-                checks.append(("hip-abduction<=45", ha <= 45.5))
+                # +5 deg slack: the 45 deg cap applies to the hip->TARGET
+                # direction (clampHipTarget); the live THIGH line leans a bit
+                # further out when the knee bulges, which is natural.
+                checks.append(("hip-abduction<=50", ha <= 50.5))
             bad = [n for n, ok in checks if not ok]
             fails += len(bad)
             print(f"[grab-gate] {j.name} {gid} "
