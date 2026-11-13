@@ -13,6 +13,10 @@ Rules (docs/BODY.md §3, applied AFTER emotion-tag stripping):
   stripped, recorded as an action with an `at` fraction (the character
   offset where it appeared, divided by the cleaned reply's length).
 * `*waves*`-style asterisks map through a small verb table and go too.
+  A clause-start asterisk span naming a custom move (`*does the simple
+  hop*` for `simple_hop`) is the role-play form of that move: stripped and
+  recorded as the custom action too (docs/SELF_ANIMATION.md role-play
+  guard), so the stage direction is never spoken.
 * An action request for a name NOT in the body set (explicit `[action:x]`
   or a known gesture name like `fidget`) is also stripped and reported in
   `ignored_actions` — the spoken text stays clean. So is an asterisk verb
@@ -75,9 +79,15 @@ def normalize_action_name(raw) -> str:
 
 
 def body_prompt(actions: list[str],
-                custom_actions: list[str] | None = None) -> str:
+                custom_actions: list[str] | None = None,
+                draft_actions: list[str] | None = None) -> str:
     """The embodiment prompt block naming the current body set (plus the
-    persona's KEPT custom animations, docs/SELF_ANIMATION.md)."""
+    persona's custom animations, docs/SELF_ANIMATION.md).
+
+    KEPT moves are listed as her repertoire; DRAFT moves (created but not
+    kept yet) go in a separate line that forbids spontaneous use — a draft
+    is playable on request only, so the draft/keep consent flow survives
+    (docs/SELF_ANIMATION.md)."""
     out = PROMPT_TEMPLATE.format(names=", ".join(actions))
     names = [n for n in (custom_actions or []) if n]
     if names:
@@ -85,6 +95,11 @@ def body_prompt(actions: list[str],
                 + ", ".join(names)
                 + " — play one with the tag [act:<name>], exactly that "
                 "spelling. Built-in moves keep their normal [tag].")
+    drafts = [n for n in (draft_actions or []) if n]
+    if drafts:
+        out += ("\nDrafts you made, not kept yet: " + ", ".join(drafts)
+                + " — they are NOT part of your repertoire; play one with "
+                "[act:<name>] only when the owner asks for it by name.")
     return out
 
 
@@ -186,20 +201,96 @@ def request_hint(action: str) -> str:
             "your reply.")
 
 
+# ── asked-for requests for CUSTOM moves (docs/SELF_ANIMATION.md) ────────────
+#
+# Same conservative grammar as the built-ins above, but keyed on the
+# animation NAME instead of a fixed verb table: 'can you try a little hop
+# for me' -> `simple_hop`, 'do your victory leap' -> `victory_leap`. A name
+# matches when the words appear as a phrase, or its head word (the last
+# token — the action noun: hop, leap, curtsy) appears in a request form;
+# other tokens alone ('can you try something simple') are too weak to fire.
+# Verb forms of the head word (hops/hopping/hopped) count; a mention in the
+# past tense at a clause start ('I hopped on a train') does not, because the
+# clause must open with a request marker.
+_C_FILLER = (r"(?:(?:a|an|the|your|ur|that|this|one|another|more|little|"
+             r"small|tiny|quick|cute|new|just|really|bit|kind|of)\s+){0,4}")
+_C_VERB = (r"(?:do|does|perform|try|repeat|play|demo|demonstrate"
+           r"|show\s+(?:me|us)|give\s+(?:me|us))\s+")
+_C_TAIL = r"(?:[,.]?\s+(?:for\s+(?:me|us)|please|pls|now|again)\b)+"
+
+
+def _head_formRegex(word: str) -> str:
+    """`hop` -> `hop(?:s|ed|ing|ped|ping)?` (simple verb forms, nothing wild)."""
+    return re.escape(word) + r"(?:s|ed|ing|ped|ping)?"
+
+
+def _custom_request_regex(name: str) -> re.Pattern | None:
+    toks = [t for t in normalize_action_name(name).split("_") if t]
+    if not toks or any(not re.fullmatch(r"[a-z0-9]+", t) for t in toks):
+        return None
+    head = _head_formRegex(toks[-1])
+    phrase = r"\s+".join(map(re.escape, toks)) if len(toks) > 1 else head
+    p = f"(?:{phrase}|{head})(?![\\w-])"
+    pre = _BOUND + _C_FILLER + rf"(?:{_C_VERB}{_C_FILLER})?"
+    pats = [
+        # 'can you (do|try|show me) a little <move>'
+        _BOUND + r"(?:(?:can|could|will|would|shall)\s+you\s+|please\s+|pls\s+)"
+        + _C_FILLER + rf"(?:{_C_VERB}{_C_FILLER})?" + p,
+        # imperative: 'do a <move>', 'show me your <move>', 'try <move>'
+        _BOUND + _C_VERB + _C_FILLER + p,
+        # request at the tail: 'a little <move> for me, please', '<move> again'
+        pre + p + _C_TAIL,
+    ]
+    return re.compile("|".join(pats), re.IGNORECASE)
+
+
+def detect_custom_request(text: str,
+                          custom_names: list[str] | None) -> str | None:
+    """Custom animation name the user explicitly asked her to play, else None.
+
+    `custom_names` must be in PLAYBACK PRIORITY order (kept first, then
+    drafts, newest first — the order `Store.list_animations` returns): the
+    first name in that order whose conservative request pattern matches
+    wins, so a kept move beats a same-headed draft.
+    """
+    raw = str(text or "")
+    for name in custom_names or []:
+        pat = _custom_request_regex(name)
+        if pat is not None and pat.search(raw):
+            return normalize_action_name(name)
+    return None
+
+
+def custom_request_hint(name: str) -> str:
+    """One-line prompt nudge when the user just asked for custom move `name`."""
+    return (f"The user just asked you to play your custom move {name}: "
+            f"include [act:{name}] in your reply.")
+
+
 def apply_asked(user_text: str, actions: list[dict],
-                body_actions: list[str]) -> list[dict]:
-    """The asked-for fallback (docs/BODY.md §3).
+                body_actions: list[str],
+                custom_actions: list[str] | None = None) -> list[dict]:
+    """The asked-for fallback (docs/BODY.md §3, docs/SELF_ANIMATION.md).
 
     `user_text` is the final user message, `actions` the parsed reply list.
-    If the user explicitly asked for an action of the body set:
+    If the user explicitly asked for an action of the body set, or for one
+    of the persona's custom moves (`custom_actions`, playback-priority
+    order — KEPT and DRAFT names both count, a draft is playable on
+    request):
     * the model's own matching tag gets `asked: true` (clients force-play it,
       bypassing cooldowns — docs/BODY.md §5);
     * a reply that lacks it gains `{"name": ..., "at": 0.0, "asked": true}`
-      at the front (start of the reply), within the MAX_ACTIONS cap.
+      at the front (start of the reply), within the MAX_ACTIONS cap; the
+      custom-move entry also carries {"type": "gesture", "custom": true}.
     The flag is additive: other action objects keep their shape, and turns
-    with no recognized request are returned untouched.
+    with no recognized request are returned untouched. A built-in request
+    wins when both a built-in and a custom move match.
     """
     name = detect_action_request(user_text, body_actions)
+    custom = False
+    if not name:
+        name = detect_custom_request(user_text, custom_actions)
+        custom = bool(name)
     if not name:
         return actions
     for a in actions:
@@ -208,7 +299,11 @@ def apply_asked(user_text: str, actions: list[dict],
             return actions
     if len(actions) >= MAX_ACTIONS:
         return actions
-    return [{"name": name, "at": 0.0, "asked": True}] + actions
+    entry = {"name": name, "at": 0.0, "asked": True}
+    if custom:
+        entry["type"] = "gesture"
+        entry["custom"] = True
+    return [entry] + actions
 
 
 def appearance_prompt(appearance: str) -> str:
@@ -217,9 +312,55 @@ def appearance_prompt(appearance: str) -> str:
 
 # Bracket tags: `[wave]`, `[action:wave]`, `[shake head]`. `[a](b)` (a
 # markdown link) is detected at match time and skipped. Asterisk spans:
-# one or two stars, a short phrase, no newlines inside.
+# one or two stars, a short phrase, no newlines inside. The 80-char cap
+# covers a full stage direction like `*does the simple hop — little crouch,
+# spring off the ground, soft landing*` (the live 2026-11 owner report).
 _BRACKET = re.compile(r"\[\s*([^\[\]\n]{1,40}?)\s*\]")
-_ASTERISK = re.compile(r"\*{1,2}([^*\n]{1,40}?)\*{1,2}")
+_ASTERISK = re.compile(r"\*{1,2}([^*\n]{1,80}?)\*{1,2}")
+
+# Words stripped from the start of an asterisk span before matching a custom
+# move name: narration verbs and their articles/adjectives ('does the
+# little...'). Only used for the head-word rule, never for the full phrase.
+_STAR_LEADIN = {"do", "does", "doing", "performed", "performs", "executes",
+                "plays", "playing", "shows", "showing", "demos", "a", "an",
+                "the", "her", "his", "its", "my", "our", "their", "little",
+                "small", "tiny", "quick", "cute", "new", "signature", "own",
+                "very", "just"}
+_CLAUSE_START = re.compile(r"(?:^|[.!?:;,\n])\s*$")
+
+
+def _custom_star_hit(inner: str, custom_ordered: list[str]) -> str | None:
+    """Custom move named inside an asterisk stage direction, else None.
+
+    Conservative (docs/SELF_ANIMATION.md): the full name phrase may appear
+    anywhere in the span, but a bare head word ('hops') only counts as the
+    FIRST word of the span after narration lead-ins are stripped — so
+    `*does the simple hop*` and `*hops*` match `simple_hop`, while
+    `*the cat sat on my hop pillow*` does not. Clause-start is enforced by
+    the caller. `custom_ordered` is playback-priority order (kept first,
+    newest first) with full-phrase matching checked before the bare head
+    word, so `victory_leap` claims `*does the victory leap*`.
+    """
+    words = [w for w in re.split(r"[\s_\-\u2014\u2013.!?]+",
+                                 str(inner or "").strip().lower()) if w]
+    if not words:
+        return None
+    stripped = words
+    while stripped and stripped[0] in _STAR_LEADIN:
+        stripped = stripped[1:]
+    for name in custom_ordered:
+        toks = [t for t in normalize_action_name(name).split("_") if t]
+        if not toks:
+            continue
+        if len(toks) > 1:
+            hit = any(words[i:i + len(toks)] == toks
+                      for i in range(len(words) - len(toks) + 1))
+            if hit:
+                return name
+        head = _head_formRegex(toks[-1])
+        if stripped and re.fullmatch(head, stripped[0]):
+            return name
+    return None
 
 
 def _classify_bracket(inner: str, body_set: set[str],
@@ -274,15 +415,21 @@ def parse_actions(text: str, body_actions: list[str],
     {"name": str, "at": float} with `at` the 0..1 fraction of the CLEANED
     reply's length where the tag sat; custom animation actions additionally
     carry {"type": "gesture", "custom": true} (docs/SELF_ANIMATION.md).
-    `custom_actions` are the persona's KEPT animation names for the model
-    the client is wearing. Unknown bracket tags that are not action requests
-    stay untouched; action requests for names outside the body set are
-    stripped into `ignored`.
+    `custom_actions` are the persona's PLAYABLE animation names for the
+    model the client is wearing, in playback-priority order (kept first,
+    then drafts, newest first): kept moves are her repertoire, drafts are
+    resolvable so an asked-for draft can play, but the prompt only offers
+    kept ones spontaneously. Unknown bracket tags that are not action
+    requests stay untouched; action requests for names outside the body set
+    are stripped into `ignored`.
     """
     body_set = {normalize_action_name(a) for a in body_actions or []}
-    custom_set = frozenset(normalize_action_name(c)
-                           for c in (custom_actions or set())
-                           if normalize_action_name(c))
+    custom_ordered: list[str] = []
+    for c in (custom_actions or []):
+        n = normalize_action_name(c)
+        if n and n not in custom_ordered:
+            custom_ordered.append(n)
+    custom_set = frozenset(custom_ordered)
     raw = text or ""
     kept: list[str] = []   # kept chars, in order
     ignored: list[str] = []
@@ -315,6 +462,15 @@ def parse_actions(text: str, body_actions: list[str],
             continue                              # overlaps a bracket tag
         hit = verb_hit(m.group(1))
         if hit is None:
+            # role-play guard for custom moves (docs/SELF_ANIMATION.md):
+            # `*does the simple hop*` / `*hops*` at a clause start IS the
+            # gesture when that move exists — record it and strip the stage
+            # direction, so speech never reads it aloud. Clause-start-only:
+            # mid-sentence asterisks stay prose.
+            if custom_ordered and _CLAUSE_START.search(raw[:m.start()]):
+                cname = _custom_star_hit(m.group(1), custom_ordered)
+                if cname:
+                    pieces.append((m.start(), m.end(), cname, True))
             continue                              # *smiles* stays verbatim
         canon, playable = hit
         if playable:
