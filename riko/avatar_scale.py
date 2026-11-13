@@ -78,7 +78,7 @@ def headroom_px(value) -> int:
     old tight window, no band)."""
     try:
         n = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return HEADROOM_DEFAULT
     return max(0, min(n, HEADROOM_MAX))
 
