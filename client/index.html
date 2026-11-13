@@ -1388,6 +1388,35 @@
             }
             setTimeout(() => window.__rikoClick('pointerup', x + dx, y + dy),
                        hold + dur + holdAfter + 40);
+          } else if (op === 'cir') {
+            // QA: press, establish a still-hold grab like the grab op does
+            // (linear UP-drag over dur1), then trace an ellipse (rx x ry/2)
+            // around the parked point, park to the SIDE, release — a
+            // circular mouse path for twist gating.
+            const [x, y] = xy(tk[2], tk[3]);
+            const rx = +tk[4] || 90, ry = +tk[5] || 140, dur = +tk[6] || 2400;
+            const holdAfter = +tk[7] || 300;
+            const hold = 320, dur1 = 900;         // establishment, like grab
+            window.__rikoClick('pointerdown', x, y);
+            const steps1 = 20;
+            for (let i = 1; i <= steps1; i++) {
+              setTimeout(() => window.__rikoClick(
+                'pointermove', x, y - ry * i / steps1), hold + dur1 * i / steps1);
+            }
+            const cy = y - ry, steps = 48, t1 = hold + dur1 + 120;
+            for (let i = 1; i <= steps; i++) {
+              const a = i / steps * Math.PI * 2;
+              const px = x + rx * Math.sin(a);
+              const py = cy + (ry / 2) * (1 - Math.cos(a)) / 2;
+              setTimeout(() => window.__rikoClick('pointermove', px, py),
+                         t1 + dur * i / steps);
+            }
+            // park at the far side of the loop (well away from the press
+            // point) so the 60px cursor-left gate reads a real drag.
+            setTimeout(() => window.__rikoClick('pointermove', x - rx, cy),
+                       t1 + dur + 60);
+            setTimeout(() => window.__rikoClick('pointerup', x - rx, cy),
+                       t1 + dur + holdAfter + 40);
           } else if (op === 'tap') {
             const [x, y] = xy(tk[1], tk[2]);
             window.__rikoClick('pointerdown', x, y);
@@ -1871,7 +1900,8 @@
               if (dg) {
                 for (const kk of ['kneeFwdM', 'kneeFlexDeg',
                                   'elbowFwdM', 'elbowFlexDeg',
-                                  'kneeY', 'hipExtBackDeg', 'hipAbdDeg']) {
+                                  'kneeY', 'hipExtBackDeg', 'hipAbdDeg',
+                                  'twistDeg']) {
                   if (dg[kk] !== undefined) e[kk] = dg[kk];
                 }
               }
@@ -2023,6 +2053,7 @@
             return {
               legRest: lr,
               worldForward: (pose.debug().worldForward) || null,
+              forwardSrc: (pose.debug().forwardSrc) || null,
               headWorld: head,
               standingM: head && ankles.length
                 ? +(head[1] + 0.09 - Math.min(...ankles.map((a) => a[1]))).toFixed(4) : null,

@@ -253,7 +253,9 @@ if (THREE) {
     const { motion, pose } = makePoseRig();
     sim(motion, pose, 0.3);
     const restA = live(motion, 'leftFoot');
-    const target = [-0.2, 0.7, 0.45];           // forward-left lift
+    // below the screenUpLegRaiseBias onset (hip - 0.45) so the raw target is
+    // honoured here; the bias rule itself is gated in pose_grab_twist.test.js
+    const target = [-0.2, 0.4, 0.45];            // forward-left low lift
     pose.setTarget('foot_l', target);
     sim(motion, pose, 2.0);
     const a = live(motion, 'leftFoot');

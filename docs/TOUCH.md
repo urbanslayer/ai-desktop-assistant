@@ -293,3 +293,51 @@ thigh past human range. `client/js/ik.js` (`anatomicalPole`, `solveTwoBoneIK(max
 - **Test-vector note:** a hanging arm is ALREADY at full downward extension, so a "hand straight-down"
   drag shows 15–19 px displacement under any ≥ 40 px clamp gate — that is correct physics, not a bug;
   do not loosen the gate for it, use reachable/behind vectors instead.
+
+### Live-config re-fix (Nov 13, after the owner still saw bad grabs with all of the above shipped)
+
+The headless acceptance above passed while the LIVE app (bubble band 160 px, Jahoda zoom 1.335,
+561x1068 window, idle motion running, press on the rendered foot) still produced: knee bending
+backwards, a leg that "didn't bend at all", and a leg that TWISTED with the mouse path. Four causes,
+each now gated:
+
+- **Character forward was NOT the scene quaternion.** On the live Jahoda rig the scene `+z` is not
+  her facing, so knee poles, hip caps AND the self-grading `kneeFwdM` gate were all mirrored together
+  (the gate graded itself against the wrong axis and passed). `_rigFrame()` now uses a forward
+  vector MEASURED from rig landmarks at attach (toes − hips, eyes fallback; `measureFrontWorld`),
+  with the scene quaternion only as a last-resort fallback; `metrics.forwardSrc` reports which.
+- **Twist was undefined, not controlled.** Grab rotations were per-frame minimal arcs against the
+  bone's CURRENT world quaternion; that leaves bone roll undefined, so it drifted with the cursor
+  path (parallel transport = the reported "leg twists depending on mouse movement"). Bone
+  orientations are now ABSOLUTE twist-locked frames recomputed each frame from the attach-time rest
+  frames + hinge pole (`quatFromFrames`/`twistAngleDeg`), so the pose is a pure function of the
+  cursor: max measured `twistDeg` = 0° across 24 grabbed frames incl. a full circular mouse path
+  (`client/js/pose_grab_twist.test.js` sweeps the path analytically; a rolled kneecap test proves
+  the metric is non-vacuous).
+- **Past-horizontal raises folded heel-to-butt.** `anatomicalPole` bulged the knee along
+  forward-perp everywhere; once the hip→foot line points above the hip, forward-perp points DOWN, so
+  the raised foot forced the knee under the hip line (the "knee bends up, not backwards" complaint
+  at full reach) or stalled at the 150° flex cap ("didn't bend at all"). Above the hip plane the
+  pole now bulges UP-and-forward (`up·forwardness + forward·height`): a real knee raise with the
+  shin hanging under it, continuous with the bridge below the hip plane.
+- **Screen-up ≠ ray-up.** A straight-UP screen drag rays slightly BEHIND the hip (grab-plane
+  perspective), which reads as a backwards knee. `screenUpLegRaiseBias` in `ik.js` pushes rising
+  foot targets forward (onset knee height, capped so hip flexion ≤ 100°): screen-up = forward leg
+  raise, per the owner's rule.
+
+Harness now reproduces the LIVE framing: `capture_frames.py grab --desktop --headroom 160 --size
+561x1068 --scale 1.335 --vrm <persona>` (the `--scale` op serves `settings.avatar_scale` so scale.js
+glides to the owner zoom and FAKE_DESK sizes the window exactly like the live desktop), plus a
+`cir` touch-op (press → established UP-drag → elliptical loop → park) for circular-path evidence.
+Gate refinements in the same commit: raised-knee exemption on `kneeFwdM` (a knee at hip height
+bulges UP, not forward — never flag it as inverted), `bone-twist ≤ 25°` per frame, down-drag floor
+exemption on the displacement gate, and hip-abduction read with +5° slack (the 45° cap is on the
+hip→target direction; the thigh line may lean slightly further out with the knee bulge).
+
+Acceptance (front camera = owner view, plus 90° check views; all kneeFwd > 0, zero inverted frames,
+max twist 0°): A) foot dragged straight UP on screen → forward leg raise, knee forward and raised,
+shin hangs under the knee; B) profile view, foot dragged horizontally toward her front → leg swings
+forward from the hip, straight-ish while low, knee stays forward; plus circular path and hand
+up/out/down (elbowFwd ≤ 0 everywhere). Per rig: Jahoda/Furina/sample 8/8 frames PASS each
+(`~/.hermes/cache/scratch/grab_live/sheet_<rig>.png`; sample-only evidence in
+`docs/evidence/grab_live_sample_sheet.png`).

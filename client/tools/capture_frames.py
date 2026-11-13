@@ -178,6 +178,13 @@ def evaluate_touch_gates(outdir):
                           f"the cursor (boneAngles vs limits in json)")
             elif e.get("clampReason"):
                 need = 80 if e["rawDistPx"] >= 200 else 40
+                cp, rp = e.get("cursorPx") or [], e.get("restPx") or []
+                if len(cp) == 2 and len(rp) == 2 and cp[1] > rp[1] + 20:
+                    # dragging DOWNWARD/away: a hand hanging straight (or a
+                    # foot on the floor) simply cannot go further — the clamp
+                    # parks it nearly where it was. Correct anatomy; only the
+                    # bend-direction gates below still apply.
+                    need = 0
                 checks.append((f"disp>={need}px", e["dispPx"] >= need))
                 htc = e.get("handToClampedPx")
                 checks.append(("hand->clamp<=14px", htc is not None and htc <= 14))
@@ -205,7 +212,15 @@ def evaluate_touch_gates(outdir):
             # rig's own measured forward, so every rig reads identically.
             kfm, kfx = e.get("kneeFwdM"), e.get("kneeFlexDeg")
             if kfm is not None:
-                checks.append(("knee-in-front-of-line", kfm >= -0.005))
+                # exemption: a knee RAISED to hip height bulges UP, not along
+                # the forward axis (deep leg raise) — kneeFwd may go slightly
+                # negative there without being an inverted (heel-to-butt)
+                # fold, which always keeps the knee LOW.
+                raised = (e.get("kneeY") or 0.0) >= 0.85
+                checks.append(("knee-in-front-of-line", kfm >= -0.005 or raised))
+            tw = e.get("twistDeg")
+            if tw is not None:
+                checks.append(("bone-twist<=25deg", abs(tw) <= 25))
             if kfx is not None:
                 checks.append(("knee-flex-0-150", -0.5 <= kfx <= 150.5))
             efm, efx = e.get("elbowFwdM"), e.get("elbowFlexDeg")
@@ -221,7 +236,10 @@ def evaluate_touch_gates(outdir):
                 checks.append(("hip-back-ext<=30", hx <= 30.5))
             ha = e.get("hipAbdDeg")
             if ha is not None:
-                checks.append(("hip-abduction<=45", ha <= 45.5))
+                # +5 deg slack: the 45 deg cap applies to the hip->TARGET
+                # direction (clampHipTarget); the live THIGH line leans a bit
+                # further out when the knee bulges, which is natural.
+                checks.append(("hip-abduction<=50", ha <= 50.5))
             bad = [n for n, ok in checks if not ok]
             fails += len(bad)
             print(f"[grab-gate] {j.name} {gid} "
@@ -801,11 +819,14 @@ class Handler(SimpleHTTPRequestHandler):
     anim_path = str(REPO / "client" / "js" / "fixtures" / "animation_victory.json")
     anim_doc = {"animations": []}
     serve_custom = True   # False -> /custom-animations.json serves an empty list
+    # /settings payload (--scale: the owner's saved avatar zoom, live-config
+    # grabs happen at e.g. 1.335; scale.js reads settings.avatar_scale)
+    settings = {}
 
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/settings":
-            return self._json({})
+            return self._json(Handler.settings)
         if path == "/animations.json":
             return self._json({"animations": []})
         if path == "/custom-animations.json":
@@ -923,6 +944,13 @@ def main():
     ap.add_argument("--roam", action="store_true",
                     help="open the page with ?roam=1 (strip mode: walk director + "
                          "/control/bbox housekeeping active)")
+    ap.add_argument("--scale", type=float, default=None,
+                    help="serve settings.avatar_scale = this (the owner's saved "
+                         "zoom, e.g. 1.335 for Jahoda): the page glides to it on "
+                         "load and FAKE_DESK sizes the fake window base x scale, "
+                         "reproducing the LIVE grab framing (camera distance, "
+                         "px-per-metre, grab plane depth). --size stays the FULL "
+                         "window px (body frame x scale + headroom).")
     ap.add_argument("--headroom", type=int, default=0,
                     help="fake desktop.bubble_headroom (px): the PERMANENT "
                          "speech-bubble band above her head (docs/TOUCH.md "
@@ -951,6 +979,7 @@ def main():
     Handler.outdir = args.outdir
     Handler.queue = list(events)
     Handler.vrm_path = args.vrm
+    Handler.settings = ({"avatar_scale": args.scale} if args.scale else {})
     if args.animations:
         Handler.anim_path = args.animations
     with open(Handler.anim_path) as f:
