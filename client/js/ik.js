@@ -279,7 +279,7 @@ export function twistAngleDeg(dir, refA, refB) {
 /** Character-forward (horizontal, world) MEASURED FROM THE RIG'S OWN
  *  LANDMARKS at rest, never from the scene quaternion alone: VRM 1.0
  *  exports face local -z and rotateVRM0-added yaws flip the naive +z guess
- *  180 deg (live Jahoda: scene frame said -z while her face and toes
+ *  180 deg (owner rig: scene frame said -z while her face and toes
  *  clearly faced the +z camera — every bend plane and hip cap was mirrored
  *  and the harness gate, dotted with the SAME wrong vector, "passed").
  *  Toes point forward (+1 weight each), eyes sit in front of the head

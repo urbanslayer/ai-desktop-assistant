@@ -127,7 +127,7 @@ export const HOP_LEGS = {
   // planted pole: knees track over the TOES with a small OUTWARD splay;
   // the rest-knee perpendicular is trusted only when it is a REAL rest
   // bend (magnitude: a straight-leg perpendicular is matrix noise whose
-  // direction is arbitrary — on live Jahoda that noise pole read 25+ deg
+  // direction is arbitrary — on the owner rig that noise pole read 25+ deg
   // lateral and swung the bend plane between crouch and landing) AND it
   // clearly points forward within a natural turn-out (dot 0.94 = 20 deg;
   // a knock-kneed rest rig must not keep bending into an X — owner

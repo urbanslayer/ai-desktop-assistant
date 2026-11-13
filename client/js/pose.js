@@ -178,7 +178,7 @@ export class PoseLayer {
     m.vrm.scene.updateMatrixWorld(true);
     // MEASURED anatomical forward from the rig's own landmarks (ik.js): the
     // scene quaternion's +z is NOT her facing on VRM1 exports / rotated VRM0
-    // rigs — live Jahoda read -z while her face and toes faced the +z
+    // rigs — the owner rig read -z while her face and toes faced the +z
     // camera, mirroring every grab bend plane (knee folded backwards, hip
     // forward flexion capped). Toes/eyes do not lie.
     const gp = (n) => {
@@ -713,7 +713,7 @@ export class PoseLayer {
     // facing: the MEASURED rig frame (attach-time toes/eyes landmarks via
     // _rigFrame) — NOT the scene quaternion. The grab fix proved the scene
     // +z guess is up to 180 deg off her real facing on VRM1-style exports
-    // (live Jahoda), and every hinge axis built from it tilts the knee
+    // (the owner rig), and every hinge axis built from it tilts the knee
     // plane out of her sagittal plane (owner: hop legs "bent to the side").
     const forward = this._rigFrame().fwd;
     const legs = {};
@@ -959,7 +959,7 @@ export class PoseLayer {
    *  horizontal character forward + orthogonalised world up + her right.
    *  Forward comes from the LANDMARK MEASUREMENT taken at attach() (toes /
    *  eyes — ik.js measureFrontWorld): the scene quaternion's +z guess was
-   *  180 deg wrong on live Jahoda (VRM1-style facing local -z under a
+   *  180 deg wrong on the owner rig (VRM1-style facing local -z under a
    *  rotated scene), mirroring knee poles and hip caps while the harness
    *  gate — dotted with the same wrong vector — kept "passing". Falls back
    *  to the scene quaternion when the rig lacks landmarks. right = fwd x up
@@ -1258,7 +1258,7 @@ export class PoseLayer {
     // from attach (see _rigFrame) — for the backward-knee gate
     // (docs/SELF_ANIMATION.md): every metric below is signed against it, so
     // a mirrored rig reads identical signs AND a landmark-flipped rig no
-    // longer grades itself against its own mirrored frame (the live Jahoda
+    // longer grades itself against its own mirrored frame (the owner rig
     // circularity: gate said kneeFwd>0 while her knee folded backwards).
     const fwd = this._rigFrame().fwd;
     out.worldForward = fwd.map((v) => +v.toFixed(4));
@@ -1352,7 +1352,7 @@ export class PoseLayer {
         kneeFwdM = +dot(sub(knee, Pc), fwd).toFixed(4);
         // LATERAL knee offset from the hip-ankle line along the side's own
         // OUTWARD vector (+ = knee splayed outward): the sideways-bend
-        // metric the forward-only kneeFwdM gate could never see (live Jahoda
+        // metric the forward-only kneeFwdM gate could never see (the owner rig
         // hop: knees swung out of the sagittal plane, kneeFwdM stayed ~0).
         if (hipOutQ) {
           const outVec = side === 'left' ? hipOutQ : mul(hipOutQ, -1);
