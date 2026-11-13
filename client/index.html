@@ -2248,6 +2248,11 @@
         bubbleScroll = bubblePace;
         bubblePace = null;
         bubble.classList.remove('fade-top', 'fade-bottom');
+        // A new reply REPLACES the shown bubble: it may land taller/shorter,
+        // so its position teleport is a decision, not sway — restart the
+        // adjacent-frame jitter baseline (the gate measures follow-motion).
+        bubblePrevXY = null;
+        bubbleJitter = null;
         bubble.scrollTop = bubbleScroll ? 0 : bubble.scrollHeight;
       }
       clearTimeout(timers[el.id]);
@@ -2399,7 +2404,9 @@
     // placed position is untouched; text that fits never scrolls at all.
     function updateBubbleScroll() {
       if (!bubbleScroll) return;
-      const over = bubble.scrollHeight - bubble.clientHeight;
+      // <= 8 px is scrollHeight LINE-HEIGHT ROUNDING, not hidden text: a
+      // bubble whose lines fit never scrolls, however the browser counts
+      const over = bubble.scrollHeight - bubble.clientHeight - 8;
       const st = over > 1
         ? scrollTopFor({ overflowH: over, elapsedS: T() - bubbleScroll.at,
                          speechS: bubbleScroll.speechS })
@@ -2410,7 +2417,10 @@
       bubble.classList.toggle('fade-bottom', over > 1 && bubble.scrollTop < over - 2);
     }
     function bubbleScrollQA() {
-      const over = Math.max(0, Math.round(bubble.scrollHeight - bubble.clientHeight));
+      // SAME 8 px tolerance as updateBubbleScroll: the seam's over is the
+      // scrollable distance the page actually uses, so scrollTop can reach it
+      // exactly (the --scroll-progress gate compares the two directly).
+      const over = Math.max(0, Math.round(bubble.scrollHeight - bubble.clientHeight) - 8);
       return { scrollTop: Math.round(bubble.scrollTop), over,
                progress: over > 1 ? +(bubble.scrollTop / over).toFixed(3) : 0,
                paced: !!bubbleScroll };
