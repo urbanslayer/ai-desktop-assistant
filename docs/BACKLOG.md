@@ -216,6 +216,41 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
    next to the existing Silero VAD on the reader thread). Decide per-persona wake models vs one
    shared "hey riko", and how it composes with `listen.name_gate` (the wake word could replace the
    text gate entirely, or arm it).
+9. **Read aloud: full narration of a document, note or book** (owner request 2026-11-13). The mirror
+   of dictation (docs/TYPING.md): she can type what he says, so she should also read a whole text out
+   loud. Plan only, no contract yet. A future `docs/READ_ALOUD.md` will define it.
+   - **Sources** (all on the PC, so this is a DESKTOP client tool, like the typing tools):
+     - the active or a named **Obsidian** note (`obsidian_read`, Local REST API);
+     - the file open in **Kate** (active document from `kate_tabs()` / window title → read the file
+       from disk; warn if the tab has unsaved changes, because disk ≠ screen);
+     - a **file path** he gives or she finds (`find_file`);
+     - a document **provided** in chat or on the web page (upload → hub → desktop).
+     - "Read me chapter 3 of <book>" resolves through the same paths.
+   - **Formats:** txt, md (strip markup with the speech cleaner), epub (spine order, chapter titles from
+     the TOC), docx, odt, rtf, html, pdf (text layer only; scanned PDFs/OCR out of scope at first),
+     legacy .doc (needs a converter such as LibreOffice headless, owner-installed, or antiword; tool
+     error with setup steps when missing). DRM-protected ebooks are out of scope. Pick extractor
+     libraries by testing them on real files (licence, maintenance, no network).
+   - **Narration:** extracted text → chapters → paragraphs → the speech cleaner (no URLs, footnote
+     marks, markdown; tables/code read as a short description or skipped). Unlike a chat reply, a book
+     can't be one Breeze request: stream it per paragraph/section with the next chunk synthesized
+     ahead, so there are no gaps and paragraph prosody holds. This is a documented exception to the
+     "one request per reply" rule. The bubble shows the current sentence/paragraph (not the whole
+     book), the chat history gets one line ("Reading *Title*, chapter 2"), not the text. Music ducks
+     as for speech. Her persona voice by default; a narration speed setting.
+   - **Controls:** pause/resume/stop, skip/back a paragraph, next/previous chapter, "where are we?" —
+     by voice (hub intents, not LLM-only, per the acting-reliably rule), tray item, app shortcuts
+     (no Super), `riko-ctl read pause|resume|stop`. Speaking to her (push-to-talk / always-listen
+     barge-in) pauses the reading. Ending a chat reply doesn't resume it unless he asks.
+   - **Remembers the place:** a persistent bookmark per document (key = content hash plus last path,
+     so a moved file still matches; position = chapter + paragraph + sentence offset), saved on
+     pause/stop/app exit and every few paragraphs. It survives restarts. "Carry on with my book" /
+     "continue reading <title>" resumes a sentence or two before the stop point. A `reading_list` tool
+     shows in-progress documents with their progress. Stored on the desktop (`~/.config/riko`, env
+     override for tests) or on the hub (follows him to the Android client). Owner decision needed.
+   - **Open questions for the owner:** bookmark storage on the PC vs the hub; narrator voice = persona
+     voice or a chosen reading voice; whether she may comment between chapters or reads straight
+     through; max document size.
 
 ## Quick wins
 
