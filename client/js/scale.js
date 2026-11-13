@@ -104,6 +104,25 @@ export function headroomWindow(target, headroom = GESTURE_HEADROOM) {
 }
 
 /**
+ * THE applied-window rule: outside a gesture the window IS her size, so a
+ * non-gesture POST's reply is authoritative. When the desktop clamps the
+ * window BELOW the requested final scale (the monitor-fit ceiling pays for
+ * the permanent bubble band, so a scale saved before the band can sit above
+ * it), the page must ADOPT the applied scale — rendering the model at the
+ * request anyway gives the owner "model right, window smaller (cropped),
+ * zoom-in blocked". Gesture POSTS never adopt: mid-gesture the visual
+ * scale deliberately glides ahead of the headroom window.
+ * Returns the scale to adopt, or null for "keep the current target".
+ */
+export function adoptApplied(requested, appliedWindow, gesture = false) {
+  if (gesture) return null;
+  const w = Number(appliedWindow);
+  if (!Number.isFinite(w) || w <= 0) return null;
+  const adopt = Math.min(clampScale(requested), clampScale(w));
+  return Math.abs(adopt - clampScale(requested)) < 1e-9 ? null : adopt;
+}
+
+/**
  * Gesture state machine (wall-clock ms):
  *  - wheel() on every plain wheel event: whenever the target outgrows the
  *    current window's headroom (which includes gesture START: the fresh
