@@ -645,12 +645,18 @@ def evaluate_custom_gates(outdir, anims):
             l1 = (lr.get(side) or {}).get("l1")
             if kf_ is not None and kf_ > 15.0:
                 if lat_ is not None and l1:
-                    checks.append((f"{side}-knee-lateral<=12pct-thigh",
-                                   abs(lat_) <= 0.12 * l1))
-                    if abs(lat_) > 0.12 * l1:
+                    # the gross sideways-fold bound: the designed knee splay
+                    # (~12.5 deg) reaches ~0.3*sin(flex) m at full crouch —
+                    # the 90-deg pole error the owner saw puts the WHOLE
+                    # offset (25-30 cm) sideways, far past 0.25 * thigh.
+                    lat_cap = max(0.12 * l1, 0.35 * math.sin(kf_ * math.pi / 180.0) * l1)
+                    checks.append((f"{side}-knee-lateral",
+                                   abs(lat_) <= lat_cap))
+                    if abs(lat_) > lat_cap:
                         print(f"[custom-gate] {j.name} SIDEWAYS-KNEE {side}: "
                               f"{lat_ * 1000:.0f}mm lateral at flex {kf_:.0f}deg "
-                              f"(thigh {l1:.3f}m)", flush=True)
+                              f"(cap {lat_cap * 1000:.0f}mm, thigh {l1:.3f}m)",
+                              flush=True)
                 if dev_ is not None:
                     checks.append((f"{side}-bend-plane<=15deg", dev_ <= 15.0))
                     if dev_ > 15.0:
