@@ -61,6 +61,38 @@ WINDOW_SCALE_MAX = SCALE_MAX * 2.0
 # kept clear at the monitor edges so her window never touches a bar/edge
 MONITOR_MARGIN = 20
 
+# Permanent speech-bubble band ABOVE her head (character_config.yaml
+# desktop.bubble_headroom; docs/TOUCH.md "Speech bubble headroom"): plain
+# window pixels ADDED ON TOP of the scaled body height, from launch, never
+# granted or revoked while she talks. Constant px — the bubble text does not
+# scale with her — so the band NEVER multiplies with the scale, and her body
+# keeps exactly the window pixels it had before the band existed. Every
+# height computation here takes it as `extra_h` so feet anchoring, the
+# monitor-fit cap and the growth-above-the-feet cap all account for it.
+HEADROOM_DEFAULT = 160
+HEADROOM_MAX = 480
+
+
+def headroom_px(value) -> int:
+    """Clamp a config bubble_headroom value to a sane band height (0 = the
+    old tight window, no band)."""
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError):
+        return HEADROOM_DEFAULT
+    return max(0, min(n, HEADROOM_MAX))
+
+
+def body_height(base_h: float, ws: float) -> int:
+    """Her BODY's window height at a window scale — what the height would be
+    without the bubble band."""
+    return max(1, round(base_h * ws))
+
+
+def window_height(base_h: float, ws: float, headroom: int = 0) -> int:
+    """Total window height: her body at the scale PLUS the constant-px band."""
+    return body_height(base_h, ws) + max(0, int(headroom))
+
 # monitor list reuse window (s); a failed apply refreshes everything anyway
 MONITOR_CACHE_TTL = 30.0
 
@@ -92,7 +124,8 @@ def clamp_window_scale(value) -> float:
 
 def effective_scale(monitor, base_w: int, base_h: int, scale,
                     margin: int = MONITOR_MARGIN,
-                    max_scale: float = SCALE_MAX, avail_h=None) -> float:
+                    max_scale: float = SCALE_MAX, avail_h=None,
+                    extra_h: int = 0) -> float:
     """The scale actually applied: the request, capped so base x scale still
     fits inside the monitor (minus `margin`), AND — when `avail_h` is given
     — inside the space actually available ABOVE the anchored feet line (the
@@ -100,20 +133,24 @@ def effective_scale(monitor, base_w: int, base_h: int, scale,
     can only grow up to the monitor's usable top edge). Keeps the window's
     aspect, so the page's fit-to-body framing never crops her. `max_scale`
     lifts the ceiling for gesture headroom windows (clamp_window_scale
-    already bounds the request itself)."""
+    already bounds the request itself). `extra_h` is the permanent bubble
+    band: it rides on top of the body height UNscaled, so both height caps
+    subtract it from the room available for her body."""
     x, y, w, h = monitor
+    extra = max(0, int(extra_h))
     s = min(_finite_scale(scale, SCALE_DEFAULT), max_scale)
     s = max(s, 0.01)
     if w > 2 * margin and h > 2 * margin and base_w > 0 and base_h > 0:
-        s = min(s, (w - 2 * margin) / base_w, (h - 2 * margin) / base_h)
+        s = min(s, (w - 2 * margin) / base_w,
+                (h - 2 * margin - extra) / base_h)
         if avail_h is not None:
-            s = min(s, max(float(avail_h), 1.0) / base_h)
+            s = min(s, max(float(avail_h) - extra, 1.0) / base_h)
     return max(s, 0.01)  # a tiny monitor must not produce a zero/negative size
 
 
 def scaled_geometry(monitor, current, base_w: int, base_h: int, scale,
                     margin: int = MONITOR_MARGIN,
-                    max_scale: float = SCALE_MAX):
+                    max_scale: float = SCALE_MAX, extra_h: int = 0):
     """(x, y, w, h) for `scale` with her feet anchored.
 
     monitor/current: (x, y, w, h) tuples — the monitor the window lives on
@@ -123,16 +160,20 @@ def scaled_geometry(monitor, current, base_w: int, base_h: int, scale,
     (the size stops) rather than clamping y — clamping y would drag the
     bottom edge down and move her feet, which is exactly the jump this
     design forbids. Horizontal clamp may slide her along the monitor; x is
-    kept fully on-screen.
+    kept fully on-screen. `extra_h` is the permanent bubble band added on
+    top of the body height: the BOTTOM edge (her feet) is what anchors, so
+    adding the band only raises the window's top edge — her body pixels and
+    position never change with it.
     """
     mx, my, mw, mh = monitor
     cx, cy, cw, ch = current
+    extra = max(0, int(extra_h))
     bottom = cy + ch
     centre_x = cx + cw / 2.0
     s = effective_scale(monitor, base_w, base_h, scale, margin, max_scale,
-                        avail_h=bottom - my)
+                        avail_h=bottom - my, extra_h=extra)
     w = max(1, round(base_w * s))
-    h = max(1, round(base_h * s))
+    h = window_height(base_h, s, extra)
     x = round(centre_x - w / 2.0)
     y = bottom - h
     # fully on-screen (the avail clamp keeps y >= my; this also handles a
@@ -307,13 +348,17 @@ class HyprlandSizer:
 
     def __init__(self, base_w: int, base_h: int, app_id: str = "riko",
                  runner=None, config_dir=None, style=None,
-                 margin: int = MONITOR_MARGIN, clock=time.monotonic):
+                 margin: int = MONITOR_MARGIN, clock=time.monotonic,
+                 headroom: int = 0):
         self.base_w, self.base_h = base_w, base_h
         self.app_id = app_id
         self.runner = runner
         self.config_dir = config_dir
         self.style = style          # None -> resolve lazily (files first)
         self.margin = margin
+        # the permanent bubble band above her head, in px (never scaled,
+        # never granted/revoked at talk time; docs/TOUCH.md)
+        self.headroom = max(0, int(headroom))
         self._clock = clock
         self._monitor = None        # usable logical rect of her monitor
         self._address = ""          # her window address (Lua selector)
@@ -378,12 +423,12 @@ class HyprlandSizer:
                 self.style = "lua"
         return self.style
 
-    # ── shared compositor state (riko/bubble_room.py grows on top of it) ──
+    # ── shared compositor state ───────────────────────────────────────
     def window_state(self, force: bool = False):
         """(error, {monitor, geometry, address}) — her cached window + monitor
-        state, exposed for the other window mover (bubble headroom) so one
-        reader owns the `hyprctl -j` round trips. Refreshes when nothing is
-        cached, when `force`, or when the monitor cache aged out."""
+        state: one reader owns the `hyprctl -j` round trips for anything
+        that needs to know where she is. Refreshes when nothing is cached,
+        when `force`, or when the monitor cache aged out."""
         with self._lock:
             err, _ = self._ensure_state(force=force)
             if err:
@@ -429,17 +474,22 @@ class HyprlandSizer:
         if err or self._monitor is None or self._geom is None:
             return SCALE_MAX, err
         # growth room = the usable monitor height ABOVE her current feet
-        # line (bottom edge), aspect kept — the honest "stop growing" point
+        # line (bottom edge) MINUS the permanent bubble band riding on top,
+        # aspect kept — the honest "stop growing" point
         avail_h = self._geom[1] + self._geom[3] - self._monitor[1]
         return (effective_scale(self._monitor, self.base_w, self.base_h,
-                                SCALE_MAX, self.margin, avail_h=avail_h), None)
+                                SCALE_MAX, self.margin, avail_h=avail_h,
+                                extra_h=self.headroom), None)
 
     def apply(self, window_scale):
         """Put HER window at `window_scale` (feet anchored, monitor-clamped,
-        one batched dispatch). Returns {ok, scale, max, geometry?, argv?,
-        error?}: `scale` is the window scale actually applied and `max` the
-        monitor-fit ceiling for final scales — the page keeps its headroom
-        and its clamps honest from these numbers alone."""
+        one batched dispatch). The permanent bubble band (`self.headroom`)
+        rides on top of the body height at EVERY scale, so a scale gesture
+        only ever resizes her body — the band keeps its pixels. Returns
+        {ok, scale, max, geometry?, argv?, error?}: `scale` is the window
+        scale actually applied and `max` the monitor-fit ceiling for final
+        scales — the page keeps its headroom and its clamps honest from
+        these numbers alone."""
         s = clamp_window_scale(window_scale)
         with self._lock:
             err, _ = self._ensure_state()
@@ -450,7 +500,8 @@ class HyprlandSizer:
                 return {"ok": False, "error": err, "scale": s}
             geometry = scaled_geometry(self._monitor, self._geom,
                                        self.base_w, self.base_h, s, self.margin,
-                                       max_scale=WINDOW_SCALE_MAX)
+                                       max_scale=WINDOW_SCALE_MAX,
+                                       extra_h=self.headroom)
             style = self._resolve_style()
             if style == "lua" and not self._address:
                 self.invalidate()
