@@ -148,6 +148,20 @@ when she talks: no window dispatch on show/hide, no chest-first frame, no ease-i
   from scale + configured headroom at apply time, so the band can not drift across launches and an
   `avatar_scale.json` written before the band existed loads without her jumping by the headroom
   (round-trip covered in `tests/test_bubble_band.py`).
+- **Scroll-zoom persona-switch rule** (owner bug 2026-11-13: zoom one persona, switch, switch
+  back → window smaller than the saved zoom, model cropped, zoom-in blocked): the band also
+  LOWERS the monitor-fit ceiling by `headroom/base_h`, so a scale saved before the band can be
+  unreachable (owner monitor: 1.57 → 1.335). Therefore — persist the scale the compositor
+  ACTUALLY APPLIED, never the request (the file self-heals to the clamp); stamp the persona id
+  when the gesture STARTS and let the end-of-gesture fit consume the stamp, so a switch inside
+  the 400 ms idle window cannot save the zoomed persona's scale under whoever is merely active
+  (both live in `riko/avatar_scale.PersonaScaleDesk`, tests `tests/test_persona_scale_switch.py`).
+  Outside a gesture the desktop reply is authoritative: the page ADOPTS the applied window scale
+  (`adoptApplied` in `client/js/scale.js`) so model and window never diverge. On a persona event
+  the page FLUSHES an in-flight gesture (fit POST + tracker reset) before loading the new VRM,
+  and after loading it ALWAYS re-POSTs the new persona's saved scale — never skip on numerical
+  equality, because the window may not match the page's target. Desktop-initiated switches
+  retarget `scale_state["cur"]` via `note_persona`; the window follows through the re-post.
 - **Desktop** (`desktop.py`): the band is applied ONCE at launch (initial resize and the startup
   Hyprland size rule both use `window_height(base_h, scale, headroom)`) and on every scale apply via
   `HyprlandSizer`. The whole dynamic grow mechanism is DELETED (`riko/bubble_room.py`,

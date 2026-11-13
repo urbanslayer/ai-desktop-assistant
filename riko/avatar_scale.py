@@ -523,3 +523,90 @@ class HyprlandSizer:
             self._geom = geometry   # we are the only mover: authoritative
             return {"ok": True, "scale": min(s, max_scale), "max": max_scale,
                     "geometry": geometry, "argv": argv}
+
+
+class PersonaScaleDesk:
+    """Persona-aware applier for /control/avatar-scale (the Hyprland path
+    in desktop.py): the seam between a scale POST from the page, the
+    compositor apply, and the per-persona scale file.
+
+    Two owner bugs lived in exactly this seam (docs/TOUCH.md scroll-zoom):
+
+    * Persist what APPLIED, never the request. The monitor-fit ceiling pays
+      for the permanent bubble band (headroom px on top of the body), so an
+      `avatar_scale.json` written before the band existed — or any request
+      past the current ceiling — cannot be honoured: the window clamps to
+      the ceiling while the page would keep rendering the model at the
+      requested scale. Saving the request made that mismatch permanent and
+      re-broke every persona switch (window smaller than the model, zoom-in
+      blocked at `max`). Saving the applied scale instead, the file self-
+      heals to the largest size the window can actually show.
+    * The save must target the persona the GESTURE belongs to, not whoever
+      is active when the fit POST lands. The page fits the window ~400 ms
+      after the last wheel event; switching persona inside that window used
+      to save the old persona's zoom under the new persona's id
+      (cross-contamination). Gesture posts stamp the active id
+      (`claim_save`), the fit consumes it.
+
+    `cur` mirrors desktop's scale_state["cur"] for the ACTIVE persona;
+    `note_persona(pid)` retargets it when a switch happens (the window
+    itself follows via the page's forced re-post).
+    """
+
+    def __init__(self, sizer, get_pid, save=None, load=None):
+        from . import appstate
+        self.sizer = sizer
+        self.get_pid = get_pid
+        self.save = save or appstate.save_scale
+        self.load = load or appstate.load_scale
+        self.gesture_owner = None
+        self.cur = SCALE_DEFAULT
+
+    def claim_save(self, pid, gesture):
+        """The persona id a POST's scale persists under (None = gesture
+        posts persist nothing). Gesture posts (re-)stamp the owner; the
+        first non-gesture POST consumes the stamp, so a fit landing after a
+        persona switch still belongs to the persona that was zoomed."""
+        pid = str(pid or "default")
+        if gesture:
+            self.gesture_owner = pid
+            return None
+        owner = self.gesture_owner or pid
+        self.gesture_owner = None
+        return owner
+
+    def apply(self, scale, window_scale=None, gesture=False):
+        """Apply a {scale, window, gesture} POST and answer in exactly the
+        /control/avatar-scale reply shape {ok, scale, window, max, error}
+        (+ 'final' = the scale that was really applied AND persisted)."""
+        s = clamp_scale(scale)
+        w = clamp_window_scale(scale if window_scale is None else window_scale)
+        pid = str(self.get_pid() or "default")
+        res = self.sizer.apply(w)
+        ok = bool(res.get("ok"))
+        out = {"ok": ok, "scale": s,
+               "window": res.get("scale", w),
+               "max": res.get("max", SCALE_MAX),
+               "error": res.get("error", "")}
+        if ok:
+            out["geometry"] = res.get("geometry")
+            owner = self.claim_save(pid, gesture)
+            if owner is not None:
+                # window scale really applied (== s at a fit, unless the
+                # monitor fit clamped); the persisted/body scale can never
+                # exceed it
+                applied = _finite_scale(res.get("scale"), w)
+                final = min(s, applied)
+                self.cur = final
+                self.save(owner, final)
+                out["final"] = final
+        return out
+
+    def note_persona(self, pid):
+        """Switch bookkeeping: desktop's scale_state['cur'] follows the NEW
+        persona's saved size (the window itself follows via the page's
+        re-post). A pending gesture owner is NOT cleared here — the late
+        fit still belongs to the persona that was zoomed."""
+        saved = self.load(pid)
+        self.cur = clamp_scale(saved) if saved is not None else SCALE_DEFAULT
+        return self.cur

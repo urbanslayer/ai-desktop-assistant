@@ -170,7 +170,7 @@
     import { placeBubble, BubbleTracker, scrollTopFor, speechSeconds } from './js/bubble.js';
     import { clampScale, stepScale, dollyDistance, approachScale,
              GestureTracker, framingDistance, feetAnchorTarget,
-             sizeChanged, controlsDistanceBand,
+             sizeChanged, controlsDistanceBand, adoptApplied,
              GESTURE_HEADROOM, FOOT_MARGIN_PX, SCALE_MAX } from './js/scale.js';
 
     // desktop.py opens this page with ?desktop=1: see-through background, no click-to-start,
@@ -548,8 +548,21 @@
         body: JSON.stringify({ scale: v, window: w, gesture: !!gesture }),
       }).then((r) => r.json()).then((res) => {
         if (!res) return;
-        if (res.ok && Number.isFinite(+res.window)) windowScale = +res.window;
         if (Number.isFinite(+res.max)) pageMax = Math.min(SCALE_MAX, +res.max);
+        if (res.ok && Number.isFinite(+res.window)) {
+          windowScale = +res.window;
+          // Outside a gesture the reply is authoritative: if the desktop
+          // clamped the window below our request (monitor fit pays for the
+          // bubble band), ADOPT the applied scale so the model and the
+          // window can never diverge (adoptApplied, scale.js). The wheel
+          // clamp by pageMax alone does not fix it — scaleTarget can sit
+          // above pageMax when it came from the saved value.
+          const adopt = adoptApplied(v, windowScale, !!gesture);
+          if (adopt !== null) {
+            scaleTarget = adopt;
+            scaleShown = adopt;    // jump: the window is already this size
+          }
+        }
       }).catch(() => {});   // plain browser tab: no desktop to resize
     }
     function resetAvatarSize() {
@@ -2718,6 +2731,17 @@
         // poller (or a replay after a hub restart) must not re-load and re-wave.
         const key = `${ev.id}:${ev.avatar_version}`;
         if (key === attachedKey) return;
+        // A scroll gesture still in flight must not FIT the window after
+        // the switch (the old persona's numbers against the new persona's
+        // saved size). Flush it NOW: the POST goes out with gesture=false,
+        // the desktop persists it under the persona the gesture was stamped
+        // with (persona-stamped POST, riko/avatar_scale.PersonaScaleDesk),
+        // so the zoom just made is saved for the OLD persona, not lost or
+        // stolen by the new one.
+        if (sizeGesture.active) {
+          postScale(scaleTarget, scaleTarget, false);
+          sizeGesture.reset();
+        }
         loadVRM(`avatar.vrm?v=${encodeURIComponent(key)}`)
           .then((model) => {
             attach(model);          // motion re-targets gestures + expression on the new bones
@@ -2726,15 +2750,18 @@
             // ...and wear her saved SIZE: /settings answers for the NEW
             // active persona, so re-read the scale and let the desktop
             // resize the window (jump, no glide: it is a fresh start).
+            // ALWAYS post — never skip on numerical equality: the window
+            // may not match scaleTarget (a clamped apply, a failed dispatch,
+            // a switch that raced the previous gesture's fit), and the
+            // desktop's reply re-syncs windowScale/pageMax and forces the
+            // model to adopt whatever the window can really show.
             fetch('/settings').then((r) => r.json()).then((st) => {
               const s = clampScale(st && st.avatar_scale);
-              if (Math.abs(s - scaleTarget) > 1e-6) {
-                scaleTarget = s;
-                scaleShown = s;
-                manualFrame = false;
-                sizeGesture.reset();
-                postScale(s, s, false);   // resize event re-frames the camera
-              }
+              scaleTarget = s;
+              scaleShown = s;
+              manualFrame = false;
+              sizeGesture.reset();
+              postScale(s, s, false);   // resize event re-frames the camera
             }).catch(() => {});
           })
           .catch(() => location.reload());  // if her new body won't load, reload the page
