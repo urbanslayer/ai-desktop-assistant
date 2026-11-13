@@ -1865,6 +1865,23 @@
                 e.handToRawPx = +d2(handPx, qa.cursorPx).toFixed(1);
                 e.rawCapsuleClearM = capClear(qa.rawWorld);
               }
+              if (kind.chain === 'leg' && qa) {
+                // same verdict math for feet: hip joint as the root, measured
+                // leg length as the reach. Without it foot grabs posted no
+                // reachability verdict and the harness gate failed them.
+                const leg = motion.rig.legs;
+                const Hn = vrm.humanoid.getNormalizedBoneNode(`${kind.side}UpperLeg`);
+                if (leg && Hn) {
+                  const Hw = Hn.getWorldPosition(new THREE.Vector3());
+                  const rawW = new THREE.Vector3().fromArray(qa.rawWorld);
+                  e.reachM = +leg.legLen.toFixed(4);
+                  e.rawDistM = +rawW.distanceTo(Hw).toFixed(4);
+                  e.reachable = e.rawDistM <= leg.legLen * 0.995;
+                  const Fn = vrm.humanoid.getNormalizedBoneNode(`${kind.side}Foot`);
+                  if (Fn) e.footToRawM = +rawW.distanceTo(
+                    Fn.getWorldPosition(new THREE.Vector3())).toFixed(4);
+                }
+              }
               if (kind.chain === 'arm' && qa) {
                 const arm = motion.rig.arms?.[kind.side];
                 const Sn = vrm.humanoid.getNormalizedBoneNode(`${kind.side}UpperArm`);
