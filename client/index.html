@@ -2285,6 +2285,20 @@
     analyser.maxDecibels = -10;
     const freqBytes = new Uint8Array(analyser.frequencyBinCount);
     const freqDb = new Float32Array(analyser.frequencyBinCount);
+    let framesRendered = 0;   // bumped by the render loop; feeds the voice gate
+
+    // QA seam (?voiceprobe=1, headless): log the voice / AudioContext-clock
+    // timeline every 100 ms so the startup dead-air window is measurable in
+    // chromium.log (same chromium flags as client/tools/capture_frames.py).
+    // Pure logging; nothing else reads it.
+    const VOICE_PROBE = new URLSearchParams(location.search).has('voiceprobe');
+    const vprobe = (msg) => VOICE_PROBE && console.log('[voiceprobe] ' + JSON.stringify(
+      { t: Math.round(performance.now()), ...msg }));
+    if (VOICE_PROBE) {
+      setInterval(() => vprobe({ state: audioCtx.state,
+        ctxTime: +audioCtx.currentTime.toFixed(3), voiceTime: +voice.currentTime.toFixed(3),
+        src: !!voice.currentSrc, frames: framesRendered, attached: !!vrm }), 100);
+    }
 
     function feedVowel() {
       analyser.getByteFrequencyData(freqBytes);
@@ -2746,8 +2760,12 @@
         const { audio, events = [] } = await (await fetch('/next')).json();
         events.forEach(handle);
         if (audio) {
+          vprobe({ ev: 'clipQueued', state: audioCtx.state,
+                   ctxTime: +audioCtx.currentTime.toFixed(3), frames: framesRendered });
           voice.src = audio;
           await voice.play();
+          vprobe({ ev: 'playResolved', voiceTime: +voice.currentTime.toFixed(3),
+                   ctxTime: +audioCtx.currentTime.toFixed(3) });
         }
       } catch { /* Python is not running; keep asking */ }
     }
@@ -2827,6 +2845,7 @@
       vrm.update(dt);
       controls.update();  // runs the glide
       renderer.render(scene, camera);
+      framesRendered++;
       bubblePlacement(T());  // follows her head while she talks (cheap: only when shown)
     });
   </script>
