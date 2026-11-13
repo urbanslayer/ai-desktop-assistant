@@ -150,3 +150,58 @@ test('top fallback slides beside the face in wide strips (no face overlap)', () 
     `top bubble still on face at x=${p.x}`);
   assert.ok(p.x >= 8 && p.x + p.w <= 1920 - 8, 'stays inside the window');
 });
+
+// ── band-capped scroll pacing (scrollTopFor / speechSeconds) ─────────
+import { scrollTopFor, speechSeconds } from './bubble.js';
+
+test('scrollTopFor: text that fits never scrolls', () => {
+  for (const t of [0, 0.5, 5, 60]) {
+    assert.equal(scrollTopFor({ overflowH: 0, elapsedS: t, speechS: 10 }), 0);
+    assert.equal(scrollTopFor({ overflowH: -5, elapsedS: t, speechS: 10 }), 0);
+  }
+});
+
+test('scrollTopFor: starts at the top and holds for holdS', () => {
+  // the whole beginning of a long reply is readable during the hold
+  assert.equal(scrollTopFor({ overflowH: 400, elapsedS: 0, speechS: 10 }), 0);
+  assert.equal(scrollTopFor({ overflowH: 400, elapsedS: 0.99, speechS: 10 }), 0);
+  assert.equal(scrollTopFor({ overflowH: 400, elapsedS: -1, speechS: 10 }), 0);
+});
+
+test('scrollTopFor: last line in view exactly when the speech ends', () => {
+  assert.equal(scrollTopFor({ overflowH: 400, elapsedS: 10, speechS: 10 }), 400);
+  assert.equal(scrollTopFor({ overflowH: 400, elapsedS: 900, speechS: 10 }), 400,
+               'clamped after the end (bubble outlives the speech by bubble_seconds)');
+});
+
+test('scrollTopFor: constant pace — halfway through the speech, halfway down', () => {
+  const mid = scrollTopFor({ overflowH: 400, elapsedS: 5.5, speechS: 10 });
+  // hold 1 s, scroll 1..10 s: at t=5.5 p = 4.5/9 = 0.5
+  assert.ok(Math.abs(mid - 200) < 1e-9, `mid=${mid}`);
+  // monotonic non-decreasing sampled at every 100 ms
+  let prev = -1;
+  for (let t = 0; t <= 12; t += 0.1) {
+    const st = scrollTopFor({ overflowH: 400, elapsedS: t, speechS: 10 });
+    assert.ok(st >= prev - 1e-9, `t=${t}: ${st} < ${prev}`);
+    prev = st;
+  }
+});
+
+test('scrollTopFor: degenerate speech durations still complete', () => {
+  // speech shorter than the hold: still scrolls once, bounded, never NaN
+  const st = scrollTopFor({ overflowH: 100, elapsedS: 5, speechS: 0.3 });
+  assert.equal(st, 100);
+  assert.equal(scrollTopFor({ overflowH: 100, elapsedS: 0.5, speechS: 0.3 }), 0);
+  assert.ok(Number.isFinite(scrollTopFor({ overflowH: 100, elapsedS: NaN, speechS: 3 })));
+});
+
+test('speechSeconds: the reply seconds win when present', () => {
+  assert.equal(speechSeconds(7.5, 'x'.repeat(1000)), 7.5);
+});
+
+test('speechSeconds: reading-pace fallback (15 cps) with a floor', () => {
+  assert.equal(speechSeconds(0, 'x'.repeat(300)), 20);      // 300/15
+  assert.equal(speechSeconds(undefined, 'short'), 2);        // minS floor
+  assert.equal(speechSeconds('junk', ''), 2);
+  assert.equal(speechSeconds(null, null), 2);
+});
