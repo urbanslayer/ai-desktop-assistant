@@ -529,7 +529,7 @@ def evaluate_ticker_gates(outdir, expect_marquee, expect_text):
     return fails
 
 
-def evaluate_bubble_gates(outdir):
+def evaluate_bubble_gates(outdir, scroll_progress=False):
     """Speech-bubble placement gates off metrics.bubbleQA (the page's live
     placement seam, client/js/bubble.js): for every captured frame that
     shows the bubble:
@@ -548,6 +548,18 @@ def evaluate_bubble_gates(outdir):
       jitter<=2px          the page's own ADJACENT-frame position record
                            (bubbleQA.jitter): following her idle head sway
                            must never crawl the bubble more than 2 px
+      scroll-sane          when the text overflows the band (bubbleQA.scroll
+                           .over > 1, docs/TOUCH.md "Long replies"): the
+                           paced scroll stays in [0, 1] and never runs
+                           BACKWARDS across frames of the same reply; the
+                           placed bubble RECT is unchanged between shots of
+                           one reply (<= 4 px per side — only idle sway)
+      scroll-progress      (--scroll-progress, the sheet row): the captured
+                           frames of one overflowing reply show the READING
+                           ORDER — first frame at the top (first lines in
+                           view, scrollTop <= 2), last frame at the bottom
+                           (last lines in view, scrollTop >= over - 2), and
+                           a mid frame with 0.25 <= progress <= 0.75
     Body invariance across bubble states is measured OFFLINE between two
     runs at the same frame times (headroom 0 vs headroom N): every anchor
     row of hers in the banded run must equal the un-banded run + N px.
@@ -556,6 +568,8 @@ def evaluate_bubble_gates(outdir):
     fails = 0
     frames = 0
     headroom_seen = None
+    prev = None                  # (text, bubble, scroll) of the last shown frame
+    runs = {}                    # text -> [scrollTop, over, progress] rows
     for j in sorted(Path(outdir).glob("*.json")):
         try:
             met = json.loads(j.read_text()).get("metrics") or {}
@@ -587,6 +601,10 @@ def evaluate_bubble_gates(outdir):
                            by + bh <= hy - 6 + 0.5))
         if mode == "body":
             checks.append(("below-chin", by >= fy + fh - 2))
+        sc = qa.get("scroll") or {}
+        over = sc.get("over", 0)
+        stop = sc.get("scrollTop", 0)
+        prog = sc.get("progress", 0.0)
         if headroom > 0:
             # the band guarantees the above-head slot on EVERY shown frame
             checks.append((f"band-above(mode={mode})", mode == "above"))
@@ -595,12 +613,24 @@ def evaluate_bubble_gates(outdir):
                 checks.append((f"jitter<=2px(dx={jit.get('maxDx')},dy={jit.get('maxDy')},"
                                f"{jit.get('frames')} pairs)",
                                jit.get("maxDx", 99) <= 2 and jit.get("maxDy", 99) <= 2))
+        if over > 1:
+            runs.setdefault(qa.get("text", ""), []).append((stop, over, prog))
+            checks.append((f"scroll-range(p={prog})", 0.0 <= prog <= 1.0))
+            if prev and prev[0] == qa.get("text", ""):
+                p_rect, p_sc = prev[1], prev[2] or {}
+                p_over = p_sc.get("over", 0)
+                d = [abs(a - b) for a, b in zip(qa["bubble"], p_rect)]
+                checks.append((f"rect-stable(d={max(d)}px)", max(d) <= 4))
+                if p_over > 1:
+                    checks.append((f"scroll-nomore(st={stop}>={p_sc.get('scrollTop', 0)})",
+                                   stop >= p_sc.get("scrollTop", 0) - 2))
+        prev = (qa.get("text", ""), qa["bubble"], sc)
         bad = [c for c, ok in checks if not ok]
         fails += len(bad)
         print(f"[bubble-gate] {j.name} mode={mode} bubble={qa['bubble']} "
               f"head={qa['head']} face={qa['face']} view={qa['view']} "
               f"font={qa.get('fontStep')} headroom={headroom} "
-              f"feet={qa.get('feet')} "
+              f"feet={qa.get('feet')} scroll={sc or 'none'} "
               + ("PASS" if not bad else "FAIL " + "; ".join(bad)), flush=True)
     if not frames:
         print("[bubble-gate] FAIL: no captured frame showed the bubble — "
@@ -610,6 +640,34 @@ def evaluate_bubble_gates(outdir):
         print(f"[bubble-gate] permanent band active: headroom={headroom_seen} px, "
               f"{frames} shown frames checked (mode/jitter per frame above)",
               flush=True)
+    if scroll_progress:
+        # the reading-order row (docs/TOUCH.md "Long replies"): exactly one
+        # overflowing reply, captured at >= 3 times across its speech
+        long_runs = {t: r for t, r in runs.items() if r and r[0][1] > 1}
+        if len(long_runs) != 1:
+            print(f"[bubble-gate] FAIL scroll-progress: expected exactly one "
+                  f"overflowing reply, got {len(long_runs)}", flush=True)
+            fails += 1
+        else:
+            rows = list(long_runs.values())[0]
+            if len(rows) < 3:
+                print(f"[bubble-gate] FAIL scroll-progress: need >= 3 shown "
+                      f"frames of the long reply, got {len(rows)}", flush=True)
+                fails += 1
+            else:
+                first, last, mids = rows[0], rows[-1], rows[1:-1]
+                seq = [("start-at-top(st=%d<=2)" % first[0], first[0] <= 2),
+                       ("end-at-bottom(st=%d>=over-2=%d)" % (last[0], last[1] - 2),
+                        last[0] >= last[1] - 2),
+                       ("mid-visible", any(0.25 <= p <= 0.75 for *_x, p in mids))]
+                for name, ok in seq:
+                    if not ok:
+                        fails += 1
+                print("[bubble-gate] scroll-progress rows="
+                      + str([(s, o, round(p, 2)) for s, o, p in rows])
+                      + (" PASS" if all(ok for _n, ok in seq)
+                         else " FAIL " + "; ".join(n for n, ok in seq if not ok)),
+                      flush=True)
     return fails
 
 
@@ -726,6 +784,14 @@ def main():
     ap.add_argument("--gestures", default=None,
                     help="page ?gestures= 'startMs:count:deltaY:gapMs[;...]' — synthetic "
                          "wheel gesture(s) on the canvas, ';' separates bursts (zoom scenario)")
+    ap.add_argument("--scroll-progress", action="store_true",
+                    help="gate the reading-order scroll row (docs/TOUCH.md "
+                         "\"Long replies\"): the captured frames of one "
+                         "band-overflowing reply must show it readable from "
+                         "the START (first frame scrollTop ~0), a mid frame "
+                         "mid-scroll, and the last frame at the bottom, with "
+                         "the bubble rect unchanged between the shots. Use "
+                         "with --headroom + a say:<text>#<secs> touch step.")
     ap.add_argument("--touch", default=None,
                     help="page ?touch= scripted touch QA steps (grab/tap/taps/stroke/sit/"
                          "stand/mode ops, '@ms' anchors after avatar attach) — see runTouchSpec")
@@ -894,7 +960,8 @@ def main():
         gate_fails += evaluate_ticker_gates(args.outdir, args.scenario == "ticker",
                                             _text)
     if args.scenario == "bubble":
-        gate_fails += evaluate_bubble_gates(args.outdir)
+        gate_fails += evaluate_bubble_gates(args.outdir,
+                                            scroll_progress=args.scroll_progress)
     print(f"[harness] scenario={args.scenario} shots={len(shots)} touch-gate-fails={gate_fails}")
     for s in shots:
         print("  ", os.path.join(args.outdir, s))

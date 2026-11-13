@@ -28,10 +28,24 @@
       opacity: 0; transition: opacity .25s; pointer-events: none;
       transform: translate(var(--bx, 12px), var(--by, 10px));
       scrollbar-width: none;
+      /* Long-reply fade hints (docs/TOUCH.md): while the band-capped text
+         scrolls, a 14 px gradient at each edge with MORE TEXT HIDING fades
+         it into the bubble colour. background-attachment: fixed pins the
+         gradients to the visible box while the text scrolls underneath;
+         the page toggles .fade-top/.fade-bottom per frame. */
+      --bub-fade-rgb: 255, 255, 255;
+      background-image:
+        linear-gradient(rgba(var(--bub-fade-rgb), var(--fade-top-a, 0)) 0,
+                        rgba(var(--bub-fade-rgb), 0) 14px),
+        linear-gradient(to top, rgba(var(--bub-fade-rgb), var(--fade-bottom-a, 0)) 0,
+                        rgba(var(--bub-fade-rgb), 0) 14px);
+      background-attachment: fixed, fixed;
     }
+    #bubble.fade-top { --fade-top-a: 0.85; }
+    #bubble.fade-bottom { --fade-bottom-a: 0.85; }
     #bubble.show { opacity: 1; pointer-events: auto; }
     #bubble.small { font-size: 13px; }   /* one step down to fit above the head */
-    #bubble.error { background: rgba(255, 228, 228, 0.95); color: #7a1c1c; font-size: 13px; }
+    #bubble.error { background: rgba(255, 228, 228, 0.95); --bub-fade-rgb: 255, 228, 228; color: #7a1c1c; font-size: 13px; }
     /* Tail pointing at her: down when above the head, up when on the body.
        It lives in the >=8 px clearance gap, so it never touches the face. */
     #bubble.tail-down::after, #bubble.tail-up::after {
@@ -153,7 +167,7 @@
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
     import { WalkDirector } from './js/walk.js';
-    import { placeBubble, BubbleTracker } from './js/bubble.js';
+    import { placeBubble, BubbleTracker, scrollTopFor, speechSeconds } from './js/bubble.js';
     import { clampScale, stepScale, dollyDistance, approachScale,
              GestureTracker, framingDistance, feetAnchorTarget,
              sizeChanged, controlsDistanceBand,
@@ -1284,7 +1298,9 @@
     // Steps are anchored to wake like ?force=. Ops (x/y numbers, or a PART
     // name token = that part rect's center, resolved when the step fires):
     //    sit:<y>@ms | stand@ms | face:<deg>@ms | mode:<off|quiet|chatty>@ms
-    //   say:<text>@ms                              raise the speech bubble
+    //   say:<text>[#secs]@ms                         raise the speech bubble
+    //                                                (#secs pins the speech
+    //                                                length for scroll QA)
     //   grab <part> <x> <y> <dx> <dy> <durMs>@ms     press, hold, drag, release
     //   tap <x> <y>@ms                               one quick click
     //   taps <x> <y> <n> <gapMs>@ms                  repeated quick clicks
@@ -1327,8 +1343,17 @@
             // QA: raise the speech bubble while later steps run — regression
             // for the live bug where head pats / raised-hand grabs died
             // silently while the bubble covered them (docs/TOUCH.md).
-            handle({ type: 'say', text: body.slice(4) || 'bubble up!',
-                     emotion: 'neutral', seconds: 6 });
+            // Optional 'text#SECS' tail pins the speech length, so scroll
+            // pacing captures land at deterministic times (docs/TOUCH.md
+            // "Long replies").
+            let txt = body.slice(4) || 'bubble up!';
+            let secs = 6;
+            const hash = txt.lastIndexOf('#');
+            if (hash > 0 && /^\d+(\.\d+)?$/.test(txt.slice(hash + 1))) {
+              secs = parseFloat(txt.slice(hash + 1));
+              txt = txt.slice(0, hash);
+            }
+            handle({ type: 'say', text: txt, emotion: 'neutral', seconds: secs });
           } else if (op === 'orbit') {
             _specOrbitAz = (+opArg || 0) * Math.PI / 180;  // QA: view azimuth (deg)
           } else if (op === 'grab') {
@@ -1655,7 +1680,10 @@
         g.font = `${fs}px system-ui, sans-serif`; g.textBaseline = 'top';
         g.save();
         g.beginPath(); g.rect(bx + 14, by + 10, bw - 28, bh - 20); g.clip();
-        let line = '', ly = by + 10;
+        // repaint the LIVE scroll offset (bqa.scroll): what the page paints
+        // at capture time, including which lines are above/below the cap
+        const sc = bqa.scroll || { scrollTop: 0, over: 0 };
+        let line = '', ly = by + 10 - sc.scrollTop;
         for (const word of String(bqa.text).split(' ')) {
           const test = line ? `${line} ${word}` : word;
           if (g.measureText(test).width > bw - 28 && line) {
@@ -1663,6 +1691,18 @@
           } else line = test;
         }
         g.fillText(line, bx + 14, ly);
+        if (sc.over > 1) {   // the same edge fades the real bubble shows
+          if (sc.scrollTop > 2) {
+            const gr = g.createLinearGradient(0, by + 10, 0, by + 24);
+            gr.addColorStop(0, 'rgba(255,255,255,0.85)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+            g.fillStyle = gr; g.fillRect(bx + 14, by + 10, bw - 28, 14);
+          }
+          if (sc.scrollTop < sc.over - 2) {
+            const gr = g.createLinearGradient(0, by + bh - 10, 0, by + bh - 24);
+            gr.addColorStop(0, 'rgba(255,255,255,0.85)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+            g.fillStyle = gr; g.fillRect(bx + 14, by + bh - 24, bw - 28, 14);
+          }
+        }
         g.restore();
         g.fillStyle = 'rgba(255, 255, 255, 0.85)'; g.font = '11px system-ui, sans-serif';
         g.fillText(`mode=${bqa.mode}`, bx + 4, by > 18 ? by - 15 : by + bh + 3);
@@ -2191,15 +2231,24 @@
     const status = document.getElementById('status');
     const approval = document.getElementById('approval');
     const timers = {};
+    // Band-capped reading scroll (docs/TOUCH.md "Long replies"): the 'say'
+    // handler arms {at, speechS} in bubblePace; while a paced reply is shown
+    // the per-frame placement loop starts the text at the TOP and scrolls it
+    // down paced to her speech so the LAST line lands in view exactly when
+    // she finishes. Only the content scrolls — the bubble never moves. Non-
+    // say bubbles (errors) keep the old jump-to-newest behaviour.
+    let bubblePace = null;      // armed by handle('say'), consumed by flash
+    let bubbleScroll = null;    // {at, speechS} for the SHOWN reply
     function flash(el, text, seconds, cls = '') {
       el.textContent = text;
       el.className = `show ${cls}`;
       if (el === bubble) {
         bubbleTracker.reset();
         bubblePlacement(T());
-        // Capped to the permanent band: jump to the NEWEST text (the cap
-        // already clipped the tail; keep the freshest lines in view).
-        bubble.scrollTop = bubble.scrollHeight;
+        bubbleScroll = bubblePace;
+        bubblePace = null;
+        bubble.classList.remove('fade-top', 'fade-bottom');
+        bubble.scrollTop = bubbleScroll ? 0 : bubble.scrollHeight;
       }
       clearTimeout(timers[el.id]);
       if (seconds) timers[el.id] = setTimeout(() => el.classList.remove('show'), seconds * 1000);
@@ -2337,6 +2386,34 @@
                         headroom: BUBBLE_HEADROOM, jitter: bubbleJitter,
                         ...(fy != null ? { feet: Math.round(fy) } : {}),
                         text: bubble.textContent };
+      // reading scroll AFTER placement (the font step may have changed the
+      // cap this frame); the QA seam carries the live scroll state so the
+      // capture gates and the evidence composite see what the page paints.
+      updateBubbleScroll();
+      bubbleQAState.scroll = bubbleScrollQA();
+    }
+    // Band-capped content scroll (docs/TOUCH.md "Long replies"): a reply
+    // taller than the band starts at the TOP (readable from the first
+    // word) and scrolls down paced to her speech so the LAST line is in
+    // view when she finishes. Only the CONTENT scrolls — the bubble's
+    // placed position is untouched; text that fits never scrolls at all.
+    function updateBubbleScroll() {
+      if (!bubbleScroll) return;
+      const over = bubble.scrollHeight - bubble.clientHeight;
+      const st = over > 1
+        ? scrollTopFor({ overflowH: over, elapsedS: T() - bubbleScroll.at,
+                         speechS: bubbleScroll.speechS })
+        : 0;
+      if (Math.abs(bubble.scrollTop - st) > 0.5) bubble.scrollTop = st;
+      // fade hints where more text hides (nice-to-have look, docs/TOUCH.md)
+      bubble.classList.toggle('fade-top', bubble.scrollTop > 2);
+      bubble.classList.toggle('fade-bottom', over > 1 && bubble.scrollTop < over - 2);
+    }
+    function bubbleScrollQA() {
+      const over = Math.max(0, Math.round(bubble.scrollHeight - bubble.clientHeight));
+      return { scrollTop: Math.round(bubble.scrollTop), over,
+               progress: over > 1 ? +(bubble.scrollTop / over).toFixed(3) : 0,
+               paced: !!bubbleScroll };
     }
     // Approval bubble: desktop.py emits 'approval' while a tool waits for an
     // answer; Enter says yes, Esc says no (a hub-side timeout denies anyway).
@@ -2484,12 +2561,23 @@
 
     // ── Ask Python for her next line and UI events, tell it when a clip is done ──
     voice.onended = voice.onerror = () => fetch('/done', { method: 'POST' });
+    // the REAL spoken audio duration of the reply being streamed: refine
+    // the bubble scroll pace so the last line lands when she stops talking
+    voice.addEventListener('durationchange', () => {
+      const d = voice.duration;
+      if (bubbleScroll && Number.isFinite(d) && d > 0) bubbleScroll.speechS = d;
+    });
 
     function handle(ev) {
       if (ev.type === 'status') {
         setStatus(ev.state);
         feed(director.status(T(), ev.state));
       } else if (ev.type === 'say') {
+        // Band-capped reading scroll: estimate the speech length from the
+        // reply (speechSeconds: ev.seconds, else ~15 chars/s reading pace);
+        // voice's durationchange replaces it with the REAL spoken audio
+        // duration as soon as the clip reports one (docs/TOUCH.md).
+        bubblePace = { at: T(), speechS: speechSeconds(ev.seconds, ev.text) };
         flash(bubble, ev.text, (ev.seconds || 0) + BUBBLE_SECONDS);
         if (CAPTURE) setTimeout(() => console.log(
           `[capture] bubble bottom=${Math.round(bubble.getBoundingClientRect().bottom)}`), 350);
