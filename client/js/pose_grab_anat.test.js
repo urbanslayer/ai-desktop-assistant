@@ -267,3 +267,20 @@ if (THREE) {
     });
   }
 }
+
+test('_hipOutVec: outward = measured hip line, facing-invariant (regression: +z-facing rigs)', async () => {
+  const { PoseLayer } = await import('./pose.js');
+  const f = PoseLayer.prototype._hipOutVec;
+  // VRM rigs author Left on local +x regardless of scene facing; deriving
+  // outward from fwd x up flipped sign on the +z-facing sample rig and
+  // silently turned the 45 deg ABDUCTION cap into an ADDUCTION cap.
+  const got = f.call({ _legRest: {
+    left: { hip: [0.0772, 0.909, 0.0385] }, right: { hip: [-0.0772, 0.909, 0.0385] } } });
+  assert.ok(got && Math.abs(got[0] - 1) < 1e-6 && Math.abs(got[1]) < 1e-6
+            && Math.abs(got[2]) < 1e-6);
+  // y component is flattened out; missing rest -> null (guarded callers)
+  const tilt = f.call({ _legRest: {
+    left: { hip: [0.05, 1.1, 0.03] }, right: { hip: [0.05, 0.7, -0.03] } } });
+  assert.ok(tilt && Math.abs(tilt[1]) < 1e-9);
+  assert.equal(f.call({ _legRest: null }), null);
+});

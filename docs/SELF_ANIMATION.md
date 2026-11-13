@@ -326,6 +326,28 @@ sinks to 9 % H below standing within 0.2 s (landing crouch), held 0.25 s, recove
   against `hipsEff × blend` (±0.011) and independently asserts `hipsEff == hipsDoc` for docs without a
   touchdown. Verify with `--kftime` shots (see Acceptance above).
 
+- **Anticipation crouch, lean, and the backwards-leg root cause (2026-11 follow-up):** the first crouch-to-jump
+  build intermittently bent her legs BACKWARDS on the owner's rig. Root cause (measured): the airborne tuck
+  drove the shin from a nearly-vertical thigh (`thighFrac` 0.30) so the foot swung up to 35 cm BEHIND the knee,
+  and the landing cushion / take-off release moved `hipsEff` 20–60 mm in one frame, which the planted two-bone
+  IK answered with the knee BEHIND the hip-ankle line on rigs whose rest axes differ. Fixes:
+  - the tuck now LEADS WITH THE THIGH (`thighFrac` 0.55: a 95° tuck = thigh +52° / shin −43°), keeping the knee
+    in front of the hip-ankle line at every height;
+  - a stateless doc-time ANTICIPATION CROUCH: `hopTakeoffs` finds each ascending rise ≥ `riseMin` on the
+    120 Hz doc grid, sizes the dip from the rig's own leg lengths (law of cosines to ≈ 95° knee, capped
+    0.26 m, floored −0.30 m) and ramps/holds/springs it BEFORE the take-off — the hop now reads as a jump
+    even in silhouette (owner: the old −0.08 dip "didn't read as a crouch");
+  - the crouch BODY LEAN (`_autoTorso`): spine pitches forward and unkeyed upper arms swing back, envelope =
+    anticipation depth, inside the ±15° spine rule of docs/BODY.md;
+  - `hipsEff` rise AND fall are budgeted in KNEE space (`kneeCap`/`kneeFallCap` ≤ 5° flex per 120 Hz sample)
+    with proportional catch-up above the release band, so neither the crouch release nor flight tracking
+    pops the planted knee at the ground line.
+  **Gates** (`capture_frames.py custom`, per frame while `hipsEff` is active): `kneeFwdM ≥ 0` (knee in front
+  of the hip-ankle line, signed on the rig's own `worldForward` — a mirrored rig reads the same sign),
+  `thighPitchFwdDeg ≥ −2`, `spinePitchFwdDeg ≥ −2` while crouched, plus the existing planted-foot bounds
+  (≤ 1 cm vertical, ≤ 2 cm xz drift) and knee-flex windows. Captured green on the sample avatar,
+  Furina and the owner's active model (`final/*_hop`, sheet `docs/evidence/hop_legs_sample.png`).
+
 ## Rules for both children
 
 - Never start a compositor/WM/X server; never query the owner's live session (`hyprctl`, `swaymsg`, `qdbus`,

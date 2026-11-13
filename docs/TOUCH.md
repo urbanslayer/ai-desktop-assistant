@@ -241,3 +241,40 @@ is quite tricky, and only the right hand seemed to move, I couldn't grab her lef
   window reading as a window drag. Next live step: `capture_frames.py grab` specs on the owner's
   Furina VRM (`--vrm`) comparing hand_l/hand_r rect sizes, or a `?debug` screenshot; if the rects
   differ, widen/precedence-fix `computeParts` for that rig rather than touching the arbiter.
+
+
+## Natural limb grabs (Nov 2026, owner acceptance)
+
+Owner report: "when you hold her limbs they bend the wrong way — pull her leg forwards and the knee
+bends UP, not backwards". Grab IK previously picked the two-bone branch by nearest-to-target and hip
+targets were unbounded, so knees could invert, elbows hyperextend, and a dragged foot could rip the
+thigh past human range. `client/js/ik.js` (`anatomicalPole`, `solveTwoBoneIK(maxFlexDeg, pole)`) +
+`client/js/pose.js` (`clampHipTarget`, `_grabLeg`) now enforce:
+
+- **Natural bend planes.** The hinge pole is derived from the rig's own frame: knees solve toward
+  character-forward, elbows toward character-backward, and the solver keeps that branch for the whole
+  drag (`solveTwoBoneIK` picks the pole side, never the mirror). Signs are dotted with the rig's own
+  `worldForward`, so a rig authored facing +z reads the SAME signs as one facing −z.
+- **Joint ranges.** Knee flex 0–150°, elbow flex 0–145° (`maxFlexDeg`), never negative (no
+  hyperextension). Hip range is capped BEFORE the solve on the IK target (`clampHipTarget`): backward
+  extension ≤ 30°, outward abduction ≤ 45°; forward/up is free.
+- **The hip OUTWARD direction is measured, never crossed.** It comes from the rig's own
+  `leftHip − rightHip` axis (`_hipOutVec`), not `fwd × up`: VRM rigs author Left on local +x, so on a
+  +z-facing rig the cross product flips and the 45° "abduction" cap silently became an ADDUCTION cap
+  (found on `character_files/sample_avatar.vrm`, which faces +z while Jahoda/Furina face −z).
+- **Reachability verdicts for legs too.** Foot grabs post the same `reachable`/`clampReason` verdict as
+  hands (hip joint as root, measured `legLen` as reach), so displacement gates can tell "cursor beyond
+  reach, limb at the clamp point" from "limb ignored the cursor".
+- **Gates** (`capture_frames.py grab`, per frame while grabbed; acceptance table `grab_table.py` names
+  each vector from measured world deltas, since screen axes swap meaning between facings): knee in
+  front of its hip-foot line (`kneeFwdM ≥ 0` once flex > 10°), elbow on the anatomical side
+  (`elbowFwdM ≤ 0` once flex > 10°), flex ranges above, `hipExtBackDeg ≤ 30`, `hipAbdDeg ≤ 45`, and
+  visible displacement ≥ 60 % of the cursor distance (reachable) or ≥ 40 px landed on the clamp point
+  (clamped). Vector coverage per rig: feet sideways-out / inward (G0 frontal), feet forward /
+  forward-up / backward (G90 side, both up-diagonals dragged because screen ±x swap per facing);
+  hands up / across-chest / low-out (G0) and forward / behind (G90).
+- **"Foot forward-up" must show the KNEE RISING**: knee world y above its rest y (from
+  `bodyQA.legRest`) while flexing up/forward — a pulled foot that only straightens the leg failed this.
+- **Test-vector note:** a hanging arm is ALREADY at full downward extension, so a "hand straight-down"
+  drag shows 15–19 px displacement under any ≥ 40 px clamp gate — that is correct physics, not a bug;
+  do not loosen the gate for it, use reachable/behind vectors instead.
