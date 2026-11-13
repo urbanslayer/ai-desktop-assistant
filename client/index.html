@@ -2026,6 +2026,12 @@
                 // hip-ankle line; thighPitchFwdDeg < 0 = thigh flexed
                 // backwards; ankleFwdOfKneeM < 0 = foot swung behind knee.
                 kneeFwdM: a.kneeFwdM,
+                kneeLatM: a.kneeLatM ?? null,
+                kneePlaneDevDeg: a.kneePlaneDevDeg ?? null,
+                thighTwistDeg: a.thighTwistDeg ?? null,
+                hipWorld: a.hipWorld ?? null,
+                kneeWorld: a.kneeWorld ?? null,
+                footWorld: a.footWorld ?? null,
                 thighPitchFwdDeg: a.thighPitchFwdDeg,
                 ankleFwdOfKneeM: a.ankleFwdOfKneeM,
                 footY: a.footWorld ? a.footWorld[1] : null,
@@ -2054,6 +2060,10 @@
               legRest: lr,
               worldForward: (pose.debug().worldForward) || null,
               forwardSrc: (pose.debug().forwardSrc) || null,
+              // attach-time landmark snapshot: the harness re-derives
+              // character forward INDEPENDENTLY from these (toes/eyes) and
+              // cross-checks worldForward (hop-legs QA anti-circularity)
+              landmarks: (pose.debug().legLandmarks) || null,
               headWorld: head,
               standingM: head && ankles.length
                 ? +(head[1] + 0.09 - Math.min(...ankles.map((a) => a[1]))).toFixed(4) : null,

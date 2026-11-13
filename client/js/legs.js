@@ -124,12 +124,17 @@ export const HOP_LEGS = {
                         // cushioned planted bend — a floor there snaps the
                         // knee straight-ish then deep again mid-absorb.
 
-  // planted pole: knees track over the toes with a small OUTWARD splay;
-  // the rest-knee perpendicular is trusted only when it clearly points
-  // forward (a knock-kneed rest rig must not keep bending into an X —
-  // owner report: crossed shins in the crouch on the sample avatar).
+  // planted pole: knees track over the TOES with a small OUTWARD splay;
+  // the rest-knee perpendicular is trusted only when it is a REAL rest
+  // bend (magnitude: a straight-leg perpendicular is matrix noise whose
+  // direction is arbitrary — on the owner rig that noise pole read 25+ deg
+  // lateral and swung the bend plane between crouch and landing) AND it
+  // clearly points forward within a natural turn-out (dot 0.94 = 20 deg;
+  // a knock-kneed rest rig must not keep bending into an X — owner
+  // report: crossed shins in the crouch on the sample avatar).
   poleSplayDeg: 12.5,
-  poleFwdDot: 0.7,
+  poleFwdDot: 0.94,
+  poleRestMinFrac: 0.03,   // rest perp must exceed 3 % of the thigh to count
 
   // ── take-off anticipation crouch (docs/SELF_ANIMATION.md) ──────────
   // The owner's reference video holds a DEEP crouch ~0.4 s before the
@@ -177,10 +182,25 @@ export function rotAxis(v, axis, angle) {
   return add(add(mul(v, c), mul(k, s)), mul(axis, d * (1 - c)));
 }
 
+/** Knee pole: character forward with a small OUTWARD splay per side (the
+ *  same construction doPlanted uses). `axis` = forward x up = character
+ *  right, so the left leg's outward is -axis. */
+function splayPole(f, axis, side, limits) {
+  const splay = limits.poleSplayDeg * DEG;
+  const outward = side === 'left' ? mul(axis, -1)    // axis = character right
+                  : side === 'right' ? axis : [0, 0, 0];
+  return norm(add(mul(f, Math.cos(splay)), mul(outward, Math.sin(splay))));
+}
+
 /** Horizontal unit forward (falls back to +Z), and the sagittal hinge axis:
  *  normalize(forward x up) points toward the character's RIGHT, so rotating
  *  a downward-pointing bone by a POSITIVE angle about it swings that bone
- *  FORWARD — for any facing, on any rig, with no Euler convention. */
+ *  FORWARD — for any facing, on any rig, with no Euler convention. The
+ *  CALLER must supply the rig's MEASURED forward (pose.js _rigFrame, from
+ *  toes/eye landmarks): a scene-quaternion guess can be yawed up to 180 deg
+ *  off the real facing (VRM0-vs-VRM1 axis conventions), which tilts this
+ *  axis and swings the whole knee plane sideways (owner: on her live hop
+ *  "her legs bent to the side when facing forwards"). */
 export function hopFrame(forward) {
   const f = forward ? [forward[0], 0, forward[2]] : [0, 0, 1];
   const fl = len(f);
@@ -859,7 +879,8 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
   const H0 = [hip[0], hip[1] + hipsY, hip[2]]; // hips at this frame's offset
   const H = hipLive ? [hipLive[0], hipLive[1], hipLive[2]] : H0;
   const sway = hipLive ? sub(H, H0) : [0, 0, 0];  // non-hips_y hip offset
-  let mode, thighDir, shinDir, kneePos, anklePos, footArc, thighAngle = null, shinAngle = null;
+  let mode, thighDir, shinDir, kneePos, anklePos, footArc, pole = null,
+      thighAngle = null, shinAngle = null;
 
   const doTuck = () => {
     // ── airborne: ride + tuck (feet leave the ground WITH the body) ──
@@ -876,10 +897,18 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     const tDir = rotAxis(u0, axis, th);
     const sDir = rotAxis(w0, axis, gl);
     const kPos = add(H, mul(tDir, l1));
+    const aPos = add(kPos, mul(sDir, l2));
+    // knee bulge direction of the SOLVED leg (twist-lock reference for the
+    // pose layer, ik.js quatFromFrames): perpendicular of the knee from the
+    // hip->ankle line; degenerate near-straight tuck -> the splay pole.
+    const ln = norm(sub(aPos, H));
+    const koT = sub(kPos, H);
+    const bp = sub(koT, mul(ln, dot(koT, ln)));
+    const poleT = len(bp) > 1e-3 ? norm(bp) : splayPole(f, axis, side, limits);
     // foot rides with the shin and POINTS beyond it (toe drops as the shin
     // swings back; +point curls the toe further down = plantar flex)
     return { mode: 'tuck', thighDir: tDir, shinDir: sDir, kneePos: kPos,
-      anklePos: add(kPos, mul(sDir, l2)), thighAngle: th, shinAngle: gl,
+      anklePos: aPos, thighAngle: th, shinAngle: gl, pole: poleT,
       footArc: { axis, angle: gl - limits.footPointDeg * DEG * tf } };
   };
 
@@ -921,17 +950,16 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     const line = norm(sub(baseT, H));
     const ko = sub(knee, hip);
     const perp = sub(ko, mul(line, dot(ko, line)));
-    const splay = limits.poleSplayDeg * DEG;
-    const outward = side === 'left' ? mul(axis, -1)    // axis = character right
-                    : side === 'right' ? axis : [0, 0, 0];
-    let pole = norm(add(mul(f, Math.cos(splay)), mul(outward, Math.sin(splay))));
-    if (len(perp) > 1e-3 && dot(norm(perp), f) > limits.poleFwdDot) {
+    let pole = splayPole(f, axis, side, limits);
+    if (len(perp) > Math.max(0.004, limits.poleRestMinFrac * l1)
+        && dot(norm(perp), f) > limits.poleFwdDot) {
       pole = norm(perp);                                // bent-forward rest: keep it
     }
     const sol = solveTwoBoneIK(H, target, l1, l2, pole);
     if (!sol) return null;
     return { mode: 'planted', thighDir: sol.dirUpper, shinDir: sol.dirLower,
-      kneePos: sol.elbow, anklePos: sol.wrist, footArc: { axis, angle: 0 } };
+      kneePos: sol.elbow, anklePos: sol.wrist, pole,
+      footArc: { axis, angle: 0 } };
   };
 
   // Cross-fade: the planted branch owns the leg at or below the ground
@@ -950,7 +978,7 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
   const part = !tuckPart ? plantedPart : !plantedPart ? tuckPart : null;
   if (part) {
     if (!part) return null;
-    ({ mode, thighDir, shinDir, kneePos, anklePos, footArc,
+    ({ mode, thighDir, shinDir, kneePos, anklePos, footArc, pole,
       thighAngle, shinAngle } = part);
   } else {
     if (!plantedPart) return null;               // degenerate IK
@@ -988,6 +1016,7 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     shinDir = rotAxis(plantedPart.shinDir, axis, (glT - glP) * w);
     kneePos = add(H, mul(thighDir, l1));
     anklePos = add(kneePos, mul(shinDir, l2));
+    pole = splayPole(f, axis, side, limits);
     footArc = { axis, angle: plantedPart.footArc.angle * (1 - w) + tuckPart.footArc.angle * w };
     thighAngle = tuckPart.thighAngle * w;
     shinAngle = tuckPart.shinAngle * w;
@@ -996,6 +1025,7 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
   const angDeg = (a, b) => Math.acos(clamp(dot(a, b) / (len(a) * len(b)), -1, 1)) / DEG;
   return {
     mode, thighDir, shinDir, kneePos, anklePos, footArc,
+    pole: pole || splayPole(f, axis, side, limits),
     kneeFlexDeg: angDeg(thighDir, shinDir),   // 0 = straight (matches the
     thighFlexDeg: angDeg(u0, thighDir),       // pose.debug legAngles gate)
     thighAngle, shinAngle,                    // tuck-branch hinge angles (rad)

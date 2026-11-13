@@ -2,7 +2,7 @@
 // (docs/TOUCH.md limb-grab). The headless acceptance passed while the owner's
 // LIVE app still failed, with two root causes:
 //   1. the anatomical forward came from the SCENE QUATERNION only (assumed
-//      "+z after rotateVRM0"); live Jahoda's scene quaternion said -z while
+//      "+z after rotateVRM0"); the owner rig's scene quaternion said -z while
 //      her face/toes faced the +z camera, so knee poles, hip caps AND the
 //      harness gate were all mirrored together (self-grading circularity).
 //      Fix: measureFrontWorld() — toes/eyes landmarks, scene frame only as
@@ -30,7 +30,7 @@ try { THREE = await import('three'); } catch { /* devDependency missing */ }
 const need = { skip: THREE ? false : 'run `npm install` in client/' };
 
 const DEG = Math.PI / 180;
-// live Jahoda truth (vision-confirmed): she faces the +z camera
+// (owner rig truth, vision-confirmed): she faces the +z camera
 const F = [0, 0, 1], UP = [0, 1, 0];
 const HIP = [0, 0.9, 0], L1 = 0.42, L2 = 0.4;
 const restKneeY = HIP[1] - L1;                    // ~0.48 straight-leg rest

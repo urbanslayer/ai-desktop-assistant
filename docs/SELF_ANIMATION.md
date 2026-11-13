@@ -322,8 +322,10 @@ sinks to 9 % H below standing within 0.2 s (landing crouch), held 0.25 s, recove
   extension sits on an acos cliff); the rise is uncapped on purpose. Docs with no airborne rise have
   `c ≡ 0`, so their hips offset is byte-identical to the doc curve. Planted-knee pole rule: knees track
   character-forward with a `poleSplayDeg = 12.5°` OUTWARD splay; the rest-knee perpendicular is only used
-  when it clearly points forward (`dot(perp, forward) > poleFwdDot = 0.7`) so a knock-kneed rest rig cannot
-  bend its shins into an X. QA: `rikoMeasure.keyframeQA` exports `hipsEff` (the exact effective target the
+  when it is a REAL rest bend (magnitude > `poleRestMinFrac = 3 %` of the thigh — a straight leg's
+  perpendicular is matrix noise whose direction is arbitrary) AND it clearly points forward within a
+  natural turn-out (`dot(perp, forward) > poleFwdDot = 0.94`) so a knock-kneed rest rig cannot bend its
+  shins into an X. QA: `rikoMeasure.keyframeQA` exports `hipsEff` (the exact effective target the
   player wrote) plus `hipsDoc`; the `capture_frames.py custom` hips gate compares the measured offset
   against `hipsEff × blend` (±0.011) and independently asserts `hipsEff == hipsDoc` for docs without a
   touchdown. Verify with `--kftime` shots (see Acceptance above).
@@ -349,6 +351,53 @@ sinks to 9 % H below standing within 0.2 s (landing crouch), held 0.25 s, recove
   `thighPitchFwdDeg ≥ −2`, `spinePitchFwdDeg ≥ −2` while crouched, plus the existing planted-foot bounds
   (≤ 1 cm vertical, ≤ 2 cm xz drift) and knee-flex windows. Captured green on the sample avatar,
   Furina and the owner's active model (`final/*_hop`, sheet `docs/evidence/hop_legs_sample.png`).
+
+- **Same-side sideways knees, the measured-frame fix (2026-11 follow-up, live bug):** on the owner's live
+  rig the hop bent BOTH knees toward the SAME side (her right) — a pole rotated ~90° about vertical, not
+  bow-legged splay. Root cause (measured headless, pre-fix metrics commit): the leg landmarks used to
+  measure character forward were resolved through `motion._node` only — a cache that holds just the
+  MOTION_BONES set — so eyes/toes came back null on the live rig, `forwardSrc` silently degraded to the
+  scene-quaternion fallback, and that scene +z was the WRONG facing (her toes/eyes measure the opposite
+  way). Every hop pole (crouch/tuck/landing) was then built from a forward that was ~90–180° off her real
+  facing, and the old `kneeFwdM` gate dotted the offset against the SAME wrong forward, so the sideways
+  fold read as "forward" and passed (pre-fix crouch measured 0.25 m of knee offset pointing 90° off).
+  Fixes, in one shared source of truth:
+  - landmark resolution falls through `motion._node` → `vrm.humanoid.getNormalizedBoneNode` and tries the
+    alternative bone spellings (`leftToes`/`toeLeft`/`leftToe`, `leftEye`/`eyeLeft`), so `forwardSrc`
+    reads `toes`/`eyes` — never the fallback — on every real export (VRM0 and VRM1);
+  - the hop/crouch/tuck/landing path takes forward from the SAME measured rig frame as the limb grabs
+    (`_rigFrame().fwd`, attach-time toes/eyes landmarks via `measureFrontWorld`), and the sagittal hinge
+    axis from the same vector — the scene quaternion is only a last resort;
+  - leg bone writes are TWIST-LOCKED absolute orientations (`quatFromFrames` maps the rest anatomical
+    frame onto the solved direction + solve pole) instead of minimal-arc direction-only rotations, which
+    left bone roll — and therefore the knee bend plane — under-determined; solve QA exports `twistDeg`
+    (reads 0 on all rigs);
+  - the planted rest-perp pole is trusted only for a real forward rest bend (see the pole rule above) —
+    on straight-legged rigs its noise pole swung the bend plane 12°→27° between crouch and landing;
+  - `_writeAutoLeg` clamps on the CANONICAL Euler branch (`clampRelEuler(rel, lim, [0, 0, 0])`), the same
+    decomposition the QA harness re-checks, so twist-locked knees (>90° hinge) cannot land on an alt
+    branch and flicker against the limit-box gate.
+  **New QA (independent of the code's own forward):** `legQA` per side now exports `kneeLatM` (knee
+  offset from the hip-ankle line along the rig's measured right axis), `kneePlaneDevDeg` (bend-plane
+  angle from sagittal), `thighTwistDeg`, `hipWorld`/`kneeWorld`/`footWorld`, and `bodyQA.landmarks`
+  (attach-time toes/eyes snapshot). The `capture_frames.py custom` gate re-derives forward INDEPENDENTLY
+  from those landmarks (`forwardSrc` cross-check + `{side}-knee-forward-independent`, recomputed from
+  live world hip/knee/ankle against the landmark forward), and adds `{side}-bend-plane<=15deg` while
+  knee flex > 60° (deep-flex regime; at shallow flexion the offset angle reads the rig's legitimate rest
+  turn-out) and a splay-aware `{side}-knee-lateral` magnitude cap (max(12 %, 35 %·sin(flex)) of the
+  thigh — the designed 12.5° splay reaches ~65 mm at full crouch; the 90° pole error puts 25–30 cm
+  sideways). Node regressions: `client/js/pose_hoplegs.test.js` runs the hop on rigs facing +z AND −z
+  (scene yawed; landmarks say the truth) and asserts the hop-added knee offset stays within 15° of
+  sagittal and solve twist ≤ 10° on every deep frame.
+  **Acceptance (live config, `--desktop --headroom 160 --size 561x1068 --scale 1.335`, front + 90° side
+  per rig, all three rigs):** `forwardSrc='toes'` everywhere; every frame with flex > 15° has knee
+  FORWARD off the hip-ankle line (worst +0.130 m; 0 backward/sideways frames on all rigs); deep-flex
+  bend plane ≤ 14.4° (= the designed splay); solve `twistDeg = 0`, live `thighTwistDeg ≤ 19` (rig rest
+  roll). Crouch knee ~93° forward, apex tuck forward, landing absorb forward. Grab re-check after the
+  shared-code change: front up-drag PASS (limit clamp), side forward-drag PASS (reach clamp, lands on
+  the clamped point), circular `cir` park PASS (hand within 8 px of cursor). Sheets:
+  `docs/evidence/hop_live_sample_front.png` / `hop_live_sample_side.png` (sample rig only; owner-model
+  sheets in the task report).
 
 ## Drafts are playable on request (2026-11 live bug fix) — contract
 
