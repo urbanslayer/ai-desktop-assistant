@@ -570,6 +570,52 @@ def evaluate_custom_gates(outdir, anims):
         # mirrored rigs read identically. legQA is emitted by the page for
         # every custom-anim frame; absent = older page, skip.
         lq = met.get("legQA") or {}
+        # INDEPENDENT character forward for the hop gates: re-derived HERE
+        # from the attach-time toe/eye landmark snapshot (bodyQA.landmarks),
+        # never from the code's own axis — the live hop bug hid behind a
+        # gate dotted against the same wrong forward it shared. If the
+        # page's worldForward disagrees with the landmark measure, that IS
+        # the bug; if landmarks are absent (older page), fall back to the
+        # page's exported frame for the recomputed metrics.
+        bq = met.get("bodyQA") or {}
+        fwd_ind = None
+        lm = bq.get("landmarks") or {}
+        toe_dirs = []
+        for pair in lm.get("toes") or []:
+            an, to = pair.get("ankle"), pair.get("toe")
+            if an and to:
+                d = [to[0] - an[0], 0.0, to[2] - an[2]]
+                if math.hypot(*d) > 0.03:
+                    toe_dirs.append([v / math.hypot(*d) for v in d])
+        if toe_dirs:
+            f = [sum(d[i] for d in toe_dirs) for i in (0, 1, 2)]
+            n = math.hypot(f[0], f[2])
+            if n > 0.5:
+                fwd_ind = [f[0] / n, 0.0, f[2] / n]
+        if fwd_ind is None:
+            fwd_ind = None
+            wf = bq.get("worldForward")
+            if wf:
+                nn = math.hypot(wf[0], wf[2])
+                if nn > 1e-6:
+                    fwd_ind = [wf[0] / nn, 0.0, wf[2] / nn]
+        if fwd_ind and bq.get("worldForward"):
+            wf = bq["worldForward"]
+            agree = fwd_ind[0] * wf[0] + fwd_ind[2] * wf[2]
+            checks.append(("forward-matches-landmarks", agree >= 0.90))
+            if agree < 0.90:
+                print(f"[custom-gate] {j.name} FORWARD-MISMATCH: page "
+                      f"worldForward {wf} vs landmark-measured "
+                      f"{[round(v, 3) for v in fwd_ind]} (dot={agree:.2f})",
+                      flush=True)
+        lr = bq.get("legRest") or {}
+        hl, hr = (lr.get("left") or {}).get("hip"), (lr.get("right") or {}).get("hip")
+        hip_out = None
+        if hl and hr:
+            d = [hl[0] - hr[0], 0.0, hl[2] - hr[2]]
+            n = math.hypot(*d)
+            if n > 1e-6:
+                hip_out = [d[0] / n, 0.0, d[2] / n]
         for side in ("left", "right"):
             s_ = lq.get(side) or {}
             kf_, fwd_, tp_ = (s_.get("kneeFlexDeg"), s_.get("kneeFwdM"),
@@ -587,6 +633,54 @@ def evaluate_custom_gates(outdir, anims):
                       f"thigh pitch {tp_:.1f}deg", flush=True)
             elif tp_ is not None:
                 checks.append((f"{side}-thigh-forward", True))
+            # sideways-bend gates (hop-legs fix): the knee must bend in the
+            # SAGITTAL plane — lateral offset from the hip-ankle line <=
+            # 12 % of the thigh (the IK's own outward splay is ~10 % at full
+            # crouch; a sideways fold reads 3x that), bend-plane deviation
+            # from sagittal <= 15 deg, and the thigh must not roll about its
+            # own axis (twist-locked solve reads ~0). Only while the knee is
+            # actually bending (> 15 deg flex; near-rest legs are degenerate).
+            lat_, dev_, tw_ = (s_.get("kneeLatM"), s_.get("kneePlaneDevDeg"),
+                               s_.get("thighTwistDeg"))
+            l1 = (lr.get(side) or {}).get("l1")
+            if kf_ is not None and kf_ > 15.0:
+                if lat_ is not None and l1:
+                    checks.append((f"{side}-knee-lateral<=12pct-thigh",
+                                   abs(lat_) <= 0.12 * l1))
+                    if abs(lat_) > 0.12 * l1:
+                        print(f"[custom-gate] {j.name} SIDEWAYS-KNEE {side}: "
+                              f"{lat_ * 1000:.0f}mm lateral at flex {kf_:.0f}deg "
+                              f"(thigh {l1:.3f}m)", flush=True)
+                if dev_ is not None:
+                    checks.append((f"{side}-bend-plane<=15deg", dev_ <= 15.0))
+                    if dev_ > 15.0:
+                        print(f"[custom-gate] {j.name} BEND-PLANE {side}: "
+                              f"{dev_:.1f}deg off sagittal at flex {kf_:.0f}deg",
+                              flush=True)
+                if tw_ is not None:
+                    checks.append((f"{side}-thigh-twist<=25deg", abs(tw_) <= 25.0))
+            # independent recomputation of the forward gate from the
+            # landmark frame + live world joints (anti-circularity)
+            hw, kw = s_.get("hipWorld"), s_.get("kneeWorld")
+            anklew = s_.get("footWorld")
+            if fwd_ind and hw and kw and anklew and anklew[0] is not None \
+                    and kf_ is not None and kf_ > 10.0:
+                line = [anklew[i] - hw[i] for i in range(3)]
+                ll_ = math.sqrt(sum(v * v for v in line))
+                if ll_ > 1e-6:
+                    u = [v / ll_ for v in line]
+                    tt = max(0.0, min(ll_, sum((kw[i] - hw[i]) * u[i]
+                                               for i in range(3))))
+                    Pc = [hw[i] + u[i] * tt for i in range(3)]
+                    off = [kw[i] - Pc[i] for i in range(3)]
+                    kfwd_ind = sum(off[i] * fwd_ind[i] for i in range(3))
+                    checks.append((f"{side}-knee-forward-independent",
+                                   kfwd_ind >= -0.003))
+                    if kfwd_ind < -0.003:
+                        print(f"[custom-gate] {j.name} BACKWARD-KNEE(ind) "
+                              f"{side}: {kfwd_ind * 1000:.0f}mm behind line "
+                              f"vs LANDMARK forward at flex {kf_:.0f}deg",
+                              flush=True)
         sp = lq.get("spinePitchFwdDeg")
         if sp is not None:
             checks.append(("spine-pitch-box", -3.0 <= sp <= 16.0))

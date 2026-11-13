@@ -172,6 +172,7 @@ export class PoseLayer {
     this._legRest = {};
     this._armFrames = {};
     this._measFwd = null;
+    this._measLandmarks = null;
     const m = this.motion;
     if (!vrm || !m || !m.rig) return;
     m.vrm.scene.updateMatrixWorld(true);
@@ -194,6 +195,9 @@ export class PoseLayer {
     this._measFwd = measureFrontWorld({
       toes, eyes, head: gp('head'), hips: gp('hips'),
     });
+    // landmark snapshot for INDEPENDENT harness QA (capture_frames.py
+    // re-derives forward from these and cross-checks worldForward)
+    this._measLandmarks = { toes, eyes };
     for (const side of ['left', 'right']) {
       const hip = m._node(`${side}UpperLeg`);
       const knee = m._node(`${side}LowerLeg`);
@@ -684,7 +688,7 @@ export class PoseLayer {
     const T = this.THREE;
     const scene = m.vrm.scene;
     scene.updateMatrixWorld(true);              // hips_y applied: hips is live
-    // facing = world +z rotated by her root (same sense as the gaze math)
+    // TEMP-REPRO: pre-fix scene-quaternion forward (metrics-only commit)
     const face = new T.Vector3(0, 0, 1)
       .applyQuaternion(scene.getWorldQuaternion(new T.Quaternion()));
     const fl = Math.hypot(face.x, face.z);
@@ -706,7 +710,7 @@ export class PoseLayer {
       };
     }
     const solved = solveHopLegs({ legs, forward, hipsY: hipsYeff, tuckFlexDeg: tuckDeg, blendW });
-    for (const { side, hipN, kneeN, footN, p0 } of plan) {
+    for (const { side, leg, hipN, kneeN, footN, p0 } of plan) {
       const sol = solved[side];
       if (!sol) continue;
       // rest WORLD directions read live BEFORE any write this frame (the
@@ -717,12 +721,30 @@ export class PoseLayer {
       const w0 = p2.clone().sub(p1).normalize();
       const hipW = hipN.getWorldQuaternion(new T.Quaternion());
       const kneeW = kneeN.getWorldQuaternion(new T.Quaternion());
-      const qH = new T.Quaternion()
-        .setFromUnitVectors(u0, new T.Vector3().fromArray(sol.thighDir))
-        .multiply(hipW);
-      const qK = new T.Quaternion()
-        .setFromUnitVectors(w0, new T.Vector3().fromArray(sol.shinDir))
-        .multiply(kneeW);
+      let qH, qK;
+      const fr = null;   // TEMP-REPRO: twist-lock disabled for the repro run
+      if (false && fr && sol.pole) {
+        // TWIST-LOCKED absolute orientation (ik.js quatFromFrames, the same
+        // rule the limb grabs use): the minimal arc only fixes the long axis
+        // — the roll about the bone is left to parallel transport, so the
+        // kneecap/bend plane drifts with the frame history (the grabs'
+        // "the leg twist, depending on mouse movement" fix). R maps the
+        // rest frame (axis + anatomical hinge reference) onto (solved dir,
+        // solve pole): worldQ = R * restWorldQ, pure function of the solve.
+        const rH = new T.Quaternion().fromArray(
+          quatFromFrames(fr.d0Thigh, fr.r0Thigh, sol.thighDir, sol.pole));
+        const rK = new T.Quaternion().fromArray(
+          quatFromFrames(fr.d0Shin, fr.r0Shin, sol.shinDir, sol.pole));
+        qH = rH.multiply(new T.Quaternion().fromArray(fr.q0ThighW));
+        qK = rK.multiply(new T.Quaternion().fromArray(fr.q0ShinW));
+      } else {
+        qH = new T.Quaternion()
+          .setFromUnitVectors(u0, new T.Vector3().fromArray(sol.thighDir))
+          .multiply(hipW);
+        qK = new T.Quaternion()
+          .setFromUnitVectors(w0, new T.Vector3().fromArray(sol.shinDir))
+          .multiply(kneeW);
+      }
       const parentQ = (hipN.parent || scene)
         .getWorldQuaternion(new T.Quaternion());
       const wroteHip = this._writeAutoLeg(k, `${side}UpperLeg`,
@@ -744,6 +766,16 @@ export class PoseLayer {
       }
       k.autoLegs.solve[side] = { mode: sol.mode, kneeFlexDeg: +sol.kneeFlexDeg.toFixed(2),
                                  thighFlexDeg: +sol.thighFlexDeg.toFixed(2) };
+      if (fr && sol.pole) {
+        // ROLL QA (mirrors the grab gate): roll of the written thigh about
+        // its own axis vs the anatomical hinge pole (deg). Twist-locked
+        // solves read ~0; parallel-transported minimal arcs grow.
+        const rHq = quatFromFrames(fr.d0Thigh, fr.r0Thigh, sol.thighDir, sol.pole);
+        k.autoLegs.solve[side].twistDeg = twistAngleDeg(sol.thighDir,
+          new T.Vector3().fromArray(fr.r0Thigh)
+            .applyQuaternion(new T.Quaternion().fromArray(rHq)).toArray(),
+          sol.pole);
+      }
     }
     k.autoLegs.active = Object.keys(k.autoLegs.solve).length > 0;
   }
@@ -775,11 +807,12 @@ export class PoseLayer {
     const m = this.motion, T = this.THREE;
     const scene = m.vrm.scene;
     scene.updateMatrixWorld(true);
+    // TEMP-REPRO: pre-fix scene-quaternion forward (metrics-only commit)
     const face = new T.Vector3(0, 0, 1)
       .applyQuaternion(scene.getWorldQuaternion(new T.Quaternion()));
-    const fl = Math.hypot(face.x, face.z);
-    const fwd = fl > 1e-6 ? [face.x / fl, 0, face.z / fl] : [0, 0, 1];
-    const axis = new T.Vector3(fwd[2], 0, -fwd[0]).normalize(); // sagittal hinge
+    const fl2 = Math.hypot(face.x, face.z);
+    const fwd2 = fl2 > 1e-6 ? [face.x / fl2, 0, face.z / fl2] : [0, 0, 1];
+    const axis = new T.Vector3(fwd2[2], 0, -fwd2[0]).normalize(); // sagittal hinge
     const pitch = (bone, deg) => {
       const nb = this._kfBone(bone);
       if (!nb || k.autoLegs.keyed.has(bone)) return;
@@ -1208,8 +1241,15 @@ export class PoseLayer {
     const fwd = this._rigFrame().fwd;
     out.worldForward = fwd.map((v) => +v.toFixed(4));
     out.forwardSrc = (this._measFwd && this._measFwd.src) || 'scene-quaternion';
+    out.legLandmarks = this._measLandmarks || null;
     const pitchFwd = (v) =>
       +(Math.atan2(dot(v, fwd), -v[1]) * 180 / Math.PI).toFixed(2); // +=forward lean of the bone
+    // sideways-bend QA (hop-legs fix): the hinge axis a correct sagittal
+    // bend must spin about = fwd x up (character right); the per-side
+    // OUTWARD vector comes from the measured hip line (_hipOutVec).
+    const { up: rigUp } = this._rigFrame();
+    const hingeAxis = norm(cross(fwd, rigUp));
+    const hipOutQ = this._hipOutVec();
 
     for (const [id, g] of this.grabs) {
       out.grabs[id] = { state: g.state, w: +g.w.toFixed(3),
@@ -1282,14 +1322,54 @@ export class PoseLayer {
       const line = sub(ankle, hip);
       const lLen = len(line);
       let kneeFwdM = null;
+      let kneeLatM = null, kneePlaneDevDeg = null, thighTwistDeg = null;
       if (lLen > 1e-6) {
         const u = mul(line, 1 / lLen);
         const tt = clamp(dot(sub(knee, hip), u), 0, lLen);
         const Pc = add(hip, mul(u, tt));
         kneeFwdM = +dot(sub(knee, Pc), fwd).toFixed(4);
+        // LATERAL knee offset from the hip-ankle line along the side's own
+        // OUTWARD vector (+ = knee splayed outward): the sideways-bend
+        // metric the forward-only kneeFwdM gate could never see (live Jahoda
+        // hop: knees swung out of the sagittal plane, kneeFwdM stayed ~0).
+        if (hipOutQ) {
+          const outVec = side === 'left' ? hipOutQ : mul(hipOutQ, -1);
+          kneeLatM = +dot(sub(knee, Pc), outVec).toFixed(4);
+        }
+        // bend-plane deviation: angle between the hip-knee-ankle plane's
+        // normal and the ideal sagittal hinge axis (fwd x up). 0 = knees
+        // bend exactly forward; 90 = sideways. Degenerate near-straight
+        // legs read null.
+        const flexNow = angDeg(th, sh);
+        if (flexNow > 10) {
+          const nrm = cross(th, sh);
+          const nl = len(nrm);
+          if (nl > 1e-6) {
+            kneePlaneDevDeg = +(Math.acos(clamp(Math.abs(dot(nrm, hingeAxis))
+              / (nl * len(hingeAxis)), -1, 1)) * 180 / Math.PI).toFixed(1);
+          }
+        }
+      }
+      // live bone ROLL (twist-locked writes read ~0, minimal arcs drift):
+      // applied rotation of the thigh vs its rest world frame, measured as
+      // roll of the anatomical hinge reference about the live thigh axis.
+      const legFr = legR && legR.frame;
+      const thN = m._node(`${side}UpperLeg`);
+      if (legFr && thN && lLen > 1e-6) {
+        const q0w = new T.Quaternion().fromArray(legFr.q0ThighW);
+        const A = thN.getWorldQuaternion(new T.Quaternion()).multiply(q0w.invert());
+        const ref = new T.Vector3().fromArray(legFr.r0Thigh)
+          .applyQuaternion(A).toArray();
+        const poleRef = norm(sub(fwd, mul(norm(th), dot(fwd, norm(th)))));
+        thighTwistDeg = twistAngleDeg(th, ref, poleRef);
       }
       out.legAngles[side] = {
         kneeFwdM,                              // < 0 = knee behind hip-ankle line
+        kneeLatM,                              // + = knee outward of the line
+        kneePlaneDevDeg,                       // bend-plane tilt from sagittal
+        thighTwistDeg,                         // live thigh roll vs rest frame
+        hipWorld: hip.map((v) => +v.toFixed(4)),
+        kneeWorld: knee.map((v) => +v.toFixed(4)),
         thighPitchFwdDeg: pitchFwd(th),        // < 0 = thigh flexed backwards
         ankleFwdOfKneeM: +dot(sh, fwd).toFixed(4), // < 0 = foot swung behind the knee
         thighBelowHoriz: +(90 - angDeg(th, [0, -1, 0])).toFixed(2),
