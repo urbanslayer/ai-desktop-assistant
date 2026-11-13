@@ -139,13 +139,29 @@ export function clampHipTarget(H, T, fwd, up, outVec, { extBackDeg = 30, abdDeg 
   const L = len(d);
   if (L < 1e-6) return T.slice();
   let dir = mul(d, 1 / L);
-  const sin = (deg) => Math.sin((deg * Math.PI) / 180);
-  const back = -dot(dir, fwd);           // >0 = pointing behind vertical
-  if (back > sin(extBackDeg)) dir = add(dir, mul(fwd, sin(extBackDeg) - back));
-  const outw = dot(dir, outVec);         // >0 = pointing away from the body
-  if (outw > sin(abdDeg)) dir = add(dir, mul(outVec, sin(abdDeg) - outw));
-  const dn = norm(dir);
-  return add(H, mul(dn, L));
+  // Cap ONE signed component of the UNIT direction at sin(angle) while
+  // keeping the perpendicular part's direction. Replacing the component
+  // in place fails: renormalising re-inflates the capped ratio (a 0.75
+  // back component zeroed to 0.5 renormalises to 0.84 — the original bug).
+  // Scaling the perp part by cos/tan makes dot(dir', axis) == sin(angle)
+  // EXACTLY after normalisation. `axisNeg` caps the -axis side (backward),
+  // the plain form caps the +axis side (outward).
+  const capComp = (u, axis, deg, neg) => {
+    const lim = Math.sin((deg * Math.PI) / 180);
+    const a = neg ? -dot(u, axis) : dot(u, axis);
+    if (a <= lim) return u;
+    const perp = sub(u, mul(axis, neg ? -a : a));   // remove axis comp
+    const p = len(perp);
+    if (p < 1e-9) {   // straight along the capped axis: rotate off `up`
+      const dwn = neg ? mul(up, -1) : up;
+      return add(mul(axis, neg ? -lim : lim), mul(dwn, -Math.sqrt(1 - lim * lim)));
+    }
+    const b = Math.tan((deg * Math.PI) / 180) * p;
+    return norm(add(perp, mul(axis, neg ? -b : b)));
+  };
+  dir = capComp(dir, fwd, extBackDeg, true);       // backward <= extBackDeg
+  dir = capComp(dir, outVec, abdDeg, false);       // outward <= abdDeg
+  return add(H, mul(norm(dir), L));
 }
 
 /** Signed perpendicular offset of a joint from its A->B line along `axis`

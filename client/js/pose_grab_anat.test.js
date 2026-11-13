@@ -10,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  solveTwoBoneIK, anatomicalPole, clampHipTarget, bendSideSignM, sub, dot, norm,
+  solveTwoBoneIK, anatomicalPole, clampHipTarget, bendSideSignM, sub, dot, norm, len,
 } from './ik.js';
 
 let THREE = null;
@@ -117,16 +117,30 @@ test('hip range clamp: backward extension 30 deg, outward abduction 45 deg', () 
 test('solveTwoBoneIK maxFlexDeg stops the fold at the cap (both rigs)', () => {
   const S = [0, 0.9, 0];
   for (const maxFlex of [150, 145]) {
-    // target far "inside" — behind and above the hip: chain wants a deep fold
-    const sol = solveTwoBoneIK(S, [0, 0.55, -0.02], 0.42, 0.4, [0, 0, 1],
-      { maxFlexDeg: maxFlex });
-    const flex = 180 - Math.acos(Math.max(-1, Math.min(1,
-      dot(norm(sub(S, sol.elbow)), norm(sub(sol.wrist, sol.elbow))))))
-      * 180 / Math.PI;
-    assert.ok(flex <= maxFlex + 0.5, `maxFlex ${maxFlex}: got ${flex}`);
-    const lenErr = Math.abs(
-      norm(sub(sol.elbow, S)).length * 0.42 - 0.42); // dirUpper unit-ness proxy
-    assert.ok(lenErr < 1e-9);
+    // free target (chain reaches, fold under cap) + a target INSIDE the
+    // min-radius shell (far "inside" — behind/above the hip) that forces
+    // the cap to bind: the wrist clamps out and flex == maxFlex.
+    for (const [tname, T] of [
+      ['free', [0, 0.55, -0.02]],
+      ['capped', [0, 0.75, -0.01]],
+    ]) {
+      const sol = solveTwoBoneIK(S, T, 0.42, 0.4, [0, 0, 1],
+        { maxFlexDeg: maxFlex });
+      const flex = 180 - Math.acos(Math.max(-1, Math.min(1,
+        dot(norm(sub(S, sol.elbow)), norm(sub(sol.wrist, sol.elbow))))))
+        * 180 / Math.PI;
+      assert.ok(flex <= maxFlex + 0.5, `${tname} maxFlex ${maxFlex}: got ${flex}`);
+      if (tname === 'capped') {
+        assert.ok(flex > maxFlex - 1,
+          `${tname}: cap never engaged (flex ${flex} vs maxFlex ${maxFlex})`);
+      }
+      // bone lengths exact at and below the cap (norm() returns a plain
+      // array — .length is the ARRAY size, the metric is len())
+      assert.ok(Math.abs(len(sub(sol.elbow, S)) - 0.42) < 1e-9,
+        `${tname}: upper bone ${len(sub(sol.elbow, S))} != 0.42`);
+      assert.ok(Math.abs(len(sub(sol.wrist, sol.elbow)) - 0.4) < 1e-9,
+        `${tname}: lower bone ${len(sub(sol.wrist, sol.elbow))} != 0.4`);
+    }
   }
 });
 

@@ -350,11 +350,15 @@ export class PoseLayer {
           if (!rig || rd < rig.restDist) rig = { l1: leg.l1, l2: leg.l2, restDist: rd };
         }
         const anticipDepth = rig ? crouchDepth(rig) : 0;
+        const anticip = anticipDepth > 0.02
+          ? anticipationCurve(anim, anticipDepth) : null;
         return {
           eff: landingEff(anim, HOP_LEGS, rig),
-          tuck: tuckCurve(anim),
-          blend: kneeBlendCurve(anim, HOP_LEGS, rig),
-          anticip: anticipDepth > 0.02 ? anticipationCurve(anim, anticipDepth) : null,
+          // tuck drive sees the crouch: the legs pre-fold DURING the push
+          // instead of snapping up after the foot leaves the ground.
+          tuck: tuckCurve(anim, HOP_LEGS, anticip || (() => 0)),
+          blend: kneeBlendCurve(anim, HOP_LEGS, rig, anticip || (() => 0)),
+          anticip,
           anticipDepth, rig,
         };
       })(),
@@ -1170,8 +1174,11 @@ export class PoseLayer {
     // (meters of added hip dip at this doc time).
     const spineNb = this._kfBone('spine');
     if (spineNb) {
+      // toArray(): dot()/up[1] index into plain arrays — a THREE.Vector3
+      // has no numeric indices (silently NaN).
       const up = new T.Vector3(0, 1, 0)
-        .applyQuaternion(spineNb.node.getWorldQuaternion(new T.Quaternion()));
+        .applyQuaternion(spineNb.node.getWorldQuaternion(new T.Quaternion()))
+        .toArray();
       out.spinePitchFwdDeg = +(Math.atan2(dot(up, fwd), up[1]) * 180 / Math.PI)
         .toFixed(2);
     }

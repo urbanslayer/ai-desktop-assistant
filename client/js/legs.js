@@ -340,21 +340,32 @@ export function anticipationCurve(anim, depth, limits = HOP_LEGS) {
   const dt = dur / N;
   const ys = new Array(N + 1);
   for (let i = 0; i <= N; i++) ys[i] = sampleDoc(anim, i * dt).hips_y;
+  const tds = landingTouchdowns(anim, limits);
   const wins = [];
   for (const tt of tos) {
+    // The window must fit AFTER the previous landing: a doc that lands and
+    // re-jumps (multi-hop / legacy_leap) must not crouch THROUGH the
+    // preceding flight — the old unclamped window reached back over the
+    // first hop's apex and pinned eff under the ground line for the whole
+    // airborne phase (doc +0.12, eff -0.12: no airborne rise at all, then
+    // a 17 deg/frame pop when it released).
+    const prevTd = tds.filter((td) => td < tt - 0.02).pop();
+    const t0 = prevTd !== undefined ? Math.max(0, prevTd) : 0;
+    const avail = tt - t0;
+    if (avail < 0.12) continue;      // no room between landing and take-off
     // geometry budget: ramp-in (reference crouch speed), push-off, hold.
     // Too-early take-offs compress everything into the available time
     // (ramp-first: the crouch must still reach depth before the push).
     const rampWant = Math.min(
-      Math.max(limits.anticipRampMin, depth / limits.anticipSinkRate), tt * 0.62);
-    const pushWant = Math.min(limits.anticipPush, Math.max(0, tt - rampWant) * 0.45);
+      Math.max(limits.anticipRampMin, depth / limits.anticipSinkRate), avail * 0.62);
+    const pushWant = Math.min(limits.anticipPush, Math.max(0, avail - rampWant) * 0.45);
     const holdWant = Math.min(limits.anticipHold,
-      Math.max(0, tt - rampWant - pushWant) * 0.6);
-    const ramp = Math.min(rampWant, Math.max(0, tt - pushWant - holdWant));
-    const push = Math.min(pushWant, Math.max(0, tt - ramp - holdWant));
-    const hold = Math.max(0, tt - ramp - push);
-    const holdStart = Math.max(0, tt - push - hold);
-    const rampStart = Math.max(0, holdStart - ramp);
+      Math.max(0, avail - rampWant - pushWant) * 0.6);
+    const ramp = Math.min(rampWant, Math.max(0, avail - pushWant - holdWant));
+    const push = Math.min(pushWant, Math.max(0, avail - ramp - holdWant));
+    const hold = Math.max(0, avail - ramp - push);
+    const holdStart = Math.max(t0, tt - push - hold);
+    const rampStart = Math.max(t0, holdStart - ramp);
     const holdEnd = tt - push;
     let dmin = 0;
     for (let k = Math.round(holdStart / dt); k <= Math.round(tt / dt); k++) {
@@ -487,10 +498,16 @@ export function landingEff(anim, limits = HOP_LEGS, rig = null) {
       // flight catch-up converges smoothly onto doc instead of an instant
       // snap — a 60 mm hips teleport in one 8 ms frame reads as a jitter
       // exactly at take-off, and a hard speed cap halves the hop height.
+      // The 45% term belongs ABOVE the release band only (the release band
+      // itself drains bounded lag via the anticipLagMax term): applied
+      // under the band it reclaimed the anticipation descent's own rate-cap
+      // lag every sample, so the crouch followed raw and the acos cliff
+      // popped the knee ~10 deg/frame at onset.
       const budget = kneeCap(eff[i - 1]) + (raw < limits.pushOffBand
         ? Math.min(Math.max(0, gap - limits.anticipLagMax) * 0.25, 2 * riseStep)
         : 0);
-      const allow = Math.max(budget, gap * 0.45);
+      const allow = raw < limits.pushOffBand
+        ? budget : Math.max(budget, gap * 0.45);
       eff[i] = eff[i - 1] + Math.min(gap, allow);
     } else {
       // Descent: rig path caps the SINK rate at cushionSinkRate (the landing
@@ -501,9 +518,24 @@ export function landingEff(anim, limits = HOP_LEGS, rig = null) {
       // AIRBORNE (eff >= 0, the tuck branch draws the legs) hips fall freely:
       // only a SINKING planted knee needs the fold budget (a knee cannot
       // gain > cap deg per frame). Capping flight descent makes her land
-      // 10+ cm too late.
-      const fall = eff[i - 1] < 0 ? Math.max(4 * riseStep,
-        kneeFallCap(eff[i - 1])) : Infinity;
+      // 10+ cm too late. The budget is applied STRICTLY below the line
+      // (legacy 4*riseStep floor and the first-sample Infinity both
+      // defeated it): 2 mm of hip drop on the acos cliff near full
+      // extension folds ~9 deg of knee (measured), which popped the
+      // anticipation crouch onset ~10 deg/frame.
+      // The hard knee-space budget is for ANTICIPATION-driven descents (the
+      // crouch ramp pushing eff under the doc line while doc itself may be
+      // rising — it crosses the acos cliff at doc's own speed). The landing
+      // cushion's authored sink keeps its original budget: it is designed
+      // to reach the dip depth on schedule, and starving it left the leg
+      // only 60% through the handover band at touchdown+0.05, floating the
+      // just-planted feet ~11 mm (planted-foot test).
+      const anticipDriven = hasAnticip && i > 0
+        && anticip(i * dt) > anticip((i - 1) * dt) + 1e-9;
+      const fall = eff[i - 1] <= 0
+        ? (anticipDriven ? kneeFallCap(eff[i - 1])
+          : Math.max(4 * riseStep, kneeFallCap(eff[i - 1])))
+        : Infinity;
       eff[i] = rigOk ? Math.max(raw, eff[i - 1] - fall) : raw;
     }
   }
@@ -535,7 +567,7 @@ function anticipationActive(anim, limits, rig) {
  * limit only ever lowers phi; docs whose tuck ramp is already gentle
  * enough are untouched (phi == raw).
  */
-export function tuckCurve(anim, limits = HOP_LEGS) {
+export function tuckCurve(anim, limits = HOP_LEGS, anticipDepth = () => 0) {
   const dur = Number(anim && anim.duration_s) || 0;
   if (!(dur > 0) || !Array.isArray(anim.keyframes) || anim.keyframes.length < 2) {
     return () => 0;
@@ -576,8 +608,30 @@ export function tuckCurve(anim, limits = HOP_LEGS) {
     }
     let m = 0;
     for (let j = Math.max(0, i - lookN); j <= i; j++) m = Math.min(m, y[looping ? wrap(j) : j]);
+    // The anticipation crouch is NOT in the doc curve — credit its actual
+    // depth too. Without it the tuck drive starts flight at the push-off
+    // floor and ramps 3.6 deg/frame while the BLEND weight ramps 0.10/frame:
+    // knee = w * tuckFlex gained BOTH ramps at once and the world knee
+    // jumped ~10 deg/frame at t = apex on mild rigs (take-off reads as a leg
+    // snap). Crediting the crouch starts the flight with the tuck already
+    // near full, so the knee arrives pre-folded and the blend carries
+    // almost no angle.
+    // doc-dip credit stays capped; the anticipation crouch gets its OWN
+    // headroom on top (capped only by the thigh cap geometry) — with the
+    // sum under the same 0.08 cap the crouch credit was invisible whenever
+    // the doc already had its own -0.08 dip.
     const pre = clamp(-m, 0, limits.tuckAnticip);
-    const drive = limits.kneeDeg * clamp((y[i] + pre) / (limits.fullY + pre), 0, 1);
+    // The doc-dip drive keeps its classic formula — the landing handover
+    // was tuned against it (tuck flexion converges to the planted knee as
+    // the descent goes through the ground line; changing that pops the
+    // touchdown knee). The ANTICIPATION crouch gets an ADDITIVE credit:
+    // its depth is sized from leg geometry, so crouching D maps onto the
+    // knee of a tuck folded D/0.30 of the way to full. Without it the
+    // drive starts the flight at ~50 deg while the planted knee sits at
+    // ~90, and no blend ramp can then reach the apex flexion inside the
+    // flight window without busting the per-frame knee budget.
+    const drive = limits.kneeDeg * clamp((y[i] + pre) / (limits.fullY + pre)
+      + clamp(anticipDepth(tNow), 0, 0.30) / 0.30, 0, 1);
     if (y[i] > 0) {
       phi[i] = drive;   // no floor above the line (see kneePushOffFloorDeg)
     } else if (preLanding && y[i] <= -0.05) {
@@ -610,7 +664,8 @@ export function tuckCurve(anim, limits = HOP_LEGS) {
   };
 }
 
-export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null) {
+export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null,
+  anticipDepth = () => 0) {
   const dur = Number(anim && anim.duration_s) || 0;
   if (!(dur > 0)) return () => 0;
   const N = Math.max(8, Math.ceil(dur * limits.cushionHz));
@@ -633,6 +688,16 @@ export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null) {
     y[i] = sampleDoc(anim, i * dt).hips_y;
     e[i] = effC(i * dt);
   }
+  // Knee flexion the PLANTED branch would hold at effective hip height ev
+  // (law of cosines on the rig's own leg) — used to size the blend crawl
+  // in knee space below.
+  const plantedFlexDeg = (ev) => {
+    if (!rig || !(rig.l1 > 0.05 && rig.l2 > 0.05)) return 0;
+    const d = clamp(rig.restDist + ev, Math.abs(rig.l1 - rig.l2) + 1e-6,
+      rig.l1 + rig.l2 - 1e-6);
+    return 180 - Math.acos(clamp((rig.l1 * rig.l1 + rig.l2 * rig.l2 - d * d)
+      / (2 * rig.l1 * rig.l2), -1, 1)) / DEG;
+  };
   const wrap = (j) => (looping ? ((j % N) + N) % N : Math.min(N, Math.max(0, j)));
   const plantW = (ev) => 1 - smoothstep(clamp((ev - limits.landHandoverHi)
     / (limits.landHandoverLo - limits.landHandoverHi), 0, 1));
@@ -640,14 +705,21 @@ export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null) {
   // with phi ~ 0 the tuck pose IS a straight leg riding off the ground, and
   // handing the final stand-up (shallow sink, phi unwound) to it would snap
   // the knee from ~20 deg to rest in one frame. Gate by phi itself.
-  const tuck = tuckCurve(anim, limits);
+  const tuck = tuckCurve(anim, limits, anticipDepth);
   const w = new Array(N + 1);
   for (let i = 0; i <= N; i++) {
     const g = clamp((tuck(i * dt) - 2) / 8, 0, 1); // phi gate, see above
     const rising = y[i] > y[Math.max(0, i - 8)] + 0.006;
     if (!rising) { w[i] = plantW(e[i]) * g; continue; }
-    const base = y[i] >= limits.wFadeHi ? 1 : y[i] <= limits.wFadeLo ? 0
-      : smoothstep(clamp((y[i] - limits.wFadeLo)
+    // A RISING DOC while the anticipation/eff curve is still far below the
+    // ground line is a lie (multi-hop docs climb on paper while the rig is
+    // mid-crouch for the NEXT take-off). Key the tuck ownership off the
+    // body's ACTUAL height: releasing the planted foot at -14 cm snaps the
+    // riding ankle ~40 cm up in one blend ramp. With no anticipation the
+    // eff curve rides the doc curve and yE == y (unchanged behaviour).
+    const yE = Math.min(y[i], e[i]);
+    const base = yE >= limits.wFadeHi ? 1 : yE <= limits.wFadeLo ? 0
+      : smoothstep(clamp((yE - limits.wFadeLo)
         / (limits.wFadeHi - limits.wFadeLo), 0, 1));
     // On rising frames the planted branch only owns the leg down to a much
     // shallower sink than the landing handover band: a push-off crouch that
@@ -658,7 +730,32 @@ export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null) {
     const wr = 1 - smoothstep(clamp((e[i] + 0.045)
       / (limits.landHandoverLo + 0.045), 0, 1));
     w[i] = Math.min(base, wr);
-    if (base < 1 && y[i] > -limits.pushOffBand && y[i] < limits.tuckSeamY) {
+    // Heel-lift pre-release for the push-off. Must fire ONLY while the
+    // body is RISING toward take-off: eff[i] > eff[i-1] is the push-off
+    // signature. During a landing descent (eff still falling, cushion under
+    // the line) the same doc geometry — a dip key with a rise ahead —
+    // otherwise opens the release at touchdown+0.05 and floats the freshly
+    // planted feet ~11 mm before the real push-off arrives.
+    const risingNow = i === 0 ? false : e[i] > e[i - 1] + 1e-9;
+    // On a RISING frame the tuck branch is eligible as soon as it has
+    // drive (g), even while the body is still deep under the ground line:
+    // at the crouch bottom planted and tuck hold the SAME knee (the crouch
+    // depth is sized from leg geometry), so the crossfade there costs the
+    // knee almost nothing, and the knee-space slew below paces the rest of
+    // the climb. Waiting for the height-based release (pushOffBand) instead
+    // starts the crossfade where the two poses are 50+ deg apart, and the
+    // knee then can neither follow the tuck to the apex in time (apex flex
+    // test) nor stay under the per-frame budget (continuity test) — the
+    // two gates fight each other. Where they do NOT match — a doc whose
+    // next apex is small (multi-hop), so phi decays below the deep-crouch
+    // knee — releasing deep would drag the knee off the planted value at
+    // w' * gap, so the floor waits for the flexions to converge instead.
+    // Docs without a real push-off never reach this with g > 0 (tuckCurve
+    // floors phi at 0 outside take-off windows).
+    if (risingNow && tuck(i * dt) + 6 >= plantedFlexDeg(e[i])) {
+      w[i] = Math.max(w[i], g);
+    }
+    if (risingNow && base < 1 && yE > -limits.pushOffBand && yE < limits.tuckSeamY) {
       let riseAhead = false;
       for (let j = i; j <= i + lookN; j++) {
         if (y[wrap(j)] > 0.01) { riseAhead = true; break; }
@@ -669,7 +766,7 @@ export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null) {
         // a shallow rise (phi near zero) planted, so no separate readiness
         // factor is needed here.
         w[i] = Math.max(w[i], smoothstep(
-          clamp((y[i] + limits.pushOffBand) / limits.pushOffBand, 0, 1)));
+          clamp((yE + limits.pushOffBand) / limits.pushOffBand, 0, 1)));
       }
     }
     // Above the cushion line the tuck always owns the leg regardless of
@@ -691,7 +788,17 @@ export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null) {
     // ground) crosses a wide pose gap and must crawl; handing over TO the
     // planted branch at touchdown crosses a nearly-closed gap (the cushion
     // matched the poses) and must be quick so the absorb owns the landing.
-    w[i] = clamp(w[i], w[i - 1] - 0.25, w[i - 1] + 0.05);
+    // The crawl rate is sized in KNEE space: engagement moves the knee
+    // dW * (tuckFlex - plantedFlex) deg per sample, so with a 70-deg gap a
+    // fixed 0.05/sample ramp delivers 7 deg/frame all by itself and the
+    // tuck drive on top of it blew the 8 deg/frame budget at apex entry.
+    let upCap = 0.05;
+    if (rig && rig.l1 > 0.05 && rig.l2 > 0.05) {
+      const gap = tuck(i * dt) - plantedFlexDeg(e[i]);
+      if (gap > 1) upCap = Math.min(0.05, Math.max(0.008,
+        limits.kneeRatePerFrame * (60 / limits.cushionHz) / gap));
+    }
+    w[i] = clamp(w[i], w[i - 1] - 0.25, w[i - 1] + upCap);
   }
   return (t) => {
     const tt = Number(t);
@@ -800,8 +907,8 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     : hipsY >= limits.wFadeHi ? 1 : hipsY <= limits.wFadeLo ? 0
       : smoothstep(clamp((hipsY - limits.wFadeLo)
         / (limits.wFadeHi - limits.wFadeLo), 0, 1));
-  const tuckPart = w > 0 ? doTuck() : null;
   const plantedPart = w < 1 ? doPlanted() : null;
+  let tuckPart = w > 0 ? doTuck() : null;
   const part = !tuckPart ? plantedPart : !plantedPart ? tuckPart : null;
   if (part) {
     if (!part) return null;
@@ -810,8 +917,37 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
   } else {
     if (!plantedPart) return null;               // degenerate IK
     mode = w >= 0.5 ? 'tuck' : 'planted';
-    thighDir = norm(add(mul(plantedPart.thighDir, 1 - w), mul(tuckPart.thighDir, w)));
-    shinDir = norm(add(mul(plantedPart.shinDir, 1 - w), mul(tuckPart.shinDir, w)));
+    // Blend in HINGE space, not direction space. The planted pose splits
+    // the knee flex "knee forward" (thigh fwd + beta/2, shin back beta/2)
+    // while the tuck splits it "heel back" — nlerping their bone directions
+    // passes through poses whose flex collapses or overshoots (measured
+    // 24 deg/frame swings, flex past 150 deg) even when both endpoints are
+    // identical. Signed rotations about the shared knee axis ARE each
+    // pose's hinge state: flex = f(thetaShin - thetaThigh), so lerping the
+    // two signed rotations lerps flex monotonically (exactly for a
+    // straight rest leg, ~linearly for the mild natural bends real rigs
+    // have). The tuck flex may not sit BELOW the planted flex while they
+    // cross-fade: the heel-lift weight ramps at the kneeBlendCurve slew,
+    // and a planted 90 deg crouch fading into the 45 deg push-off
+    // pre-charge would otherwise swing the knee ~gap*slew (~10 deg/frame)
+    // with no doc motion behind it. By w = 1 the hips are above the
+    // release band, beta has collapsed toward straight, the floor is
+    // inactive, and the pure tuck is continuous across the seam.
+    const sAng = (a, b) => Math.atan2(dot(cross(a, b), axis), dot(a, b));
+    const aDeg = (a, b) => Math.acos(clamp(dot(a, b), -1, 1)) / DEG;
+    const thP = sAng(u0, plantedPart.thighDir);
+    const glP = sAng(w0, plantedPart.shinDir);
+    let thT = sAng(u0, tuckPart.thighDir);
+    let glT = sAng(w0, tuckPart.shinDir);
+    const flexGap = aDeg(plantedPart.thighDir, plantedPart.shinDir)
+      - aDeg(tuckPart.thighDir, tuckPart.shinDir);
+    if (flexGap > 0) glT -= Math.min(flexGap, 45) * DEG;
+    // Rotate the PLANTED directions (not the rest axes) so the rig's
+    // out-of-plane leg splay / bend survives the cross-fade: rebuilding
+    // from u0/w0 would snap the leg into the pure sagittal plane the
+    // instant w left 0 (measured 19 deg flex snap at blend entry).
+    thighDir = rotAxis(plantedPart.thighDir, axis, (thT - thP) * w);
+    shinDir = rotAxis(plantedPart.shinDir, axis, (glT - glP) * w);
     kneePos = add(H, mul(thighDir, l1));
     anklePos = add(kneePos, mul(shinDir, l2));
     footArc = { axis, angle: plantedPart.footArc.angle * (1 - w) + tuckPart.footArc.angle * w };
