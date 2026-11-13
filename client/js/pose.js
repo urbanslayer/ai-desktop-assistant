@@ -182,7 +182,12 @@ export class PoseLayer {
     // camera, mirroring every grab bend plane (knee folded backwards, hip
     // forward flexion capped). Toes/eyes do not lie.
     const gp = (n) => {
-      const b = m._node(n);
+      // NOT m._node alone: that cache holds only MOTION_BONES, so eyes/toes
+      // resolved to null and forward silently degraded to the constant
+      // fallback on every real rig. Fall through to the humanoid node like
+      // motion._buildRig's own resolver does.
+      const b = m._node(n) || m.vrm.humanoid?.getNormalizedBoneNode?.(n)
+        || null;
       return b ? b.getWorldPosition(new T.Vector3()).toArray() : null;
     };
     const toes = [], eyes = [];
@@ -192,8 +197,14 @@ export class PoseLayer {
       const e = gp(`${side}Eye`);
       if (e) eyes.push(e);
     }
+    // last-resort fallback keeps the pre-fix behaviour (scene quaternion +z)
+    // for rigs whose humanoid exposes neither eyes nor toes
+    const sceneFwd = new T.Vector3(0, 0, 1).applyQuaternion(
+      m.vrm.scene.getWorldQuaternion(new T.Quaternion()));
+    const sfl = Math.hypot(sceneFwd.x, sceneFwd.z);
     this._measFwd = measureFrontWorld({
       toes, eyes, head: gp('head'), hips: gp('hips'),
+      fallback: sfl > 1e-6 ? [sceneFwd.x / sfl, 0, sceneFwd.z / sfl] : [0, 0, 1],
     });
     // landmark snapshot for INDEPENDENT harness QA (capture_frames.py
     // re-derives forward from these and cross-checks worldForward)
@@ -688,11 +699,12 @@ export class PoseLayer {
     const T = this.THREE;
     const scene = m.vrm.scene;
     scene.updateMatrixWorld(true);              // hips_y applied: hips is live
-    // TEMP-REPRO: pre-fix scene-quaternion forward (metrics-only commit)
-    const face = new T.Vector3(0, 0, 1)
-      .applyQuaternion(scene.getWorldQuaternion(new T.Quaternion()));
-    const fl = Math.hypot(face.x, face.z);
-    const forward = fl > 1e-6 ? [face.x / fl, 0, face.z / fl] : [0, 0, 1];
+    // facing: the MEASURED rig frame (attach-time toes/eyes landmarks via
+    // _rigFrame) — NOT the scene quaternion. The grab fix proved the scene
+    // +z guess is up to 180 deg off her real facing on VRM1-style exports
+    // (live Jahoda), and every hinge axis built from it tilts the knee
+    // plane out of her sagittal plane (owner: hop legs "bent to the side").
+    const forward = this._rigFrame().fwd;
     const legs = {};
     const plan = [];
     for (const side of ['left', 'right']) {
@@ -722,8 +734,8 @@ export class PoseLayer {
       const hipW = hipN.getWorldQuaternion(new T.Quaternion());
       const kneeW = kneeN.getWorldQuaternion(new T.Quaternion());
       let qH, qK;
-      const fr = null;   // TEMP-REPRO: twist-lock disabled for the repro run
-      if (false && fr && sol.pole) {
+      const fr = leg.frame;
+      if (fr && sol.pole) {
         // TWIST-LOCKED absolute orientation (ik.js quatFromFrames, the same
         // rule the limb grabs use): the minimal arc only fixes the long axis
         // — the roll about the bone is left to parallel transport, so the
@@ -807,12 +819,8 @@ export class PoseLayer {
     const m = this.motion, T = this.THREE;
     const scene = m.vrm.scene;
     scene.updateMatrixWorld(true);
-    // TEMP-REPRO: pre-fix scene-quaternion forward (metrics-only commit)
-    const face = new T.Vector3(0, 0, 1)
-      .applyQuaternion(scene.getWorldQuaternion(new T.Quaternion()));
-    const fl2 = Math.hypot(face.x, face.z);
-    const fwd2 = fl2 > 1e-6 ? [face.x / fl2, 0, face.z / fl2] : [0, 0, 1];
-    const axis = new T.Vector3(fwd2[2], 0, -fwd2[0]).normalize(); // sagittal hinge
+    const face = this._rigFrame().fwd;   // measured frame (see _autoLegs)
+    const axis = new T.Vector3(face[2], 0, -face[0]).normalize(); // sagittal hinge
     const pitch = (bone, deg) => {
       const nb = this._kfBone(bone);
       if (!nb || k.autoLegs.keyed.has(bone)) return;
@@ -844,9 +852,12 @@ export class PoseLayer {
     const rel = nb.rest.clone().invert().multiply(localTarget);
     const lim = KEYFRAME_LIMITS[bone];
     if (lim) {
-      const e = new this.THREE.Euler().setFromQuaternion(rel, 'XYZ');
-      const c = clampRelEuler(rel, lim,
-        [(e.x * 180) / Math.PI, (e.y * 180) / Math.PI, (e.z * 180) / Math.PI]);
+      // CANONICAL branch ([0,0,0] hint), exactly as the QA harness re-checks
+      // these bones: the previous self-derived hint made clampRelEuler pick
+      // whatever branch the decomposition landed on, so a twist-locked knee
+      // (> 90 deg hinge) could sit on the alt branch and read as out-of-box
+      // against the canonical gate. Same branch on both sides = same answer.
+      const c = clampRelEuler(rel, lim, [0, 0, 0]);
       rel.setFromEuler(new this.THREE.Euler(c[0], c[1], c[2], 'XYZ'));
     }
     nb.node.quaternion.copy(nb.rest).multiply(rel);
