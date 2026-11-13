@@ -160,15 +160,37 @@ when she talks: no window dispatch on show/hide, no chest-first frame, no ease-i
   the feet anchor are computed against `bodyH()`, `baseH` is body-only), so her rendered pixels match
   the old tight window exactly and the band is the empty strip above her head. The bubble lives there
   from its first frame; raised-hand gestures may of course use the band too (they always could).
-- **Long replies**: if text outgrows the band, the existing order still applies (font steps down once,
-  `max-height` scrolls keeping the newest text visible, `body`/`top` fallbacks exist for `headroom: 0`
-  windows) — but the fallback NEVER resizes the window. The face-never-covered rule holds everywhere.
+- **Long replies READ FROM THE TOP, paced to her speech** (owner review 2026-11-13): text that still
+  outgrows the band after the one font step-down no longer jumps the bubble to `scrollHeight` — the
+  old jump showed only the LAST lines and the beginning of every long reply was forever unreadable.
+  A reply taller than the fixed band starts at the TOP (first words readable), holds ~1 s, then the
+  CONTENT scrolls at a constant pace inside the bubble so the LAST line is in view exactly when she
+  finishes speaking. The offset is `scrollTopFor({overflowH, elapsedS, speechS, holdS})` in
+  `client/js/bubble.js` (pure, unit-tested); `speechSeconds()` seeds the speech window from the
+  reply's own `seconds` (~15 chars/s reading-pace fallback) and `<audio id="voice">`'s
+  `durationchange` replaces the estimate with the REAL spoken audio duration as soon as it is known.
+  `updateBubbleScroll()` drives it each frame — the placed bubble NEVER moves, only its content
+  scrolls; text that fits (overflow within 8 px of line-height rounding) never scrolls; 14 px
+  `.fade-top`/`.fade-bottom` edge hints mark hidden text. A new say REPLACING the shown bubble
+  resets the adjacent-frame jitter baseline (the replacement teleport is a decision, not sway).
+  QA seam `bubbleQA.scroll` = {scrollTop, over, progress, paced}; `capture_frames.py
+  --scroll-progress` gates first-frame-top / middle-visible / last-frame-bottom, never backwards,
+  bubble rect unchanged. `body`/`top` fallbacks exist for `headroom: 0` windows — the fallback NEVER
+  resizes the window. The face-never-covered rule holds everywhere.
 - **Click-through**: the band is transparent and pass-through EXCEPT over the bubble. The Qt-side mask
   (`AvatarWindow.rebuild_band_mask()`, shaped from the page's live bbox posts) is
   `riko/touch_desk.band_mask_rects(bbox, headroom, w, h)`: everything from the live body/island top
   (bbox top minus a 16 px sampling pad, raised hands and `hit_extras` bubble/ticker islands included)
-  down to the window bottom is interactive; empty band above passes clicks to windows behind (Wayland
-  input region / X11 shape). The roam STRIP owns its own geometry and clears the band mask on entry.
+  down to the window bottom is interactive; empty band above passes clicks to windows behind. The
+  mask is INPUT-ONLY and lives on the QWindow via `windowHandle().setMask`, NEVER on the QWidget:
+  Qt defines the window mask as "a hint to the windowing system that the application does not want
+  to receive mouse or touch input outside the given region" (doc.qt.io/qt-6/qwindow.html#setMask) and
+  QtWayland routes it to `wl_surface.set_input_region`, so painting is never clipped; a
+  `QWidget::setMask` ALSO clips PAINTING (XShape bounding shape on X11/XWayland) and this region is
+  rebuilt at ~10 Hz from bbox posts, so anything moving faster — her head during a hop, a raised
+  hand, the bubble's tail/shadow just outside its island rect — would be visibly cut off for a frame
+  or more. The roam STRIP owns its own geometry and clears the QWindow mask on entry (it shapes
+  input itself over xcb); `leave_strip` restores the band hint immediately.
   `interactive_rects()`/`interactive_at()` keep carrying the `hit_extras` islands into the roam
   click-through mask and the press arbiter, so a press on the bubble reaches the page.
 - **Sitting / clamping**: all window-top assumptions in sit-on-edge and monitor clamping anchor on her
@@ -183,8 +205,9 @@ when she talks: no window dispatch on show/hide, no chest-first frame, no ease-i
   A/B check against the OLD tight window is offline: capture the same persona once with
   `--headroom 0` and once with the band at the SAME frame times — every anchor row of hers must equal
   the un-banded row + band px (her bbox is identical, just higher on the canvas). Evidence:
-  `docs/evidence/bubble_placement_sample.png` (hidden / 1-line / 6-line / after-hide on the sample
-  rig; owner-model sheets stay out of the repo).
+  `docs/evidence/bubble_placement_sample.png` (hidden / 1-line / 6-line-from-top /
+  scroll-start / scroll-mid / scroll-end / after-hide / old tight window on the sample rig;
+  owner-model renders stay out of the repo).
 
 
 ## Live-issue notes (Nov 2026 grab investigation)
