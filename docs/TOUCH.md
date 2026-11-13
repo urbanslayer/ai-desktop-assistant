@@ -94,92 +94,98 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
 - Settings with secrets/write-only rules unchanged; new settings are plain values.
 - Commit after each green milestone.
 
+
 ## Speech bubble placement (BACKLOG item 15)
 
 The speech bubble never sits on her face. While it is shown, the page re-places it EVERY frame
 (cheap: only while shown) from the LIVE rig — `placeBubble` + `BubbleTracker` in `client/js/bubble.js`
 (pure, `node --test` covered), driven by `bubblePlacement()` in `client/index.html`:
 
-- **above** (preferred): the bubble over her head, bottom edge >= 8 px above the head top (hair/hat pad
-  included: rest-pose `bboxTop - headTop` is added to the live skull top), horizontally centred on the
-  projected head and clamped inside the window with 8 px margins. If the text would not leave >= ~2
-  readable lines, the font steps down once (13 px) and the text scrolls inside `max-height` before the
-  mode gives up. A CSS tail (`::after` triangle) points down at her.
-- **body** (fallback): over the chest/torso, top edge below the chin + 8 px, so eyes/mouth are never
-  covered; `max-height` runs down to the hips. Tail points up at her.
+- **above** (preferred, and the ONLY mode in the desktop window with the band): the bubble over her
+  head, bottom edge >= 8 px above the head top (hair/hat pad included: rest-pose `bboxTop - headTop`
+  is added to the live skull top), horizontally centred on the projected head and clamped inside the
+  window with 8 px margins. If the text would not leave >= ~2 readable lines, the font steps down once
+  (13 px) and the text scrolls inside `max-height` before the mode gives up. A CSS tail (`::after`
+  triangle) points down at her.
+- **body** (fallback, tight windows only — `desktop.bubble_headroom: 0`, browser tabs): over the
+  chest/torso, top edge below the chin + 8 px, so eyes/mouth are never covered; `max-height` runs down
+  to the hips. Tail points up at her.
 - **top** (last resort): the old pinned-to-top behaviour, only when the window is too small for both.
 - Head/face/torso bands are projected from normalized bones (VRM 0.x and 1.0 alike; rigs missing bones
-  fall back to `rig.headTop` / `rig.chest` / bbox). Mode switches carry 0.5 s hysteresis and the
-  position is low-passed, so hops, sways and zoom never make the bubble flip or jump. Roam-strip mode
-  uses the SAME placement (the old `--roam-x` bubble special case is gone; the status pill still rides
-  `--roam-x`).
+  fall back to `rig.headTop` / `rig.chin` / bbox). Mode switches carry 0.5 s hysteresis — with the
+  permanent band the mode never actually switches: it is `above` from the bubble's FIRST frame, so the
+  bubble SNAPS to its spot on show and the low-pass only ever follows her head during hops/sway.
+  Roam-strip mode uses the SAME placement inside whatever band the strip has (the old `--roam-x`
+  bubble special case is gone; the status pill still rides `--roam-x`).
 - Presses on the bubble still pass through to touch (unchanged rule above). The approval pill and the
   error bubble keep their own styles; the error bubble rides the same placement because it is `#bubble`.
-- QA seam: `metrics.bubbleQA` in `window.rikoMeasure` (mode + bubble/head/face/body rects in CSS px),
-  gated by `evaluate_bubble_gates()` in `client/tools/capture_frames.py` (scenario `bubble`): bubble
-  rect never intersects the face band, `above` keeps >= 6 px over the head top, bubble fully inside
-  the canvas. The `?capture` PNGs composite the real bubble DOM rect + the QA bands (the harness shoots
-  the WebGL canvas, which misses DOM).
+- QA seam: `metrics.bubbleQA` in `window.rikoMeasure` (mode + bubble/head/face/body rects in CSS px,
+  plus `headroom` and the page's own adjacent-frame `jitter` record), gated by
+  `evaluate_bubble_gates()` in `client/tools/capture_frames.py` (scenario `bubble`): bubble rect never
+  intersects the face band, `above` keeps >= 6 px over the head top, bubble fully inside the canvas,
+  and with a band active (`headroom > 0`) EVERY shown frame must be `mode=above` and idle bubble
+  movement must stay <= 2 px between adjacent frames. The `?capture` PNGs composite the real bubble
+  DOM rect + the QA bands (the harness shoots the WebGL canvas, which misses DOM).
 
-Measured headroom above the head at visual scale 1.0 (fit framing includes the wave/think envelope,
-so the head sits near the window top; usable above-space = head-top y − 16 px gap+margin): default
-420x680 gives 28 px (sample rig, head top y≈44) / 8 px (owner rig, y≈24); 1000x900 gives 52 px /
-23 px. Two readable lines need ~61 px, so at idle `above` fits NONE of short/1-3-sentence/6+-sentence
-replies at the default size, and only transiently (hop apex, small font) at 1000x900 — `body` is the
-workhorse mode. A ~90 px reserved top band in `applyFraming` would make `above` fit one-line replies
-at the default size (proposed in BACKLOG item 15, not implemented — framing changes are out of scope).
+### Speech bubble headroom: the permanent band (owner decision 2026-11-13, revised)
 
-### Speech bubble headroom (owner decision 2026-11-13)
+Owner report on the first design: the grow-the-window-while-talking headroom made **her** move on
+screen and the bubble jumped chest→head after the grow. Owner decision: the window is PERMANENTLY
+taller — a fixed empty band above her head, present from launch, sized for the bubble. Nothing moves
+when she talks: no window dispatch on show/hide, no chest-first frame, no ease-in from elsewhere.
 
-Owner decision: the bubble belongs ABOVE her head, so while she is talking the DESKTOP WINDOW GROWS
-UPWARD and gives the room back afterwards — feet stay where they are, she does not change size, and
-nothing is permanently re-framed. Reserved-band framing stayed out; the window moves instead.
+- **Config**: `desktop.bubble_headroom` (px, default 160 — a 5–6 line bubble at the current font;
+  `0` = disabled/old tight window). Clamped to `[0, 480]` by `riko/avatar_scale.py:headroom_px()`.
+- **Geometry** (`riko/avatar_scale.py`): the window = her BODY frame + `headroom` px added ON TOP, at
+  every size. The band is plain window pixels — it NEVER multiplies with the scale (the bubble text
+  does not scale), so `body_height()`/`window_height()` split body vs total and every height cap in
+  `effective_scale()`/`scaled_geometry()` takes `extra_h`: bottom-edge (feet) anchoring means the band
+  only ever raises the window TOP edge — her body pixels and on-screen position are identical to the
+  old tight window at the same scale. Scroll-zoom keeps the band constant in px and its monitor-fit
+  cap pays for it (`HyprlandSizer(headroom=...)`), so growing her can never push the band over the
+  monitor's top edge.
+- **Persistence**: ONLY the scale is saved (`appstate` `avatar_scale.json`) — pixels are recomputed
+  from scale + configured headroom at apply time, so the band can not drift across launches and an
+  `avatar_scale.json` written before the band existed loads without her jumping by the headroom
+  (round-trip covered in `tests/test_bubble_band.py`).
+- **Desktop** (`desktop.py`): the band is applied ONCE at launch (initial resize and the startup
+  Hyprland size rule both use `window_height(base_h, scale, headroom)`) and on every scale apply via
+  `HyprlandSizer`. The whole dynamic grow mechanism is DELETED (`riko/bubble_room.py`,
+  `client/js/bubble_room.js`, `POST /control/bubble-room`, `handle_bubble_room_post`,
+  `HyprlandBubbleRoom`, `--room`): between bubble show and hide the desktop now receives NO request
+  and dispatches NO hyprctl geometry change (unit-tested by source scan + fake-runner sizer tests).
+- **Page** (`client/index.html`): reads the band from `settings.bubble_headroom` (the `/settings`
+  seam carries the `desktop:` section) — or `?headroom=` for the harness; tabs/strip use 0. Her body
+  + gesture envelope are framed into the BOTTOM `window − band` of the canvas (framing distances and
+  the feet anchor are computed against `bodyH()`, `baseH` is body-only), so her rendered pixels match
+  the old tight window exactly and the band is the empty strip above her head. The bubble lives there
+  from its first frame; raised-hand gestures may of course use the band too (they always could).
+- **Long replies**: if text outgrows the band, the existing order still applies (font steps down once,
+  `max-height` scrolls keeping the newest text visible, `body`/`top` fallbacks exist for `headroom: 0`
+  windows) — but the fallback NEVER resizes the window. The face-never-covered rule holds everywhere.
+- **Click-through**: the band is transparent and pass-through EXCEPT over the bubble. The Qt-side mask
+  (`AvatarWindow.rebuild_band_mask()`, shaped from the page's live bbox posts) is
+  `riko/touch_desk.band_mask_rects(bbox, headroom, w, h)`: everything from the live body/island top
+  (bbox top minus a 16 px sampling pad, raised hands and `hit_extras` bubble/ticker islands included)
+  down to the window bottom is interactive; empty band above passes clicks to windows behind (Wayland
+  input region / X11 shape). The roam STRIP owns its own geometry and clears the band mask on entry.
+  `interactive_rects()`/`interactive_at()` keep carrying the `hit_extras` islands into the roam
+  click-through mask and the press arbiter, so a press on the bubble reaches the page.
+- **Sitting / clamping**: all window-top assumptions in sit-on-edge and monitor clamping anchor on her
+  BODY bottom edge (feet), which the band never moves; the taller window simply never sits lower.
+  Roam strip mode is untouched: its own `strip_geometry` and bubble-in-strip placement still work
+  (`client/tools/roam_strip_smoke.py` stays green).
+- **Harness + gates**: `client/tools/capture_frames.py --headroom N` (bubble scenario) passes
+  `?headroom=` + `?fakebase=WxH` into the page (desktop runs always get a deterministic canvas) and
+  gives the browser window 240 px slack so the banded canvas fits. Gates: every shown frame
+  `mode=above`, face overlap 0, fully inside canvas, adjacent-frame bubble jitter <= 2 px. Body-px
+  invariance across bubble states is then trivially guaranteed (no geometry request exists), and the
+  A/B check against the OLD tight window is offline: capture the same persona once with
+  `--headroom 0` and once with the band at the SAME frame times — every anchor row of hers must equal
+  the un-banded row + band px (her bbox is identical, just higher on the canvas). Evidence:
+  `docs/evidence/bubble_placement_sample.png` (hidden / 1-line / 6-line / after-hide on the sample
+  rig; owner-model sheets stay out of the repo).
 
-- **Page** (`client/js/bubble_room.js`, pure + `node --test`, wired in `bubblePlacement()`): when the
-  bubble is shown and `above` does not fit, the missing pixels are
-  `bubbleH + ROOM_GAP(8) + ROOM_MARGIN(8) − headTopY`, rounded UP to `ROOM_STEP` (16 px) and capped at
-  `ROOM_MAX` (220 px), and posted to the desktop. While the bubble is up the target never shrinks (a
-  shorter line does not take room back), it only grows when the text needs more, and a keep-alive
-  re-ask every `ROOM_ASK_MS` reconciles refusals/clamps. When the bubble has been gone for
-  `ROOM_RELEASE_MS` (1.5 s — consecutive lines and replies reuse the room instead of pumping the
-  window) exactly ONE release (`extra: 0`) is sent. Roam STRIP mode never asks: its band already
-  slides beside her head.
-- **Seam**: `POST /control/bubble-room` `{extra: <css px>}` → `{ok, granted, reason}` (`extra: 0` =
-  give it back; `reason` is `grown|already|no-room|released|roam|hidden|gesture|no-desktop|error`).
-  `granted` is what the window REALLY got — it can be less than asked (monitor top) or 0, and the
-  page keeps `body` placement until it is enough. The desktop's `argv` evidence is stripped before
-  the page sees the reply.
-- **Desktop** (`riko/bubble_room.py` pure geometry + `HyprlandBubbleRoom`, route
-  `handle_bubble_room_post` in `desktop.py`): grow = `y -= extra`, `h += extra`, `x`/`w` untouched,
-  clamped so the top stops at the monitor's usable top; ONE batched `hyprctl --batch` (resize ; move,
-  the same cached window/monitor state and dispatcher as the scroll-zoom sizer in
-  `riko/avatar_scale.py`) per decision. Release restores the pre-grow rect exactly and the grown
-  geometry is NEVER persisted as her saved size/position. Guards that defer without touching the
-  window: roam strip active, window hidden, a scale gesture in flight (the page re-asks on its
-  keep-alive). A user drag calls `mark_dirty()` at drag end, so the release restores around WHERE
-  THE USER LEFT HER; a scale FIT that changes her normal size mid-bubble calls `rebase(w, h)` so the
-  room is re-measured from the new size instead of resizing back to the old one.
-- **Why she does not move**: the canvas resize re-frames through the existing zoom invariant
-  (`syncViewport` → `applyScaleFrame`): pixels-per-metre preserved and her feet anchored a fixed
-  margin above the canvas BOTTOM. The window top moved up by exactly the granted px, so on screen
-  every pixel of hers stays put and all of the new space is above her head — where `placeBubble`
-  then puts the bubble.
-- **Click-through**: the new band is pass-through like the rest of the transparent window; the bubble
-  itself is reported in `hit_extras` (with the ticker button) by `bboxBody`, and
-  `riko/touch_desk.py:interactive_rects()` carries ALL those islands into the roam click-through
-  mask and the press arbiter, so a press on the bubble above her head reaches the page instead of
-  dragging the window.
-- **Harness + gates**: `client/tools/capture_frames.py --room` (bubble scenario) answers the seam
-  inside the page (`FAKE_DESK`): the fake desktop window is `--size` (passed to the page as
-  `?fakebase=WxH`) and the BROWSER window is 240 px taller so the grown canvas fits — i.e. growing
-  upward for real. Per-frame gates in `evaluate_bubble_gates()` (`metrics.roomQA` +
-  `bubbleQA.room`, measured against the last pre-grow frame): granted room ⇒ `mode=above`; asked but
-  not granted ⇒ NOT `above` (no claiming the head slot the desktop did not give); canvas width
-  unchanged and height = pre + granted; her feet row and head row moved DOWN by exactly the granted
-  px (so on screen: unchanged, same size, ±1 px); and across the run the window must come back to its
-  pre-grow size after release. Evidence: `docs/evidence/bubble_placement_sample.png` (before = no
-  room, bubble on her chest; after = grown window, bubble above her head; plus the released frame
-  proving her pixel size is unchanged when the window comes back).
 
 ## Live-issue notes (Nov 2026 grab investigation)
 

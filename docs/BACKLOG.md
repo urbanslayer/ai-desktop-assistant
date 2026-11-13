@@ -258,17 +258,18 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
     the next switch to Jahoda.
 15. **DONE 2026-11-13 — Speech bubble above the head, not over the face**: the bubble rides her live head
     (client/js/bubble.js: above the head > on the torso below the chin > top), never over the face band
-    (gated per frame by the capture harness `bubble` scenario). Owner decision for room above the head: the
-    desktop GROWS THE WINDOW UPWARD while a bubble shows (feet and her size unchanged; riko/bubble_room.py +
-    `/control/bubble-room`, one batched hyprctl call through `HyprlandSizer.dispatch_geometry`) and restores the
-    exact geometry ~1.5 s after it hides; never persisted; skipped in the roam strip, deferred while a scale
-    gesture / drag / sit is in flight; the new band is click-through except the bubble. Rules: docs/TOUCH.md
-    "Speech bubble placement"; evidence docs/evidence/bubble_placement_sample.png.
-    **Not yet seen live** (children may never drive the real compositor): owner to restart desktop.py and check
-    (a) the window grows up while she talks and returns exactly after, (b) clicks through the empty band reach
-    the window behind, (c) behaviour when her window sits at the very top of a monitor (grant is clamped →
-    bubble falls back to the chest), (d) no flicker on multi-sentence replies. Any glitch: first check the
-    desktop log for the `bubble-room` dispatch argv/grant.
+    (gated per frame by the capture harness `bubble` scenario). Owner decision 2026-11-13 REVISED after the
+    first design visibly moved her: instead of growing the window while a bubble shows, the desktop window
+    is PERMANENTLY taller — `desktop.bubble_headroom` px (default 160) of empty, click-through band above
+    her head from launch, constant px across scroll-zoom; the bubble is `above` on its FIRST frame and no
+    hyprctl dispatch happens between show and hide (`riko/bubble_room.py` + `/control/bubble-room` deleted;
+    rules: docs/TOUCH.md "Speech bubble headroom: the permanent band"; evidence
+    docs/evidence/bubble_placement_sample.png — hidden/1-line/6-line/after-hide, body px identical).
+    **Not yet seen live** (children may never drive the real compositor): owner to restart desktop.py and
+    check (a) she and the bubble never move when she talks, (b) clicks through the empty band reach the
+    window behind, (c) behaviour at the very top of a monitor (the band may clamp on scale-up, never on
+    talk), (d) no flicker on multi-sentence replies. Any glitch: first check the desktop log for unexpected
+    `window.resize` dispatches while a bubble is up — there should be none.
 16. **Reduce memory use** (owner report 2026-11-12): loading the desktop assistant uses over 1 GB of RAM,
     which is too high. First measure: per-process RSS/PSS of desktop.py and its web-view (renderer, GPU,
     utility) with the owner's avatar vs the sample avatar, idle and after a few minutes of chat. Then cut

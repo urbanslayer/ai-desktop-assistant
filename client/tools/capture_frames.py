@@ -745,8 +745,8 @@ def main():
                          "page frames her into the bottom (window - band) "
                          "and the bubble lives in the band from its first "
                          "frame. Passed to the page as ?headroom=. The "
-                         "browser window always gets +240 px of slack above "
-                         "the fake window. Gate: evaluate_bubble_gates()")
+                         "browser window is EXACTLY --size (viewport px == "
+                         "canvas px). Gate: evaluate_bubble_gates()")
     args = ap.parse_args()
 
     force, events = SCENARIOS[args.scenario]
@@ -755,9 +755,11 @@ def main():
     w, h = (int(v) for v in args.size.lower().split("x"))
     if args.headroom < 0:
         ap.error("--headroom must be >= 0")
-    # --size is what Riko's window IS (body frame + permanent band); the
-    # browser window gets slack so the canvas fits with room to spare.
-    win_h = h + 240
+    # --size is what Riko's window IS (body frame + permanent band). The
+    # canvas is exactly that size, so the browser window matches it 1:1 —
+    # viewport px == canvas px and every innerHeight-based metric stays
+    # honest (the old +240 slack belonged to the deleted grow-on-talk mode).
+    win_h = h
     os.makedirs(args.outdir, exist_ok=True)
     Handler.scenario = args.scenario
     Handler.outdir = args.outdir
