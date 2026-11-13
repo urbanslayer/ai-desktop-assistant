@@ -1519,9 +1519,11 @@ def main():
             # camera and POSTs scale 1.0 back through /control/avatar-scale
             win.js("window.riko && riko.resetSize && riko.resetSize()")
         elif cmd.startswith("avatar-scale:"):  # scroll = zoom her (see below)
-            parts = cmd.split(":")             # final:window:gesture-flag
+            parts = cmd.split(":")             # final:window:gesture-flag:save-owner
             try:
-                request_avatar_scale(float(parts[1]), float(parts[2]), parts[3] == "1")
+                request_avatar_scale(float(parts[1]), float(parts[2]),
+                                     parts[3] == "1",
+                                     parts[4] if len(parts) > 4 and parts[4] else None)
             except (ValueError, IndexError):
                 pass
         elif cmd.startswith("sit:") or cmd == "stand":
@@ -1590,6 +1592,30 @@ def main():
                                               headroom=headroom)
                    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")
                    else None)
+    # persona-aware scale applier (riko/avatar_scale.PersonaScaleDesk):
+    # persists the APPLIED scale (never the request — an avatar_scale.json
+    # from before the bubble band can sit above the monitor-fit ceiling)
+    # and stamps the persona a gesture belongs to, so the end-of-gesture
+    # fit cannot save under a persona that was merely active when it landed.
+    scale_desk = avatar_scale.PersonaScaleDesk(
+        scale_sizer, lambda: (hub_client.active_persona() or {}).get("id"))
+    scale_desk.cur = scale0
+
+    def _note_scale_persona(active):
+        # desktop-initiated switch: scale_state['cur'] follows the NEW
+        # persona's saved size; the page's forced re-post moves the window.
+        try:
+            scale_state["cur"] = scale_desk.note_persona((active or {}).get("id"))
+        except Exception:
+            pass
+        return active
+
+    _switch_persona_inner = session.switch_persona
+
+    def _switch_persona_scaled(name, _f=_switch_persona_inner):
+        return _note_scale_persona(_f(name))
+    # instance attribute so persona_next's internal call is covered too
+    session.switch_persona = _switch_persona_scaled
     scale_timer = QTimer()
     scale_timer.setSingleShot(True)
     scale_timer.setInterval(120)
@@ -1610,15 +1636,18 @@ def main():
     band_timer.start(100)
     band_timer.timeout.connect(refresh_band_mask)
 
-    def apply_avatar_scale(scale, window_scale=None, persist=True):
+    def apply_avatar_scale(scale, window_scale=None, save_owner=None):
         """Qt thread: put the window (or the roam strip) at the request.
-        `scale` is her final size (what persists); `window_scale` is what
-        the canvas needs right now — headroom above `scale` mid-gesture,
-        == scale at the fit."""
+        `scale` is her final size; `window_scale` is what the canvas needs
+        right now — headroom above `scale` mid-gesture, == scale at the
+        fit. `save_owner` is the persona id this scale persists under
+        (None = persist nothing; the bridge stamps it so a fit landing
+        after a persona switch still saves the persona that was zoomed)."""
         s = avatar_scale.clamp_scale(scale)
         ws = avatar_scale.clamp_window_scale(
             scale if window_scale is None else window_scale)
         scale_state["cur"] = s
+        scale_desk.cur = s
         if roamc.in_strip:
             roamc.set_scale(avatar_scale.clamp_scale(ws))  # band follows, bottom anchored
         else:
@@ -1631,25 +1660,24 @@ def main():
             win.resize(w, h)
             win.move(x, y)   # grow upward from the feet where the WM allows it
             win.band_dirty = True   # the band's interactive px moved with h
-        if persist:
-            pid = (hub_client.active_persona() or {}).get("id") or "default"
-            appstate.save_scale(pid, s)
+        if save_owner is not None:
+            appstate.save_scale(save_owner, s)
 
-    def request_avatar_scale(scale, window_scale=None, gesture=False):
+    def request_avatar_scale(scale, window_scale=None, gesture=False, save_owner=None):
         """Newest request (bridge thread == Qt thread here). Grow requests
         and the final fit land through the same coalescer; the trailing
         timer always applies the newest, so the fit can never be lost."""
         scale_state["want"] = (round(float(scale), 4),
                                round(float(scale if window_scale is None else window_scale), 4),
-                               bool(gesture))
+                               bool(gesture), save_owner)
         if not scale_timer.isActive():
             _scale_apply_want()
         scale_timer.start()   # trailing catch-up for anything newer
 
     def _scale_apply_want():
         if scale_state["want"] != scale_state["applied"]:
-            s, ws, gesture = scale_state["want"]
-            apply_avatar_scale(s, ws, persist=not gesture)
+            s, ws, _gesture, save_owner = scale_state["want"]
+            apply_avatar_scale(s, ws, save_owner=save_owner)
             scale_state["applied"] = scale_state["want"]
 
     def _scale_timer_fire():
@@ -1657,7 +1685,7 @@ def main():
         if scale_state["want"] != scale_state["applied"]:
             scale_timer.start()   # newer still? keep catching up
     scale_timer.timeout.connect(_scale_timer_fire)
-    roamc.on_leave = lambda: apply_avatar_scale(scale_state["cur"], persist=False)
+    roamc.on_leave = lambda: apply_avatar_scale(scale_state["cur"])
 
     def control(cmd, args=None):  # runs on the HTTP thread; args is the JSON body
         args = args or {}
@@ -1848,7 +1876,10 @@ def main():
             # gesture, == scale at the fit), gesture: bool}. Numbers only;
             # the band clamps live in riko/avatar_scale so page and desktop
             # can't drift apart. The reply carries the window scale really
-            # applied and the monitor-fit ceiling for final scales.
+            # applied and the monitor-fit ceiling for final scales; on
+            # Hyprland PersonaScaleDesk persists the APPLIED scale under the
+            # persona the gesture belongs to (see its docstring + the
+            # persona-switch rule in docs/TOUCH.md).
             try:
                 s = float(args.get("scale"))
                 w = float(args.get("window", args.get("scale")))
@@ -1864,20 +1895,21 @@ def main():
                 # Wayland cannot self-size: compositor IO is subprocesses
                 # only, fine on this thread; one batched hyprctl per apply
                 # over the sizer's cached window + monitor state.
-                res = scale_sizer.apply(w)
-                if res.get("ok") and not gesture:
-                    scale_state["cur"] = s
+                res = scale_desk.apply(s, w, gesture)
+                if res.get("final") is not None:
+                    scale_state["cur"] = res["final"]
                     # the band kept its px through the gesture; her body
                     # region moved, so re-shape the click-through mask from
                     # the page's next bbox post
                     win.band_dirty = True
-                    pid = (hub_client.active_persona() or {}).get("id") or "default"
-                    appstate.save_scale(pid, s)
-                return {"ok": bool(res.get("ok")), "scale": s,
-                        "window": res.get("scale", w),
-                        "max": res.get("max", avatar_scale.SCALE_MAX),
-                        "error": res.get("error", "")}
-            bridge.command.emit(f"avatar-scale:{s:.4f}:{w:.4f}:{'1' if gesture else '0'}")
+                return res
+            # Qt path (X11 resize/move, the roam strip's band): same persona
+            # stamping, carried through the bridge so the coalesced Qt apply
+            # saves under the persona the gesture belongs to.
+            pid = (hub_client.active_persona() or {}).get("id") or "default"
+            owner = scale_desk.claim_save(pid, gesture)
+            bridge.command.emit(f"avatar-scale:{s:.4f}:{w:.4f}:{'1' if gesture else '0'}"
+                                f":{owner or ''}")
             if not gesture:
                 scale_state["cur"] = s  # the Qt apply lands momentarily
             return {"ok": True, "scale": s, "window": w,
