@@ -539,53 +539,28 @@ def evaluate_bubble_gates(outdir):
       body below chin      mode=body:   bubble top >= face bottom (chin)
       inside canvas        bubble rect fully inside the canvas
       mode sane            mode in {above, body, top}
-    Headroom frames (metrics.roomQA / bubbleQA.room, --room runs, docs/
-    TOUCH.md "Speech bubble headroom") add, per frame that ASKED for room:
-      granted-room-above   granted > 0 => mode must be 'above'
-      no-lie               asked but granted == 0 => mode must NOT be 'above'
-                           (the page may not claim the head slot the desktop
-                           did not give)
-      grew-upward-only     view width unchanged, view height grew by exactly
-                           the granted px, and her feet pixel moved DOWN by
-                           exactly the granted px (canvas coords): the window
-                           top moved up by the same amount, so on screen her
-                           feet stay put and only new space appears above her.
-                           Band +-3 px (captures are ~1 s apart, so the frame
-                           pair is not adjacent and her idle bob moves those
-                           bones ~2 px by itself; a real re-frame slips ~25 px)
-      drift-+-1px          the page's own ADJACENT-frame proof (roomQA.drift):
-                           on the frame pair each resize landed between, her
-                           feet and head rows moved by EXACTLY the canvas
-                           height delta, +-1 px
-      same-size            head top moved down by exactly the granted px too
-                           (pixels-per-metre preserved: she did not scale)
-    and across the run: once room was granted, a later frame must show the
-    canvas back at the pre-grow size (release).
+    Permanent-band frames (bubbleQA.headroom > 0 — the owner design of
+    2026-11-13, revised: docs/TOUCH.md "Speech bubble headroom") add, per
+    shown frame INCLUDING the very first one:
+      band-above           mode must be 'above' — the band is part of the
+                           window from launch, so the bubble never lands on
+                           the chest first and no window move is involved
+      jitter<=2px          the page's own ADJACENT-frame position record
+                           (bubbleQA.jitter): following her idle head sway
+                           must never crawl the bubble more than 2 px
+    Body invariance across bubble states is measured OFFLINE between two
+    runs at the same frame times (headroom 0 vs headroom N): every anchor
+    row of hers in the banded run must equal the un-banded run + N px.
     Returns the number of FAILed checks.
     """
     fails = 0
     frames = 0
-    pre = None            # last pre-grow evidence snapshot seen
-    grew = False          # any frame where room was actually granted
-    base_win = None       # the fake desktop window WITHOUT room (pre.view)
-    restored = False      # a later frame back at that size
-    first_granted_t = None  # capture time of the first frame with room granted
-    drift_seen = False      # any frame carrying the page's +-1 px measurement
-    drift_ok = True         # ... and every measurement it carried was clean
+    headroom_seen = None
     for j in sorted(Path(outdir).glob("*.json")):
         try:
             met = json.loads(j.read_text()).get("metrics") or {}
         except (json.JSONDecodeError, OSError):
             continue
-        room = met.get("roomQA") or {}
-        if room.get("pre") and pre is None:
-            pre = room["pre"]
-            base_win = tuple(pre["view"])
-        if room.get("granted", 0) > 0:
-            grew = True
-        elif grew and base_win and tuple(room.get("win", [])) == base_win \
-                and room.get("granted", 0) == 0:
-            restored = True
         qa = met.get("bubbleQA")
         if not qa or not qa.get("shown"):
             continue
@@ -595,6 +570,9 @@ def evaluate_bubble_gates(outdir):
         fx, fy, fw, fh = qa["face"]
         vw, vh = qa["view"]
         mode = qa.get("mode")
+        headroom = qa.get("headroom", 0)
+        if headroom_seen is None:
+            headroom_seen = headroom
         ox = min(bx + bw, fx + fw) - max(bx, fx)
         oy = min(by + bh, fy + fh) - max(by, fy)
         overlap = ox > 2 and oy > 2      # > 2 px on both axes = real overlap
@@ -609,87 +587,29 @@ def evaluate_bubble_gates(outdir):
                            by + bh <= hy - 6 + 0.5))
         if mode == "body":
             checks.append(("below-chin", by >= fy + fh - 2))
-        rqa = qa.get("room") or room
-        asked, granted = rqa.get("asked", 0), rqa.get("granted", 0)
-        drift = rqa.get("drift") or {}
-        m = re.search(r"t(\d+\.\d+)s", j.name)
-        t_sec = float(m.group(1)) if m else None
-        if granted > 0 and first_granted_t is None and t_sec is not None:
-            first_granted_t = t_sec
-        if asked:
-            # Enough granted room MUST put the bubble over her head; a partial
-            # grant (the monitor's top clamped it) may not be enough yet, and a
-            # bubble shorter than placeBubble's 2-line above-slot stays on the
-            # chest anyway — only a FULL grant is a hard promise. BubbleTracker
-            # holds the old mode 0.5 s after a better mode reappears, so the
-            # first second after a grant is transition, not violation.
-            settling = (first_granted_t is not None and t_sec is not None
-                        and t_sec < first_granted_t + 1.0)
-            checks.append((f"granted-room-above(a={asked},g={granted})",
-                           granted < asked or mode == "above" or settling))
-            checks.append((f"no-fake-above(a={asked},g={granted})",
-                           granted > 0 or mode != "above"))
-            # The page's own +-1 px invariance proof, measured on the ADJACENT
-            # frame pair each resize landed between (roomQA.drift): her feet
-            # and head rows moved by EXACTLY the canvas delta. Any resize that
-            # happened while the seam is live must have been measured; frames
-            # seconds apart are only ever compared with the wider idle-bob band.
-            # A frame may legitimately carry no drift record (it was captured
-            # before any resize it could witness); what may never happen is a
-            # resize the page measured as >1 px. The run-level check below
-            # demands that the proof exists at least once when room was given.
-            if drift:
-                drift_seen = True
-                checks.append((f"drift-+-1px(max {drift.get('maxPx')} px over "
-                               f"{drift.get('frames')} resize(s))", drift.get("ok") is True))
-                if drift.get("ok") is not True:
-                    drift_ok = False
-            snap = rqa.get("pre") or pre
-            if granted > 0 and snap:
-                # Grow evidence compares a grown frame with the LAST un-grown
-                # frame the page kept. Captures are ~1 s apart and the grow
-                # lands between two of them, so the pair is NEVER adjacent and
-                # her idle bob alone moves the toe/head bones ~2 px in that
-                # second: this cross-time check carries a ±3 px band (a real
-                # re-frame slips ~25 px). The strict ±1 px proof is the page's
-                # own adjacent-frame measurement, roomQA.drift, checked above.
-                tol = 3
-                # grow-upward-only in CANVAS coords: everything of hers moves
-                # down by exactly the granted px (the window top moved up by
-                # the same amount, so nothing of hers moved on screen)
-                grew_up = (qa["view"][0] == snap["view"][0]
-                           and qa["view"][1] == snap["view"][1] + granted)
-                if snap.get("feet") is not None:
-                    grew_up = grew_up and qa.get("feet") is not None \
-                        and abs(qa["feet"] - (snap["feet"] + granted)) <= tol
-                checks.append((f"grew-upward-only(feet {snap.get('feet')}+{granted} vs {qa.get('feet')}, "
-                               f"{snap['view']} +{granted} vs {qa['view']}, tol {tol})", grew_up))
-                checks.append((f"same-size(head {snap['head']}+{granted} -> {qa['head'][1]}, tol {tol})",
-                               abs(qa["head"][1] - (snap["head"] + granted)) <= tol))
+        if headroom > 0:
+            # the band guarantees the above-head slot on EVERY shown frame
+            checks.append((f"band-above(mode={mode})", mode == "above"))
+            jit = qa.get("jitter") or {}
+            if jit.get("frames", 0) > 0:
+                checks.append((f"jitter<=2px(dx={jit.get('maxDx')},dy={jit.get('maxDy')},"
+                               f"{jit.get('frames')} pairs)",
+                               jit.get("maxDx", 99) <= 2 and jit.get("maxDy", 99) <= 2))
         bad = [c for c, ok in checks if not ok]
         fails += len(bad)
         print(f"[bubble-gate] {j.name} mode={mode} bubble={qa['bubble']} "
               f"head={qa['head']} face={qa['face']} view={qa['view']} "
-              f"font={qa.get('fontStep')} room={asked}/{granted} "
+              f"font={qa.get('fontStep')} headroom={headroom} "
               f"feet={qa.get('feet')} "
               + ("PASS" if not bad else "FAIL " + "; ".join(bad)), flush=True)
     if not frames:
         print("[bubble-gate] FAIL: no captured frame showed the bubble — "
               "check the say: touch step and the capture times", flush=True)
         fails += 1
-    if grew and not drift_seen:
-        print("[bubble-gate] FAIL: room was granted but the page never measured "
-              "a +-1 px adjacent-frame grow (roomQA.drift missing) — the "
-              "invariance claim is unproven", flush=True)
-        fails += 1
-    elif grew and not drift_ok:
-        print("[bubble-gate] FAIL: the page measured a grow that moved her by "
-              "more than +-1 px (roomQA.drift.ok false)", flush=True)
-        fails += 1
-    if grew and not restored:
-        print(f"[bubble-gate] FAIL: room was granted but the window never came "
-              f"back to {base_win} — release missing", flush=True)
-        fails += 1
+    elif headroom_seen:
+        print(f"[bubble-gate] permanent band active: headroom={headroom_seen} px, "
+              f"{frames} shown frames checked (mode/jitter per frame above)",
+              flush=True)
     return fails
 
 
@@ -817,26 +737,27 @@ def main():
     ap.add_argument("--roam", action="store_true",
                     help="open the page with ?roam=1 (strip mode: walk director + "
                          "/control/bbox housekeeping active)")
-    ap.add_argument("--room", action="store_true",
-                    help="speech-bubble HEADROOM run (bubble scenario): the fake "
-                         "desktop answers POST /control/bubble-room by growing the "
-                         "window UPWARD (taller canvas, same feet pixels) and gives "
-                         "it back on release. Needs a browser window taller than "
-                         "--size so the grown canvas fits; --size stays the fake "
-                         "desktop window and is passed to the page as ?fakebase. "
-                         "Gates: evaluate_bubble_gates() room section")
+    ap.add_argument("--headroom", type=int, default=0,
+                    help="fake desktop.bubble_headroom (px): the PERMANENT "
+                         "speech-bubble band above her head (docs/TOUCH.md "
+                         "\"Speech bubble headroom\"). --size names the FULL "
+                         "fake desktop window (her body frame + band); the "
+                         "page frames her into the bottom (window - band) "
+                         "and the bubble lives in the band from its first "
+                         "frame. Passed to the page as ?headroom=. The "
+                         "browser window always gets +240 px of slack above "
+                         "the fake window. Gate: evaluate_bubble_gates()")
     args = ap.parse_args()
 
     force, events = SCENARIOS[args.scenario]
     if args.force:
         force = args.force
     w, h = (int(v) for v in args.size.lower().split("x"))
-    if args.room and args.scenario != "bubble":
-        ap.error("--room only makes sense with the bubble scenario")
-    # --room: the fake desktop window (--size) is what Riko's window IS; the
-    # browser window is taller so the grown canvas has somewhere to render,
-    # exactly like a monitor with room above her (docs/TOUCH.md).
-    win_h = h + 240 if args.room else h
+    if args.headroom < 0:
+        ap.error("--headroom must be >= 0")
+    # --size is what Riko's window IS (body frame + permanent band); the
+    # browser window gets slack so the canvas fits with room to spare.
+    win_h = h + 240
     os.makedirs(args.outdir, exist_ok=True)
     Handler.scenario = args.scenario
     Handler.outdir = args.outdir
@@ -919,10 +840,12 @@ def main():
         url += "&touch=" + urllib.parse.quote(args.touch, safe="")
     if args.kftime:
         url += "&kftime=" + args.kftime
-    if args.room:
-        # the fake desktop's UN-grown window (client/index.html FAKE_BASE):
-        # the browser window is taller so the grown canvas fits on screen
-        url += f"&fakebase={w}x{h}"
+    if args.desktop or args.scenario == "zoom":
+        # the FAKE desktop window is named exactly (?fakebase: FULL height,
+        # permanent bubble band included) so every desktop run measures
+        # against deterministic canvas pixels (docs/TOUCH.md "Speech bubble
+        # headroom"); ?headroom carries the band px to the page.
+        url += f"&fakebase={w}x{h}&headroom={args.headroom}"
     if args.scenario in ("custom_say", "custom_say_inline", "actions_preview_inline"):
         url += "&kfwatch=0.35,0.8"
     maxsec = max(float(s) for s in args.secs.split(","))
@@ -930,7 +853,7 @@ def main():
     cmd = [
         "chromium", "--headless=new", f"--user-data-dir={profile}", "--no-sandbox",
         "--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader",
-        "--autoplay-policy=no-user-gesture-required", f"--window-size={w},{h}",
+        "--autoplay-policy=no-user-gesture-required", f"--window-size={w},{win_h}",
         "--disable-dev-shm-usage", "--hide-scrollbars", "--enable-logging=stderr",
         "--allow-file-access", url,
     ]
