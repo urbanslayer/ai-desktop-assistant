@@ -262,17 +262,24 @@ class Session:
             self._events_stop.set()
 
     # ── Ways in ──────────────────────────────────────────────
-    def greet_on_start(self, page_timeout=120.0):
+    def greet_on_start(self, page_timeout=120.0, ready_timeout=20.0):
         """Say hello once when the app starts (desktop.py / main.py call this
         at startup; desktop.greet_on_start in character_config.yaml, on by
         default).
 
-        Runs on its own thread, so startup never blocks: it waits for the
-        avatar page to be ready — its first /next poll lands when the VRM has
-        loaded and director.start() has begun the startup wave — then queues
-        the SAME greeting turn a persona switch speaks: the active persona's
-        greeting in a happy bubble, in her voice (the hub's greeting audio
-        with tts: hub, this PC's TTS otherwise, bubble only with tts: none).
+        Runs on its own thread, so startup never blocks. It waits for the
+        avatar page to open — its first /next poll lands when the VRM has
+        loaded — and then for the page to report it is AUDIO-READY: polls
+        marked /next?r=1 mean the VRM is attached, frames are being painted
+        and the AudioContext's output clock is advancing (client/js/
+        voice_gate.js). Starting the greeting earlier burned its head into
+        silent dead air while the audio output stream was still opening: the
+        bubble showed the whole line but only the tail was heard. If a page
+        never raises the flag (old cached page, odd browser), greet anyway
+        after ready_timeout rather than never saying hello.
+        Then queue the SAME greeting turn a persona switch speaks: the active
+        persona's greeting in a happy bubble, in her voice (the hub's greeting
+        audio with tts: hub, this PC's TTS otherwise, bubble only with tts: none).
         Because it lands seconds after wake, it rides the startup wave instead
         of adding a second one, and it never touches the hub's chat history.
         A second call does nothing (reconnects and polls must not re-greet).
@@ -294,6 +301,11 @@ class Session:
             if not viewer.page_open():
                 print("[greet] the avatar page never loaded; skipping the hello")
                 return
+            ready_by = min(time.monotonic() + ready_timeout, deadline)
+            while not viewer.page_ready() and time.monotonic() < ready_by:
+                time.sleep(0.1)
+            if not viewer.page_ready():
+                print("[greet] the page never said its audio was ready; greeting anyway")
             self._turns.put(("greet", dict(active)))
 
         threading.Thread(target=wait_and_greet, daemon=True, name="riko-greet").start()

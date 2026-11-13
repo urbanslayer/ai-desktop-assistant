@@ -116,6 +116,22 @@ speakers). `audio_url` null → bubble only. Hub TTS error → print once, bubbl
 going. Other modes (`none`, `openai`, `sovits`, `fish`) are unchanged and still do their own
 TTS on the PC. `riko-ctl` / tray unchanged.
 
+### Startup audio readiness (the only-hear-the-tail greeting, 2026-11)
+
+The page's `<audio>` is routed through `audioCtx.createMediaElementSource` (lip sync), so a
+clip only reaches the speakers while the audio graph renders to a live OS output stream. On a
+fresh desktop launch that stream opens late (cold PipeWire/PulseAudio sink, VRM parse + shader
+jank, context still resuming) and a clip started inside the window burns its head into silence
+— bubble full, voice tail-only. Rule: the page flags its polls `/next?r=1` only once the VRM
+is attached, frames are painting and the AudioContext clock is measurably advancing
+(`client/js/voice_gate.js`); `viewer.page_ready()` tracks that flag and
+`Session.greet_on_start()` waits for it (greets anyway after `ready_timeout` if a page never
+raises it). `checkForVoice()` additionally awaits `audioCtx.resume()`, a silent warm-up
+buffer, and a proven-advancing clock before EVERY clip, and only then shows the bubble, so
+bubble and voice always start together; `begin()` pre-opens the sink. Measure headless with
+`?voiceprobe=1` (console timeline in chromium.log, harness flags as
+`client/tools/capture_frames.py`).
+
 ## Deployment (`tts/` directory, new)
 
 `tts/Dockerfile`, `tts/compose.yaml`, `tts/.env.example`, `tts/entrypoint.sh`,

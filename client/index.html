@@ -172,6 +172,7 @@
              GestureTracker, framingDistance, feetAnchorTarget,
              sizeChanged, controlsDistanceBand, adoptApplied,
              GESTURE_HEADROOM, FOOT_MARGIN_PX, SCALE_MAX } from './js/scale.js';
+    import { createAudioClockWatch, audioPlaybackReady } from './js/voice_gate.js';
 
     // desktop.py opens this page with ?desktop=1: see-through background, no click-to-start,
     // and the whole body in frame. In a normal browser it looks like it always did.
@@ -2298,6 +2299,64 @@
     analyser.maxDecibels = -10;
     const freqBytes = new Uint8Array(analyser.frequencyBinCount);
     const freqDb = new Float32Array(analyser.frequencyBinCount);
+    let framesRendered = 0;   // bumped by the render loop; feeds the voice gate
+
+    // ── Voice gate (js/voice_gate.js) ────────────────────────────────────
+    // The <audio> element is routed THROUGH audioCtx for lip sync, so a clip
+    // only reaches the speakers while the audio graph is really rendering to
+    // a live output stream. On a fresh desktop launch there is a dead-air
+    // window — the context may still be resuming, frames may not be painting
+    // (VRM parse + shader compile), and the OS output stream (PulseAudio/
+    // PipeWire) takes a moment to open after the first render request. A
+    // clip started inside that window burns its head into silence: the whole
+    // greeting shows in the bubble but only the tail is heard. So: watch the
+    // context clock every frame, refuse to start a clip until it is proven
+    // to be advancing, and only advertise readiness (/next?r=1) once she is
+    // attached, painting, and audible.
+    const audioClock = createAudioClockWatch();
+    const voiceReady = () => audioPlaybackReady({
+      attached: !!vrm, frames: framesRendered,
+      ctxState: audioCtx.state, advancing: audioClock.advancing(performance.now()),
+    });
+    function warmUpSink() {
+      // A silent blip through the destination forces Chromium to create and
+      // start the OS output stream while nothing important is playing.
+      try {
+        const src = audioCtx.createBufferSource();
+        src.buffer = audioCtx.createBuffer(1, Math.max(1, audioCtx.sampleRate / 20),
+                                           audioCtx.sampleRate);
+        src.connect(audioCtx.destination);
+        src.start();
+      } catch { /* no output device: bubble-only is still fine */ }
+    }
+    async function ensureAudioRunning() {
+      // Run before EVERY clip. Await the resume (begin() fires it without
+      // waiting), warm the sink, and only return once the output clock is
+      // measurably advancing — or 2 s of patience says enough is enough.
+      if (audioCtx.state !== 'running') {
+        try { await audioCtx.resume(); } catch { /* blocked until a click */ }
+      }
+      if (audioCtx.state !== 'running') return;  // nothing more we can do
+      const t0 = audioCtx.currentTime;
+      warmUpSink();
+      const stopAt = performance.now() + 2000;
+      while (audioCtx.currentTime === t0 && performance.now() < stopAt) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+
+    // QA seam (?voiceprobe=1, headless): log the voice / AudioContext-clock
+    // timeline every 100 ms so the startup dead-air window is measurable in
+    // chromium.log (same chromium flags as client/tools/capture_frames.py).
+    // Pure logging; nothing else reads it.
+    const VOICE_PROBE = new URLSearchParams(location.search).has('voiceprobe');
+    const vprobe = (msg) => VOICE_PROBE && console.log('[voiceprobe] ' + JSON.stringify(
+      { t: Math.round(performance.now()), ...msg }));
+    if (VOICE_PROBE) {
+      setInterval(() => vprobe({ state: audioCtx.state,
+        ctxTime: +audioCtx.currentTime.toFixed(3), voiceTime: +voice.currentTime.toFixed(3),
+        src: !!voice.currentSrc, frames: framesRendered, attached: !!vrm }), 100);
+    }
 
     function feedVowel() {
       analyser.getByteFrequencyData(freqBytes);
@@ -2768,13 +2827,34 @@
       }
     }
 
+    let voicePending = false;  // a clip is being prepped/played: never stack two
     async function checkForVoice() {
+      if (voicePending) return;  // /next pops one clip per poll; don't steal the next one early
       try {
-        const { audio, events = [] } = await (await fetch('/next')).json();
-        events.forEach(handle);
+        // ?r=1 = "her audio can ACTUALLY play now" (voice_gate.js): greet_on_start
+        // waits for this flag, not mere polling, so the startup hello never lands
+        // in the dead-air window.
+        const { audio, events = [] } =
+          await (await fetch('/next' + (voiceReady() ? '?r=1' : ''))).json();
         if (audio) {
-          voice.src = audio;
-          await voice.play();
+          voicePending = true;
+          try {
+            // Get the audio path LIVE BEFORE the bubble lights up: the 'say'
+            // event rides this same response, and bubble + voice must start
+            // together (she mouths the FIRST words, not the tail).
+            await ensureAudioRunning();
+            events.forEach(handle);
+            vprobe({ ev: 'clipQueued', state: audioCtx.state,
+                     ctxTime: +audioCtx.currentTime.toFixed(3), frames: framesRendered });
+            voice.src = audio;
+            await voice.play();
+            vprobe({ ev: 'playResolved', voiceTime: +voice.currentTime.toFixed(3),
+                     ctxTime: +audioCtx.currentTime.toFixed(3) });
+          } finally {
+            voicePending = false;
+          }
+        } else {
+          events.forEach(handle);
         }
       } catch { /* Python is not running; keep asking */ }
     }
@@ -2783,7 +2863,14 @@
     const start = document.getElementById('start');
     function begin() {
       start.remove();
-      audioCtx.resume();
+      // Fire the resume AND pre-open the output sink right away with a silent
+      // blip (warmUpSink): the OS stream (PulseAudio/PipeWire) is created on
+      // the first render request of a fresh process, and the startup greeting
+      // must not be the clip that pays for it with its head. checkForVoice
+      // still awaits ensureAudioRunning() before every single clip.
+      try {
+        audioCtx.resume().then(warmUpSink, warmUpSink);
+      } catch { warmUpSink(); }
       if (DESKTOP) console.log(`Riko page ready, viewport ${innerWidth}x${innerHeight}`);
       setInterval(checkForVoice, DESKTOP ? 150 : 250);
       if (TIMING) {
@@ -2854,6 +2941,8 @@
       vrm.update(dt);
       controls.update();  // runs the glide
       renderer.render(scene, camera);
+      framesRendered++;
+      audioClock.sample(audioCtx.currentTime, performance.now());
       bubblePlacement(T());  // follows her head while she talks (cheap: only when shown)
     });
   </script>

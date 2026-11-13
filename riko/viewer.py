@@ -39,6 +39,7 @@ _clips = queue.Queue()          # voice clips waiting for the page
 _events = queue.Queue()         # UI events waiting for the page
 _finished = threading.Event()   # set when the page says a clip ended
 _page_last_seen = float("-inf")  # when the page last asked /next (time.monotonic); never yet
+_page_ready_seen = float("-inf")  # when the page last asked /next?r=1 (audio can play); never yet
 _settings = {}                  # the desktop: section of the config, for the page
 _handlers = {"say": None, "control": None}  # set by on_say() / on_control()
 
@@ -63,10 +64,23 @@ def page_open():
     return time.monotonic() - _page_last_seen < 2
 
 
+def page_ready():
+    """The page is open AND her voice can ACTUALLY play right now.
+
+    The page marks its /next polls with ?r=1 only once the VRM is attached,
+    frames are painting and the AudioContext clock is measurably advancing
+    (client/js/voice_gate.js). Before that, playing a clip burns its head
+    into silent dead air (the startup greeting only-hear-the-tail bug), so
+    greet_on_start waits for this instead of mere polling.
+    """
+    return time.monotonic() - _page_ready_seen < 2
+
+
 class _Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
-        global _page_last_seen
-        if self.path.startswith("/avatar.vrm"):
+        global _page_last_seen, _page_ready_seen
+        path, _, query = self.path.partition("?")  # route on the path; queries only cache-bust
+        if path.startswith("/avatar.vrm"):
             # The page may ask ?v=<id>-<version>; we always serve the ACTIVE persona
             # (the query just busts the browser cache), fetched from the hub once
             # per id+version and cached on disk after that.
@@ -78,7 +92,7 @@ class _Handler(SimpleHTTPRequestHandler):
                 return self._send(path.read_bytes(), "model/gltf-binary")
             except hub_client.HubError as e:
                 return self._send(json.dumps({"error": str(e)}).encode(), "application/json", 503)
-        if self.path == "/settings":
+        if path == "/settings":
             settings = dict(_settings)
             active = hub_client.active_persona() or {}
             settings["persona_name"] = active.get("name")
@@ -90,7 +104,7 @@ class _Handler(SimpleHTTPRequestHandler):
             settings["avatar_scale"] = saved if saved is not None else \
                 float(settings.get("avatar_scale") or 1.0)
             return self._send(json.dumps(settings).encode(), "application/json")
-        if self.path == "/animations.json":
+        if path == "/animations.json":
             # Optional VRMA gesture clips the owner dropped into client/animations/:
             # wave.vrma replaces the built-in wave, etc. Files starting with '_' are ignored.
             anims = sorted(
@@ -102,7 +116,7 @@ class _Handler(SimpleHTTPRequestHandler):
                 key=lambda a: a["name"],
             )
             return self._send(json.dumps({"animations": anims}).encode(), "application/json")
-        if self.path == "/custom-animations.json":
+        if path == "/custom-animations.json":
             # Custom keyframe animations (docs/SELF_ANIMATION.md): the
             # desktop's cache of the ACTIVE persona's hub list — refreshed at
             # startup, on persona switches and on `animations_changed`. The
@@ -110,9 +124,11 @@ class _Handler(SimpleHTTPRequestHandler):
             return self._send(json.dumps(
                 {"animations": hub_client.custom_animations()}).encode(),
                 "application/json")
-        if self.path != "/next":
+        if path != "/next":
             return super().do_GET()  # the page and the voice clip, from client/
         _page_last_seen = time.monotonic()
+        if "r=1" in query.split("&"):  # the page's voice gate says: audio can play now
+            _page_ready_seen = _page_last_seen
         try:
             clip = _clips.get_nowait()
         except queue.Empty:
