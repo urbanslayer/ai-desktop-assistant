@@ -261,7 +261,8 @@ thigh past human range. `client/js/ik.js` (`anatomicalPole`, `solveTwoBoneIK(max
 - **The hip OUTWARD direction is measured, never crossed.** It comes from the rig's own
   `leftHip − rightHip` axis (`_hipOutVec`), not `fwd × up`: VRM rigs author Left on local +x, so on a
   +z-facing rig the cross product flips and the 45° "abduction" cap silently became an ADDUCTION cap
-  (found on `character_files/sample_avatar.vrm`, which faces +z while Jahoda/Furina face −z).
+  (found on `character_files/sample_avatar.vrm`, which faces +z while both
+  owner personas face −z).
 - **Reachability verdicts for legs too.** Foot grabs post the same `reachable`/`clampReason` verdict as
   hands (hip joint as root, measured `legLen` as reach), so displacement gates can tell "cursor beyond
   reach, limb at the clamp point" from "limb ignored the cursor".
