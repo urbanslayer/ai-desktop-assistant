@@ -52,6 +52,14 @@ include the actual names:
   `pouts → pout`, `touches hair → hair_touch`) and strip the asterisk span.
 - **Unknown tags.** Leave unknown bracket tags untouched, except a bare `[something]` that looks like an action
   request for a name not in the body set: strip it and log it as `ignored_actions`.
+- **Custom moves** (docs/SELF_ANIMATION.md, 2026-11 fix). The hub additionally resolves
+  `[name]` / `[action:name]` / `[act:<name>]` and clause-initial asterisk stage directions
+  (`*does the simple hop*`, `*hops*`) against the persona's **playable custom animations** on
+  the model the online clients wear (kept + draft, per-persona), emitting
+  `{"type": "gesture", "custom": true}` actions. The asked-for fallback (§3) matches custom
+  names by their words with the same conservative request grammar — built-in request wins
+  ties, kept beats draft, newest first. A stripped stage direction never reaches speech.
+  Drafts play ONLY when asked: the prompt lists them on a separate "not kept yet" line.
 - **Clean text.** No tags or asterisk actions in the stored or spoken text. Collapse double spaces and stray
   punctuation.
 - **Timing.** Each action gets the character offset where it appeared in the cleaned text:
