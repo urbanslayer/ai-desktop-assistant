@@ -81,6 +81,10 @@ export const HOP_LEGS = {
                         // 2 cm/frame sink pops >12 deg/frame; the reference
                         // landing takes ~0.2 s to absorb. Rise is uncapped on
                         // purpose (see landingEff).
+  tuckEngageAirDegPerFrame: 8, // cap: max BLEND-INDUCED knee change per
+                        // 60 fps frame while the hip is above the ground
+                        // line (airborne). With the phi drive on top the
+                        // world knee stays under the 15 deg/frame pop gate.
   kneeRatePerFrame: 3.6, // cap: max tuck-drive CHANGE per 60 fps frame
                         // (world knee angle tracks this at ~1.5x mid-ramp
                         // on twisted rigs, keeping per-frame knee change
@@ -149,11 +153,16 @@ export const HOP_LEGS = {
                         // 46 mm of capped rise in ONE sample (knee snapped
                         // ~26 deg/frame at take-off, "legs go backwards"
                         // flash). Bounding the lag bounds the release.
-  kneeRiseCapDeg: 5.0,  // knee-space rise cap: max planted KNEE change per
+  kneeRiseCapDeg: 6.5,  // knee-space rise/fall cap: max planted KNEE change per
                         // 60 fps frame while rising below the heel-release
-                        // band (the mm equivalent is computed from the
-                        // rig's own l1/l2, so deep-crouch push-offs run
-                        // fast and near-extension ones crawl)
+                        // band, and for ANTICIPATION-driven descents (same
+                        // budget paces the crouch ramp). 5.0 could not fold
+                        // a ~90 deg crouch inside a 0.3 s ramp window (hold
+                        // bottom stalled at 89 deg); 6.5 reaches it while
+                        // the world knee stays under the 8 deg/frame
+                        // continuity budget. The mm equivalent is computed
+                        // from the rig's own l1/l2, so deep-crouch
+                        // push-offs run fast and near-extension ones crawl)
   leanDeg: 12,          // forward torso lean at full crouch envelope
                         // (within the spine KEYFRAME_LIMITS +/-15 rule)
   armBackDeg: 18,       // unkeyed upper arms swing back this much at full
@@ -374,8 +383,12 @@ export function anticipationCurve(anim, depth, limits = HOP_LEGS) {
     const A = Math.max(0, Math.min(depth + dmin, depth));
     if (A > 0.001 && tt > rampStart) wins.push({ rampStart, holdStart, holdEnd, end: tt, A });
   }
-  if (!wins.length) return () => 0;
-  return (t) => {
+  if (!wins.length) { const z = () => 0; z.env = () => 0; return z; }
+  // shape(t) in 0..1: the crouch ENVELOPE, independent of how deep this
+  // particular window got. The torso-lean / arm-swing driver uses the
+  // shape (a full load-up must lean fully, even when the doc's own dip
+  // key already sank part of the crouch); the hips curve uses A * shape.
+  const shape = (t) => {
     const tt = Number(t);
     if (!Number.isFinite(tt) || tt <= 0 || tt >= dur) return 0;
     let a = 0;
@@ -385,10 +398,23 @@ export function anticipationCurve(anim, depth, limits = HOP_LEGS) {
         / Math.max(1e-9, w.holdStart - w.rampStart), 0, 1));
       const out = tt < w.holdEnd ? 1
         : 1 - smoothstep(clamp((tt - w.holdEnd) / Math.max(1e-9, w.end - w.holdEnd), 0, 1));
-      a = Math.max(a, w.A * Math.min(up, out));
+      a = Math.max(a, Math.min(up, out));
     }
     return a;
   };
+  const fn = (t) => {
+    const tt = Number(t);
+    if (!Number.isFinite(tt) || tt <= 0 || tt >= dur) return 0;
+    let a = 0;
+    for (const w of wins) {
+      if (tt <= w.rampStart || tt >= w.end) continue;
+      const s = shape(tt);
+      a = Math.max(a, w.A * s);
+    }
+    return a;
+  };
+  fn.env = shape;
+  return fn;
 }
 
 /**
@@ -795,8 +821,20 @@ export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null,
     let upCap = 0.05;
     if (rig && rig.l1 > 0.05 && rig.l2 > 0.05) {
       const gap = tuck(i * dt) - plantedFlexDeg(e[i]);
-      if (gap > 1) upCap = Math.min(0.05, Math.max(0.008,
-        limits.kneeRatePerFrame * (60 / limits.cushionHz) / gap));
+      if (gap > 1) {
+        // UNDER the ground line the crawl paces the planted knee budget
+        // (3.6 deg/frame drives world knee ~1.5x). ABOVE it the leg is
+        // airborne: nothing anchors the foot, so the only contract left is
+        // the no-pop gate (<=15 deg/frame at 60 fps). Pacing the crawl at
+        // tuckEngageAirDegPerFrame (+ the phi drive riding on top) reaches
+        // full tuck inside a 0.2-0.3 s flight window — the ground-line
+        // pace needed ~0.55 s and the apex arrived under-flexed (55-65 deg
+        // where the owner wants 70-110).
+        const rate = e[i] > 0
+          ? limits.tuckEngageAirDegPerFrame : limits.kneeRatePerFrame;
+        upCap = Math.min(0.12, Math.max(0.008,
+          rate * (60 / limits.cushionHz) / gap));
+      }
     }
     w[i] = clamp(w[i], w[i - 1] - 0.25, w[i - 1] + upCap);
   }

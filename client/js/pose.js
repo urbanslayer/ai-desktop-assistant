@@ -564,7 +564,9 @@ export class PoseLayer {
     const anticipA = (k.autoLegs && k.autoLegs.anticip)
       ? k.autoLegs.anticip(docT) : 0;
     k.anticip = anticipA;
-    const anticipEnv = ad > 0.02 ? Math.min(1, anticipA / ad) : 0;
+    const anticipEnv = k.autoLegs && k.autoLegs.anticip && k.autoLegs.anticip.env
+      ? k.autoLegs.anticip.env(docT)
+      : (ad > 0.02 ? Math.min(1, anticipA / ad) : 0);
     if (hipsEff || s.hips_y || k.hipsY) {
       const hips = m._node('hips');
       if (hips && m._restPos) {

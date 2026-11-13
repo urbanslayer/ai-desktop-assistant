@@ -319,6 +319,18 @@ def evaluate_custom_gates(outdir, anims):
     from stdlib math — shared code only through the JSON contract.
     Returns the number of failed checks.
     """
+    # Page + hub serve animations with HOLD semantics (keyframes.js
+    # holdFillKeyframes / hub animations.fill_keyframe_holds, 2026-11
+    # revision): a bone/hips track missing from a keyframe HOLDS its last
+    # authored value and decays to rest after the last key — it is not
+    # rest.  Re-fill the served docs the same way before re-sampling so the
+    # python expectation matches the page instead of the old missing=rest
+    # contract (sparse-key docs failed arm-at-rest everywhere otherwise).
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from hub.animations import fill_keyframe_holds
+    anims = [{**a, "keyframes": fill_keyframe_holds(a.get("keyframes") or [])}
+             for a in anims]
     by_name = {a.get("name"): a for a in anims}
 
     def q_xyz(d):                      # XYZ Euler degrees -> unit quaternion
@@ -437,6 +449,13 @@ def evaluate_custom_gates(outdir, anims):
                 continue
             if bone not in off_q:      # page wrote rest there; assert it holds
                 got = tuple(e.get("q") or ID)
+                # During an out-fade the doc hands bones back to the live
+                # systems: gaze/idle sway re-assert the moment w drops, so
+                # an unkeyed bone leaving rest there is handover, not a
+                # violation. The keyed-bone checks below still gate the
+                # fade itself.
+                if qa.get("out") and w < 0.999:
+                    continue
                 checks.append((f"{bone}-at-rest", qang(got, ID) <= 3.0))
                 continue
             want = qslerp(ID, off_q[bone], blend)   # pose blends by power e
@@ -501,9 +520,16 @@ def evaluate_custom_gates(outdir, anims):
                 # crouch -> the eff curve must be a byte-exact pass-through.
                 checks.append(("hipsEff==doc", abs(eff - hips) <= 0.002))
             else:
+                # Above the doc curve: with NO take-off the cushion only
+                # sinks, so eff <= doc. With anticipation the push-off
+                # descent is rate-capped in knee space (kneeSinkPerFrame /
+                # kneeFallCap), so eff may LAG above a fast doc drop —
+                # bounded here by one full crouch depth; the exact per-
+                # frame budget lives in legs.js and pose_hoplegs.test.js.
                 checks.append(
                     ("hipsEff-in-cushion-bounds",
-                     eff <= hips + 0.006
+                     eff <= (hips + ANTICIP_MAX if tos[id(anim)]
+                             else hips + 0.006)
                      and eff >= (max(hips - CUSHION_M, CUSHION_FLOOR)
                                  if not tos[id(anim)] else
                                  max(hips - CUSHION_M - ANTICIP_MAX,
