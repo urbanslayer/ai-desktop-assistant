@@ -28,10 +28,24 @@
       opacity: 0; transition: opacity .25s; pointer-events: none;
       transform: translate(var(--bx, 12px), var(--by, 10px));
       scrollbar-width: none;
+      /* Long-reply fade hints (docs/TOUCH.md): while the band-capped text
+         scrolls, a 14 px gradient at each edge with MORE TEXT HIDING fades
+         it into the bubble colour. background-attachment: fixed pins the
+         gradients to the visible box while the text scrolls underneath;
+         the page toggles .fade-top/.fade-bottom per frame. */
+      --bub-fade-rgb: 255, 255, 255;
+      background-image:
+        linear-gradient(rgba(var(--bub-fade-rgb), var(--fade-top-a, 0)) 0,
+                        rgba(var(--bub-fade-rgb), 0) 14px),
+        linear-gradient(to top, rgba(var(--bub-fade-rgb), var(--fade-bottom-a, 0)) 0,
+                        rgba(var(--bub-fade-rgb), 0) 14px);
+      background-attachment: fixed, fixed;
     }
+    #bubble.fade-top { --fade-top-a: 0.85; }
+    #bubble.fade-bottom { --fade-bottom-a: 0.85; }
     #bubble.show { opacity: 1; pointer-events: auto; }
     #bubble.small { font-size: 13px; }   /* one step down to fit above the head */
-    #bubble.error { background: rgba(255, 228, 228, 0.95); color: #7a1c1c; font-size: 13px; }
+    #bubble.error { background: rgba(255, 228, 228, 0.95); --bub-fade-rgb: 255, 228, 228; color: #7a1c1c; font-size: 13px; }
     /* Tail pointing at her: down when above the head, up when on the body.
        It lives in the >=8 px clearance gap, so it never touches the face. */
     #bubble.tail-down::after, #bubble.tail-up::after {
@@ -153,8 +167,7 @@
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
     import { WalkDirector } from './js/walk.js';
-    import { placeBubble, BubbleTracker } from './js/bubble.js';
-    import { BubbleRoomTracker } from './js/bubble_room.js';
+    import { placeBubble, BubbleTracker, scrollTopFor, speechSeconds } from './js/bubble.js';
     import { clampScale, stepScale, dollyDistance, approachScale,
              GestureTracker, framingDistance, feetAnchorTarget,
              sizeChanged, controlsDistanceBand,
@@ -195,20 +208,20 @@
     // a gesture run exercises the same grow/fit + resize-refit path.
     const FAKE_DESK = DESKTOP && !!CAPTURE;
     let fakeWin = null;   // canvas size while faking a window (null = viewport)
-    // The headroom harness (client/tools/capture_frames.py --room) runs the
-    // BROWSER window taller than the fake desktop window so the grown canvas
-    // fits on screen; ?fakebase=WxH then says what the un-grown window is.
+    // The harness names the FAKE DESKTOP window exactly (?fakebase=WxH —
+    // the FULL window, permanent bubble band included) so every capture run
+    // measures against deterministic canvas pixels no matter what the
+    // browser window or the headless chrome window decorations do.
     const FAKE_BASE = (FAKE_DESK
                        && new URLSearchParams(location.search).get('fakebase')) || '';
-    let fakeWinBase = null;   // FAKE_DESK: the window WITHOUT any bubble room
     if (FAKE_BASE) {
       const bw = parseInt(FAKE_BASE.split('x')[0], 10);
       const bh = parseInt(FAKE_BASE.split('x')[1], 10);
-      if (Number.isFinite(bw) && Number.isFinite(bh)) {
-        fakeWin = { w: bw, h: bh };
-        fakeWinBase = { w: bw, h: bh };
-      }
+      if (Number.isFinite(bw) && Number.isFinite(bh)) fakeWin = { w: bw, h: bh };
     }
+    // Permanent speech-bubble band override for the harness (?headroom=N);
+    // the real desktop gets the same number from settings.bubble_headroom.
+    const HEADROOM_PARAM = new URLSearchParams(location.search).get('headroom');
     const viewW = () => (fakeWin ? fakeWin.w : innerWidth);
     const viewH = () => (fakeWin ? fakeWin.h : innerHeight);
     // In ?force= mode the director is silenced: only the forced items move her.
@@ -228,6 +241,19 @@
     // it and the desktop shapes the click-through region from our POSTs.
     const ROAM = ROAM_PARAM || FORCE_WALK || (DESKTOP && settings.roam === 'strip');
     if (ROAM) document.documentElement.classList.add('roam');
+    // ── Permanent speech-bubble band (docs/TOUCH.md "Speech bubble headroom")
+    // The desktop window = her BODY frame + this many EMPTY px on top, from
+    // launch, always — the bubble lives there and neither she nor the window
+    // ever moves when she talks. The page frames her body + gesture envelope
+    // into the BOTTOM (window height - band) so her pixels match the old
+    // tight window exactly; the band is constant px across scroll-zoom (the
+    // bubble text does not scale). 0 = old tight window (browser tab, roam
+    // strip, or desktop.bubble_headroom: 0).
+    const BUBBLE_HEADROOM = (DESKTOP && !ROAM) ? Math.max(0, Math.round(
+      HEADROOM_PARAM != null && Number.isFinite(+HEADROOM_PARAM)
+        ? +HEADROOM_PARAM
+        : (+((settings || {}).bubble_headroom) || 0))) : 0;
+    const bodyH = () => Math.max(1, viewH() - BUBBLE_HEADROOM);
 
     // ── Scene ──
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: DESKTOP, preserveDrawingBuffer: !!CAPTURE });
@@ -357,8 +383,6 @@
       motion.attach(vrm);   // re-targets bones, gaze, and gestures onto the new body
       pose.attach(vrm);     // the pose layer rides the same bone cache (docs/TOUCH.md)
       resetTouchState();    // persona swap: no dangling grabs/sits on the old bones
-      if (bubbleRoomGranted > 0) postBubbleRoom(0);   // give the room back first
-      resetBubbleRoom();
       if (GAZE_PARAM) {
         const [gy, gp] = GAZE_PARAM.split(',').map(Number);
         motion.setGazeOverride({ yaw: (gy || 0) * Math.PI / 180,
@@ -417,8 +441,15 @@
         const halfFovY = Math.tan((camera.fov * Math.PI) / 360);
         const needH = (yTop - yBot) * 1.06;                    // +6% margin
         const needW = env.xHalf * 2 * 1.06;
+        // Fit her body into the BODY part of the canvas: with the permanent
+        // bubble band the window is taller but her frame is the OLD window,
+        // so the horizontal envelope term uses the body-area aspect — the
+        // band must not shrink her (applyScaleFrame bottom-anchors right
+        // after this on the desktop, so only `dist` matters here).
+        const fitAspect = BUBBLE_HEADROOM > 0
+          ? camera.aspect * viewH() / bodyH() : camera.aspect;
         const dist = Math.max(needH / 2 / halfFovY,
-                              needW / 2 / (halfFovY * camera.aspect), 0.8);
+                              needW / 2 / (halfFovY * fitAspect), 0.8);
         // the fit reference for the visual-scale framing (applyScaleFrame):
         // distance that fits her at scale 1.0 in the BASE window, and her
         // feet height in world units. Both are rig constants — window size
@@ -470,7 +501,9 @@
     let manualFrame = false;            // Ctrl+scroll dolly owns the framing
     let fitMeasure = null;              // {dist, yBot} set by applyFraming
     const baseW = Math.max(1, Math.round(viewW() / scaleTarget));  // window px at scale 1.0
-    const baseH = Math.max(1, Math.round(viewH() / scaleTarget));
+    // Her BODY's window px at scale 1.0 — the bubble band is NOT part of it
+    // (constant px at every scale, added on top by the desktop).
+    const baseH = Math.max(1, Math.round(bodyH() / scaleTarget));
     const sizeGesture = new GestureTracker();
     function applyScaleFrame(v) {
       // Visual zoom for THIS frame: distance keeps pixels-per-metre at
@@ -505,8 +538,8 @@
       windowAsk = w;   // gesture bookkeeping compares against what we ASKED
       if (FAKE_DESK) {   // capture harness: the page IS the desktop
         windowScale = w;
-        fakeWinBase = { w: Math.round(baseW * w), h: Math.round(baseH * w) };
-        fakeWin = { w: fakeWinBase.w, h: fakeWinBase.h + bubbleRoomGranted };
+        fakeWin = { w: Math.round(baseW * w),
+                    h: Math.round(baseH * w) + BUBBLE_HEADROOM };
         dispatchEvent(new Event('resize'));  // same path a WM resize takes
         return;
       }
@@ -528,63 +561,6 @@
       applyScaleFrame(1.0);       // undo a Ctrl+scroll close-up too
     }
 
-    // ── Speech-bubble headroom (docs/TOUCH.md "Speech bubble headroom") ──
-    // placeBubble wants the bubble ABOVE her head; at the default 420x680
-    // desktop window there are only 8-28 px there, so without help it always
-    // lands on her chest. While that is true this asks the desktop (POST
-    // /control/bubble-room {extra}) for the missing px of window ABOVE her
-    // head: the window grows upward (y -= extra, h += extra), the resize
-    // re-frames with pixels-per-metre AND the feet pixel position preserved
-    // (syncViewport/applyScaleFrame), so she stays exactly the same size in
-    // exactly the same place and the new space appears where the bubble needs
-    // it. client/js/bubble_room.js owns the request policy (step 16 px,
-    // ceiling 220 px, never shrink while shown, ONE release per bubble after
-    // 1.5 s of quiet so consecutive lines do not pump the window); this glue
-    // only moves the window. Roam STRIP mode never asks: its band already
-    // slides beside her head.
-    const bubbleRoom = new BubbleRoomTracker();
-    let bubbleRoomAsked = 0;     // last px we asked the desktop for
-    let bubbleRoomGranted = 0;   // px the desktop REALLY gave
-    let bubbleRoomPre = null;    // framing snapshot taken before a grow lands
-    let bubbleRoomEver = false;  // sticky: the room QA rides every later frame
-    let bubbleRoomPrev = null;   // previous frame's {viewH, feet, head} rows
-    let bubbleRoomDrift = null;  // {frames, maxPx, ok}: the +-1 px grow evidence
-    function bubbleRoomQA() {
-      return { asked: bubbleRoomAsked, granted: bubbleRoomGranted, pre: bubbleRoomPre,
-               drift: bubbleRoomDrift,
-               win: [viewW(), viewH()] };
-    }
-    function postBubbleRoom(extra) {
-      if (!DESKTOP || ROAM) return;
-      const px = Math.max(0, Math.round(+extra || 0));
-      bubbleRoomAsked = px;
-      if (px > 0) bubbleRoomEver = true;
-      if (FAKE_DESK) {   // capture harness: the page IS the desktop
-        bubbleRoomGranted = px;
-        const b = fakeWinBase || { w: innerWidth, h: innerHeight };
-        fakeWin = { w: b.w, h: b.h + px };
-        dispatchEvent(new Event('resize'));   // the WM resize path, unchanged
-        if (px === 0) bubbleRoomPre = null;
-        return;
-      }
-      fetch('/control/bubble-room', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ extra: px }),
-      }).then((r) => r.json()).then((res) => {
-        const g = res && Number.isFinite(+res.granted) ? Math.max(0, +res.granted) : 0;
-        bubbleRoomGranted = g;
-        if (g === 0) bubbleRoomPre = null;    // released: evidence done
-      }).catch(() => { bubbleRoomGranted = 0; });   // no desktop: chest placement
-    }
-    function resetBubbleRoom() {   // persona swap / harness: forget the room
-      bubbleRoom.reset();
-      bubbleRoomAsked = 0;
-      bubbleRoomGranted = 0;
-      bubbleRoomPre = null;
-      bubbleRoomEver = false;
-      bubbleRoomPrev = null;
-      bubbleRoomDrift = null;
-    }
     if (DESKTOP) {
       controls.enableZoom = false;  // the wheel is ours now; dolly is manual
       renderer.domElement.addEventListener('wheel', (e) => {
@@ -1322,7 +1298,9 @@
     // Steps are anchored to wake like ?force=. Ops (x/y numbers, or a PART
     // name token = that part rect's center, resolved when the step fires):
     //    sit:<y>@ms | stand@ms | face:<deg>@ms | mode:<off|quiet|chatty>@ms
-    //   say:<text>@ms                              raise the speech bubble
+    //   say:<text>[#secs]@ms                         raise the speech bubble
+    //                                                (#secs pins the speech
+    //                                                length for scroll QA)
     //   grab <part> <x> <y> <dx> <dy> <durMs>@ms     press, hold, drag, release
     //   tap <x> <y>@ms                               one quick click
     //   taps <x> <y> <n> <gapMs>@ms                  repeated quick clicks
@@ -1365,8 +1343,17 @@
             // QA: raise the speech bubble while later steps run — regression
             // for the live bug where head pats / raised-hand grabs died
             // silently while the bubble covered them (docs/TOUCH.md).
-            handle({ type: 'say', text: body.slice(4) || 'bubble up!',
-                     emotion: 'neutral', seconds: 6 });
+            // Optional 'text#SECS' tail pins the speech length, so scroll
+            // pacing captures land at deterministic times (docs/TOUCH.md
+            // "Long replies").
+            let txt = body.slice(4) || 'bubble up!';
+            let secs = 6;
+            const hash = txt.lastIndexOf('#');
+            if (hash > 0 && /^\d+(\.\d+)?$/.test(txt.slice(hash + 1))) {
+              secs = parseFloat(txt.slice(hash + 1));
+              txt = txt.slice(0, hash);
+            }
+            handle({ type: 'say', text: txt, emotion: 'neutral', seconds: secs });
           } else if (op === 'orbit') {
             _specOrbitAz = (+opArg || 0) * Math.PI / 180;  // QA: view azimuth (deg)
           } else if (op === 'grab') {
@@ -1693,7 +1680,10 @@
         g.font = `${fs}px system-ui, sans-serif`; g.textBaseline = 'top';
         g.save();
         g.beginPath(); g.rect(bx + 14, by + 10, bw - 28, bh - 20); g.clip();
-        let line = '', ly = by + 10;
+        // repaint the LIVE scroll offset (bqa.scroll): what the page paints
+        // at capture time, including which lines are above/below the cap
+        const sc = bqa.scroll || { scrollTop: 0, over: 0 };
+        let line = '', ly = by + 10 - sc.scrollTop;
         for (const word of String(bqa.text).split(' ')) {
           const test = line ? `${line} ${word}` : word;
           if (g.measureText(test).width > bw - 28 && line) {
@@ -1701,6 +1691,18 @@
           } else line = test;
         }
         g.fillText(line, bx + 14, ly);
+        if (sc.over > 1) {   // the same edge fades the real bubble shows
+          if (sc.scrollTop > 2) {
+            const gr = g.createLinearGradient(0, by + 10, 0, by + 24);
+            gr.addColorStop(0, 'rgba(255,255,255,0.85)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+            g.fillStyle = gr; g.fillRect(bx + 14, by + 10, bw - 28, 14);
+          }
+          if (sc.scrollTop < sc.over - 2) {
+            const gr = g.createLinearGradient(0, by + bh - 10, 0, by + bh - 24);
+            gr.addColorStop(0, 'rgba(255,255,255,0.85)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+            g.fillStyle = gr; g.fillRect(bx + 14, by + bh - 24, bw - 28, 14);
+          }
+        }
         g.restore();
         g.fillStyle = 'rgba(255, 255, 255, 0.85)'; g.font = '11px system-ui, sans-serif';
         g.fillText(`mode=${bqa.mode}`, bx + 4, by > 18 ? by - 15 : by + bh + 3);
@@ -1777,7 +1779,6 @@
           // mode + bubble/head/face/body rects in CSS px; null when hidden.
           // Gate: client/tools/capture_frames.py evaluate_bubble_gates.
           bubbleQA: bubbleQAState,
-          ...(bubbleRoomEver ? { roomQA: bubbleRoomQA() } : {}),
           handToChin: d(bones.rightHand, chin),
           leftHandToRightElbow: d(bones.leftHand, bones.rightLowerArm),
           handAboveShoulderY: bones.rightHand && bones.rightShoulder
@@ -2230,10 +2231,30 @@
     const status = document.getElementById('status');
     const approval = document.getElementById('approval');
     const timers = {};
+    // Band-capped reading scroll (docs/TOUCH.md "Long replies"): the 'say'
+    // handler arms {at, speechS} in bubblePace; while a paced reply is shown
+    // the per-frame placement loop starts the text at the TOP and scrolls it
+    // down paced to her speech so the LAST line lands in view exactly when
+    // she finishes. Only the content scrolls — the bubble never moves. Non-
+    // say bubbles (errors) keep the old jump-to-newest behaviour.
+    let bubblePace = null;      // armed by handle('say'), consumed by flash
+    let bubbleScroll = null;    // {at, speechS} for the SHOWN reply
     function flash(el, text, seconds, cls = '') {
       el.textContent = text;
       el.className = `show ${cls}`;
-      if (el === bubble) { bubbleTracker.reset(); bubblePlacement(T()); }
+      if (el === bubble) {
+        bubbleTracker.reset();
+        bubblePlacement(T());
+        bubbleScroll = bubblePace;
+        bubblePace = null;
+        bubble.classList.remove('fade-top', 'fade-bottom');
+        // A new reply REPLACES the shown bubble: it may land taller/shorter,
+        // so its position teleport is a decision, not sway — restart the
+        // adjacent-frame jitter baseline (the gate measures follow-motion).
+        bubblePrevXY = null;
+        bubbleJitter = null;
+        bubble.scrollTop = bubbleScroll ? 0 : bubble.scrollHeight;
+      }
       clearTimeout(timers[el.id]);
       if (seconds) timers[el.id] = setTimeout(() => el.classList.remove('show'), seconds * 1000);
     }
@@ -2294,14 +2315,18 @@
       }
       return { headRect, faceRect, bodyRect };
     }
+    // Consecutive-frame position evidence (docs/TOUCH.md acceptance): the
+    // largest |dx|,|dy| between ADJACENT placed frames while the bubble is
+    // shown — idle sway must not make it crawl (<= 2 px), while hops/sway
+    // still get the tracker low-pass. Reset every time the bubble goes away.
+    let bubblePrevXY = null;
+    let bubbleJitter = null;
     function bubblePlacement(nowS) {
       if (!bubble.classList.contains('show')) {
         if (bubbleTracker.mode !== null) bubbleTracker.reset();
         bubbleQAState = null;
-        // the room's release timer runs while she is NOT talking: exactly one
-        // give-back per bubble, 1.5 s after the bubble actually went away
-        const ask = bubbleRoom.frame({ nowMs: performance.now(), shown: false });
-        if (ask !== null) postBubbleRoom(ask);
+        bubblePrevXY = null;
+        bubbleJitter = null;
         return;
       }
       const rects = bubbleBodyRects();
@@ -2345,60 +2370,60 @@
       bubble.style.setProperty('--bx', `${Math.round(x)}px`);
       bubble.style.setProperty('--by', `${Math.round(y)}px`);
       if (chosen.tail) bubble.style.setProperty('--tail-x', `${Math.round(chosen.tail.x)}px`);
+      // adjacent-frame movement of the PLACED bubble (eased position, px)
+      if (bubblePrevXY) {
+        bubbleJitter = {
+          frames: bubbleJitter.frames + 1,
+          maxDx: Math.max(bubbleJitter.maxDx, Math.abs(x - bubblePrevXY.x)),
+          maxDy: Math.max(bubbleJitter.maxDy, Math.abs(y - bubblePrevXY.y)),
+        };
+      } else {
+        bubbleJitter = { frames: 0, maxDx: 0, maxDy: 0 };
+      }
+      bubblePrevXY = { x, y };
       const r = bubble.getBoundingClientRect();
       const rect4 = (q) => [q.x, q.y, q.w, q.h].map((v) => Math.round(v));
       const fy = feetCanvasPx();
-      // Room evidence FIRST (it rides this frame's metrics snapshot): while no
-      // room is granted the frame's own feet/head pixels are kept as the
-      // pre-grow evidence, and the +-1 px proof is measured on the ADJACENT
-      // frame pair a grow or release lands between — when the canvas height
-      // changes by dv, every row of hers must move by exactly dv (the window
-      // edge moved the other way by the same amount, so on screen she neither
-      // moved nor resized). Adjacent frames only: her idle bob alone is ~2 px
-      // a second later, which is why the harness's cross-time check carries a
-      // wider band (client/tools/capture_frames.py evaluate_bubble_gates).
-      if (bubbleRoomGranted === 0 && fy != null) {
-        bubbleRoomPre = { view: [view.w, view.h], feet: fy, head: rects.headRect.y };
-      }
-      if (fy != null && bubbleRoomPrev && bubbleRoomAsked > 0) {
-        const dv = view.h - bubbleRoomPrev.viewH;
-        if (dv !== 0) {
-          const px = Math.max(Math.abs((fy - bubbleRoomPrev.feet) - dv),
-                              Math.abs((rects.headRect.y - bubbleRoomPrev.head) - dv));
-          const maxPx = Math.max(px, bubbleRoomDrift ? bubbleRoomDrift.maxPx : 0);
-          bubbleRoomDrift = {
-            frames: (bubbleRoomDrift ? bubbleRoomDrift.frames : 0) + 1,
-            maxPx: Math.round(maxPx * 100) / 100,
-            ok: maxPx <= 1 && (bubbleRoomDrift ? bubbleRoomDrift.ok : true),
-            last: { dv, feet: Math.round((fy - bubbleRoomPrev.feet) * 100) / 100,
-                    head: Math.round((rects.headRect.y - bubbleRoomPrev.head) * 100) / 100 },
-          };
-        }
-      }
-      if (fy != null) {
-        bubbleRoomPrev = { viewH: view.h, feet: fy, head: rects.headRect.y };
-      }
       bubbleQAState = { shown: true, mode: chosen.mode, fontStep: chosen.fontStep,
                         bubble: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
                         head: rect4(rects.headRect), face: rect4(rects.faceRect),
                         body: rect4(rects.bodyRect), view: [view.w, view.h],
+                        headroom: BUBBLE_HEADROOM, jitter: bubbleJitter,
                         ...(fy != null ? { feet: Math.round(fy) } : {}),
-                        room: bubbleRoomQA(),
-                        text: bubble.textContent.slice(0, 80) };
-      // Headroom request for THIS frame's placement: `above` did not fit and
-      // the bubble is riding her chest => ask the desktop for the missing px
-      // above her head (client/js/bubble_room.js decides whether to say
-      // anything at all this frame). Nothing else here moves the window.
-      const ask = bubbleRoom.frame({ nowMs: performance.now(), shown: true,
-                                     headTopY: rects.headRect.y, bubbleH: hFull,
-                                     // placeBubble's own floor: `above` is refused
-                                     // unless the slot shows 2 readable lines at the
-                                     // readable font, so a 1-line bubble needs this
-                                     // much room anyway (client/js/bubble_room.js).
-                                     minH: 20 + 2 * LINE_H[0],
-                                     granted: bubbleRoomGranted,
-                                     aboveFits: !!modes.above });
-      if (ask !== null) postBubbleRoom(ask);
+                        text: bubble.textContent };
+      // reading scroll AFTER placement (the font step may have changed the
+      // cap this frame); the QA seam carries the live scroll state so the
+      // capture gates and the evidence composite see what the page paints.
+      updateBubbleScroll();
+      bubbleQAState.scroll = bubbleScrollQA();
+    }
+    // Band-capped content scroll (docs/TOUCH.md "Long replies"): a reply
+    // taller than the band starts at the TOP (readable from the first
+    // word) and scrolls down paced to her speech so the LAST line is in
+    // view when she finishes. Only the CONTENT scrolls — the bubble's
+    // placed position is untouched; text that fits never scrolls at all.
+    function updateBubbleScroll() {
+      if (!bubbleScroll) return;
+      // <= 8 px is scrollHeight LINE-HEIGHT ROUNDING, not hidden text: a
+      // bubble whose lines fit never scrolls, however the browser counts
+      const over = bubble.scrollHeight - bubble.clientHeight - 8;
+      const st = over > 1
+        ? scrollTopFor({ overflowH: over, elapsedS: T() - bubbleScroll.at,
+                         speechS: bubbleScroll.speechS })
+        : 0;
+      if (Math.abs(bubble.scrollTop - st) > 0.5) bubble.scrollTop = st;
+      // fade hints where more text hides (nice-to-have look, docs/TOUCH.md)
+      bubble.classList.toggle('fade-top', bubble.scrollTop > 2);
+      bubble.classList.toggle('fade-bottom', over > 1 && bubble.scrollTop < over - 2);
+    }
+    function bubbleScrollQA() {
+      // SAME 8 px tolerance as updateBubbleScroll: the seam's over is the
+      // scrollable distance the page actually uses, so scrollTop can reach it
+      // exactly (the --scroll-progress gate compares the two directly).
+      const over = Math.max(0, Math.round(bubble.scrollHeight - bubble.clientHeight) - 8);
+      return { scrollTop: Math.round(bubble.scrollTop), over,
+               progress: over > 1 ? +(bubble.scrollTop / over).toFixed(3) : 0,
+               paced: !!bubbleScroll };
     }
     // Approval bubble: desktop.py emits 'approval' while a tool waits for an
     // answer; Enter says yes, Esc says no (a hub-side timeout denies anyway).
@@ -2546,12 +2571,23 @@
 
     // ── Ask Python for her next line and UI events, tell it when a clip is done ──
     voice.onended = voice.onerror = () => fetch('/done', { method: 'POST' });
+    // the REAL spoken audio duration of the reply being streamed: refine
+    // the bubble scroll pace so the last line lands when she stops talking
+    voice.addEventListener('durationchange', () => {
+      const d = voice.duration;
+      if (bubbleScroll && Number.isFinite(d) && d > 0) bubbleScroll.speechS = d;
+    });
 
     function handle(ev) {
       if (ev.type === 'status') {
         setStatus(ev.state);
         feed(director.status(T(), ev.state));
       } else if (ev.type === 'say') {
+        // Band-capped reading scroll: estimate the speech length from the
+        // reply (speechSeconds: ev.seconds, else ~15 chars/s reading pace);
+        // voice's durationchange replaces it with the REAL spoken audio
+        // duration as soon as the clip reports one (docs/TOUCH.md).
+        bubblePace = { at: T(), speechS: speechSeconds(ev.seconds, ev.text) };
         flash(bubble, ev.text, (ev.seconds || 0) + BUBBLE_SECONDS);
         if (CAPTURE) setTimeout(() => console.log(
           `[capture] bubble bottom=${Math.round(bubble.getBoundingClientRect().bottom)}`), 350);

@@ -125,6 +125,55 @@ def interactive_at(bbox, x, y) -> bool:
     return False
 
 
+# Extra slack (px) kept INTERACTIVE above the newest reported body/island
+# top, so the normal window's band mask never clips her (or the bubble)
+# during the <=100 ms between page bbox posts — a hop lifts her faster than
+# the seam samples.
+BAND_TOP_PAD = 16
+
+
+def band_mask_rects(bbox, headroom: int, w: int, h: int) -> list | None:
+    """Input/paint rects for the NORMAL window's permanent bubble band
+    (docs/TOUCH.md "Speech bubble headroom"): everything from the top of her
+    live projected body/islands DOWN is interactive; the empty band above it
+    passes clicks through to the windows behind. Returns a list of
+    (x, y, w, h) rects, or None = no mask at all (whole window interactive):
+    no band (headroom <= 0), no usable bbox yet, or a degenerate window.
+
+    The caller (desktop.py) ORs these into a QRegion on the Qt thread from
+    the newest /control/bbox post; the roam strip does NOT use this — it
+    shapes its own region through RoamController.apply_bbox().
+    """
+    hr = max(0, int(headroom))
+    if hr <= 0 or w <= 0 or h <= 0 or not isinstance(bbox, dict) or not bbox:
+        return None
+    cands = []
+    yv = _num(bbox.get("y"))
+    if yv is not None:                  # body bbox top (page adds 16 px pad)
+        cands.append(float(yv))
+    parts = bbox.get("parts")
+    if isinstance(parts, dict):        # raised hands / head ride above it
+        for r in parts.values():
+            if isinstance(r, (list, tuple)) and len(r) == 4:
+                py = _num(r[1])
+                if py is not None:
+                    cands.append(float(py))
+    if not cands:
+        return None
+    top = max(0.0, min(cands) - BAND_TOP_PAD)
+    if top >= h:                        # everything slid below the window
+        return None
+    rects = [(0, int(top), int(w), int(h - int(top)))]
+    for ex, ey, ew, eh in interactive_rects(bbox):
+        # islands poking into the band above the main rect (the bubble):
+        # clipped to the window, kept even when tiny (they are the point)
+        x0, y0 = max(0.0, ex), max(0.0, ey)
+        x1, y1 = min(float(w), ex + ew), min(float(h), ey + eh)
+        if x1 > x0 and y1 > y0 and y0 < top:
+            rects.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
+    return rects
+
+
 class PressArbiter:
     """Click/hold/drag arbitration for one window (docs/TOUCH.md).
 
