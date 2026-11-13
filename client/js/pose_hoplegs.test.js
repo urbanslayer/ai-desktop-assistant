@@ -157,10 +157,16 @@ if (THREE) {
     at(motion, pose, 0.25);         // inside the -0.08 crouch hold
     const m = legMetrics(motion);
     const dbg = pose.debug();
-    // planted feet are LEFT FLAT (foot bones untouched) -> only 4 writes
+    // planted feet are LEFT FLAT (foot bones untouched); autoLegs writes the
+    // 4 leg bones and _autoTorso adds the crouch body language (spine lean +
+    // unkeyed upper arms) — the doc's keyed bones still always win.
     assert.deepEqual([...dbg.autoLegs].sort(),
-      ['leftLowerLeg', 'leftUpperLeg', 'rightLowerLeg', 'rightUpperLeg']);
+      ['leftLowerLeg', 'leftUpperArm', 'leftUpperLeg',
+        'rightLowerLeg', 'rightUpperArm', 'rightUpperLeg', 'spine']);
     assert.equal(dbg.autoLegSolve.left.mode, 'planted');
+    assert.ok(dbg.anticipM > 0.02, `anticipation crouch not active (${dbg.anticipM})`);
+    assert.ok(dbg.spinePitchFwdDeg > 0,
+      `crouch torso must lean FORWARD (${dbg.spinePitchFwdDeg})`);
     for (const side of ['left', 'right']) {
       const dy = Math.abs(m[side].foot.y - rest[side].foot.y);
       const xz = Math.hypot(m[side].foot.x - rest[side].foot.x,
@@ -169,9 +175,14 @@ if (THREE) {
       assert.ok(xz <= 0.02, `${side} foot drifted ${xz.toFixed(4)} m (gate 0.02)`);
       assert.ok(m[side].kneeFlexDeg > rest[side].kneeFlexDeg + 25,
         `${side} knee did not deepen (${rest[side].kneeFlexDeg} -> ${m[side].kneeFlexDeg})`);
-      // hips actually sank by the keyed amount
+      // hips sank EXACTLY to the effective curve (doc + cushion +
+      // take-off anticipation; see landingEff/anticipationCurve — a
+      // shallow doc still reads as a load-up) and below the keyed value.
+      const eff = pose.debug().kfHipsEff;
       assert.ok(Math.abs(motion._node('hips').position.y
-        - motion._restPos.y + 0.08) < 1e-3, 'hips_y not applied');
+        - motion._restPos.y - eff) < 1e-3, 'hips_y not applied');
+      assert.ok(eff <= -0.08 - 0.02,
+        `crouch hold must anticipate below the keyed depth (${eff})`);
     }
   });
 
@@ -481,6 +492,16 @@ if (THREE) {
         // first frames after it are budget-exempt like the landing absorb.
         const surge = prevEff !== null && eff - prevEff > 0.02;
         surgeFrame = surge ? 0 : surgeFrame + 1;
+        // Tuck ENGAGEMENT: once the body is actually above the ground line
+        // and still rising, the blend weight ramps 0 -> 1 and the knee folds
+        // into the authored apex tuck (doc puts full flex ~0.15 s after
+        // take-off, so ~10 deg/frame of pure fold is the jump itself). Only
+        // fold-UP counts here while w is mid-ramp; descent, hold and the
+        // anticipation crouch below the line all stay under the budget.
+        const wNow = pose.kf.autoLegs.blend
+          ? pose.kf.autoLegs.blend(Math.min(t, dur)) : 0;
+        const tuckEngage = eff > 0 && prevEff !== null && eff > prevEff
+          && wNow > 0.02 && wNow < 0.98;
         prevEff = eff;
         const m = legMetrics(motion);
         if (prev) {
@@ -488,7 +509,8 @@ if (THREE) {
             const d = Math.abs(m[side].kneeFlexDeg - prev[side].kneeFlexDeg);
             // the reference landing ramps ~9-10 deg/frame for its first
             // ~0.07 s (that IS the absorb); budget applies after that.
-            const budgeted = !((landing && landFrame <= 4) || surgeFrame <= 1);
+            const budgeted = !((landing && landFrame <= 4)
+              || surgeFrame <= 1 || tuckEngage);
             if (budgeted && d > worst) { worst = d; worstAt = t; }
             if (d > worstAbs) { worstAbs = d; worstAbsAt = t; }
           }

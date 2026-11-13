@@ -22,8 +22,10 @@
 // (for the bone cache, rest snapshots and rig profile — rest quaternions are
 // taken from motion, never re-derived, so both layers share one truth).
 
-import { solveTwoBoneIK, sub, add, mul, dot, len, dist, norm } from './ik.js';
-import { solveHopLegs, landingCushion, landingEff, tuckCurve, kneeBlendCurve } from './legs.js';
+import { solveTwoBoneIK, anatomicalPole, clampHipTarget, bendSideSignM,
+         sub, add, mul, dot, len, dist, norm } from './ik.js';
+import { solveHopLegs, landingCushion, landingEff, tuckCurve, kneeBlendCurve,
+         crouchDepth, anticipationCurve, HOP_LEGS } from './legs.js';
 import {
   sample as sampleKeyframes, clampAnimation, KF_BLEND, KEYFRAME_LIMITS,
   clampRelEuler,
@@ -328,11 +330,38 @@ export class PoseLayer {
       // effective hips_y curve (doc curve minus landing cushion, sink-rate
       // limited) and rate-limited tuck drive (deg) — same stateless
       // doc-time design; eff is a byte-exact pass-through for docs with
-      // no airborne rise.
-      eff: hasHipsY ? landingEff(anim) : null,
-      // rate-limited tuck drive (deg) — same stateless doc-time design
-      tuck: hasHipsY ? tuckCurve(anim) : null,
-      blend: hasHipsY ? kneeBlendCurve(anim) : null,
+      // no airborne rise. With MEASURED leg lengths (rig) the curve also
+      // gets the take-off anticipation crouch (docs/SELF_ANIMATION.md):
+      // hipsEff dips to the rig's own crouch geometry before each jump,
+      // and the push-off rise is capped in KNEE space so the lag can no
+      // longer snap-release at the ground line ("legs go backwards"
+      // flash, owner report). anticipDepth/anticip drive the matching
+      // torso lean + unkeyed arm swing below; docs without a rise: a==0.
+      ...(() => {
+        if (!hasHipsY) {
+          return { eff: null, tuck: null, blend: null,
+                   anticip: null, anticipDepth: 0, rig: null };
+        }
+        let rig = null;
+        for (const side of ['left', 'right']) {
+          const leg = this._legRest && this._legRest[side];
+          if (!leg || !(leg.l1 > 0.05 && leg.l2 > 0.05)) continue;
+          const rd = dist(leg.hip, leg.ankle);
+          if (!rig || rd < rig.restDist) rig = { l1: leg.l1, l2: leg.l2, restDist: rd };
+        }
+        const anticipDepth = rig ? crouchDepth(rig) : 0;
+        const anticip = anticipDepth > 0.02
+          ? anticipationCurve(anim, anticipDepth) : null;
+        return {
+          eff: landingEff(anim, HOP_LEGS, rig),
+          // tuck drive sees the crouch: the legs pre-fold DURING the push
+          // instead of snapping up after the foot leaves the ground.
+          tuck: tuckCurve(anim, HOP_LEGS, anticip || (() => 0)),
+          blend: kneeBlendCurve(anim, HOP_LEGS, rig, anticip || (() => 0)),
+          anticip,
+          anticipDepth, rig,
+        };
+      })(),
     };
   }
 
@@ -516,8 +545,8 @@ export class PoseLayer {
     // Docs without an airborne rise: c == 0 -> hipsEff == s.hips_y exactly.
     let hipsEff = s.hips_y;
     let tuckDeg = null, blendW = null;
+    const docT = k.anim.loop ? k.t : Math.min(k.t, dur);
     if (k.autoLegs && k.autoLegs.enabled && k.autoLegs.eff) {
-      const docT = k.anim.loop ? k.t : Math.min(k.t, dur);
       hipsEff = k.autoLegs.eff(docT);
       if (k.autoLegs.tuck) tuckDeg = k.autoLegs.tuck(docT) * e;
       if (k.autoLegs.blend) blendW = k.autoLegs.blend(docT) * e;
@@ -528,6 +557,16 @@ export class PoseLayer {
     // evaluate_custom_gates; docs without an airborne rise: hipsEff == doc).
     k.hipsEff = hipsEff;
     k.hipsDoc = Number.isFinite(s.hips_y) ? s.hips_y : 0;
+    // Take-off crouch envelope 0..1 (stateless doc time, same source as
+    // hipsEff): drives the matching torso lean + unkeyed arm swing so the
+    // crouch reads as a real load-up, not just folded knees.
+    const ad = k.autoLegs ? k.autoLegs.anticipDepth : 0;
+    const anticipA = (k.autoLegs && k.autoLegs.anticip)
+      ? k.autoLegs.anticip(docT) : 0;
+    k.anticip = anticipA;
+    const anticipEnv = k.autoLegs && k.autoLegs.anticip && k.autoLegs.anticip.env
+      ? k.autoLegs.anticip.env(docT)
+      : (ad > 0.02 ? Math.min(1, anticipA / ad) : 0);
     if (hipsEff || s.hips_y || k.hipsY) {
       const hips = m._node('hips');
       if (hips && m._restPos) {
@@ -540,6 +579,7 @@ export class PoseLayer {
     // so the feet stay pinned through the blend-in and both branches hit
     // exact rest as e -> 0 (the same 0.25 s envelope as every keyed bone).
     if (k.autoLegs && k.autoLegs.enabled) this._autoLegs(k, hipsEff * e, tuckDeg, blendW);
+    if (k.autoLegs) this._autoTorso(k, anticipEnv * e);
     const em = this.vrm.expressionManager;
     if (em) {
       for (const [name, v] of Object.entries(s.expression)) {
@@ -655,6 +695,58 @@ export class PoseLayer {
     k.autoLegs.active = Object.keys(k.autoLegs.solve).length > 0;
   }
 
+  /**
+   * Crouch body language (docs/SELF_ANIMATION.md anticipation crouch): at
+   * envelope env (0..1, stateless doc time — SAME design as the legs) the
+   * torso pitches FORWARD (spine, HOP_LEGS.leanDeg, inside the spine
+   * KEYFRAME_LIMITS +/-15 rule) and UNKEYED upper arms swing BACK
+   * (armBackDeg). Both are world arcs about the sagittal hinge axis
+   * PRE-MULTIPLYING the live WORLD quaternion (the rule _autoLegs proves:
+   * no Euler convention, works on mirrored rigs), written through
+   * _writeAutoLeg so a doc key always wins, the euler box clamps, and the
+   * final frame / _autoLegs zero path restore exact rest via
+   * k.autoLegs.bones.
+   */
+  _autoTorso(k, env) {
+    k.autoLegs.torso = k.autoLegs.torso || new Set();
+    if (!(env > 0.02)) {
+      if (k.autoLegs.torso.size) {              // env fell back to 0: exact rest
+        for (const bone of k.autoLegs.torso) {
+          const nb = this._kfBone(bone);
+          if (nb && !k.autoLegs.keyed.has(bone)) nb.node.quaternion.copy(nb.rest);
+        }
+        k.autoLegs.torso.clear();
+      }
+      return;
+    }
+    const m = this.motion, T = this.THREE;
+    const scene = m.vrm.scene;
+    scene.updateMatrixWorld(true);
+    const face = new T.Vector3(0, 0, 1)
+      .applyQuaternion(scene.getWorldQuaternion(new T.Quaternion()));
+    const fl = Math.hypot(face.x, face.z);
+    const fwd = fl > 1e-6 ? [face.x / fl, 0, face.z / fl] : [0, 0, 1];
+    const axis = new T.Vector3(fwd[2], 0, -fwd[0]).normalize(); // sagittal hinge
+    const pitch = (bone, deg) => {
+      const nb = this._kfBone(bone);
+      if (!nb || k.autoLegs.keyed.has(bone)) return;
+      const worldQ = nb.node.getWorldQuaternion(new T.Quaternion());
+      const parentQ = (nb.node.parent || scene)
+        .getWorldQuaternion(new T.Quaternion());
+      const q = new T.Quaternion().setFromAxisAngle(axis, deg * Math.PI / 180)
+        .multiply(worldQ);
+      if (this._writeAutoLeg(k, bone, parentQ.invert().multiply(q))) {
+        k.autoLegs.torso.add(bone);
+      }
+    };
+    pitch('spine', HOP_LEGS.leanDeg * env);     // torso pitches FORWARD
+    for (const side of ['left', 'right']) {
+      // DOWN bones: +angle about this axis swings them BACKWARD (mirror of
+      // the tuck's thigh-forward which uses a DOWN bone at a NEGATIVE angle)
+      pitch(`${side}UpperArm`, HOP_LEGS.armBackDeg * env);
+    }
+  }
+
   // Write one auto-leg bone ABSOLUTELY (the solver already folded in the
   // blend weight through hips_y*e), clamped into its KEYFRAME_LIMITS euler
   // box on the canonical branch, and register it in k.bones so the final
@@ -755,19 +847,43 @@ export class PoseLayer {
   }
 
   // ── IK grabs ─────────────────────────────────────────────────
+  /** The rig's measured world frame (docs/TOUCH.md anatomical bend planes):
+   *  horizontal character forward from the scene quaternion, orthogonalised
+   *  world up, and her right (after rotateVRM0 the facing is +z and her
+   *  right side is -x — right = fwd x up). Everything anatomical is signed
+   *  against THIS, never a per-rig constant, so VRM0 + VRM1 + mirrored rigs
+   *  all read identically. */
+  _rigFrame() {
+    const T = this.THREE;
+    const q = this.motion.vrm.scene.getWorldQuaternion(new T.Quaternion());
+    const f = new T.Vector3(0, 0, 1).applyQuaternion(q);
+    const fl = Math.hypot(f.x, f.z);
+    const fwd = fl > 1e-6 ? [f.x / fl, 0, f.z / fl] : [0, 0, 1];
+    let up = new T.Vector3(0, 1, 0).applyQuaternion(q).toArray();
+    up = norm(sub(up, mul(fwd, dot(up, fwd))));
+    if (len(up) < 1e-6) up = [0, 1, 0];
+    const right = [fwd[1] * up[2] - fwd[2] * up[1],
+                   fwd[2] * up[0] - fwd[0] * up[2],
+                   fwd[0] * up[1] - fwd[1] * up[0]];
+    return { fwd, up, right };
+  }
+
   _armState(side) {
     const arm = this.motion.rig.arms?.[side];
-    if (!arm) return null;
-    // pole: the rest elbow's perpendicular around the rest arm line — the
-    // elbow always bends to its own side, never flips (works VRM0 + VRM1).
-    if (!arm._grabPole) {
-      const dir = norm(sub(arm.wrist, arm.shoulder));
-      const eo = sub(arm.elbow, arm.shoulder);
-      let perp = norm(sub(eo, mul(dir, dot(eo, dir))));
-      if (len(perp) < 1e-4) perp = norm([dir[2], 0, -dir[0]]);
-      arm._grabPole = perp;
-    }
-    return arm;
+    return arm || null;
+  }
+
+  /** Unit OUTWARD vector for the LEFT hip, measured from the rig's own hip
+   *  joints (leftHip - rightHip, flattened against gravity). Never derived
+   *  from fwd/up: VRM rigs author Left on local +x, so a rig whose scene
+   *  faces +z mirrors any cross-product side sign (the old fwd x up bug:
+   *  abduction caps silently became adduction caps on such rigs).
+   *  Right leg uses the negated vector. */
+  _hipOutVec() {
+    const L = this._legRest?.left, R = this._legRest?.right;
+    if (!L || !R) return null;
+    const d = [L.hip[0] - R.hip[0], 0, L.hip[2] - R.hip[2]];
+    return len(d) > 1e-6 ? norm(d) : null;
   }
 
   _grabArm(id, side, g, ew) {
@@ -793,7 +909,16 @@ export class PoseLayer {
     target = clampOutsideCapsule(target, this.torso.a, this.torso.b,
                                  this.torso.r + 0.02);
     g.clamped = target.slice();     // px-metric reference: what IK was told
-    const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, arm.l2, arm._grabPole);
+    // ANATOMICAL bend plane (owner: "when you hold her limbs, they bend the
+    // wrong way"): the elbow points BACKWARD/so the forearm folds toward the
+    // front — pole from the measured rig frame (ik.js anatomicalPole), not
+    // the rest perpendicular, which degenerates on A-pose rigs where the
+    // rest arm is nearly straight. maxFlex 145 deg: no hyperextension, no
+    // over-fold past a natural bend.
+    const { fwd: rf, up: ru } = this._rigFrame();
+    const pole = anatomicalPole(sub(target, S.toArray()), rf, ru, 'elbow');
+    const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, arm.l2, pole,
+                               { maxFlexDeg: 145 });
     if (!sol) return;
     // world-space minimal arcs PRE-multiplied by the rest WORLD quaternion
     // (the only correct way on real rigs — see ik.js header), then to local.
@@ -835,13 +960,28 @@ export class PoseLayer {
     target = clampOutsideCapsule(target, this.torso.a,
                                  [this.torso.b[0], this.torso.b[1] + 0.1, this.torso.b[2]],
                                  this.torso.r * 0.9);
-    // knee pole: the rest perpendicular, else "knees forward" (world facing)
-    let pole = leg.kneePole;
-    if (!pole.every((v) => Math.abs(v) > 1e-3)) {
-      pole = new T.Vector3(0, 0, 1)
-        .applyQuaternion(m.vrm.scene.getWorldQuaternion(new T.Quaternion())).toArray();
-    }
-    const sol = solveTwoBoneIK(H.toArray(), target, leg.l1, leg.l2, pole);
+    // ANATOMICAL bend plane (docs/TOUCH.md, owner: "pull her leg forwards
+    // and the knee bends UP, not backwards"): the knee always sits FORWARD
+    // of the hip-foot line; when the foot is dragged far enough forward the
+    // pole swings UP so the knee rises like a leg lift (ik.js
+    // anatomicalPole + the rig's measured world frame — no per-rig signs,
+    // no rest perpendicular, which lied on A-pose rigs). The hip itself is
+    // range-capped BEFORE the solve: backward extension <= 30 deg, outward
+    // abduction <= 45 deg; forward/up is free. maxFlex 150 deg on the knee.
+    const { fwd: rf, up: ru } = this._rigFrame();
+    const Hw = H.toArray();
+    // OUTWARD direction measured from the rig's OWN hip line (leftHip -
+    // rightHip), NOT from fwd x up: VRM rigs model Left on local +x, so a
+    // rig authored facing +z would flip a cross-product sign and cap the
+    // wrong side (adduction) — the hip axis is the only honest source.
+    const hipOut = this._hipOutVec();
+    if (!hipOut) return;
+    target = clampHipTarget(Hw, target, rf, ru,
+                            side === 'left' ? hipOut : mul(hipOut, -1));
+    g.clamped = target.slice();     // px-metric reference: what IK was told
+    const pole = anatomicalPole(sub(target, Hw), rf, ru, 'knee');
+    const sol = solveTwoBoneIK(Hw, target, leg.l1, leg.l2, pole,
+                               { maxFlexDeg: 150 });
     if (!sol) return;
     const restHipW = hipN.getWorldQuaternion(new T.Quaternion());
     const restKneeW = kneeN.getWorldQuaternion(new T.Quaternion());
@@ -862,6 +1002,10 @@ export class PoseLayer {
     const baseH = hipN.quaternion.clone(), baseK = kneeN.quaternion.clone();
     hipN.quaternion.copy(baseH).slerp(this._limit(restH, localH, GRAB_LIMITS[`${side}UpperLeg`]), ew);
     kneeN.quaternion.copy(baseK).slerp(this._limit(restK, localK, GRAB_LIMITS[`${side}LowerLeg`]), ew);
+    if (ankleN) {
+      ankleN.updateMatrixWorld(true);   // live ankle for the next measure
+      g.solved = ankleN.getWorldPosition(new T.Vector3()).toArray();
+    }
   }
 
   _grabHead(g, ew) {
@@ -963,12 +1107,67 @@ export class PoseLayer {
         out.patW = +r.w.toFixed(3);
       }
     }
+    // character-forward (horizontal, world) — same sense _autoLegs uses —
+    // for the backward-knee gate (docs/SELF_ANIMATION.md): every metric
+    // below is signed against it, so a mirrored rig reads identically.
+    const fwd = (() => {
+      const q = m.vrm.scene.getWorldQuaternion(new T.Quaternion());
+      const f = new T.Vector3(0, 0, 1).applyQuaternion(q);
+      const fl = Math.hypot(f.x, f.z);
+      return fl > 1e-6 ? [f.x / fl, 0, f.z / fl] : [0, 0, 1];
+    })();
+    out.worldForward = fwd.map((v) => +v.toFixed(4));
+    const pitchFwd = (v) =>
+      +(Math.atan2(dot(v, fwd), -v[1]) * 180 / Math.PI).toFixed(2); // +=forward lean of the bone
+
     for (const [id, g] of this.grabs) {
       out.grabs[id] = { state: g.state, w: +g.w.toFixed(3),
                         raw: g.raw.map((v) => +v.toFixed(4)),
                         target: g.cur.map((v) => +v.toFixed(4)), shake: g.shake };
       if (g.clamped) out.grabs[id].clamped = g.clamped.map((v) => +v.toFixed(4));
       if (g.solved) out.grabs[id].solved = g.solved.map((v) => +v.toFixed(4));
+      // anatomical bend QA (docs/TOUCH.md): signed perpendicular offset of
+      // the hinge from its hip-foot / shoulder-hand line ALONG character
+      // forward. KNEE wants > 0 (knee in front of the line); ELBOW wants
+      // < 0 (elbow behind the line / folding toward the front). flexDeg is
+      // the live hinge fold (0 = straight). A mirrored rig reads the SAME
+      // signs because both are dotted with the rig's own forward.
+      const kind = GRAB_KIND[id];
+      if (kind && (kind.chain === 'arm' || kind.chain === 'leg')) {
+        const sgn = out.worldForward;
+        const [aJ, jJ, bJ, tag] = kind.chain === 'leg'
+          ? [`${kind.side}UpperLeg`, `${kind.side}LowerLeg`, `${kind.side}Foot`, 'knee']
+          : [`${kind.side}UpperArm`, `${kind.side}LowerArm`, `${kind.side}Hand`, 'elbow'];
+        const nA = m._node(aJ) || (m.vrm.humanoid?.getNormalizedBoneNode?.(aJ));
+        const nJ = m._node(jJ) || (m.vrm.humanoid?.getNormalizedBoneNode?.(jJ));
+        const nB = m._node(bJ) || (m.vrm.humanoid?.getNormalizedBoneNode?.(bJ));
+        if (nA && nJ && nB && sgn) {
+          const pA = nA.getWorldPosition(new T.Vector3()).toArray();
+          const pJ = nJ.getWorldPosition(new T.Vector3()).toArray();
+          const pB = nB.getWorldPosition(new T.Vector3()).toArray();
+          out.grabs[id][`${tag}FwdM`] = bendSideSignM(pA, pJ, pB, sgn);
+          const u1 = norm(sub(pA, pJ)), u2 = norm(sub(pB, pJ));
+          out.grabs[id][`${tag}FlexDeg`] = +(180 - Math.acos(clamp(dot(u1, u2), -1, 1))
+            * 180 / Math.PI).toFixed(1);
+          if (kind.chain === 'leg') {
+            // knee-rise QA (docs/TOUCH.md "foot forward-up"): live knee world
+            // y vs bodyQA.legRest[side].knee[1]. Hip angles MIRROR
+            // clampHipTarget's own parameterisation (asin of the signed unit
+            // direction component), so the harness gate reads exactly what
+            // the clamp caps: backward extension <= 30, outward abduction <= 45.
+            const { fwd: hf } = this._rigFrame();
+            const hipOut = this._hipOutVec();
+            const th = norm(sub(pJ, pA));
+            const asinDeg = (v) => Math.asin(clamp(v, -1, 1)) * 180 / Math.PI;
+            out.grabs[id].kneeY = +pJ[1].toFixed(4);
+            out.grabs[id].hipExtBackDeg = +asinDeg(-dot(th, hf)).toFixed(1);
+            if (hipOut) {
+                const outVec = kind.side === 'left' ? hipOut : mul(hipOut, -1);
+                out.grabs[id].hipAbdDeg = +asinDeg(dot(th, outVec)).toFixed(1);
+            }
+          }
+        }
+      }
     }
     const wp = (n) => (n ? n.getWorldPosition(new T.Vector3()).toArray() : null);
     const angDeg = (a, b) => {
@@ -983,7 +1182,21 @@ export class PoseLayer {
       if (!hip || !knee || !ankle) continue;
       const th = sub(knee, hip), sh = sub(ankle, knee);
       const legR = this._legRest && this._legRest[side];
+      // knee offset from its hip->ankle line along character forward (m):
+      // NEGATIVE = the knee is BEHIND the hip-ankle line (backwards leg).
+      const line = sub(ankle, hip);
+      const lLen = len(line);
+      let kneeFwdM = null;
+      if (lLen > 1e-6) {
+        const u = mul(line, 1 / lLen);
+        const tt = clamp(dot(sub(knee, hip), u), 0, lLen);
+        const Pc = add(hip, mul(u, tt));
+        kneeFwdM = +dot(sub(knee, Pc), fwd).toFixed(4);
+      }
       out.legAngles[side] = {
+        kneeFwdM,                              // < 0 = knee behind hip-ankle line
+        thighPitchFwdDeg: pitchFwd(th),        // < 0 = thigh flexed backwards
+        ankleFwdOfKneeM: +dot(sh, fwd).toFixed(4), // < 0 = foot swung behind the knee
         thighBelowHoriz: +(90 - angDeg(th, [0, -1, 0])).toFixed(2),
         thighZ: +th[2].toFixed(4),
         kneeFlex: +angDeg(th, sh).toFixed(2),
@@ -999,6 +1212,21 @@ export class PoseLayer {
           ? +Math.hypot(ankle[0] - legR.ankle[0], ankle[2] - legR.ankle[2]).toFixed(4) : null,
       };
     }
+    // Crouch body-language QA: torso pitch about the sagittal hinge
+    // (+=forward, same fwd frame as above) and the anticipation envelope
+    // (meters of added hip dip at this doc time).
+    const spineNb = this._kfBone('spine');
+    if (spineNb) {
+      // toArray(): dot()/up[1] index into plain arrays — a THREE.Vector3
+      // has no numeric indices (silently NaN).
+      const up = new T.Vector3(0, 1, 0)
+        .applyQuaternion(spineNb.node.getWorldQuaternion(new T.Quaternion()))
+        .toArray();
+      out.spinePitchFwdDeg = +(Math.atan2(dot(up, fwd), up[1]) * 180 / Math.PI)
+        .toFixed(2);
+    }
+    const kk = this.kf;
+    out.anticipM = kk && Number.isFinite(kk.anticip) ? +kk.anticip.toFixed(4) : 0;
     if (this.sitState) {
       const s = this.sitState;
       out.sitEdge = this.sitState.edgePx ?? this.sitState.edgeWorldY;
