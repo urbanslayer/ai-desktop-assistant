@@ -116,6 +116,23 @@ export function solveTwoBoneIK(S, T, l1, l2, pole, opts = {}) {
 export function anatomicalPole(line, fwd, up, kind) {
   const u = norm(line);
   if (len(u) < 1e-6) return kind === 'knee' ? norm(fwd) : mul(norm(fwd), -1);
+  if (kind === 'knee' && u[1] > 0.02) {
+    // Foot ABOVE the hip (leg raise past horizontal, the live drag-A top):
+    // the knee bulges UP-and-forward — a raised knee, foot folding back
+    // under it. The old code kept bulging along forward-perp here, which
+    // past horizontal reads DOWN: the solver heel-to-butt folds the leg
+    // (knee below the hip while the foot is above it) — the owner's
+    // "pull her leg forwards, the knee bends up, not backwards" at top
+    // reach. Pole = up * forwardness + forward * height-above-hip: up at
+    // the hip plane (continuous with the bridge below it), rotating
+    // smoothly toward forward straight overhead (natural knee-forward
+    // overhead fold). Degenerate for straight-up-BACKward lines -> fall
+    // through to the general rule.
+    const c = Math.max(0, dot(u, fwd));
+    const d1 = Math.max(0, u[1]);
+    const p = add(mul(up, c), mul(norm([fwd[0], 0, fwd[2]]), d1));
+    if (len(p) > 0.05) return norm(p);
+  }
   const sign = kind === 'knee' ? 1 : -1;
   const primary = mul(fwd, sign);
   const fallback = kind === 'knee' ? up : mul(up, -1);
@@ -173,6 +190,154 @@ export function bendSideSignM(a, joint, b, axis) {
   const u = mul(line, 1 / lLen);
   const t = clamp(dot(sub(joint, a), u), 0, lLen);
   return +dot(sub(joint, add(a, mul(u, t))), axis).toFixed(4);
+}
+
+export const cross = (a, b) => [a[1] * b[2] - a[2] * b[1],
+                                a[2] * b[0] - a[0] * b[2],
+                                a[0] * b[1] - a[1] * b[0]];
+
+/** Orthonormal right-handed bone frame [u,v,w] from the bone long axis d and
+ *  a twist reference r (the kneecap / olecranon direction): u = d,
+ *  v = normalize(r - u(r.u)), w = u x v. Returns null when r is (near)
+ *  parallel to d so the caller can pass another candidate. */
+function boneFrame(d, r) {
+  const dl = len(d);
+  if (!(dl > 1e-9)) return null;
+  const u = mul(d, 1 / dl);
+  let v = sub(r, mul(u, dot(r, u)));
+  if (len(v) < 0.02) return null;
+  v = mul(v, 1 / len(v));
+  return [u, v, cross(u, v)];
+}
+function boneFrameOrAny(d, r) {
+  const cand = [r, [0, 1, 0], [1, 0, 0], [0, 0, 1]];
+  for (const c of cand) {
+    const f = boneFrame(d, c);
+    if (f) return f;
+  }
+  return null;
+}
+
+/** Twist-locked bone rotation as world quaternion [x,y,z,w]: the UNIQUE
+ *  rotation carrying frame(d0, r0) onto frame(d1, r1) — long axis AND the
+ *  hinge-plane twist reference, so nothing is left to parallel transport.
+ *  setFromUnitVectors-style minimal arcs fix only the axis: the roll about
+ *  the bone then depends on WHERE THE POSE CAME FROM, which is exactly the
+ *  owner's "the leg also twist, depending on mouse movement". R = F E^T is
+ *  a function of (d0,r0,d1,r1) alone — same solved direction, same pose,
+ *  no mouse history. Apply as worldQ = R * restWorldQ (pre-multiply: the
+ *  bone's native internal roll rides along untouched). */
+export function quatFromFrames(d0, r0, d1, r1) {
+  const E = boneFrameOrAny(d0, r0);
+  const F = boneFrameOrAny(d1, r1);
+  if (!E || !F) return [0, 0, 0, 1];
+  // R[a][b] = sum_i F_i[a] * E_i[b]  (R maps E_i -> F_i for each column i)
+  const R = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (let i = 0; i < 3; i++) {
+    for (let a = 0; a < 3; a++) {
+      for (let b = 0; b < 3; b++) R[a][b] += F[i][a] * E[i][b];
+    }
+  }
+  // rotation matrix -> quaternion (Shepperd's method, numerically safe)
+  const tr = R[0][0] + R[1][1] + R[2][2];
+  let x, y, z, w;
+  if (tr > 0) {
+    const s = Math.sqrt(tr + 1) * 2;
+    w = 0.25 * s; x = (R[2][1] - R[1][2]) / s;
+    y = (R[0][2] - R[2][0]) / s; z = (R[1][0] - R[0][1]) / s;
+  } else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) {
+    const s = Math.sqrt(1 + R[0][0] - R[1][1] - R[2][2]) * 2;
+    w = (R[2][1] - R[1][2]) / s; x = 0.25 * s;
+    y = (R[0][1] + R[1][0]) / s; z = (R[0][2] + R[2][0]) / s;
+  } else if (R[1][1] > R[2][2]) {
+    const s = Math.sqrt(1 + R[1][1] - R[0][0] - R[2][2]) * 2;
+    w = (R[0][2] - R[2][0]) / s; x = (R[0][1] + R[1][0]) / s;
+    y = 0.25 * s; z = (R[1][2] + R[2][1]) / s;
+  } else {
+    const s = Math.sqrt(1 + R[2][2] - R[0][0] - R[1][1]) * 2;
+    w = (R[1][0] - R[0][1]) / s; x = (R[0][2] + R[2][0]) / s;
+    y = (R[1][2] + R[2][1]) / s; z = 0.25 * s;
+  }
+  const n = Math.hypot(x, y, z, w) || 1;
+  return [x / n, y / n, z / n, w / n];
+}
+
+/** Signed angle (deg) about the bone long axis between two twist-reference
+ *  vectors' perpendicular components — the ROLL QA metric: cap-vs-pole yaw
+ *  of a solved bone (~0 on a twist-locked solve, grows with parallel
+ *  transport). Degenerate (reference ~ bone axis) reads 0. */
+export function twistAngleDeg(dir, refA, refB) {
+  const dl = len(dir);
+  if (!(dl > 1e-9)) return 0;
+  const u = mul(dir, 1 / dl);
+  const a = sub(refA, mul(u, dot(refA, u)));
+  const b = sub(refB, mul(u, dot(refB, u)));
+  if (len(a) < 0.1 || len(b) < 0.1) return 0;
+  return +(Math.atan2(dot(cross(a, b), u), dot(a, b)) * 180 / Math.PI).toFixed(2);
+}
+
+/** Character-forward (horizontal, world) MEASURED FROM THE RIG'S OWN
+ *  LANDMARKS at rest, never from the scene quaternion alone: VRM 1.0
+ *  exports face local -z and rotateVRM0-added yaws flip the naive +z guess
+ *  180 deg (live Jahoda: scene frame said -z while her face and toes
+ *  clearly faced the +z camera — every bend plane and hip cap was mirrored
+ *  and the harness gate, dotted with the SAME wrong vector, "passed").
+ *  Toes point forward (+1 weight each), eyes sit in front of the head
+ *  origin (+0.5). Falls back to `fallback` when the rig lacks bones. */
+export function measureFrontWorld({ toes = [], eyes = [], head = null,
+                                    hips = null, fallback = [0, 0, 1] }) {
+  const horiz = (v) => [v[0], 0, v[2]];
+  const toeC = [];
+  for (const { ankle, toe } of toes) {
+    const d = horiz(sub(toe, ankle));
+    if (len(d) > 0.03) toeC.push(norm(d));
+  }
+  if (toeC.length >= 2 && len(cross(toeC[0], toeC[1])) > 1.2) toeC.length = 0; // disagree: untrusted
+  if (toeC.length) {
+    const f = toeC.reduce((s, v) => add(s, v), [0, 0, 0]);
+    if (len(f) > 0.5) return { fwd: norm(f), src: 'toes' };
+  }
+  const mid = eyes.length
+    ? eyes.reduce((s, v) => add(s, v), [0, 0, 0]).map((v) => v / eyes.length)
+    : null;
+  if (mid) {
+    for (const [ref, tag] of [[head, 'eyes-head'], [hips, 'eyes-hips']]) {
+      if (!ref) continue;
+      const d = horiz(sub(mid, ref));
+      if (len(d) > 0.01) return { fwd: norm(d), src: tag };
+    }
+  }
+  const f = horiz(fallback);
+  return { fwd: len(f) > 1e-6 ? norm(f) : [0, 0, 1], src: 'fallback' };
+}
+
+/** OWNER RULE (live drag A, FRONT camera): grabbing a FOOT and dragging the
+ *  cursor UP means LEG RAISE — the foot rises toward the camera, it does not
+ *  swing backward. The grab-plane ray physics actually bias a screen-up ray
+ *  slightly BEHIND her (tilting the ray up rotates about the camera's
+ *  pitched X axis, so fixed-depth points slide away from the camera). The
+ *  measured character-forward makes this explicit: any foot target ABOVE knee height (hip - 0.45 m) gets a
+ *  hip line gets a forward component added (toward camera / character
+ *  front), growing linearly past the hip, CAPPED so the hip flexion stays
+ *  natural (maxFlexDeg) even if the owner holds the cursor high. Legs only:
+ *  hands overhead still mean reaching UP, so this is applied in _grabLeg. */
+export function screenUpLegRaiseBias(H, T, fwd, { perM = 2.0, maxFlexDeg = 100,
+                                                  startBelowHip = 0.45 } = {}) {
+  const above = (T[1] - (H[1] - startBelowHip)) * perM;
+  if (!(above > 0)) return T;
+  const f = norm([fwd[0], 0, fwd[2]]);
+  const f0 = dot(sub(T, H), f);                  // current signed forward offset
+  const dy = T[1] - H[1];                         // + = above hip
+  // cap so the solved hip flexion (angle from straight-down) never exceeds
+  // maxFlexDeg: forward <= tan(maxFlex) * depth below hip (foot under hip),
+  // or past-horizontal, forward <= tan(maxFlex - 90) * height above hip.
+  const t = Math.tan(maxFlexDeg * Math.PI / 180);
+  const fMax = dy >= 0
+    ? (maxFlexDeg > 90 ? (T[1] - H[1]) * Math.tan((maxFlexDeg - 90) * Math.PI / 180)
+                       : 1e-6)
+    : Infinity;                   // foot below hip: pitch stays < 90 deg anyway
+  const addF = Math.max(0, Math.min(above, fMax - f0));
+  return addF > 0 ? add(T, mul(f, addF)) : T;
 }
 
 /** Resolve one target spec against the rig (+ runtime ctx: otherElbow). */

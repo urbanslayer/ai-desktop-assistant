@@ -801,11 +801,14 @@ class Handler(SimpleHTTPRequestHandler):
     anim_path = str(REPO / "client" / "js" / "fixtures" / "animation_victory.json")
     anim_doc = {"animations": []}
     serve_custom = True   # False -> /custom-animations.json serves an empty list
+    # /settings payload (--scale: the owner's saved avatar zoom, live-config
+    # grabs happen at e.g. 1.335; scale.js reads settings.avatar_scale)
+    settings = {}
 
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/settings":
-            return self._json({})
+            return self._json(Handler.settings)
         if path == "/animations.json":
             return self._json({"animations": []})
         if path == "/custom-animations.json":
@@ -923,6 +926,13 @@ def main():
     ap.add_argument("--roam", action="store_true",
                     help="open the page with ?roam=1 (strip mode: walk director + "
                          "/control/bbox housekeeping active)")
+    ap.add_argument("--scale", type=float, default=None,
+                    help="serve settings.avatar_scale = this (the owner's saved "
+                         "zoom, e.g. 1.335 for Jahoda): the page glides to it on "
+                         "load and FAKE_DESK sizes the fake window base x scale, "
+                         "reproducing the LIVE grab framing (camera distance, "
+                         "px-per-metre, grab plane depth). --size stays the FULL "
+                         "window px (body frame x scale + headroom).")
     ap.add_argument("--headroom", type=int, default=0,
                     help="fake desktop.bubble_headroom (px): the PERMANENT "
                          "speech-bubble band above her head (docs/TOUCH.md "
@@ -951,6 +961,7 @@ def main():
     Handler.outdir = args.outdir
     Handler.queue = list(events)
     Handler.vrm_path = args.vrm
+    Handler.settings = ({"avatar_scale": args.scale} if args.scale else {})
     if args.animations:
         Handler.anim_path = args.animations
     with open(Handler.anim_path) as f:

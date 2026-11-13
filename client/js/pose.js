@@ -23,6 +23,8 @@
 // taken from motion, never re-derived, so both layers share one truth).
 
 import { solveTwoBoneIK, anatomicalPole, clampHipTarget, bendSideSignM,
+         quatFromFrames, twistAngleDeg, measureFrontWorld,
+         screenUpLegRaiseBias, cross,
          sub, add, mul, dot, len, dist, norm } from './ik.js';
 import { solveHopLegs, landingCushion, landingEff, tuckCurve, kneeBlendCurve,
          crouchDepth, anticipationCurve, HOP_LEGS } from './legs.js';
@@ -168,9 +170,30 @@ export class PoseLayer {
     // rest hip->knee->ankle lengths per side (the walk probe only measures the
     // left; grabs need both) + each side's natural knee pole
     this._legRest = {};
+    this._armFrames = {};
+    this._measFwd = null;
     const m = this.motion;
     if (!vrm || !m || !m.rig) return;
     m.vrm.scene.updateMatrixWorld(true);
+    // MEASURED anatomical forward from the rig's own landmarks (ik.js): the
+    // scene quaternion's +z is NOT her facing on VRM1 exports / rotated VRM0
+    // rigs — live Jahoda read -z while her face and toes faced the +z
+    // camera, mirroring every grab bend plane (knee folded backwards, hip
+    // forward flexion capped). Toes/eyes do not lie.
+    const gp = (n) => {
+      const b = m._node(n);
+      return b ? b.getWorldPosition(new T.Vector3()).toArray() : null;
+    };
+    const toes = [], eyes = [];
+    for (const side of ['left', 'right']) {
+      const a = gp(`${side}Foot`), t = gp(`${side}Toes`);
+      if (a && t) toes.push({ ankle: a, toe: t });
+      const e = gp(`${side}Eye`);
+      if (e) eyes.push(e);
+    }
+    this._measFwd = measureFrontWorld({
+      toes, eyes, head: gp('head'), hips: gp('hips'),
+    });
     for (const side of ['left', 'right']) {
       const hip = m._node(`${side}UpperLeg`);
       const knee = m._node(`${side}LowerLeg`);
@@ -187,9 +210,39 @@ export class PoseLayer {
       const dir = norm(sub(f, h));
       let perp = norm(sub(sub(k, h), mul(dir, dot(sub(k, h), dir))));
       if (len(perp) < 1e-3) perp = [0, 0, 0];
-      // knee/ankle rest world positions too: the hips_y hop-leg solver
-      // (legs.js) plants the feet exactly on these while the hips sink
-      this._legRest[side] = { l1, l2, hip: h, knee: k, ankle: f, kneePole: perp };
+      // TWIST-LOCK REST FRAMES (ik.js quatFromFrames): per-bone rest world
+      // axis + world hinge reference (kneecap dir = anatomicalPole of the
+      // rest line against the MEASURED forward) + rest world quaternion.
+      // The grab solve rebuilds the ABSOLUTE bone orientation from these;
+      // the old minimal-arc-pre-multiplied-on-current-pose path parallel-
+      // transported roll and the leg corkscrewed with the mouse path.
+      const rf0 = this._measFwd.fwd, ru0 = [0, 1, 0];
+      const poleRest = anatomicalPole(sub(f, h), rf0, ru0, 'knee');
+      this._legRest[side] = {
+        l1, l2, hip: h, knee: k, ankle: f, kneePole: perp,
+        frame: {
+          d0Thigh: norm(sub(k, h)), d0Shin: norm(sub(f, k)),
+          r0Thigh: poleRest, r0Shin: poleRest,
+          q0ThighW: hip.getWorldQuaternion(new T.Quaternion()).toArray(),
+          q0ShinW: knee.getWorldQuaternion(new T.Quaternion()).toArray(),
+        },
+      };
+    }
+    // arm twist-lock rest frames (same rule for the elbow hinge)
+    for (const side of ['left', 'right']) {
+      const arm = m.rig.arms?.[side];
+      const upN = m._node(`${side}UpperArm`), loN = m._node(`${side}LowerArm`);
+      if (!arm?.restDirUpper || !arm?.restDirLower || !upN || !loN) continue;
+      const poleRest = anatomicalPole(arm.restDirUpper,
+                                      this._measFwd.fwd, [0, 1, 0], 'elbow');
+      this._armFrames[side] = {
+        d0Upper: arm.restDirUpper,
+        d0Lower: arm.restDirLower,
+        r0Upper: poleRest, r0Lower: poleRest,
+        q0UpperW: upN.getWorldQuaternion(new T.Quaternion()).toArray(),
+        q0LowerW: (arm.restWorldLower
+          || loN.getWorldQuaternion(new T.Quaternion()).toArray()),
+      };
     }
   }
 
@@ -848,23 +901,30 @@ export class PoseLayer {
 
   // ── IK grabs ─────────────────────────────────────────────────
   /** The rig's measured world frame (docs/TOUCH.md anatomical bend planes):
-   *  horizontal character forward from the scene quaternion, orthogonalised
-   *  world up, and her right (after rotateVRM0 the facing is +z and her
-   *  right side is -x — right = fwd x up). Everything anatomical is signed
-   *  against THIS, never a per-rig constant, so VRM0 + VRM1 + mirrored rigs
-   *  all read identically. */
+   *  horizontal character forward + orthogonalised world up + her right.
+   *  Forward comes from the LANDMARK MEASUREMENT taken at attach() (toes /
+   *  eyes — ik.js measureFrontWorld): the scene quaternion's +z guess was
+   *  180 deg wrong on live Jahoda (VRM1-style facing local -z under a
+   *  rotated scene), mirroring knee poles and hip caps while the harness
+   *  gate — dotted with the same wrong vector — kept "passing". Falls back
+   *  to the scene quaternion when the rig lacks landmarks. right = fwd x up
+   *  only for informational use; SIDE signs come from measured bone lines
+   *  (see _hipOutVec) because Left-authored rigs mirror cross products. */
   _rigFrame() {
     const T = this.THREE;
     const q = this.motion.vrm.scene.getWorldQuaternion(new T.Quaternion());
-    const f = new T.Vector3(0, 0, 1).applyQuaternion(q);
+    let f;
+    if (this._measFwd && this._measFwd.fwd) {
+      f = new T.Vector3(this._measFwd.fwd[0], 0, this._measFwd.fwd[2]);
+    } else {
+      f = new T.Vector3(0, 0, 1).applyQuaternion(q);
+    }
     const fl = Math.hypot(f.x, f.z);
     const fwd = fl > 1e-6 ? [f.x / fl, 0, f.z / fl] : [0, 0, 1];
     let up = new T.Vector3(0, 1, 0).applyQuaternion(q).toArray();
     up = norm(sub(up, mul(fwd, dot(up, fwd))));
     if (len(up) < 1e-6) up = [0, 1, 0];
-    const right = [fwd[1] * up[2] - fwd[2] * up[1],
-                   fwd[2] * up[0] - fwd[0] * up[2],
-                   fwd[0] * up[1] - fwd[1] * up[0]];
+    const right = cross(fwd, up);
     return { fwd, up, right };
   }
 
@@ -920,14 +980,33 @@ export class PoseLayer {
     const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, arm.l2, pole,
                                { maxFlexDeg: 145 });
     if (!sol) return;
-    // world-space minimal arcs PRE-multiplied by the rest WORLD quaternion
-    // (the only correct way on real rigs — see ik.js header), then to local.
-    const qU = new T.Quaternion().setFromUnitVectors(
-      new T.Vector3().fromArray(arm.restDirUpper), new T.Vector3().fromArray(sol.dirUpper));
-    const qL = new T.Quaternion().setFromUnitVectors(
-      new T.Vector3().fromArray(arm.restDirLower), new T.Vector3().fromArray(sol.dirLower));
-    const qWorldU = qU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
-    const qWorldL = qL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
+    // TWIST-LOCKED absolute orientation (ik.js quatFromFrames): long axis +
+    // hinge-plane reference from the attach-time rest frames — the minimal
+    // arc alone left the forearm roll undefined, so the elbow/hand spun
+    // about the bone with the mouse path (owner symptom 3). worldQ = R *
+    // restWorldQ keeps the bone's native internal roll.
+    const fr = this._armFrames?.[side];
+    let qWorldU, qWorldL;
+    if (fr) {
+      const rU = new T.Quaternion().fromArray(
+        quatFromFrames(fr.d0Upper, fr.r0Upper, sol.dirUpper, pole));
+      const rL = new T.Quaternion().fromArray(
+        quatFromFrames(fr.d0Lower, fr.r0Lower, sol.dirLower, pole));
+      qWorldU = rU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
+      qWorldL = rL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
+      g.twistDeg = twistAngleDeg(sol.dirUpper,
+        new T.Vector3().fromArray(fr.r0Upper).applyQuaternion(
+          new T.Quaternion().fromArray(
+            quatFromFrames(fr.d0Upper, fr.r0Upper, sol.dirUpper, pole))).toArray(),
+        pole);
+    } else {
+      const qU = new T.Quaternion().setFromUnitVectors(
+        new T.Vector3().fromArray(arm.restDirUpper), new T.Vector3().fromArray(sol.dirUpper));
+      const qL = new T.Quaternion().setFromUnitVectors(
+        new T.Vector3().fromArray(arm.restDirLower), new T.Vector3().fromArray(sol.dirLower));
+      qWorldU = qU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
+      qWorldL = qL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
+    }
     const parentQ = upN.parent ? upN.parent.getWorldQuaternion(new T.Quaternion()) : new T.Quaternion();
     const localU = parentQ.invert().multiply(qWorldU);
     const localL = qWorldU.clone().invert().multiply(qWorldL);
@@ -978,21 +1057,34 @@ export class PoseLayer {
     if (!hipOut) return;
     target = clampHipTarget(Hw, target, rf, ru,
                             side === 'left' ? hipOut : mul(hipOut, -1));
+    // OWNER RULE (ik.js screenUpLegRaiseBias): a FOOT grabbed and dragged UP
+    // on screen means LEG RAISE — raise the target toward her front, never
+    // let the ray physics slide a rising foot behind the hip (that reads as
+    // the knee folding backwards / heel-to-butt from her front view).
+    target = screenUpLegRaiseBias(Hw, target, rf);
     g.clamped = target.slice();     // px-metric reference: what IK was told
     const pole = anatomicalPole(sub(target, Hw), rf, ru, 'knee');
     const sol = solveTwoBoneIK(Hw, target, leg.l1, leg.l2, pole,
                                { maxFlexDeg: 150 });
     if (!sol) return;
-    const restHipW = hipN.getWorldQuaternion(new T.Quaternion());
-    const restKneeW = kneeN.getWorldQuaternion(new T.Quaternion());
-    // bone geometry directions, read live BEFORE we rotate (same rest-frame
-    // trick as _grabArm but against the CURRENT pose, so sit->grab composes):
-    const p0 = this._boneDir(hipN, kneeN);               // hip->knee direction
-    const p1 = this._boneDir(kneeN, ankleN || kneeN);    // knee->ankle direction
-    const qH = new T.Quaternion().setFromUnitVectors(p0, new T.Vector3().fromArray(sol.dirUpper));
-    const qK = new T.Quaternion().setFromUnitVectors(p1, new T.Vector3().fromArray(sol.dirLower));
-    const qWorldH = qH.clone().multiply(restHipW);
-    const qWorldK = qK.clone().multiply(restKneeW);
+    // TWIST-LOCKED absolute orientation (ik.js quatFromFrames + the
+    // attach-time rest frames): the old path read the CURRENT world quats
+    // every frame and pre-multiplied a minimal arc — that parallel-
+    // transports roll about each bone, so the leg corkscrewed depending on
+    // the mouse path (owner: "the leg did also twist, depending on mouse
+    // movement. It shouldn't twist either"). R = F E^T is a pure function
+    // of (rest frame, solved dirs, pole): same target -> same pose.
+    const fr = leg.frame;
+    if (!fr) return;
+    const rHq = quatFromFrames(fr.d0Thigh, fr.r0Thigh, sol.dirUpper, pole);
+    const rH = new T.Quaternion().fromArray(rHq);
+    const rK = new T.Quaternion().fromArray(
+      quatFromFrames(fr.d0Shin, fr.r0Shin, sol.dirLower, pole));
+    const qWorldH = rH.multiply(new T.Quaternion().fromArray(fr.q0ThighW));
+    const qWorldK = rK.multiply(new T.Quaternion().fromArray(fr.q0ShinW));
+    g.twistDeg = twistAngleDeg(sol.dirUpper,
+      new T.Vector3().fromArray(fr.r0Thigh).applyQuaternion(
+        new T.Quaternion().fromArray(rHq)).toArray(), pole);
     const parentQ = hipN.parent.getWorldQuaternion(new T.Quaternion());
     const localH = parentQ.invert().multiply(qWorldH);
     const localK = qWorldH.clone().invert().multiply(qWorldK);
@@ -1016,10 +1108,10 @@ export class PoseLayer {
     const hw = headN.getWorldPosition(this._v1);
     const d = this._v2.set(g.cur[0], g.cur[1], g.cur[2]).sub(hw);
     if (d.lengthSq() < 1e-8) return;
-    // facing = world +z rotated by her root (matches the gaze math's frame)
-    const face = this._v3.set(0, 0, 1)
-      .applyQuaternion(m.vrm.scene.getWorldQuaternion(new this.THREE.Quaternion()));
-    const fx = face.x, fz = face.z;
+    // facing from the MEASURED rig frame (attach landmarks) — the same
+    // 180-deg scene-quaternion flip that mirrored leg bends also mirrored
+    // head yaw
+    const [fx, , fz] = this._rigFrame().fwd;
     const fl = Math.hypot(fx, fz) || 1;
     const ux = fx / fl, uz = fz / fl;            // unit facing (horizontal)
     const rx = -uz, rz = ux;                     // unit right = facing x up? (left-handed screen sense used by gaze)
@@ -1107,16 +1199,15 @@ export class PoseLayer {
         out.patW = +r.w.toFixed(3);
       }
     }
-    // character-forward (horizontal, world) — same sense _autoLegs uses —
-    // for the backward-knee gate (docs/SELF_ANIMATION.md): every metric
-    // below is signed against it, so a mirrored rig reads identically.
-    const fwd = (() => {
-      const q = m.vrm.scene.getWorldQuaternion(new T.Quaternion());
-      const f = new T.Vector3(0, 0, 1).applyQuaternion(q);
-      const fl = Math.hypot(f.x, f.z);
-      return fl > 1e-6 ? [f.x / fl, 0, f.z / fl] : [0, 0, 1];
-    })();
+    // character-forward (horizontal, world) — the MEASURED landmark frame
+    // from attach (see _rigFrame) — for the backward-knee gate
+    // (docs/SELF_ANIMATION.md): every metric below is signed against it, so
+    // a mirrored rig reads identical signs AND a landmark-flipped rig no
+    // longer grades itself against its own mirrored frame (the live Jahoda
+    // circularity: gate said kneeFwd>0 while her knee folded backwards).
+    const fwd = this._rigFrame().fwd;
     out.worldForward = fwd.map((v) => +v.toFixed(4));
+    out.forwardSrc = (this._measFwd && this._measFwd.src) || 'scene-quaternion';
     const pitchFwd = (v) =>
       +(Math.atan2(dot(v, fwd), -v[1]) * 180 / Math.PI).toFixed(2); // +=forward lean of the bone
 
@@ -1126,6 +1217,10 @@ export class PoseLayer {
                         target: g.cur.map((v) => +v.toFixed(4)), shake: g.shake };
       if (g.clamped) out.grabs[id].clamped = g.clamped.map((v) => +v.toFixed(4));
       if (g.solved) out.grabs[id].solved = g.solved.map((v) => +v.toFixed(4));
+      // ROLL QA (owner symptom 3): twist of the solved upper bone about its
+      // own axis vs the anatomical hinge pole, deg. Twist-locked solves
+      // read ~0; parallel-transported minimal arcs grow with the mouse path.
+      if (Number.isFinite(g.twistDeg)) out.grabs[id].twistDeg = g.twistDeg;
       // anatomical bend QA (docs/TOUCH.md): signed perpendicular offset of
       // the hinge from its hip-foot / shoulder-hand line ALONG character
       // forward. KNEE wants > 0 (knee in front of the line); ELBOW wants

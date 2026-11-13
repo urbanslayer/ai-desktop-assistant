@@ -1871,7 +1871,8 @@
               if (dg) {
                 for (const kk of ['kneeFwdM', 'kneeFlexDeg',
                                   'elbowFwdM', 'elbowFlexDeg',
-                                  'kneeY', 'hipExtBackDeg', 'hipAbdDeg']) {
+                                  'kneeY', 'hipExtBackDeg', 'hipAbdDeg',
+                                  'twistDeg']) {
                   if (dg[kk] !== undefined) e[kk] = dg[kk];
                 }
               }
@@ -2023,6 +2024,7 @@
             return {
               legRest: lr,
               worldForward: (pose.debug().worldForward) || null,
+              forwardSrc: (pose.debug().forwardSrc) || null,
               headWorld: head,
               standingM: head && ankles.length
                 ? +(head[1] + 0.09 - Math.min(...ankles.map((a) => a[1]))).toFixed(4) : null,
