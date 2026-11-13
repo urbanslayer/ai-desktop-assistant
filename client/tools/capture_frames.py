@@ -198,6 +198,21 @@ def evaluate_touch_gates(outdir):
                     checks.append((f"{bn}<=limit", ang <= lim + 0.5))
             if e.get("capsuleClearM") is not None:
                 checks.append(("outside-capsule", e["capsuleClearM"] >= -0.01))
+            # anatomical bend gates (docs/TOUCH.md, owner: "they should only
+            # bend in natural ways"): knee IN FRONT of its hip-foot line
+            # (kneeFwdM >= 0, flex 0-150); elbow BEHIND its shoulder-hand
+            # line (elbowFwdM <= 0, flex 0-145). Both signed against the
+            # rig's own measured forward, so every rig reads identically.
+            kfm, kfx = e.get("kneeFwdM"), e.get("kneeFlexDeg")
+            if kfm is not None:
+                checks.append(("knee-in-front-of-line", kfm >= -0.005))
+            if kfx is not None:
+                checks.append(("knee-flex-0-150", -0.5 <= kfx <= 150.5))
+            efm, efx = e.get("elbowFwdM"), e.get("elbowFlexDeg")
+            if efm is not None:
+                checks.append(("elbow-not-inverted", efm <= 0.005))
+            if efx is not None:
+                checks.append(("elbow-flex-0-145", -0.5 <= efx <= 145.5))
             bad = [n for n, ok in checks if not ok]
             fails += len(bad)
             print(f"[grab-gate] {j.name} {gid} "
@@ -205,6 +220,8 @@ def evaluate_touch_gates(outdir):
                   f"disp={e['dispPx']}px "
                   f"raw={e['rawDistPx']}px hand2raw={e['handToRawPx']}px "
                   f"elbow={e.get('elbowDeg')}deg capClear={e.get('capsuleClearM')}m "
+                  f"kneeFwd={e.get('kneeFwdM')}m kneeFlex={e.get('kneeFlexDeg')} "
+                  f"elbowFwd={e.get('elbowFwdM')}m elbowFlex={e.get('elbowFlexDeg')} "
                   f"{'PASS' if not bad else 'FAIL ' + ','.join(bad)}"
                   + (f"  ({reason})" if reason else ""), flush=True)
         pk = met.get("patPeakRollDeg")

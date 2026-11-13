@@ -1843,6 +1843,17 @@
               const handPx = _pxOf(hw.toArray());
               const qa = _grabQA.get(id);
               const e = { state: g.state, w: +g.w.toFixed(3) };
+              // anatomical bend gate (docs/TOUCH.md): knee must sit IN
+              // FRONT of its hip-foot line (kneeFwdM > 0) and flex 0-150;
+              // elbow must sit BEHIND its shoulder-hand line (elbowFwdM
+              // < 0) and flex 0-145. Signed on the rig's own forward.
+              const dg = (dbg.grabs || {})[id];
+              if (dg) {
+                for (const kk of ['kneeFwdM', 'kneeFlexDeg',
+                                  'elbowFwdM', 'elbowFlexDeg']) {
+                  if (dg[kk] !== undefined) e[kk] = dg[kk];
+                }
+              }
               if (qa) {
                 const d2 = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
                 e.cursorPx = qa.cursorPx.map((v) => +v.toFixed(1));

@@ -61,15 +61,23 @@ const anyPerp = (a) => {
  * reaches the wrist target (clamped to the reachable shell), elbow bent
  * toward `pole`. Returns { elbow, wrist, dirUpper, dirLower } or null when
  * the chain is degenerate.
+ * opts.maxFlexDeg caps the hinge fold (wrist cannot pass behind the
+ * upper-bone line): the reach shell floor rises so the chain physically
+ * cannot over-fold (knee 150 / elbow 145, docs/TOUCH.md).
  */
-export function solveTwoBoneIK(S, T, l1, l2, pole) {
+export function solveTwoBoneIK(S, T, l1, l2, pole, opts = {}) {
   if (!(l1 > 1e-6 && l2 > 1e-6)) return null;
   let d = sub(T, S);
   let dLen = len(d);
   if (dLen < 1e-6) { d = [0, -1, 0]; dLen = 1e-6; }
   const dir = mul(d, 1 / dLen);
   const maxR = (l1 + l2) * 0.999;
-  const minR = Math.abs(l1 - l2) + (l1 + l2) * 0.002;
+  let minR = Math.abs(l1 - l2) + (l1 + l2) * 0.002;
+  if (opts.maxFlexDeg) {
+    const th = (opts.maxFlexDeg * Math.PI) / 180;
+    minR = Math.max(minR,
+      Math.sqrt(Math.max(0, l1 * l1 + l2 * l2 + 2 * l1 * l2 * Math.cos(th))));
+  }
   const reach = clamp(dLen, minR, maxR);
   const wrist = add(S, mul(dir, reach));
   const a = (l1 * l1 - l2 * l2 + reach * reach) / (2 * reach);
@@ -84,6 +92,71 @@ export function solveTwoBoneIK(S, T, l1, l2, pole) {
     dirUpper: norm(sub(elbow, S)),
     dirLower: norm(sub(wrist, elbow)),
   };
+}
+
+/**
+ * ANATOMICAL bend pole (docs/TOUCH.md limb-grab fix): the hinge's bend
+ * plane comes from the rig's MEASURED world frame, never from a stored
+ * rest perpendicular and never from a per-rig sign constant. A rest pole
+ * lies on A-pose rigs (near-straight limbs -> the rest perpendicular is
+ * ~zero or sideways), which is exactly how "hold her limb and it bends
+ * the wrong way" happened on the owner's avatar.
+ *   kind 'knee':  the knee bulges FORWARD (shin folds backward under the
+ *                 thigh). Pole = character forward projected perpendicular
+ *                 to the hip->foot line; when the foot is dragged so far
+ *                 forward the line itself points forward, the pole becomes
+ *                 UP — the knee rises up and forward like a leg lift.
+ *   kind 'elbow': the elbow points BACKWARD (forearm folds toward the
+ *                 front/inside, never hyperextends, never folds sideways).
+ *                 Pole = backward; when the hand is dragged straight back
+ *                 the pole becomes DOWN — elbow drops, the natural
+ *                 hand-behind-back fold.
+ * fwd/up are the rig's measured world forward (horizontal) and up.
+ */
+export function anatomicalPole(line, fwd, up, kind) {
+  const u = norm(line);
+  if (len(u) < 1e-6) return kind === 'knee' ? norm(fwd) : mul(norm(fwd), -1);
+  const sign = kind === 'knee' ? 1 : -1;
+  const primary = mul(fwd, sign);
+  const fallback = kind === 'knee' ? up : mul(up, -1);
+  for (const cand of [primary, fallback]) {
+    const p = sub(cand, mul(u, dot(cand, u)));
+    if (len(p) > 0.15) return norm(p);
+  }
+  return anyPerp(u);
+}
+
+/**
+ * Natural hip range for a dragged foot (docs/TOUCH.md): extension BACKWARD
+ * capped at extBackDeg past the vertical (a hip only extends ~30 deg),
+ * abduction (outward, sideSign = +1 out for the outer side) capped at
+ * abdDeg (45). Forward / upward is unrestricted (leg lifts are natural).
+ * Clamps the DIRECTION of H->T, distance preserved, so the chain stays
+ * consistent through solveTwoBoneIK.
+ */
+export function clampHipTarget(H, T, fwd, up, outVec, { extBackDeg = 30, abdDeg = 45 } = {}) {
+  const d = sub(T, H);
+  const L = len(d);
+  if (L < 1e-6) return T.slice();
+  let dir = mul(d, 1 / L);
+  const sin = (deg) => Math.sin((deg * Math.PI) / 180);
+  const back = -dot(dir, fwd);           // >0 = pointing behind vertical
+  if (back > sin(extBackDeg)) dir = add(dir, mul(fwd, sin(extBackDeg) - back));
+  const outw = dot(dir, outVec);         // >0 = pointing away from the body
+  if (outw > sin(abdDeg)) dir = add(dir, mul(outVec, sin(abdDeg) - outw));
+  const dn = norm(dir);
+  return add(H, mul(dn, L));
+}
+
+/** Signed perpendicular offset of a joint from its A->B line along `axis`
+ *  (the anatomical QA metric: knee dot > 0 along forward, elbow dot < 0). */
+export function bendSideSignM(a, joint, b, axis) {
+  const line = sub(b, a);
+  const lLen = len(line);
+  if (lLen < 1e-6) return null;
+  const u = mul(line, 1 / lLen);
+  const t = clamp(dot(sub(joint, a), u), 0, lLen);
+  return +dot(sub(joint, add(a, mul(u, t))), axis).toFixed(4);
 }
 
 /** Resolve one target spec against the rig (+ runtime ctx: otherElbow). */

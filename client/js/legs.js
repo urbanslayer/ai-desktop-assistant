@@ -498,7 +498,13 @@ export function landingEff(anim, limits = HOP_LEGS, rig = null) {
       // ~1.4 m/s otherwise folds the planted knee ~19 deg per 60fps frame
       // (the mirror image of the take-off snap the owner reported). The
       // cushion curve then carries the last bit into the touchdown sink.
-      eff[i] = rigOk ? Math.max(raw, eff[i - 1] - kneeFallCap(eff[i - 1])) : raw;
+      // AIRBORNE (eff >= 0, the tuck branch draws the legs) hips fall freely:
+      // only a SINKING planted knee needs the fold budget (a knee cannot
+      // gain > cap deg per frame). Capping flight descent makes her land
+      // 10+ cm too late.
+      const fall = eff[i - 1] < 0 ? Math.max(4 * riseStep,
+        kneeFallCap(eff[i - 1])) : Infinity;
+      eff[i] = rigOk ? Math.max(raw, eff[i - 1] - fall) : raw;
     }
   }
   return (t) => {
