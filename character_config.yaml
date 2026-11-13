@@ -116,6 +116,20 @@ desktop:
   # remembered PER PERSONA in ~/.config/riko/avatar_scale.json and wins from
   # then on. In roam strip mode the band's height follows the scale too.
   avatar_scale: 1.0
+  # Permanent empty band ABOVE her head, in window pixels (owner decision
+  # 2026-11-13, revised; docs/TOUCH.md "Speech bubble headroom"). The speech
+  # bubble always lives in this band: the window is width x height PLUS this
+  # much, from launch, and NEVER grows or shrinks while she talks — neither
+  # she nor the bubble moves on screen when a reply shows. Her feet and her
+  # rendered size are identical to a window without the band; only the top
+  # edge sits higher. Scroll-zoom keeps the band constant in px (the bubble
+  # text does not scale with her). The band is transparent and passes clicks
+  # through to the windows behind, except over the bubble itself. Enough for
+  # a 5-6 line bubble at the current font; 0 disables it (tight window,
+  # bubble falls back to the chest when there is no room above the head).
+  # Only the BODY size above is her size; persisted state stores the scale
+  # only, so this value changing never drifts across launches.
+  bubble_headroom: 160
   bubble_seconds: 8    # how long her speech bubble stays after she finishes
   greet_on_start: true # when the app starts and the avatar page is ready she
                        # says the active persona's greeting (bubble + her voice,

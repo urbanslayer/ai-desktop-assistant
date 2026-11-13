@@ -216,6 +216,49 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
    next to the existing Silero VAD on the reader thread). Decide per-persona wake models vs one
    shared "hey riko", and how it composes with `listen.name_gate` (the wake word could replace the
    text gate entirely, or arm it).
+9. **Read aloud: full narration of a document, note or book** (owner request 2026-11-13). The mirror
+   of dictation (docs/TYPING.md): she can type what he says, so she should also read a whole text out
+   loud. Plan only, no contract yet. A future `docs/READ_ALOUD.md` will define it.
+   - **Sources** (all on the PC, so this is a DESKTOP client tool, like the typing tools):
+     - the active or a named **Obsidian** note (`obsidian_read`, Local REST API);
+     - the file open in **Kate** (active document from `kate_tabs()` / window title → read the file
+       from disk; warn if the tab has unsaved changes, because disk ≠ screen);
+     - a **file path** he gives or she finds (`find_file`);
+     - a document **provided** in chat or on the web page (upload → hub → desktop).
+     - "Read me chapter 3 of <book>" resolves through the same paths.
+   - **Formats:** txt, md (strip markup with the speech cleaner), epub (spine order, chapter titles from
+     the TOC), docx, odt, rtf, html, pdf (text layer only; scanned PDFs/OCR out of scope at first),
+     legacy .doc (needs a converter such as LibreOffice headless, owner-installed, or antiword; tool
+     error with setup steps when missing). DRM-protected ebooks are out of scope. Pick extractor
+     libraries by testing them on real files (licence, maintenance, no network).
+   - **Narration:** extracted text → chapters → paragraphs → the speech cleaner (no URLs, footnote
+     marks, markdown; tables/code read as a short description or skipped). Unlike a chat reply, a book
+     can't be one Breeze request: stream it per paragraph/section with the next chunk synthesized
+     ahead, so there are no gaps and paragraph prosody holds. This is a documented exception to the
+     "one request per reply" rule. The bubble shows the current sentence/paragraph (not the whole
+     book), the chat history gets one line ("Reading *Title*, chapter 2"), not the text. Music ducks
+     as for speech. Her persona voice by default; a narration speed setting.
+   - **Controls:** pause/resume/stop, skip/back a paragraph, next/previous chapter, "where are we?" —
+     by voice (hub intents, not LLM-only, per the acting-reliably rule), tray item, app shortcuts
+     (no Super), `riko-ctl read pause|resume|stop`. Speaking to her (push-to-talk / always-listen
+     barge-in) pauses the reading. Ending a chat reply doesn't resume it unless he asks.
+   - **Remembers the place:** a persistent bookmark per document (key = content hash plus last path,
+     so a moved file still matches; position = chapter + paragraph + sentence offset), saved on
+     pause/stop/app exit and every few paragraphs. It survives restarts. "Carry on with my book" /
+     "continue reading <title>" resumes a sentence or two before the stop point. A `reading_list` tool
+     shows in-progress documents with their progress.
+   - **Owner decisions (2026-11-13):**
+     - **Bookmarks live on the HUB** (one owner-wide store, shared by all personas, keyed by content hash +
+       title/last path), so they follow him to other clients. The web page shows them in a
+       **"Reading" section in History or Memory**: title, source, chapter/position, last read, with
+       resume/delete (the owner is fine with either tab). They never enter the LLM's long-term memory
+       facts or the chat transcript beyond the one-line "Reading …" entry.
+     - **Her own persona voice** (the active persona's Breeze voice), no separate narrator voice.
+     - **No chat between chapters:** she reads straight through until the end, a stop/pause, or he
+       speaks.
+     - **No size limit:** extraction and hashing must stream (chapter by chapter, never the whole
+       book in memory or in one hub request), and only the bookmark plus the chunks being spoken go
+       to the hub.
 
 ## Quick wins
 
@@ -258,17 +301,18 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
     the next switch to Jahoda.
 15. **DONE 2026-11-13 — Speech bubble above the head, not over the face**: the bubble rides her live head
     (client/js/bubble.js: above the head > on the torso below the chin > top), never over the face band
-    (gated per frame by the capture harness `bubble` scenario). Owner decision for room above the head: the
-    desktop GROWS THE WINDOW UPWARD while a bubble shows (feet and her size unchanged; riko/bubble_room.py +
-    `/control/bubble-room`, one batched hyprctl call through `HyprlandSizer.dispatch_geometry`) and restores the
-    exact geometry ~1.5 s after it hides; never persisted; skipped in the roam strip, deferred while a scale
-    gesture / drag / sit is in flight; the new band is click-through except the bubble. Rules: docs/TOUCH.md
-    "Speech bubble placement"; evidence docs/evidence/bubble_placement_sample.png.
-    **Not yet seen live** (children may never drive the real compositor): owner to restart desktop.py and check
-    (a) the window grows up while she talks and returns exactly after, (b) clicks through the empty band reach
-    the window behind, (c) behaviour when her window sits at the very top of a monitor (grant is clamped →
-    bubble falls back to the chest), (d) no flicker on multi-sentence replies. Any glitch: first check the
-    desktop log for the `bubble-room` dispatch argv/grant.
+    (gated per frame by the capture harness `bubble` scenario). Owner decision 2026-11-13 REVISED after the
+    first design visibly moved her: instead of growing the window while a bubble shows, the desktop window
+    is PERMANENTLY taller — `desktop.bubble_headroom` px (default 160) of empty, click-through band above
+    her head from launch, constant px across scroll-zoom; the bubble is `above` on its FIRST frame and no
+    hyprctl dispatch happens between show and hide (`riko/bubble_room.py` + `/control/bubble-room` deleted;
+    rules: docs/TOUCH.md "Speech bubble headroom: the permanent band"; evidence
+    docs/evidence/bubble_placement_sample.png — hidden/1-line/6-line/after-hide, body px identical).
+    **Not yet seen live** (children may never drive the real compositor): owner to restart desktop.py and
+    check (a) she and the bubble never move when she talks, (b) clicks through the empty band reach the
+    window behind, (c) behaviour at the very top of a monitor (the band may clamp on scale-up, never on
+    talk), (d) no flicker on multi-sentence replies. Any glitch: first check the desktop log for unexpected
+    `window.resize` dispatches while a bubble is up — there should be none.
 16. **Reduce memory use** (owner report 2026-11-12): loading the desktop assistant uses over 1 GB of RAM,
     which is too high. First measure: per-process RSS/PSS of desktop.py and its web-view (renderer, GPU,
     utility) with the owner's avatar vs the sample avatar, idle and after a few minutes of chat. Then cut

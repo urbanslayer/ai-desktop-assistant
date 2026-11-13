@@ -123,6 +123,43 @@ export function placeBubble(opts) {
 }
 
 /**
+ * Band-capped content scroll (docs/TOUCH.md "Speech bubble headroom" →
+ * Long replies). A reply taller than the fixed band starts at the TOP,
+ * holds for `holdS` seconds, then scrolls at a constant pace so the LAST
+ * line is in view exactly when she finishes speaking (`speechS`). The
+ * caller runs this every frame and assigns the result to scrollTop, so
+ * the motion is smooth and the bubble itself never moves — only its
+ * content scrolls. Text that fits (overflowH <= 0) never scrolls.
+ *
+ *   { overflowH,   // scrollHeight - clientHeight in px (0 = fits)
+ *     elapsedS,    // seconds since the bubble appeared
+ *     speechS,     // seconds until she stops speaking this line
+ *     holdS = 1.0 }→ scrollTop px
+ */
+export function scrollTopFor({ overflowH, elapsedS, speechS, holdS = 1.0 }) {
+  if (!(overflowH > 0)) return 0;
+  const hold = Math.max(0, +holdS || 0);
+  // never scroll faster than 0.25 s end-to-end, whatever the speech guess
+  const total = speechS > hold + 0.25 ? speechS : hold + 0.25;
+  const p = clamp((Math.max(0, +elapsedS || 0) - hold) / (total - hold), 0, 1);
+  return overflowH * p;
+}
+
+/**
+ * How long she speaks this reply line: the reply's own `seconds` when the
+ * event carries one, else a reading-pace fallback (~`readCps` chars per
+ * second, never under `minS`). The page replaces this with the REAL spoken
+ * audio duration as soon as the reply's <audio> element reports it
+ * (durationchange) — this is the fallback the reviewer asked to keep.
+ */
+export function speechSeconds(seconds, text, readCps = 15, minS = 2) {
+  const s = Number(seconds);
+  if (Number.isFinite(s) && s > 0) return s;
+  const cps = readCps > 0 ? readCps : 15;
+  return Math.max(minS, String(text || '').length / cps);
+}
+
+/**
  * Temporal half (the page calls place()/reset() once per frame while the
  * bubble is shown, with the candidate map it computed for THIS frame):
  *

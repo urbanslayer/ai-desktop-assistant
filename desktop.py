@@ -40,14 +40,14 @@ import traceback
 from typing import Callable, Optional
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QGuiApplication,
+                           QIcon, QPainter, QPixmap, QRegion)
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QMenu,
                                QSystemTrayIcon)
 
 from riko import appstate, asr, avatar_scale, client_tools, hub_client, shortcuts, touch_desk
-from riko import bubble_room as bubble_room_mod
 from riko import tts, viewer
 from riko import roam as roam_state
 from riko.config import load_config
@@ -125,7 +125,8 @@ class AvatarPage(QWebEnginePage):
 
 
 class AvatarWindow(QWebEngineView):
-    def __init__(self, cfg, scale: float = avatar_scale.SCALE_DEFAULT):
+    def __init__(self, cfg, scale: float = avatar_scale.SCALE_DEFAULT,
+                 headroom: int = 0):
         super().__init__()
         # setPage() rather than the QWebEngineView(page) constructor: through the
         # constructor PySide6 keeps the view's own default page and our console
@@ -140,10 +141,13 @@ class AvatarWindow(QWebEngineView):
         # hips_y) + main()'s sit-edge poller arm hook.
         self._arb = touch_desk.PressArbiter()
         self.last_bbox: dict = {}
-        # main()'s speech-bubble headroom room (riko/bubble_room.py): a drag
-        # must invalidate its cached geometry so the release restores around
-        # WHERE THE USER LEFT HER.
-        self.bubble_room: Optional[bubble_room_mod.HyprlandBubbleRoom] = None
+        # Permanent speech-bubble band above her head, px (docs/TOUCH.md
+        # "Speech bubble headroom"): the window is body-size + this, from
+        # launch, ALWAYS. The empty band is masked out of input so clicks
+        # land on the windows behind, except over the bubble itself; main()
+        # rebuilds the mask whenever a /control/bbox post lands (band_dirty).
+        self.headroom = max(0, int(headroom))
+        self.band_dirty = False
         self.sit_state: dict = {"sitting": None}
         self.sit_watch: Optional[Callable[[], None]] = None
         self.on_focus: Optional[Callable[[], None]] = None  # chat.read report on focus (docs/TIMERS.md D)
@@ -155,10 +159,13 @@ class AvatarWindow(QWebEngineView):
         # the translucent background and leaves a black strip on resized Wayland windows.
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
         # Open at the persona's saved scroll-to-size (avatar_scale.json):
-        # base window x scale, same mapping the page's wheel drives later.
+        # base window x scale, same mapping the page's wheel drives later,
+        # PLUS the permanent bubble band on top (never scaled, never
+        # persisted as px — the feet line is what anchors the window).
         s = avatar_scale.clamp_scale(scale)
         self.resize(round(int(d.get("width", 420)) * s),
-                    round(int(d.get("height", 680)) * s))
+                    avatar_scale.window_height(int(d.get("height", 680)), s,
+                                               self.headroom))
 
         self.page().setBackgroundColor(Qt.GlobalColor.transparent)
         s = self.settings()
@@ -226,14 +233,48 @@ class AvatarWindow(QWebEngineView):
                 and event.button() == Qt.MouseButton.LeftButton):
             was_drag = self._arb.state == touch_desk.PressArbiter.MOVING
             self._arb.release(touch_desk.now_ms())   # never consume it
-            if was_drag:
-                if self.bubble_room is not None:
-                    # headroom bookkeeping: the window moved under us, so the
-                    # next bubble-room request re-reads the compositor first
-                    self.bubble_room.mark_dirty()
-                if self.sit_watch:
-                    self.sit_watch()   # 3 more s: the drop settles
+            if was_drag and self.sit_watch:
+                self.sit_watch()   # 3 more s: the drop settles
         return super().eventFilter(obj, event)
+
+    def rebuild_band_mask(self):
+        """Qt thread: shape the NORMAL window's INPUT region so the empty
+        bubble band above her head is click-through (docs/TOUCH.md
+        "Speech bubble headroom").
+
+        The mask goes on the QWindow (windowHandle()), NEVER on the QWidget:
+        Qt 6 documents QWindow::setMask as "a hint to the windowing system
+        that the application does not want to receive mouse or touch input
+        outside the given region" (doc.qt.io/qt-6/qwindow.html#setMask), and
+        QtWayland implements exactly that — QWaylandClient::QWaylandWindow::
+        setMask -> updateInputRegion -> wl_surface.set_input_region (see the
+        matching symbols in libQt6WaylandClient), so ALL pixels keep
+        painting. QWidget::setMask would also clip PAINTING (on X11 it
+        becomes the XShape BOUNDING shape): this region is rebuilt from ~10
+        Hz /control/bbox posts, so anything moving up faster — her head
+        during a hop, a raised hand, the bubble's tail/shadow just outside
+        its island rect — would be visibly cut off for a frame or more. The
+        widget mask is kept empty, always.
+
+        Everything from her live body/island top DOWN stays interactive —
+        her, the ticker button, and the bubble itself (a hit_extras island
+        from the page's bbox post). No band, no fresh bbox data, or strip
+        mode (RoamController shapes its own region) clears the mask.
+        Platforms that ignore the hint fall back to the old
+        swallow-everything padding behaviour, harmlessly."""
+        rects = None
+        if (self.headroom > 0 and self.isVisible()
+                and not getattr(self, "roam_strip", False)):
+            rects = touch_desk.band_mask_rects(self.last_bbox, self.headroom,
+                                               self.width(), self.height())
+        region = QRegion()
+        for x, y, w, h in (rects or []):
+            region += QRegion(x, y, w, h)
+        handle = self.windowHandle()
+        if handle is not None and region != handle.mask():
+            handle.setMask(region)   # an empty region clears the mask
+        if not self.mask().isEmpty():
+            self.setMask(QRegion())  # defensive: the widget mask must stay empty
 
     def js(self, code):
         self.page().runJavaScript(code)
@@ -598,6 +639,13 @@ class RoamController(QObject):
             print(f"[roam] enter_strip: place xid={self.xid:x}", flush=True)
             self._place(x, y, w, h)
             self.apply_bbox()          # empty region until the page posts one
+            # the strip shapes its OWN input region over xcb — a leftover Qt
+            # band mask (the QWindow input hint from the normal window) must
+            # not fight it (docs/TOUCH.md "Speech bubble headroom"). The
+            # QWidget mask is never set at all (paint-clip pitfall).
+            handle = self.win.windowHandle()
+            if handle is not None:
+                handle.setMask(QRegion())   # input-only clear
             # focus so keyboard shortcuts still reach her (no WM to do it for us)
             self._focus()
             self.in_strip = True
@@ -617,6 +665,12 @@ class RoamController(QObject):
         self.win.show()
         if self.on_leave:
             self.on_leave()   # main(): back to the scaled small window, not full width
+        # the floating window owns the band input hint again: restore it NOW
+        # (docs/TOUCH.md "Speech bubble headroom") instead of leaving the
+        # whole window click-capturing until the next /control/bbox post
+        self.win.roam_strip = False
+        self.win.band_dirty = True
+        self.win.rebuild_band_mask()
         print("[roam] back to the small window", flush=True)
 
     # ── X plumbing ─────────────────────────────────────────────────────
@@ -763,10 +817,15 @@ def handle_bbox_post(win, roamc, args: dict) -> dict:
     in NON-roam desktop mode too (the page posts the touch seam at ~10 Hz
     sampled / >=2 px changed since the roam strip stopped owning it).
     The roam controller then re-shapes the click-through input region from
-    the rect, but RoamController.apply_bbox() no-ops outside the strip, so
-    the floating window's input region/click-through is NOT touched here.
+    the rect, but RoamController.apply_bbox() no-ops outside the strip: in
+    the floating window the band mask (win.band_dirty above, rebuilt on the
+    Qt thread from touch_desk.band_mask_rects) is what keeps the empty band
+    above her head click-through.
     """
     win.last_bbox = args
+    # the permanent bubble band's click-through mask follows the newest
+    # body/island rects (Qt-thread timer rebuilds it; docs/TOUCH.md)
+    win.band_dirty = True
     try:
         roamc.update_bbox(args["x"], args["y"], args["w"], args["h"],
                           args.get("hit_extra"),
@@ -774,58 +833,6 @@ def handle_bbox_post(win, roamc, args: dict) -> dict:
     except (KeyError, TypeError, ValueError):
         return {"ok": False, "error": "bbox: need numeric x, y, w, h"}
     return {"ok": True}
-
-
-def handle_bubble_room_post(room, args, *, roam: bool, visible: bool,
-                            gesture: bool, emit=None) -> dict:
-    """The /control/bubble-room branch (docs/TOUCH.md "Speech bubble headroom").
-
-    The page (client/js/bubble_room.js) asks for N px of window ABOVE her
-    head while the speech bubble needs the above-head slot, and for 0 once the
-    bubble has been gone for a while.
-
-    `room` is the compositor answer: riko/bubble_room.HyprlandBubbleRoom under
-    Hyprland, where clients cannot place their own windows — its IO is plain
-    subprocesses, so it runs inline here and the reply carries the truth
-    (granted px, clamped by the monitor's usable top). `emit` is the X11/Qt
-    fallback (same optimistic shape as /control/avatar-scale): the request is
-    queued to the Qt thread and the reply carries what was ASKED — the page
-    reads the real size from its own canvas resize and its keep-alive
-    re-ask reconciles anything the WM refused. Neither available (a plain
-    browser tab, no window control) answers granted 0 so the page keeps the
-    chest placement instead of covering her face.
-
-    The desktop guards live HERE, not in the pure geometry: the roam strip
-    already slides beside her head (never grow the band), a hidden window has
-    nothing to grow, and a scale gesture in flight owns the window rect — all
-    three DEFER with the room unchanged, because the page re-asks on its
-    keep-alive (≤ ROOM_ASK_MS) and the bubble never covers her face meanwhile.
-    """
-    if room is None and emit is None:
-        return {"ok": True, "granted": 0, "reason": "no-desktop"}
-    if roam:
-        if room is not None:
-            room.abandon()      # the strip owns the window: forget our bookkeeping
-        else:
-            emit(0)             # release anything the floating window had grown
-        return {"ok": True, "granted": 0, "reason": "roam"}
-    if not visible:
-        return {"ok": True, "granted": room.granted if room else 0,
-                "reason": "hidden"}
-    if gesture:
-        return {"ok": True, "granted": room.granted if room else 0,
-                "reason": "gesture"}
-    try:
-        extra = int(round(float(args.get("extra"))))
-    except (TypeError, ValueError):    # missing, None or text
-        return {"ok": False, "error": "bubble-room: numeric extra (px)"}
-    if room is not None:
-        out = room.release() if extra <= 0 else room.apply(extra)
-        out.pop("argv", None)   # hyprctl argv is test evidence, not page payload
-        return out
-    emit(extra)
-    return {"ok": True, "granted": min(max(extra, 0), bubble_room_mod.MAX_EXTRA),
-            "reason": "queued"}
 
 
 def music_control_cmd(cmd: str, args: dict) -> dict:
@@ -1409,11 +1416,18 @@ def main():
     # scroll = window-size feature starts from where the owner left off.
     d = cfg.get("desktop") or {}
     base_w, base_h = int(d.get("width", 420)), int(d.get("height", 680))
+    # permanent speech-bubble band above her head (docs/TOUCH.md "Speech
+    # bubble headroom"): added ON TOP at every window size, from launch,
+    # never grown or shrunk while she talks. Only the BODY size above is
+    # her size; persisted state is the scale, so this can change between
+    # launches without her pixels drifting.
+    headroom = avatar_scale.headroom_px(d.get("bubble_headroom",
+                                               avatar_scale.HEADROOM_DEFAULT))
     pid0 = (hub_client.active_persona() or {}).get("id") or "default"
     scale0 = avatar_scale.clamp_scale(appstate.load_scale(pid0) or d.get("avatar_scale", 1.0))
-    win_w, win_h = round(base_w * scale0), round(base_h * scale0)
+    win_w, win_h = round(base_w * scale0), avatar_scale.window_height(base_h, scale0, headroom)
     ruled = False if _roam_wanted else _hyprland_rule(win_w, win_h)
-    win = AvatarWindow(cfg, scale=scale0)
+    win = AvatarWindow(cfg, scale=scale0, headroom=headroom)
     win.on_focus = hub_client.note_chat_read  # focus = her chat was seen (docs/TIMERS.md D)
     # Approvals answered by a physical key in her window resolve on key
     # RELEASE (the injected Enter must not collide with the held approval
@@ -1454,9 +1468,8 @@ def main():
     QTimer.singleShot(2500, sit_edge.arm)   # ... and once the page posts hips
 
     def show_window():
+        win.band_dirty = True   # (re)shape the bubble-band click-through mask
         if roamc.enabled and not roamc.in_strip:
-            if bubble_room is not None:
-                bubble_room.abandon()   # the strip is about to own the geometry
             roamc.enter_strip()      # strip flags + size + bottom-edge placement
             if roamc.in_strip:
                 win.roam_strip = True
@@ -1505,11 +1518,6 @@ def main():
         elif cmd == "reset-size":  # tray Reset size: the page resets scale +
             # camera and POSTs scale 1.0 back through /control/avatar-scale
             win.js("window.riko && riko.resetSize && riko.resetSize()")
-        elif cmd.startswith("bubble-room:"):   # speech-bubble headroom (X11/Qt)
-            try:
-                apply_bubble_room(int(cmd.partition(":")[2]))
-            except ValueError:
-                pass
         elif cmd.startswith("avatar-scale:"):  # scroll = zoom her (see below)
             parts = cmd.split(":")             # final:window:gesture-flag
             try:
@@ -1578,42 +1586,29 @@ def main():
     # the pure math: past the fit limit the size stops growing, nothing
     # else changes.
     scale_state = {"want": None, "applied": None, "cur": scale0}
-    scale_sizer = (avatar_scale.HyprlandSizer(base_w, base_h, APP_ID)
+    scale_sizer = (avatar_scale.HyprlandSizer(base_w, base_h, APP_ID,
+                                              headroom=headroom)
                    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl")
                    else None)
     scale_timer = QTimer()
     scale_timer.setSingleShot(True)
     scale_timer.setInterval(120)
 
-    # ── Speech-bubble headroom (docs/TOUCH.md) ───────────────────────────
-    # While the bubble needs the slot ABOVE her head the page asks this
-    # desktop for the missing px (client/js/bubble_room.js → POST
-    # /control/bubble-room); the window grows UPWARD (y -= extra, h += extra)
-    # so her size and her feet pixels never change, and the exact rect comes
-    # back when the bubble has been gone for a while. Under Hyprland the pure
-    # module does everything inline on the HTTP thread (subprocesses only,
-    # ONE batched hyprctl, nothing persisted); on X11/Qt the same pure state
-    # machine runs here on the Qt thread with win.resize()/win.move().
-    bubble_room = (bubble_room_mod.HyprlandBubbleRoom(scale_sizer)
-                   if scale_sizer is not None else None)
-    qt_room = bubble_room_mod.BubbleRoom()
-    win.bubble_room = bubble_room
-
-    def apply_bubble_room(extra):
-        """Qt thread (X11/Qt path): honour the page's headroom request."""
-        scr = win.screen() or QGuiApplication.primaryScreen()
-        g = scr.availableGeometry()
-        mon = (g.x(), g.y(), g.width(), g.height())
-        cur = (win.x(), win.y(), win.width(), win.height())
-        d = qt_room.want(extra, cur, mon) if extra > 0 else qt_room.released(cur, mon)
-        geom = d.get("geometry")
-        if geom and d["action"] in ("grow", "release"):
-            x, y, w, h = geom
-            win.resize(w, h)     # resize FIRST, then move: one bottom edge
-            win.move(x, y)       # never crosses the feet line twice
-            qt_room.applied(geom)
-            if d["action"] == "release":
-                qt_room.reset()
+    # ── Speech-bubble band mask (docs/TOUCH.md) ──────────────────────────
+    # The bubble band is part of the window from launch (no grow/restore
+    # dance at talk time). What IS dynamic: which px of it are interactive.
+    # The page's /control/bbox posts carry her live body rect + islands
+    # (bubble included); a 10 Hz Qt-thread timer turns the newest post into
+    # the window's input mask so the EMPTY band passes clicks through to
+    # the windows behind while she and the bubble stay clickable.
+    def refresh_band_mask():
+        if not win.band_dirty or roamc.in_strip or not win.isVisible():
+            return
+        win.band_dirty = False
+        win.rebuild_band_mask()
+    band_timer = QTimer()
+    band_timer.start(100)
+    band_timer.timeout.connect(refresh_band_mask)
 
     def apply_avatar_scale(scale, window_scale=None, persist=True):
         """Qt thread: put the window (or the roam strip) at the request.
@@ -1632,13 +1627,10 @@ def main():
             x, y, w, h = avatar_scale.scaled_geometry(
                 (g.x(), g.y(), g.width(), g.height()),
                 (win.x(), win.y(), win.width(), win.height()), base_w, base_h,
-                ws, max_scale=avatar_scale.WINDOW_SCALE_MAX)
+                ws, max_scale=avatar_scale.WINDOW_SCALE_MAX, extra_h=headroom)
             win.resize(w, h)
             win.move(x, y)   # grow upward from the feet where the WM allows it
-            if qt_room.base is not None:
-                # same rule as the Hyprland path above: the room re-measures
-                # itself from the new normal size on the page's next ask
-                qt_room.rebase(round(base_w * s), round(base_h * s))
+            win.band_dirty = True   # the band's interactive px moved with h
         if persist:
             pid = (hub_client.active_persona() or {}).get("id") or "default"
             appstate.save_scale(pid, s)
@@ -1848,24 +1840,6 @@ def main():
             # song ticker: page's transport button / late-open seed. Module-
             # level music_control_cmd (unit-tested; bug E regression).
             return music_control_cmd(cmd, args)
-        elif cmd == "bubble-room":
-            # speech-bubble headroom (docs/TOUCH.md): the page asks for N px
-            # of window above her head while a bubble needs the above-head
-            # slot, 0 to give it back. {extra: px}. Reply {ok, granted,
-            # reason}: granted is what the desktop REALLY has room for (the
-            # monitor's usable top clamps it), so the page keeps the chest
-            # placement rather than covering her face. Deferred (reason
-            # roam/hidden/gesture) while something else owns the window rect;
-            # the page's keep-alive (<= 500 ms) re-asks, so a FIT or a drag
-            # that overwrote the grown rect is repaired on its own.
-            in_gesture = (scale_state["want"] is not None
-                          and (scale_state["want"][2]
-                               or scale_state["want"] != scale_state["applied"]))
-            return handle_bubble_room_post(
-                bubble_room, args, roam=roamc.in_strip, visible=win.isVisible(),
-                gesture=in_gesture,
-                emit=None if in_gesture else
-                (lambda e: bridge.command.emit(f"bubble-room:{int(e)}")))
         elif cmd == "avatar-scale":
             # scroll over her = her zoom: the PAGE renders the visual zoom
             # every frame and asks the desktop only for WINDOW moves at
@@ -1893,11 +1867,10 @@ def main():
                 res = scale_sizer.apply(w)
                 if res.get("ok") and not gesture:
                     scale_state["cur"] = s
-                    # a FIT changed her NORMAL window size while a bubble was
-                    # up: the headroom is measured from the new size, so the
-                    # page's next keep-alive re-grows around it (feet kept)
-                    if bubble_room is not None:
-                        bubble_room.rebase(round(base_w * s), round(base_h * s))
+                    # the band kept its px through the gesture; her body
+                    # region moved, so re-shape the click-through mask from
+                    # the page's next bbox post
+                    win.band_dirty = True
                     pid = (hub_client.active_persona() or {}).get("id") or "default"
                     appstate.save_scale(pid, s)
                 return {"ok": bool(res.get("ok")), "scale": s,
