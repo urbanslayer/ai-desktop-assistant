@@ -522,3 +522,127 @@ def test_prompt_hint_only_on_matching_request(tmp_path, fake_llm):
     client.post("/api/chat", json={"text": "wave at me!"})
     sys = fake_llm.chat_requests[-1]["messages"][0]["content"]
     assert hint not in sys
+
+
+# ── custom moves: drafts on request (docs/SELF_ANIMATION.md) ────────────────
+#
+# The live owner bug: 'can you try a little hop for me, please?' answered a
+# spoken stage direction with actions [] because drafts were invisible to
+# the prompt, the tag resolver and the asked-for fallback alike.
+
+CUSTOM = ["victory_leap", "simple_hop"]   # playback-priority: kept, draft
+
+CUSTOM_REQUEST_TABLE = [
+    # requests (the first is the owner's exact message)
+    ("can you try a little hop for me, please?", "simple_hop"),
+    ("do your victory leap", "victory_leap"),
+    ("show me your simple hop", "simple_hop"),
+    ("simple hop again please", "simple_hop"),
+    ("could you do the victory leap for me", "victory_leap"),
+    ("hop again", "simple_hop"),
+    ("try your victory leap", "victory_leap"),
+    ("please do a little hop", "simple_hop"),
+    ("give me the victory leap", "victory_leap"),
+    # mentions, NOT requests
+    ("I hopped on a train", None),
+    ("hopping on a train later", None),
+    ("what is a simple hop?", None),
+    ("the victory leap was cool", None),
+    ("did you see my victory leap?", None),
+    ("I love victory", None),
+    ("can you try something simple?", None),
+    ("do you want to hop in?", None),
+    ("my friend does a victory leap in football", None),
+    ("tell me about the hopscotch game", None),
+]
+
+
+@pytest.mark.parametrize("text,want", CUSTOM_REQUEST_TABLE,
+                         ids=[t[:28] for t, _ in CUSTOM_REQUEST_TABLE])
+def test_custom_request_matcher_table(text, want):
+    assert body_mod.detect_custom_request(text, CUSTOM) == want
+
+
+def test_custom_request_priority_and_empty():
+    # names are tried in the given (kept-first, newest-first) priority
+    # order: with two same-headed names, the first listed wins
+    assert body_mod.detect_custom_request(
+        "hop again", ["a_hop", "b_hop"]) == "a_hop"
+    assert body_mod.detect_custom_request(
+        "hop again", ["b_hop", "a_hop"]) == "b_hop"
+    # only the name whose words actually occur fires at all
+    assert body_mod.detect_custom_request(
+        "do your victory leap", ["victory_leap", "leap_d"]) == "victory_leap"
+    assert body_mod.detect_custom_request("hop!", []) is None
+    assert body_mod.detect_custom_request("", CUSTOM) is None
+    # names with odd characters never blow up
+    assert body_mod.detect_custom_request("hop please", ["bonheur_été"]) is None
+
+
+def test_apply_asked_custom_moves():
+    # asked for a draft: forced at the front with the custom gesture shape
+    out = body_mod.apply_asked("can you try a little hop for me, please?",
+                               [], B, CUSTOM)
+    assert out == [{"name": "simple_hop", "at": 0.0, "asked": True,
+                    "type": "gesture", "custom": True}]
+    # model tagged it: just flag it, no duplicate
+    acts = [{"name": "simple_hop", "at": 0.2, "type": "gesture", "custom": True}]
+    out = body_mod.apply_asked("do the simple hop", acts, B, CUSTOM)
+    assert out == [{"name": "simple_hop", "at": 0.2, "type": "gesture",
+                    "custom": True, "asked": True}]
+    # a built-in request wins when both a built-in and a custom name match
+    out = body_mod.apply_asked("wave at me", [], B, ["happy_wave"])
+    assert out == [{"name": "wave", "at": 0.0, "asked": True}]
+    # no custom set given (no body online / not embodied): untouched
+    assert body_mod.apply_asked("can you try a little hop?", [], B) == []
+    # a mention stays untouched
+    assert body_mod.apply_asked("I hopped on a train", [], B, CUSTOM) == []
+
+
+def test_custom_star_stage_direction_plays_move():
+    # the owner-exact reply: stage direction at the head becomes the action
+    rep = ("*does the simple hop \u2014 little crouch, spring off the ground, "
+           "soft landing* There we go, just for you.")
+    clean, acts, ign = body_mod.parse_actions(rep, B, CUSTOM)
+    assert clean == "There we go, just for you."
+    assert acts == [{"name": "simple_hop", "at": 0.0, "type": "gesture",
+                     "custom": True}]
+    assert ign == []
+    # bare head-word emote form plays too
+    clean, acts, _ = body_mod.parse_actions("*hops* there!", B, CUSTOM)
+    assert clean == "there!"
+    assert acts[0]["name"] == "simple_hop" and acts[0]["custom"] is True
+    # kept moves are covered the same way
+    _, acts, _ = body_mod.parse_actions("*does your victory leap!* wow", B, CUSTOM)
+    assert acts[0]["name"] == "victory_leap"
+    # mid-sentence asterisks stay prose (conservative: clause start only)
+    clean, acts, _ = body_mod.parse_actions("I like *the hop pillow* a lot",
+                                            B, CUSTOM)
+    assert acts == [] and "*the hop pillow*" in clean
+    # a move that is not playable for this persona/model stays prose
+    clean, acts, _ = body_mod.parse_actions("*does the simple hop* ok", B,
+                                            ["victory_leap"])
+    assert acts == [] and "simple hop" in clean
+    # no custom set: built-in verb table behaviour unchanged
+    _, acts, _ = body_mod.parse_actions("*waves* hi", B)
+    assert acts == [{"name": "wave", "at": 0.0}]
+
+
+def test_body_prompt_lists_drafts_separately():
+    p = body_mod.body_prompt(["wave"], custom_actions=["victory_leap"],
+                             draft_actions=["simple_hop"])
+    assert "Drafts you made, not kept yet: simple_hop" in p
+    assert "only when the owner asks for it" in p
+    # drafts never join the spontaneous-repertoire line
+    kept_line = [ln for ln in p.split("\n") if "Your custom moves" in ln][0]
+    assert "simple_hop" not in kept_line
+    # no drafts -> no draft line at all
+    assert "Drafts" not in body_mod.body_prompt(["wave"],
+                                                custom_actions=["victory_leap"])
+    assert "Drafts" not in body_mod.body_prompt(["wave"])
+
+
+def test_custom_request_hint_text():
+    assert body_mod.custom_request_hint("simple_hop") == (
+        "The user just asked you to play your custom move simple_hop: "
+        "include [act:simple_hop] in your reply.")

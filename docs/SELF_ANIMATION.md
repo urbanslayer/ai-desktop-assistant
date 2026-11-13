@@ -10,7 +10,8 @@ models on eve: MoMask / T2M-GPT / MotionGPT / HY-Motion → VRMA) stays **plan o
   her keyframes, saves them as a **draft**, and she **performs it right away as a preview**, then asks whether to
   keep it. "Keep it" → `keep_animation`. "No" / "delete it" → `delete_animation`.
 - Kept animations play later like the built-ins: she can use `[act:victory_dance]` in replies, or the owner asks
-  "do your curtsy".
+  "do your curtsy". **Drafts play on request** (2026-11 fix, see "Drafts are playable on request" below): the
+  prompt lists them separately and asks for them by name words — but never offers them spontaneously.
 - **Per avatar:** animations belong to a persona **and** the avatar model they were made on (sha256 of the persona's
   VRM file, computed by the hub). Switching model shows only that model's set. `adapt_animation(name, from_model)`
   copies one from another model of the same persona (humanoid normalized bones → same keyframes, re-clamped).
@@ -169,7 +170,8 @@ startup** (idempotent; logs the row count).
 - Tools: `create_animation(animation)`, `keep_animation(name)`, `delete_animation(name)`, `list_animations()`,
   `adapt_animation(name, from_model?)`. create → saved as draft (or kept if `auto_keep`) and the reply carries the
   play action `{type:"gesture", name, custom:true, preview:true}`.
-- Action tags: `hub/body.py` accepts `[act:<name>]` for this persona's **kept** animations on the current model and
+- Action tags: `hub/body.py` accepts `[act:<name>]` for this persona's **playable** animations on the current
+  model (kept + draft — a draft only plays when asked, see "Drafts are playable on request") and
   emits `{type:"gesture", name, custom:true}`; unknown names are still dropped.
 
 ### Desktop + page (owned by A6-page)
@@ -347,6 +349,57 @@ sinks to 9 % H below standing within 0.2 s (landing crouch), held 0.25 s, recove
   `thighPitchFwdDeg ≥ −2`, `spinePitchFwdDeg ≥ −2` while crouched, plus the existing planted-foot bounds
   (≤ 1 cm vertical, ≤ 2 cm xz drift) and knee-flex windows. Captured green on the sample avatar,
   Furina and the owner's active model (`final/*_hop`, sheet `docs/evidence/hop_legs_sample.png`).
+
+## Drafts are playable on request (2026-11 live bug fix) — contract
+
+Owner report: "can you try a little hop for me, please?" with `simple_hop` a **draft**
+answered "*does the simple hop — little crouch, spring off the ground, soft landing*
+There we go…" with `actions: []` — she role-played the move and the TTS read the stage
+direction aloud. Cause: kept-only visibility. `hub/server.py` fed only `status="kept"`
+names to `body_prompt`/`parse_actions`, and the asked-for fallback (`body.detect_action_request`)
+only knew built-in verbs.
+
+Contract now (docs/BODY.md §3/§5 apply unchanged):
+
+- **Playable set** = every animation of the persona on the model the clients wear
+  (kept **and** draft), in `Store.list_animations` order — kept first, then drafts,
+  newest first. `[act:<name>]`, bare `[name]` and `[action:<name>]` tags resolve
+  against this set, server side. The desktop already caches drafts
+  (`riko/hub_client.py persona_animations` requests `status=all`) and
+  `setCustomAnimations` registers everything served, so the page plays any served
+  name regardless of status — no client change.
+- **Consent flow unchanged**: the prompt lists kept moves as the repertoire
+  ("Your custom moves (animations you made): …") and drafts in a separate line —
+  "Drafts you made, not kept yet: … — NOT part of your repertoire; play one with
+  [act:<name>] only when the owner asks for it by name." Drafts never enter her
+  spontaneous repertoire.
+- **Asked-for custom matcher** (`body.detect_custom_request` / `custom_request_hint` /
+  `apply_asked(…, custom_actions=…)`): the same conservative request grammar as the
+  built-ins, keyed on the NAME — the full name phrase anywhere in a request form, or
+  the head word (last token: hop, leap, curtsy) in verb forms (hops/hopping/hopped)
+  as the clause's action word. A built-in request wins ties; among custom names the
+  playback-priority order decides (kept, then newest). Mentions must not fire
+  ("I hopped on a train", "what is a simple hop?", "the victory leap was cool").
+  When the reply carries no matching tag, `apply_asked` adds
+  `{name, at: 0, asked: true, type: "gesture", custom: true}`; the model's own tag is
+  just flagged `asked`. Needs an embodied persona with a body client online
+  (empty set otherwise), so web-only chats never force-play.
+- **Role-play guard / speech**: a clause-initial `*asterisk*` span naming a playable
+  custom move (`*does the simple hop — …*`, `*hops*`) is recorded as that custom
+  action and STRIPPED from the reply — `parse_actions` runs before
+  `_speech.speech_text`, so the stage direction can never be read aloud again (the
+  `_ASTERISK` inner cap grew 40→80 chars to cover full stage directions). Mid-sentence
+  asterisks stay prose; names not playable for this persona/model stay prose.
+
+Regression: `tests/test_hub_body.py` (`test_custom_request_matcher_table` incl. the
+owner's exact sentence + negatives, `test_custom_request_priority_and_empty`,
+`test_apply_asked_custom_moves`, `test_custom_star_stage_direction_plays_move`,
+`test_body_prompt_lists_drafts_separately`) and `tests/test_hub_animations.py`
+(`test_act_tag_resolves_for_playable_custom_names`,
+`test_chat_turn_custom_tag_resolves_for_draft_and_kept`,
+`test_chat_turn_asked_draft_hop_actually_plays` — the full owner exchange through
+`/api/chat` with a fake LLM: action forced, stage direction absent from reply AND
+speech, prompt carries the draft line + hint — and `test_chat_turn_custom_mention_does_not_play`).
 
 ## Rules for both children
 

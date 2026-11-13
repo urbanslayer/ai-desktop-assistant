@@ -1550,18 +1550,32 @@ def create_app(data_dir, api_key: str | None = None,
         # AND the persona is embodied; the appearance line always (text-only
         # chats can describe her too).
         body_actions = clients_hub.body_actions()
-        # kept custom animations on the model the clients are wearing
-        # (docs/SELF_ANIMATION.md): [act:<name>] tags resolve against these
-        custom_moves = sorted(r["name"] for r in store.list_animations(
-            pid, anim_sha(pid), status="kept"))
+        # Custom animations on the model the clients are wearing
+        # (docs/SELF_ANIMATION.md): [act:<name>] tags resolve against every
+        # playable name (kept + draft — a draft only plays when asked), in
+        # the store's playback-priority order (kept first, newest first).
+        custom_rows = store.list_animations(pid, anim_sha(pid))
+        custom_playable = [r["name"] for r in custom_rows]
+        custom_moves = sorted(r["name"] for r in custom_rows
+                              if r["status"] == "kept")
+        custom_drafts = sorted(r["name"] for r in custom_rows
+                               if r["status"] != "kept")
         if persona.get("embodied", True) and body_actions:
-            system += "\n\n" + _body.body_prompt(body_actions,
-                                                  custom_actions=custom_moves)
+            system += "\n\n" + _body.body_prompt(
+                body_actions, custom_actions=custom_moves,
+                draft_actions=custom_drafts)
             # one-line nudge when this very message asks for a gesture:
-            # cheap and raises tag compliance
+            # cheap and raises tag compliance. An asked-for CUSTOM move
+            # (kept or draft, matched by name words) gets the same nudge;
+            # a built-in request wins when both match.
             asked_for = _body.detect_action_request(text, body_actions)
             if asked_for:
                 system += "\n\n" + _body.request_hint(asked_for)
+            else:
+                asked_custom = _body.detect_custom_request(
+                    text, custom_playable)
+                if asked_custom:
+                    system += "\n\n" + _body.custom_request_hint(asked_custom)
         appearance = str(persona.get("appearance") or "").strip()
         if appearance:
             system += "\n\n" + _body.appearance_prompt(appearance)
@@ -1891,11 +1905,11 @@ def create_app(data_dir, api_key: str | None = None,
         # the emotion tag never reaches the stored reply or the TTS
         emotion, answer = _emotion.parse_emotion(out["text"])
         # body actions are parsed from the FINAL reply only (the tool loop
-        # may have streamed several model turns)
+        # may have streamed several model turns). Draft names are in the
+        # playable set: the prompt only offers kept ones, but a reply that
+        # tags a draft (asked-for) must resolve (docs/SELF_ANIMATION.md).
         answer, actions, ignored = _body.parse_actions(
-            answer, body_actions,
-            custom_actions=[r["name"] for r in store.list_animations(
-                pid, anim_sha(pid), status="kept")])
+            answer, body_actions, custom_actions=custom_playable)
         pv = anim_capture.get("preview_action")
         if (pv and len(actions) < _body.MAX_ACTIONS
                 and all(a.get("name") != pv["name"] for a in actions)):
@@ -1909,7 +1923,10 @@ def create_app(data_dir, api_key: str | None = None,
         # flagged. Only for embodied personas with a body that can play it
         # (empty set otherwise).
         actions = _body.apply_asked(
-            text, actions, body_actions if persona.get("embodied", True) else [])
+            text, actions, body_actions if persona.get("embodied", True) else [],
+            custom_actions=(custom_playable
+                            if persona.get("embodied", True) and body_actions
+                            else []))
         # TTS floor: the store and the audio routes must never see an empty
         # reply — breeze-tts rejects an empty input (HTTP 400 'input is
         # required'). A cut-off stream can arrive as '' even after brain's
@@ -2159,7 +2176,7 @@ def create_app(data_dir, api_key: str | None = None,
                 answer, actions, ignored = _body.parse_actions(
                     answer, body_actions,
                     custom_actions=[r["name"] for r in store.list_animations(
-                        pid, anim_sha(pid), status="kept")])
+                        pid, anim_sha(pid))])
                 if ignored:
                     log.info("[touch] ignored_actions persona=%s names=%s",
                              pid, ",".join(ignored))

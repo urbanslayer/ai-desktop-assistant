@@ -678,7 +678,7 @@ def test_animations_auto_keep_setting(hub):
 
 # ── [act:<name>] action tags (docs/BODY.md + SELF_ANIMATION.md) ─────────────
 
-def test_act_tag_only_resolves_for_kept_custom_names():
+def test_act_tag_resolves_for_playable_custom_names():
     kept = {"victory_dance"}
     clean, actions, ignored = _body.parse_actions(
         "Look! [act:victory_dance] wasn't that cool?", [], kept)
@@ -688,7 +688,14 @@ def test_act_tag_only_resolves_for_kept_custom_names():
     assert abs(actions[0]["at"] - 6 / len(clean)) < 0.05
     assert ignored == []
 
-    # draft / unknown names: stripped + ignored, never played
+    # a DRAFT the server passes as playable resolves too (asked-for drafts
+    # are playable, docs/SELF_ANIMATION.md)
+    _, actions, ignored = _body.parse_actions("[act:simple_hop] hi", [],
+                                              {"simple_hop"})
+    assert actions and actions[0]["name"] == "simple_hop"
+    assert actions[0]["custom"] is True and ignored == []
+
+    # unknown names: stripped + ignored, never played
     _, actions, ignored = _body.parse_actions("[act:somedance] hi", [], kept)
     assert actions == [] and ignored == ["somedance"]
 
@@ -709,7 +716,7 @@ def test_body_prompt_lists_custom_moves():
     assert "[act:" not in _body.body_prompt(["wave"])
 
 
-def test_chat_turn_custom_tag_only_when_kept_on_current_model(tmp_path):
+def test_chat_turn_custom_tag_resolves_for_draft_and_kept(tmp_path):
     from test_hub_tools import ScriptedLLM
     reply = "Ta-da! [act:victory_dance]"
     llm = ScriptedLLM([{"content": reply}])
@@ -723,7 +730,11 @@ def test_chat_turn_custom_tag_only_when_kept_on_current_model(tmp_path):
     assert r.status_code == 201
     res = client.post("/api/chat", json={"text": "show me something"}).json()
     assert "victory_dance" not in res["reply"]
-    assert res["actions"] == []                 # draft: not taggable yet
+    # DRAFT names resolve too: an asked-for draft must be playable
+    # (docs/SELF_ANIMATION.md); the consent flow survives because the
+    # prompt lists drafts separately as not-spontaneous.
+    assert any(a["name"] == "victory_dance" and a.get("custom") is True
+               for a in res["actions"])
 
     assert client.put("/api/personas/riko/animations/victory_dance",
                       json={"status": "kept"}).status_code == 200
@@ -731,12 +742,92 @@ def test_chat_turn_custom_tag_only_when_kept_on_current_model(tmp_path):
     assert any(a["name"] == "victory_dance" and a.get("custom") is True
                and a.get("type") == "gesture" for a in res["actions"])
 
-    # upload a different avatar → the kept animation is on another model:
-    # the tag no longer resolves
+    # upload a different avatar → the animation is on another model:
+    # the tag no longer resolves at all (kept or draft)
     client.put("/api/personas/riko/avatar",
                files={"file": ("x.vrm", VRM_BYTES, "model/gltf-binary")})
     res = client.post("/api/chat", json={"text": "again!"}).json()
     assert res["actions"] == []
+    llm.stop()
+
+
+def test_chat_turn_asked_draft_hop_actually_plays(tmp_path):
+    """The live owner bug (2026-11): 'can you try a little hop for me,
+    please?' answered with a spoken stage direction and actions [] —
+    an asked-for DRAFT must play (docs/SELF_ANIMATION.md)."""
+    from test_hub_tools import ScriptedLLM
+    owner_reply = (
+        "*does the simple hop \u2014 little crouch, spring off the ground, "
+        "soft landing* There we go, just for you. That draft's still "
+        "floating around in my collection if you ever decide you want it "
+        "permanent...")
+    llm = ScriptedLLM([{"content": owner_reply}])
+    client = TestClient(create_app(
+        tmp_path / "hubdata", api_key=None,
+        llm_defaults={"base_url": llm.base_url, "model": "auto"},
+        tools_defaults={"searxng_url": ""}))
+    assert client.post("/api/personas",
+                       json={"name": "Riko"}).status_code in (200, 201, 409)
+    assert client.post("/api/personas/riko/animations",
+                       json=simple_doc(name="simple_hop",
+                                       description="a little hop")
+                       ).status_code == 201        # DRAFT (no auto_keep)
+    assert client.post("/api/personas/riko/animations",
+                       json=simple_doc(name="victory_leap")
+                       ).status_code == 201
+    assert client.put("/api/personas/riko/animations/victory_leap",
+                      json={"status": "kept"}).status_code == 200
+    assert client.post("/api/clients/desk1/register", json={
+        "name": "desk1", "kind": "desktop", "tools": [],
+        "body": {"actions": ["wave"],
+                 "expressions": ["happy"]}}).status_code == 200
+
+    res = client.post("/api/chat", json={
+        "text": "can you try a little hop for me, please?"}).json()
+    # the asked-for draft plays: the stage direction became the action
+    assert [a for a in res["actions"] if a["name"] == "simple_hop"] == [
+        {"name": "simple_hop", "at": 0.0, "type": "gesture",
+         "custom": True, "asked": True}]
+    # and is NOT read aloud: bubble reply and speech both lose the emote
+    assert res["reply"] == ("There we go, just for you. That draft's still "
+                            "floating around in my collection if you ever "
+                            "decide you want it permanent...")
+    assert "does the simple hop" not in res["speech"]
+    assert "crouch" not in res["speech"]
+    # the prompt lists drafts separately and hints the asked-for draft
+    sys = llm.chat_requests[0]["messages"][0]["content"]
+    assert "Drafts you made, not kept yet: simple_hop" in sys
+    assert "Your custom moves (animations you made): victory_leap" in sys
+    assert "only when the owner asks for it" in sys
+    assert ("The user just asked you to play your custom move simple_hop"
+            in sys)
+    llm.stop()
+
+
+def test_chat_turn_custom_mention_does_not_play(tmp_path):
+    """No false positive: a mention of the move does not force-play it."""
+    from test_hub_tools import ScriptedLLM
+    llm = ScriptedLLM([{"content": "Hehe, that was fun."}])
+    client = TestClient(create_app(
+        tmp_path / "hubdata", api_key=None,
+        llm_defaults={"base_url": llm.base_url, "model": "auto"},
+        tools_defaults={"searxng_url": ""}))
+    assert client.post("/api/personas",
+                       json={"name": "Riko"}).status_code in (200, 201, 409)
+    assert client.post("/api/personas/riko/animations",
+                       json=simple_doc(name="simple_hop")
+                       ).status_code == 201
+    assert client.post("/api/clients/desk1/register", json={
+        "name": "desk1", "kind": "desktop", "tools": [],
+        "body": {"actions": ["wave"],
+                 "expressions": ["happy"]}}).status_code == 200
+    res = client.post("/api/chat", json={
+        "text": "I hopped on a train today, it was loud"}).json()
+    assert res["actions"] == []
+    assert "I hopped on a train" in res["reply"] or res["reply"]
+    sys = llm.chat_requests[0]["messages"][0]["content"]
+    assert "custom move simple_hop" not in sys      # no hint on mentions
+    llm.stop()
 
 
 # ── tools: create/keep/delete/list/adapt (docs/SELF_ANIMATION.md) ───────────
