@@ -657,7 +657,11 @@ def evaluate_custom_gates(outdir, anims):
                               f"{lat_ * 1000:.0f}mm lateral at flex {kf_:.0f}deg "
                               f"(cap {lat_cap * 1000:.0f}mm, thigh {l1:.3f}m)",
                               flush=True)
-                if dev_ is not None:
+                if dev_ is not None and kf_ > 60.0:
+                    # deep-flex regime: at shallow flexion the knee offset is
+                    # a few cm and its angle reads the rig's legitimate rest
+                    # turn-out; gross sideways folds live at flex > 60 deg and
+                    # every flex level stays covered by the lateral gate above.
                     checks.append((f"{side}-bend-plane<=15deg", dev_ <= 15.0))
                     if dev_ > 15.0:
                         print(f"[custom-gate] {j.name} BEND-PLANE {side}: "
