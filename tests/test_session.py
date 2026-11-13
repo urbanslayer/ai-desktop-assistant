@@ -28,11 +28,16 @@ def turn_env(monkeypatch, fake_hub, tmp_path):
 
 
 def collect_events(url, got, want_types, timeout=20):
-    """Poll /next, appending to `got`, until every wanted event type has arrived."""
+    """Poll /next, appending to `got`, until every wanted event type has arrived.
+
+    Polls /next?r=1: the test 'page' is audio-ready (the flag the real page
+    raises only once frames paint and the AudioContext clock advances), so
+    greeting tests that wait for readiness are not stuck on their fallback.
+    """
     deadline = time.monotonic() + timeout
     seen = {e["type"] for e in got}
     while time.monotonic() < deadline and not want_types <= seen:
-        for e in requests.get(f"{url}/next", timeout=5).json()["events"]:
+        for e in requests.get(f"{url}/next?r=1", timeout=5).json()["events"]:
             got.append(e)
             seen.add(e["type"])
         time.sleep(0.05)
@@ -279,6 +284,36 @@ def test_greet_on_start_can_be_switched_off(turn_env):
         time.sleep(0.05)
     assert not [e for e in drain if e["type"] == "say"], f"she greeted despite greet_on_start: false -> {drain}"
     assert fake_hub.audio_requests == []  # no voice work at all
+
+
+def test_greet_on_start_waits_for_the_page_audio_ready_flag(turn_env, monkeypatch):
+    # Startup-greeting bug: page_open() alone turns true long before audio
+    # can play, and the greeting head was burned into silent dead air. The
+    # page marks /next?r=1 when it is AUDIO-READY; the hello must wait for it.
+    cfg, url, fake_hub = turn_env
+    cfg["tts"] = "none"
+    s = session.Session(cfg, source="desktop")
+    ready_after = time.monotonic() + 1.0  # a page still inside the dead-air window
+    monkeypatch.setattr(viewer, "page_ready", lambda: time.monotonic() >= ready_after)
+    s.greet_on_start()
+    t0 = time.monotonic()
+    events = collect_events(url, [], {"say"})
+    waited = time.monotonic() - t0
+    say = next(e for e in events if e["type"] == "say")
+    assert say["text"] == "Riko here. Miss me, senpai?"
+    assert waited >= 0.9, f"greeted {waited:.2f}s in, before the page was audio-ready"
+
+
+def test_greet_on_start_greets_anyway_when_the_page_never_reports_ready(turn_env, monkeypatch):
+    # Fallback: an old/odd page that never marks its polls ?r=1 must not cost
+    # her the hello forever — after ready_timeout she greets anyway.
+    cfg, url, fake_hub = turn_env
+    cfg["tts"] = "none"
+    s = session.Session(cfg, source="desktop")
+    monkeypatch.setattr(viewer, "page_ready", lambda: False)
+    s.greet_on_start(ready_timeout=0.5)
+    events = collect_events(url, [], {"say"}, timeout=10)
+    assert any(e["type"] == "say" for e in events), "never greeted after the fallback timeout"
 
 
 # ── reply body actions (docs/BODY.md §5) ─────────────────────────────────

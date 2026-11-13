@@ -58,6 +58,24 @@ def test_next_drains_events(base_url):
     assert requests.get(f"{base_url}/next", timeout=5).json()["events"] == []
 
 
+def test_page_ready_tracks_the_next_r1_flag(base_url):
+    # The page marks its polls /next?r=1 only when audio can ACTUALLY play
+    # (VRM attached, frames painting, AudioContext clock advancing —
+    # client/js/voice_gate.js). page_ready() follows exactly that flag, and
+    # only that flag: greet_on_start waits for it so the startup greeting
+    # never lands in the silent dead air (only-hear-the-tail bug).
+    viewer._page_ready_seen = float("-inf")
+    requests.get(f"{base_url}/next", timeout=5)
+    assert viewer.page_open(), "plain polls keep page_open"
+    assert not viewer.page_ready(), "plain polls are NOT audio-readiness"
+    requests.get(f"{base_url}/next?r=1", timeout=5)
+    assert viewer.page_ready()
+    viewer._page_ready_seen = float("-inf")
+    requests.get(f"{base_url}/next?rr=1", timeout=5)  # lookalike query, no flag
+    assert not viewer.page_ready()
+    assert requests.get(f"{base_url}/next?r=1", timeout=5).json()["events"] == []
+
+
 def test_settings_returns_desktop_section_plus_active_persona(base_url, hub_connected):
     from riko.shortcuts import resolve
     defaults, _ = resolve(None, warn=False)
