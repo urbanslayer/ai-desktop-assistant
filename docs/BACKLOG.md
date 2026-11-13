@@ -246,11 +246,19 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
      so a moved file still matches; position = chapter + paragraph + sentence offset), saved on
      pause/stop/app exit and every few paragraphs. It survives restarts. "Carry on with my book" /
      "continue reading <title>" resumes a sentence or two before the stop point. A `reading_list` tool
-     shows in-progress documents with their progress. Stored on the desktop (`~/.config/riko`, env
-     override for tests) or on the hub (follows him to the Android client). Owner decision needed.
-   - **Open questions for the owner:** bookmark storage on the PC vs the hub; narrator voice = persona
-     voice or a chosen reading voice; whether she may comment between chapters or reads straight
-     through; max document size.
+     shows in-progress documents with their progress.
+   - **Owner decisions (2026-11-13):**
+     - **Bookmarks live on the HUB** (one owner-wide store, shared by all personas, keyed by content hash +
+       title/last path), so they follow him to other clients. The web page shows them in a
+       **"Reading" section in History or Memory**: title, source, chapter/position, last read, with
+       resume/delete (the owner is fine with either tab). They never enter the LLM's long-term memory
+       facts or the chat transcript beyond the one-line "Reading …" entry.
+     - **Her own persona voice** (the active persona's Breeze voice), no separate narrator voice.
+     - **No chat between chapters:** she reads straight through until the end, a stop/pause, or he
+       speaks.
+     - **No size limit:** extraction and hashing must stream (chapter by chapter, never the whole
+       book in memory or in one hub request), and only the bookmark plus the chunks being spoken go
+       to the hub.
 
 ## Quick wins
 
