@@ -873,6 +873,19 @@ export class PoseLayer {
     return arm || null;
   }
 
+  /** Unit OUTWARD vector for the LEFT hip, measured from the rig's own hip
+   *  joints (leftHip - rightHip, flattened against gravity). Never derived
+   *  from fwd/up: VRM rigs author Left on local +x, so a rig whose scene
+   *  faces +z mirrors any cross-product side sign (the old fwd x up bug:
+   *  abduction caps silently became adduction caps on such rigs).
+   *  Right leg uses the negated vector. */
+  _hipOutVec() {
+    const L = this._legRest?.left, R = this._legRest?.right;
+    if (!L || !R) return null;
+    const d = [L.hip[0] - R.hip[0], 0, L.hip[2] - R.hip[2]];
+    return len(d) > 1e-6 ? norm(d) : null;
+  }
+
   _grabArm(id, side, g, ew) {
     const m = this.motion;
     const T = this.THREE;
@@ -955,10 +968,17 @@ export class PoseLayer {
     // no rest perpendicular, which lied on A-pose rigs). The hip itself is
     // range-capped BEFORE the solve: backward extension <= 30 deg, outward
     // abduction <= 45 deg; forward/up is free. maxFlex 150 deg on the knee.
-    const { fwd: rf, up: ru, right: rr } = this._rigFrame();
+    const { fwd: rf, up: ru } = this._rigFrame();
     const Hw = H.toArray();
+    // OUTWARD direction measured from the rig's OWN hip line (leftHip -
+    // rightHip), NOT from fwd x up: VRM rigs model Left on local +x, so a
+    // rig authored facing +z would flip a cross-product sign and cap the
+    // wrong side (adduction) — the hip axis is the only honest source.
+    const hipOut = this._hipOutVec();
+    if (!hipOut) return;
     target = clampHipTarget(Hw, target, rf, ru,
-                            side === 'left' ? mul(rr, -1) : rr);
+                            side === 'left' ? hipOut : mul(hipOut, -1));
+    g.clamped = target.slice();     // px-metric reference: what IK was told
     const pole = anatomicalPole(sub(target, Hw), rf, ru, 'knee');
     const sol = solveTwoBoneIK(Hw, target, leg.l1, leg.l2, pole,
                                { maxFlexDeg: 150 });
@@ -982,6 +1002,10 @@ export class PoseLayer {
     const baseH = hipN.quaternion.clone(), baseK = kneeN.quaternion.clone();
     hipN.quaternion.copy(baseH).slerp(this._limit(restH, localH, GRAB_LIMITS[`${side}UpperLeg`]), ew);
     kneeN.quaternion.copy(baseK).slerp(this._limit(restK, localK, GRAB_LIMITS[`${side}LowerLeg`]), ew);
+    if (ankleN) {
+      ankleN.updateMatrixWorld(true);   // live ankle for the next measure
+      g.solved = ankleN.getWorldPosition(new T.Vector3()).toArray();
+    }
   }
 
   _grabHead(g, ew) {
@@ -1125,6 +1149,23 @@ export class PoseLayer {
           const u1 = norm(sub(pA, pJ)), u2 = norm(sub(pB, pJ));
           out.grabs[id][`${tag}FlexDeg`] = +(180 - Math.acos(clamp(dot(u1, u2), -1, 1))
             * 180 / Math.PI).toFixed(1);
+          if (kind.chain === 'leg') {
+            // knee-rise QA (docs/TOUCH.md "foot forward-up"): live knee world
+            // y vs bodyQA.legRest[side].knee[1]. Hip angles MIRROR
+            // clampHipTarget's own parameterisation (asin of the signed unit
+            // direction component), so the harness gate reads exactly what
+            // the clamp caps: backward extension <= 30, outward abduction <= 45.
+            const { fwd: hf } = this._rigFrame();
+            const hipOut = this._hipOutVec();
+            const th = norm(sub(pJ, pA));
+            const asinDeg = (v) => Math.asin(clamp(v, -1, 1)) * 180 / Math.PI;
+            out.grabs[id].kneeY = +pJ[1].toFixed(4);
+            out.grabs[id].hipExtBackDeg = +asinDeg(-dot(th, hf)).toFixed(1);
+            if (hipOut) {
+                const outVec = kind.side === 'left' ? hipOut : mul(hipOut, -1);
+                out.grabs[id].hipAbdDeg = +asinDeg(dot(th, outVec)).toFixed(1);
+            }
+          }
         }
       }
     }

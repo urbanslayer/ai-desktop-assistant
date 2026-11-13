@@ -213,6 +213,15 @@ def evaluate_touch_gates(outdir):
                 checks.append(("elbow-not-inverted", efm <= 0.005))
             if efx is not None:
                 checks.append(("elbow-flex-0-145", -0.5 <= efx <= 145.5))
+            # hip range (docs/TOUCH.md): same numbers clampHipTarget enforces
+            # (backward extension <= 30 deg, outward abduction <= 45 deg),
+            # measured from the LIVE thigh direction, not the clamp input.
+            hx = e.get("hipExtBackDeg")
+            if hx is not None:
+                checks.append(("hip-back-ext<=30", hx <= 30.5))
+            ha = e.get("hipAbdDeg")
+            if ha is not None:
+                checks.append(("hip-abduction<=45", ha <= 45.5))
             bad = [n for n, ok in checks if not ok]
             fails += len(bad)
             print(f"[grab-gate] {j.name} {gid} "

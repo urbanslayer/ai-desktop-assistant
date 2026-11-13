@@ -1314,9 +1314,14 @@
         setTimeout(() => {
           if (!vrm) return;
           const tk = body.trim().split(/\s+/);
-          const xy = (ax, ay) => {   // part-name or literal px
-            const parts = computeParts() || {};
+          const xy = (ax, ay) => {   // part-name (opt. ":dx,dy" offset from
+            const parts = computeParts() || {};   // rect centre), or literal px
             const one = (t, i) => {   // i=0: rect center x, i=1: rect center y
+              const off = /^(.*):(-?\d+),(-?\d+)$/.exec(t);
+              if (off) {
+                const r = parts[off[1]];
+                return r ? r[i] + r[i + 2] / 2 + (+off[i === 0 ? 2 : 3]) : NaN;
+              }
               const d = parseFloat(t);
               if (Number.isFinite(d)) return d;
               const r = parts[t];
@@ -1851,7 +1856,8 @@
               const dg = (dbg.grabs || {})[id];
               if (dg) {
                 for (const kk of ['kneeFwdM', 'kneeFlexDeg',
-                                  'elbowFwdM', 'elbowFlexDeg']) {
+                                  'elbowFwdM', 'elbowFlexDeg',
+                                  'kneeY', 'hipExtBackDeg', 'hipAbdDeg']) {
                   if (dg[kk] !== undefined) e[kk] = dg[kk];
                 }
               }
@@ -1859,6 +1865,11 @@
                 const d2 = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
                 e.cursorPx = qa.cursorPx.map((v) => +v.toFixed(1));
                 e.restPx = qa.restPx.map((v) => +v.toFixed(1));
+                // raw cursor ray / rest world points: the acceptance table
+                // names each vector from the MEASURED body-frame delta
+                // (screen axes map to body axes differently per rig facing).
+                e.rawW = qa.rawWorld.map((v) => +v.toFixed(4));
+                e.restW = qa.restWorld.map((v) => +v.toFixed(4));
                 e.handPx = handPx.map((v) => +v.toFixed(1));
                 e.dispPx = +d2(handPx, qa.restPx).toFixed(1);
                 e.rawDistPx = +d2(qa.cursorPx, qa.restPx).toFixed(1);
