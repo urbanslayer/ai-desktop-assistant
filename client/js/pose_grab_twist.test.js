@@ -100,6 +100,14 @@ test('twistAngleDeg reads 0 for twist-locked solves on a full sweep', () => {
   }
 });
 
+test('twistAngleDeg is non-vacuous: a rolled kneecap reads the roll', () => {
+  const d = [0, -1, 0];                      // straight-down thigh (axis = Y)
+  const rolled = [Math.sin(40 * DEG), 0, Math.cos(40 * DEG)];  // cap rolled 40deg
+  const t = twistAngleDeg(d, rolled, F);
+  assert.ok(Math.abs(Math.abs(t) - 40) < 1.0,
+            `40 deg kneecap roll measured as ${t} deg — metric is vacuous`);
+});
+
 // ── root cause 1: the forward vector must come from landmarks ──
 test('measureFrontWorld reads the facing from toes / eyes, not scene math', () => {
   // +z rig (live Jahoda): scene-quaternion guess said -z (mirrored planes)
