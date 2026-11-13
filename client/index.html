@@ -2194,7 +2194,13 @@
     function flash(el, text, seconds, cls = '') {
       el.textContent = text;
       el.className = `show ${cls}`;
-      if (el === bubble) { bubbleTracker.reset(); bubblePlacement(T()); }
+      if (el === bubble) {
+        bubbleTracker.reset();
+        bubblePlacement(T());
+        // Capped to the permanent band: jump to the NEWEST text (the cap
+        // already clipped the tail; keep the freshest lines in view).
+        bubble.scrollTop = bubble.scrollHeight;
+      }
       clearTimeout(timers[el.id]);
       if (seconds) timers[el.id] = setTimeout(() => el.classList.remove('show'), seconds * 1000);
     }
@@ -2330,7 +2336,7 @@
                         body: rect4(rects.bodyRect), view: [view.w, view.h],
                         headroom: BUBBLE_HEADROOM, jitter: bubbleJitter,
                         ...(fy != null ? { feet: Math.round(fy) } : {}),
-                        text: bubble.textContent.slice(0, 80) };
+                        text: bubble.textContent };
     }
     // Approval bubble: desktop.py emits 'approval' while a tool waits for an
     // answer; Enter says yes, Esc says no (a hub-side timeout denies anyway).
