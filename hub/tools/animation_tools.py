@@ -181,8 +181,9 @@ def build_animation_specs(store: Any, persona_id: str,
             ("It is saved: tell the owner, no need to ask." if status == "kept"
              else "It is saved as a draft: describe it, and ask the owner "
                   "whether to keep it (keep_animation) or delete it "
-                  "(delete_animation). Only kept moves can be tagged "
-                  "[act:" + clean["name"] + "] later."))
+                  "(delete_animation). Until they answer it is NOT part of "
+                  "your repertoire — only tag [act:" + clean["name"] + "] "
+                  "when the owner explicitly asks for it."))
         return json.dumps(out, ensure_ascii=False)
 
     def run_keep(args: dict) -> str:
