@@ -238,15 +238,30 @@ class AvatarWindow(QWebEngineView):
         return super().eventFilter(obj, event)
 
     def rebuild_band_mask(self):
-        """Qt thread: shape the NORMAL window's input region so the empty
+        """Qt thread: shape the NORMAL window's INPUT region so the empty
         bubble band above her head is click-through (docs/TOUCH.md
-        "Speech bubble headroom"). Everything from her live body/island top
-        DOWN stays interactive — her, the ticker button, and the bubble
-        itself (a hit_extras island from the page's bbox post). No band,
-        no fresh bbox data, or strip mode (RoamController shapes its own
-        region) clears the mask. Wayland maps this to the surface input
-        region, X11 to the window shape; platforms that ignore it fall
-        back to the old swallow-everything padding behaviour, harmlessly."""
+        "Speech bubble headroom").
+
+        The mask goes on the QWindow (windowHandle()), NEVER on the QWidget:
+        Qt 6 documents QWindow::setMask as "a hint to the windowing system
+        that the application does not want to receive mouse or touch input
+        outside the given region" (doc.qt.io/qt-6/qwindow.html#setMask), and
+        QtWayland implements exactly that — QWaylandClient::QWaylandWindow::
+        setMask -> updateInputRegion -> wl_surface.set_input_region (see the
+        matching symbols in libQt6WaylandClient), so ALL pixels keep
+        painting. QWidget::setMask would also clip PAINTING (on X11 it
+        becomes the XShape BOUNDING shape): this region is rebuilt from ~10
+        Hz /control/bbox posts, so anything moving up faster — her head
+        during a hop, a raised hand, the bubble's tail/shadow just outside
+        its island rect — would be visibly cut off for a frame or more. The
+        widget mask is kept empty, always.
+
+        Everything from her live body/island top DOWN stays interactive —
+        her, the ticker button, and the bubble itself (a hit_extras island
+        from the page's bbox post). No band, no fresh bbox data, or strip
+        mode (RoamController shapes its own region) clears the mask.
+        Platforms that ignore the hint fall back to the old
+        swallow-everything padding behaviour, harmlessly."""
         rects = None
         if (self.headroom > 0 and self.isVisible()
                 and not getattr(self, "roam_strip", False)):
@@ -255,8 +270,11 @@ class AvatarWindow(QWebEngineView):
         region = QRegion()
         for x, y, w, h in (rects or []):
             region += QRegion(x, y, w, h)
-        if region != self.mask():
-            self.setMask(region)   # an empty region clears the mask
+        handle = self.windowHandle()
+        if handle is not None and region != handle.mask():
+            handle.setMask(region)   # an empty region clears the mask
+        if not self.mask().isEmpty():
+            self.setMask(QRegion())  # defensive: the widget mask must stay empty
 
     def js(self, code):
         self.page().runJavaScript(code)
@@ -622,9 +640,12 @@ class RoamController(QObject):
             self._place(x, y, w, h)
             self.apply_bbox()          # empty region until the page posts one
             # the strip shapes its OWN input region over xcb — a leftover Qt
-            # band mask from the normal window must not fight it (docs/
-            # TOUCH.md "Speech bubble headroom")
-            self.win.setMask(QRegion())
+            # band mask (the QWindow input hint from the normal window) must
+            # not fight it (docs/TOUCH.md "Speech bubble headroom"). The
+            # QWidget mask is never set at all (paint-clip pitfall).
+            handle = self.win.windowHandle()
+            if handle is not None:
+                handle.setMask(QRegion())   # input-only clear
             # focus so keyboard shortcuts still reach her (no WM to do it for us)
             self._focus()
             self.in_strip = True
@@ -644,6 +665,12 @@ class RoamController(QObject):
         self.win.show()
         if self.on_leave:
             self.on_leave()   # main(): back to the scaled small window, not full width
+        # the floating window owns the band input hint again: restore it NOW
+        # (docs/TOUCH.md "Speech bubble headroom") instead of leaving the
+        # whole window click-capturing until the next /control/bbox post
+        self.win.roam_strip = False
+        self.win.band_dirty = True
+        self.win.rebuild_band_mask()
         print("[roam] back to the small window", flush=True)
 
     # ── X plumbing ─────────────────────────────────────────────────────

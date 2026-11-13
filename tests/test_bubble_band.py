@@ -244,3 +244,30 @@ def test_interactive_at_still_defers_presses_on_the_bubble_island():
     with_bubble = dict(BBOX, hit_extras=[[40, 20, 340, 150]])
     assert td.interactive_at(with_bubble, 200, 90)     # press on the bubble
     assert not td.interactive_at(with_bubble, 20, 10)  # empty band = drag/pass
+
+
+def test_band_mask_is_input_only_never_paint_clip():
+    """The band click-through mask is INPUT-only: it is set on the QWindow
+    (windowHandle().setMask — Qt 6 docs qwindow.html#setMask: "a hint to the
+    windowing system that the application does not want to receive mouse or
+    touch input outside the given region"; QtWayland maps it to
+    wl_surface.set_input_region and paints everything), NEVER on the QWidget
+    (QWidget::setMask also clips PAINTING — XShape bounding on X11 — and the
+    ~10 Hz rebuild from bbox posts would visibly cut off a hop, a raised
+    hand or the bubble tail between rebuilds). The roam strip clears the
+    QWindow mask on entry (it shapes input itself) and leave_strip restores
+    the band hint. tests/test_bubble_band_window.py verifies live behaviour
+    offscreen."""
+    src = open(os.path.join(os.path.dirname(__file__), "..",
+                            "desktop.py")).read()
+    rebuild = src[src.index("def rebuild_band_mask"):src.index("def js(")]
+    assert "handle.setMask(region)" in rebuild
+    assert not re.search(r"self\.setMask\((?!QRegion\(\))", rebuild), \
+        "rebuild_band_mask must never put a region on the QWidget mask"
+    enter = src[src.index("def enter_strip"):src.index("def leave_strip")]
+    assert "windowHandle()" in enter and "setMask(QRegion())" in enter
+    assert "self.win.setMask(" not in enter, \
+        "strip entry clears the QWindow input mask, not the widget mask"
+    leave = src[src.index("def leave_strip"):src.index("def _place")]
+    assert "rebuild_band_mask()" in leave and "roam_strip = False" in leave, \
+        "leaving the strip must restore the band input hint"

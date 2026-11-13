@@ -55,22 +55,32 @@ def _child_main(name: str) -> None:
         assert tight.height() == BASE_H             # 0 = the old tight window
         tight.close()
     elif name == "mask":
+        # the mask is INPUT-ONLY (docs/TOUCH.md "Speech bubble headroom"):
+        # it lives on the QWindow (windowHandle) and the QWidget mask stays
+        # EMPTY — a QWidget mask would also clip painting (XShape bounding
+        # on xcb) and visibly cut off a hop / raised hand between the ~10 Hz
+        # bbox rebuilds.
         win = desktop.AvatarWindow(cfg(), scale=1.0, headroom=HR)
         win.show()
         win.band_dirty = False
+        handle = win.windowHandle()
+        assert handle is not None
         # empty band, no body data yet -> whole window (pre-first-bbox)
+        assert handle.mask().isEmpty()
         assert win.mask().isEmpty()
         win.last_bbox = {"x": 120, "y": 184, "w": 180, "h": 640}
         win.rebuild_band_mask()
-        m = win.mask()
+        m = handle.mask()
         assert not m.isEmpty()
+        assert win.mask().isEmpty(), "QWidget mask must never be set (paint clip)"
         assert m.boundingRect().top() == 184 - touch_desk.BAND_TOP_PAD
         assert m.boundingRect().bottom() == win.height() - 1
         # bubble island in the band becomes clickable too
         win.last_bbox = {"x": 120, "y": 184, "w": 180, "h": 640,
                          "hit_extras": [[40, 20, 340, 150]]}
         win.rebuild_band_mask()
-        m = win.mask()
+        m = handle.mask()
+        assert win.mask().isEmpty()
         assert m.boundingRect().top() <= 20
         probe = QRegion(60, 60, 4, 4)      # inside the bubble rect, in the band
         assert not m.intersected(probe).isEmpty()
@@ -79,20 +89,45 @@ def _child_main(name: str) -> None:
         # losing the bubble drops the island again
         win.last_bbox = {"x": 120, "y": 184, "w": 180, "h": 640}
         win.rebuild_band_mask()
-        assert win.mask().boundingRect().top() == 184 - touch_desk.BAND_TOP_PAD
+        assert handle.mask().boundingRect().top() == 184 - touch_desk.BAND_TOP_PAD
+        assert win.mask().isEmpty()
         win.close()
     elif name == "strip":
         win = desktop.AvatarWindow(cfg(), scale=1.0, headroom=HR)
         win.show()
+        handle = win.windowHandle()
         win.last_bbox = {"x": 120, "y": 184, "w": 180, "h": 640}
         win.rebuild_band_mask()
-        assert not win.mask().isEmpty()
+        assert not handle.mask().isEmpty()
         win.roam_strip = True            # the strip owns its own region
         win.rebuild_band_mask()
+        assert handle.mask().isEmpty()
         assert win.mask().isEmpty()
         win.roam_strip = False
         win.last_bbox = {}               # body data lost -> full window
         win.rebuild_band_mask()
+        assert handle.mask().isEmpty()
+        assert win.mask().isEmpty()
+        win.close()
+    elif name == "leave":
+        # RoamController.leave_strip must restore the band input hint
+        # immediately (the strip cleared it on entry and shapes input itself)
+        win = desktop.AvatarWindow(cfg(), scale=1.0, headroom=HR)
+        win.show()
+        win.roam_strip = False
+        win.last_bbox = {"x": 120, "y": 184, "w": 180, "h": 640}
+        win.rebuild_band_mask()
+        assert not win.windowHandle().mask().isEmpty()
+        roam_cfg = {"desktop": {"width": BASE_W, "height": BASE_H,
+                                "roam": "strip", "roam_backend": "xcb"}}
+        roamc = desktop.RoamController(win, roam_cfg, scale=1.0)
+        roamc.in_strip = True            # enter ran (xcb): strip owns input
+        win.roam_strip = True
+        win.windowHandle().setMask(QRegion())   # the entry-time clear
+        roamc.leave_strip()
+        assert win.roam_strip is False, "back to the floating window"
+        assert not win.windowHandle().mask().isEmpty(), \
+            "leave_strip restores the band input hint"
         assert win.mask().isEmpty()
         win.close()
     elif name == "noband":
@@ -100,6 +135,7 @@ def _child_main(name: str) -> None:
         win.show()
         win.last_bbox = {"x": 120, "y": 184, "w": 180, "h": 640}
         win.rebuild_band_mask()
+        assert win.windowHandle().mask().isEmpty()
         assert win.mask().isEmpty()
         win.close()
     else:
@@ -116,7 +152,7 @@ if __name__ == "__main__":
 import pytest  # noqa: E402
 
 
-@pytest.mark.parametrize("case", ["size", "mask", "strip", "noband"])
+@pytest.mark.parametrize("case", ["size", "mask", "strip", "leave", "noband"])
 def test_band_window_case(case):
     env = dict(os.environ)
     env["QT_QPA_PLATFORM"] = "offscreen"
