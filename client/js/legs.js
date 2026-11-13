@@ -124,12 +124,17 @@ export const HOP_LEGS = {
                         // cushioned planted bend — a floor there snaps the
                         // knee straight-ish then deep again mid-absorb.
 
-  // planted pole: knees track over the toes with a small OUTWARD splay;
-  // the rest-knee perpendicular is trusted only when it clearly points
-  // forward (a knock-kneed rest rig must not keep bending into an X —
-  // owner report: crossed shins in the crouch on the sample avatar).
+  // planted pole: knees track over the TOES with a small OUTWARD splay;
+  // the rest-knee perpendicular is trusted only when it is a REAL rest
+  // bend (magnitude: a straight-leg perpendicular is matrix noise whose
+  // direction is arbitrary — on live Jahoda that noise pole read 25+ deg
+  // lateral and swung the bend plane between crouch and landing) AND it
+  // clearly points forward within a natural turn-out (dot 0.94 = 20 deg;
+  // a knock-kneed rest rig must not keep bending into an X — owner
+  // report: crossed shins in the crouch on the sample avatar).
   poleSplayDeg: 12.5,
-  poleFwdDot: 0.7,
+  poleFwdDot: 0.94,
+  poleRestMinFrac: 0.03,   // rest perp must exceed 3 % of the thigh to count
 
   // ── take-off anticipation crouch (docs/SELF_ANIMATION.md) ──────────
   // The owner's reference video holds a DEEP crouch ~0.4 s before the
@@ -946,7 +951,8 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     const ko = sub(knee, hip);
     const perp = sub(ko, mul(line, dot(ko, line)));
     let pole = splayPole(f, axis, side, limits);
-    if (len(perp) > 1e-3 && dot(norm(perp), f) > limits.poleFwdDot) {
+    if (len(perp) > Math.max(0.004, limits.poleRestMinFrac * l1)
+        && dot(norm(perp), f) > limits.poleFwdDot) {
       pole = norm(perp);                                // bent-forward rest: keep it
     }
     const sol = solveTwoBoneIK(H, target, l1, l2, pole);

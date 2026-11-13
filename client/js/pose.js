@@ -190,11 +190,22 @@ export class PoseLayer {
         || null;
       return b ? b.getWorldPosition(new T.Vector3()).toArray() : null;
     };
+    const gpFirst = (names) => {
+      for (const n of names) {
+        const p = gp(n);
+        if (p) return p;
+      }
+      return null;
+    };
     const toes = [], eyes = [];
-    for (const side of ['left', 'right']) {
-      const a = gp(`${side}Foot`), t = gp(`${side}Toes`);
-      if (a && t) toes.push({ ankle: a, toe: t });
-      const e = gp(`${side}Eye`);
+    for (const [side, cap] of [['left', 'Left'], ['right', 'Right']]) {
+      // bone-name spelling varies across exporters (three-vrm normalized
+      // 'leftEye' vs the eyeLeft-style names some rigs/tests carry): try
+      // every spelling before declaring the landmark missing
+      const an = gp(`${side}Foot`);
+      const tn = gpFirst([`${side}Toes`, `toe${cap}`, `${side}Toe`]);
+      if (an && tn) toes.push({ ankle: an, toe: tn });
+      const e = gpFirst([`${side}Eye`, `eye${cap}`]);
       if (e) eyes.push(e);
     }
     // last-resort fallback keeps the pre-fix behaviour (scene quaternion +z)

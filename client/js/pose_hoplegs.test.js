@@ -525,4 +525,122 @@ if (THREE) {
         `${doc.name}: knee jumped ${worstAbs.toFixed(2)} deg/frame (absurd) at t=${worstAbsAt.toFixed(3)}`);
     }
   });
+
+  // ── SAGITTAL-PLANE regressions (owner live bug: "her legs bent to the
+  // side when facing forwards" during the hop) ───────────────────────────
+  // The bend plane must be built from the MEASURED rig frame (toes/eyes at
+  // attach), never the scene quaternion's +z: the grab fix proved that axis
+  // can be ~90-180 deg off her real facing, and a knee pole built on it
+  // swings both knees toward the same side. The fixture is rotated about
+  // vertical to simulate those exports: the code must follow the landmark,
+  // not the axis. Everything measured here is INDEPENDENT of the code's
+  // own frame (fwd re-derived from the landmark bones, thigh length from
+  // the live hip->knee distance).
+  function yawedRig(yaw, twist = 0.2) {
+    const vrm = twistedVRM(twist);
+    vrm.scene.rotation.y = yaw;
+    vrm.scene.updateMatrixWorld(true);
+    const camera = new THREE.PerspectiveCamera(30, 1.6, 0.1, 20);
+    camera.position.set(0, 1.55, 2.0);
+    camera.lookAt(0, 1.4, 0);
+    const motion = new AvatarMotion(THREE, { scene: vrm.scene, camera });
+    motion.attach(vrm);
+    const pose = new PoseLayer(THREE, motion);
+    pose.attach(vrm);
+    return { vrm, bones: vrm.bones, motion, pose };
+  }
+
+  // landmark-measured forward + hip line, straight from the bones
+  const landmarkFrame = (motion, bones) => {
+    motion.vrm.scene.updateMatrixWorld(true);
+    const gw = (b) => b.getWorldPosition(new THREE.Vector3());
+    const eL = gw(bones.eyeLeft), eR = gw(bones.eyeRight);
+    const hips = gw(motion._node('hips'));
+    const mid = eL.clone().add(eR).multiplyScalar(0.5);
+    const f = mid.clone().sub(hips); f.y = 0; f.normalize();
+    const out = gw(motion._node('leftUpperLeg')).sub(gw(motion._node('rightUpperLeg')));
+    out.y = 0; out.normalize();
+    return { fwd: f, hipOut: out };
+  };
+
+  for (const [tag, yaw] of [['facing +z', 0], ['facing -z', Math.PI]]) {
+    test(`hop legs: knees bend FORWARD (sagittal) with ${tag} rig, `
+      + 'lateral ~0, no thigh twist', need, () => {
+      const { motion, pose, bones } = yawedRig(yaw);
+      // the frame must come from the LANDMARKS, never the fallback
+      const dbg0 = pose.debug();
+      assert.notEqual(dbg0.forwardSrc, 'fallback',
+        'forward degraded to fallback — landmarks not measured');
+      const { fwd, hipOut } = landmarkFrame(motion, bones);
+      const page = dbg0.worldForward;
+      assert.ok(page && (page[0] * fwd.x + page[2] * fwd.z) > 0.99,
+        `worldForward disagrees with landmark forward (${page}, ${fwd.toArray()})`);
+      sim(motion, pose, 0.5);
+      // where the knee ALREADY sits off the hip-ankle line at rest: the
+      // BEND PLANE gate measures the delta from this rest bias (the
+      // fixture's mild rest twist puts the knee 12 deg off sagittal
+      // already; the solver must not swing it further sideways).
+      const restLat = {};
+      for (const side of ['left', 'right']) {
+        const h = wp(motion, `${side}UpperLeg`);
+        const k = wp(motion, `${side}LowerLeg`);
+        const a = wp(motion, `${side}Foot`);
+        const u = a.clone().sub(h); u.normalize();
+        restLat[side] = k.clone().sub(h).addScaledVector(u,
+          -k.clone().sub(h).dot(u)).dot(hipOut);
+      }
+      pose.playKeyframes(HOP);
+      for (const [t, minFwd] of [[0.25, 0.05], [0.6, 0.02]]) {
+        at(motion, pose, t);
+        const solve = pose.debug().autoLegSolve;
+        for (const side of ['left', 'right']) {
+          const h = wp(motion, `${side}UpperLeg`);
+          const k = wp(motion, `${side}LowerLeg`);
+          const a = wp(motion, `${side}Foot`);
+          const u = a.clone().sub(h);
+          const l = Math.max(1e-6, u.length());
+          u.divideScalar(l);
+          const off = k.clone().sub(h).addScaledVector(u,
+            -k.clone().sub(h).dot(u));           // knee off the hip-ankle line
+          const fwdOff = off.dot(fwd);
+          const latOff = Math.abs(off.dot(hipOut));
+          const l1 = k.distanceTo(h);            // exact thigh length
+          assert.ok(fwdOff > minFwd,
+            `${tag} t=${t} ${side}: knee ${fwdOff.toFixed(3)} m FORWARD of the `
+            + `hip-ankle line (want > ${minFwd}) — bend left the sagittal plane`);
+          // BEND-PLANE angle from sagittal (owner spec ~15 deg): the knee
+          // offset from the hip-ankle line must point FORWARD within a small
+          // turn-out, not 90 deg to one side (the live bug's pole error).
+          // the OFFSET the hop adds, measured off the rig's own rest knee
+          // spot, must stay within 15 deg of the sagittal forward
+          const dl = off.dot(hipOut) - restLat[side];
+          const planeDeg = Math.atan2(Math.abs(dl), fwdOff) * 180 / Math.PI;
+          assert.ok(planeDeg <= 15,
+            `${tag} t=${t} ${side}: hop bend plane ${planeDeg.toFixed(1)} deg off `
+            + `sagittal (fwd ${fwdOff.toFixed(3)} m, lateral delta ${dl.toFixed(3)} m)`);
+          const tw = solve?.[side]?.twistDeg;
+          assert.ok(tw !== undefined && Math.abs(tw) <= 10,
+            `${tag} t=${t} ${side}: thigh twist ${tw} deg about its axis `
+            + '(twist-lock lost)');
+        }
+      }
+      // landing: knees must still fold FORWARD at the absorb
+      at(motion, pose, 1.1);
+      const { fwd: f2, hipOut: o2 } = landmarkFrame(motion, bones);
+      for (const side of ['left', 'right']) {
+        const h = wp(motion, `${side}UpperLeg`);
+        const k = wp(motion, `${side}LowerLeg`);
+        const a = wp(motion, `${side}Foot`);
+        const flex = k.clone().sub(h).angleTo(a.clone().sub(k)) * 180 / Math.PI;
+        assert.ok(flex > 25, `${tag} landing: ${side} knee barely absorbs (${flex})`);
+        const u = a.clone().sub(h); u.normalize();
+        const off = k.clone().sub(h).addScaledVector(u, -k.clone().sub(h).dot(u));
+        assert.ok(off.dot(f2) > 0, `${tag} landing: ${side} knee BACKWARD`);
+        const dl = off.dot(o2) - restLat[side];
+        const planeDeg = Math.atan2(Math.abs(dl), off.dot(f2)) * 180 / Math.PI;
+        assert.ok(planeDeg <= 15,
+          `${tag} landing: ${side} hop bend plane ${planeDeg.toFixed(1)} deg off sagittal`);
+      }
+    });
+  }
 }
