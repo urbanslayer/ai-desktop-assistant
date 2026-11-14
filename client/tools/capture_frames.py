@@ -1257,10 +1257,29 @@ class MemSampler:
             return
         t0 = time.monotonic()
         next_phase = 0
+        last_resolve = time.monotonic()
         while not self.stop.is_set():
+            # Chromium spawns idle helper renderers (prerender/NTP) that are
+            # the ONLY --type=renderer a fraction of a second after launch;
+            # the avatar's renderer outgrows them seconds later. Re-resolve
+            # once a second and follow the biggest renderer (Jahoda round 2:
+            # a one-shot resolve latched onto a 60 MB helper while the page
+            # renderer peaked at 1.2 GB).
+            if time.monotonic() - last_resolve > 1.0:
+                last_resolve = time.monotonic()
+                bigger = self.find_renderer()
+                if bigger and bigger != pid:
+                    self.samples.append({"t": round(time.monotonic() - MemSampler._clock0, 2),
+                                         "pid_switch": f"{pid}->{bigger}"})
+                    pid = bigger
             r = self.rollup(pid)
             if r is None:
-                break
+                again = self.find_renderer()   # tracked renderer died/recycled
+                if again and again != pid:
+                    pid = again
+                    r = self.rollup(pid)
+                if r is None:
+                    break
             now = time.monotonic() - MemSampler._clock0
             rec = {"t": round(now, 2), "pss_kb": r.get("Pss"), "rss_kb": r.get("Rss"),
                    "anon_kb": r.get("Anonymous")}
