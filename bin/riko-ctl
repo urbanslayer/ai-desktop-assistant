@@ -32,6 +32,10 @@ a compositor keybind or a script, without focusing her first.
                              0600 in ~/.config/riko/obsidian.json)
     riko-ctl quit
     riko-ctl status
+    riko-ctl mem        write a memory diagnostics report (tracemalloc/gc/buffers/
+                       threads/smaps) under the app's cache dir and print its
+                       path; Python allocation tracing needs the app started
+                       with RIKO_TRACEMALLOC=1 (docs/CONFIG.md)
 
 Standard library only, so it starts fast and needs no virtualenv.
 """
@@ -50,7 +54,7 @@ COMMANDS = {"type", "talk", "talk-start", "talk-stop", "toggle", "show", "hide",
             "personas", "persona", "persona-next", "quit", "status",
             "approve", "deny", "browser-status", "browser-token", "wave", "listen-mode",
             "name-gate", "listen",
-            "desktop-sense", "dictation", "stop-typing", "obsidian-key"}
+            "desktop-sense", "dictation", "stop-typing", "obsidian-key", "mem"}
 
 
 def focus_window():
@@ -130,6 +134,12 @@ def main():
         else:
             print("obsidian key: not set — riko-ctl obsidian-key <key> "
                   "or the tray Obsidian…")
+        sys.exit(0)
+    if cmd == "mem" and reply.get("ok", True):
+        print(f"report: {reply.get('report', '')}")
+        if not reply.get("tracemalloc"):
+            print("(tracemalloc off: restart with RIKO_TRACEMALLOC=1 for "
+                  "Python allocation detail)")
         sys.exit(0)
     if cmd in ("status", "personas", "persona", "persona-next", "browser-status",
                "listen-mode", "name-gate", "desktop-sense", "dictation",

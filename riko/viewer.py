@@ -79,6 +79,18 @@ def page_ready():
 
 
 class _Handler(SimpleHTTPRequestHandler):
+    # HTTP/1.1 + keep-alive: the page polls /next every 200 ms and probes
+    # /alive every 15 s; with HTTP/1.0 every request closed the socket and
+    # the ThreadingHTTPServer spawned a fresh thread per poll (the live
+    # snapshot caught one mid-life). With keep-alive the connection — and
+    # its handler thread — lives across polls, so ~12 threads/s become 1.
+    # Every reply declares Content-Length (see _send; SimpleHTTPRequestHandler
+    # closes the connection itself when it cannot), and every POST path here
+    # drains the body before answering, so no response desync is possible.
+    # The timeout unlinks wedged connections (browser killed mid-poll) so a
+    # handler thread never lingers forever.
+    protocol_version = "HTTP/1.1"
+    timeout = 30  # socket timeout, honoured by BaseHTTPRequestHandler
     def do_GET(self):
         global _page_last_seen, _page_ready_seen
         path, _, query = self.path.partition("?")  # route on the path; queries only cache-bust
@@ -151,11 +163,13 @@ class _Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/done":
+            self._read_body()  # drain: keep-alive connection must not desync
             _finished.set()
             return self._send(b"{}", "application/json")
         # Everything else changes state, so insist on JSON: a random web page can't send that
         # cross-origin without a CORS preflight, which this server never approves.
         if not self.headers.get("Content-Type", "").startswith("application/json"):
+            self._read_body()  # drain the unclaimed body (keep-alive sync)
             return self._send(b'{"error": "send application/json"}', "application/json", 415)
         try:
             body = json.loads(self._read_body() or b"{}")

@@ -151,6 +151,22 @@ desktop:
     chromium_flags:
       - "--renderer-process-limit=2"
       - "--disable-background-networking"
+    # Cap the default profile's HTTP cache in bytes. The default profile
+    # already caches to DISK (QtWebEngine's DefaultCache), not RAM, so this
+    # only bounds on-disk growth; leave the key out for the engine default.
+    # http_cache_max_bytes: 67108864   # 64 MB
+
+  # Allocator shaping for THIS process (docs/CONFIG.md "desktop.memory";
+  # applied by desktop.apply_memory_tuning right after the config loads).
+  # malloc_arena_max: glibc gives every busy thread its own malloc arena by
+  # default (up to 8 x ncpu, each heap growing toward 64 MB); the live report
+  # found 15 such heaps in her process. Capping the count consolidates them
+  # (0 = leave glibc's default alone). blas_threads: numpy's OpenBLAS spawns
+  # nproc-1 idle pool threads on first use; she only does tiny audio math, so
+  # 1 is the right default (0 = library default). Both need a restart.
+  memory:
+    malloc_arena_max: 4
+    blas_threads: 1
 
   # Touch & posing (docs/TOUCH.md). The page always does its instant local
   # reactions, and press arbitration is always on: press still >= 250 ms on

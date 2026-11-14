@@ -47,7 +47,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QMenu,
                                QSystemTrayIcon)
 
-from riko import appstate, asr, avatar_scale, client_tools, hub_client, shortcuts, touch_desk
+from riko import appstate, asr, avatar_scale, client_tools, hub_client, memdiag, shortcuts, touch_desk
 from riko import tts, viewer
 from riko import roam as roam_state
 from riko.config import load_config
@@ -104,6 +104,65 @@ def apply_webengine_flags(cfg, env=None):
     if merged:
         env["QTWEBENGINE_CHROMIUM_FLAGS"] = merged
     return merged
+
+
+# ── desktop.memory allocator shaping (docs/CONFIG.md) ──────────────────────
+# malloc_arena_max: glibc allows 8 x ncpu malloc arenas by default, each with
+#   a private 64 MB-aligned heap; the round-2 live evidence found 15 such
+#   heaps in the browser process (8 grown to 7-30 MB RSS), fed by the ~90
+#   small long-lived threads (OpenBLAS pool, Mesa GL/shader pools, Chromium
+#   in-process pools, riko workers). Capping arenas consolidates the heaps —
+#   glibc mallopt(3) M_ARENA_MAX, the documented in-process form of the
+#   MALLOC_ARENA_MAX env var, so it also covers the forked QtWebEngine zygote.
+# blas_threads: numpy's OpenBLAS spawns nproc-1 idle pool threads on first
+#   use (measured: 15 threads idling on a futex forever on this 16-core
+#   host); the app only touches numpy for small audio/VAD arrays, where the
+#   pool buys nothing and costs threads + arenas. OPENBLAS_NUM_THREADS /
+#   OMP_NUM_THREADS / MKL_NUM_THREADS are the documented knobs (OpenBLAS
+#   set_config(3), libgomp(7)); they must precede numpy's first import,
+#   which is why they are set here, right after load_config (numpy itself is
+#   a lazy module in riko/asr.py + riko/vad.py).
+MEMORY_DEFAULTS = {"malloc_arena_max": 4, "blas_threads": 1}
+
+
+def apply_memory_tuning(cfg):
+    """Apply desktop.memory allocator knobs; returns a summary for logging.
+
+    Call right after load_config(), before viewer.start()/Session(): the BLAS
+    env caps must precede any numpy import and mallopt must precede the
+    thread explosion. Values <= 0 leave each knob untouched.
+    """
+    mem = {**MEMORY_DEFAULTS,
+           **(((cfg or {}).get("desktop") or {}).get("memory") or {})}
+    summary = {"blas": memdiag.apply_blas_thread_limits(cfg or {})}
+    applied, detail = memdiag.set_malloc_arena_max(mem.get("malloc_arena_max", 0))
+    if applied:  # also covers exec'd children (the zygote is forked; mallopt state carries)
+        os.environ.setdefault("MALLOC_ARENA_MAX", str(mem.get("malloc_arena_max")))
+    summary["arenas"] = detail
+    return summary
+
+
+def apply_http_cache_settings(cfg):
+    """Optional cap for the default QWebEngineProfile's HTTP cache.
+
+    The default profile's HTTP cache is a DISK cache (QtWebEngine default,
+    QWebEngineProfile::DefaultCache), so it does not sit in RSS; this key
+    only bounds its on-disk growth when set. Unset = engine default, i.e.
+    nothing changes unless the operator opts in. Needs the QApplication to
+    exist (QtWebEngine binds profiles to it) — called from main() after
+    QApplication(). Returns (applied, detail).
+    """
+    w = (((cfg or {}).get("desktop") or {}).get("webengine") or {})
+    n = w.get("http_cache_max_bytes")
+    if not n or int(n) <= 0:
+        return False, "http_cache_max_bytes unset (QtWebEngine default: disk cache)"
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineProfile
+
+        QWebEngineProfile.defaultProfile().setHttpCacheMaximumSize(int(n))
+        return True, f"http cache capped at {int(n)} bytes"
+    except Exception as exc:  # noqa: BLE001 - QtWebEngine missing / app not yet up
+        return False, f"http cache cap failed: {exc!r}"
 
 # Commands that need the Qt thread (they poke the page or the window). 'wave'
 # asks the page's director for a social wave (same one the W shortcut fires).
@@ -1343,6 +1402,10 @@ def build_music_menu(menu, player, listener=None, notify=None,
 
 
 def main():
+    # Opt-in Python allocation tracing (RIKO_TRACEMALLOC=1, docs/CONFIG.md):
+    # the very first line so startup allocations are captured too. Off costs
+    # nothing (one env lookup; tracemalloc is never started).
+    memdiag.maybe_start_tracemalloc()
     parser = argparse.ArgumentParser(description="Riko as a floating desktop avatar.")
     parser.add_argument("--asr", choices=["remote", "local", "groq"], help="speech to text (overrides the config)")
     parser.add_argument("--tts", choices=["hub", "none", "openai", "sovits", "fish"], help="her voice (overrides the config)")
@@ -1375,6 +1438,12 @@ def main():
     cfg = load_config()
     cfg["asr"] = args.asr or cfg["asr"]
     cfg["tts"] = args.tts or cfg["tts"]
+
+    # Allocator shaping (desktop.memory) — before any thread/audio/Qt work so
+    # the BLAS caps precede numpy's first import and mallopt precedes arena
+    # growth (docs/CONFIG.md; rationale next to MEMORY_DEFAULTS).
+    _mem_tuning = apply_memory_tuning(cfg)
+    print(f"[desktop] memory tuning: {_mem_tuning}", flush=True)
 
     # Chromium memory options (desktop.webengine) — must land in the
     # environment before QApplication boots the WebEngine engine. Logged
@@ -1458,6 +1527,9 @@ def main():
     app.setApplicationName(APP_ID)
     app.setQuitOnLastWindowClosed(False)  # hiding the window keeps her running in the tray
     signal.signal(signal.SIGINT, lambda *_: app.quit())  # Ctrl+C in the terminal
+    _cache_applied, _cache_detail = apply_http_cache_settings(cfg)
+    if _cache_applied:
+        print(f"[desktop] webengine cache: {_cache_detail}", flush=True)
     keepalive = QTimer()  # lets Python see Ctrl+C while Qt's loop runs
     keepalive.start(250)
     keepalive.timeout.connect(lambda: None)
@@ -1785,6 +1857,13 @@ def main():
                     "name_gate": session.name_gate,
                     "avatar_scale": scale_state["cur"],
                     "dictation": typing_svc.dictation.status() if typing_svc else None}
+        elif cmd == "mem":
+            # riko-ctl mem: write the on-demand diagnostics report
+            # (riko/memdiag.py). Runs on the HTTP thread; gc.get_objects() in
+            # the report pauses allocation for a moment — opt-in command only.
+            path, tracing = memdiag.write_report(app=QApplication.instance(),
+                                                 session=session)
+            return {"ok": True, "report": str(path), "tracemalloc": tracing}
         elif cmd == "name-gate":
             # riko-ctl name-gate on|off (and the `riko-ctl listen name-gate`
             # spelling): always-listen only — the gate never bites
