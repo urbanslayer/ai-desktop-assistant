@@ -136,6 +136,23 @@ desktop:
                        # riding her startup wave). false = stay quiet until you
                        # talk to her.
 
+  # Chromium/QtWebEngine memory options (docs/CONFIG.md "desktop.webengine").
+  # These flags are merged into QTWEBENGINE_CHROMIUM_FLAGS once at start,
+  # BEFORE the engine boots (a restart is required after changes). A value
+  # you export yourself in the environment is kept and appended AFTER these.
+  # An empty list ([]) disables the defaults below. The three defaults are
+  # documented upstream and leave WebGL + WebAudio untouched: cap the
+  # renderer's V8 old-space heap, cap the renderer process count, and skip
+  # background-networking loops the embedded engine does not need.
+  # Verified against the Qt 6 / Chromium flag docs only — no windowed
+  # launch was done (docs/MEMORY.md ownership), so watch her PSS with
+  # scripts/mem_report.py after the next real restart.
+  webengine:
+    chromium_flags:
+      - "--js-flags=--max-old-space-size=256"
+      - "--renderer-process-limit=2"
+      - "--disable-background-networking"
+
   # Touch & posing (docs/TOUCH.md). The page always does its instant local
   # reactions, and press arbitration is always on: press still >= 250 ms on
   # a limb grabs it, moving > 6 px within 250 ms drags the window, Ctrl+press

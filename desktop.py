@@ -59,6 +59,57 @@ from riko.session import Session
 
 APP_ID = "riko"  # Wayland app_id / X11 class; window rules match on these
 
+# ── Chromium/QtWebEngine memory options (docs/CONFIG.md, desktop.webengine) ──
+# QTWEBENGINE_CHROMIUM_FLAGS is read when QtWebEngine boots the engine, i.e.
+# at/after QApplication creation — so it must be in the environment BEFORE
+# QApplication is built (Qt docs, "Qt WebEngine Debugging and Profiling":
+# the variable may even be set with qputenv "if called before" the engine
+# initializes). Every default is documented upstream and touches neither
+# WebGL nor WebAudio:
+#   --js-flags=--max-old-space-size=N
+#       Chromium's kJavaScriptFlags switch hands flags to V8 (v8.dev/docs:
+#       max-old-space-size caps the JS old-space heap). Baseline JS heap
+#       ~39 MB, so 256 is growth insurance, not a functional limit.
+#   --renderer-process-limit=2
+#       content/public/common/content_switches.cc (kRendererProcessLimit):
+#       hard cap on renderer processes; this app shows one page, 2 leaves
+#       headroom without letting extra renderers (each ~1.6 GB RSS here)
+#       spawn unnoticed.
+#   --disable-background-networking
+#       kDisableBackgroundNetworking: no browser-process background network
+#       loops; QtWebEngine ships none of the Chrome components that use it.
+WEBENGINE_FLAG_DEFAULTS = [
+    "--js-flags=--max-old-space-size=256",
+    "--renderer-process-limit=2",
+    "--disable-background-networking",
+]
+
+
+def apply_webengine_flags(cfg, env=None):
+    """Merge desktop.webengine.chromium_flags into QTWEBENGINE_CHROMIUM_FLAGS.
+
+    Returns the effective flag string ("" = engine keeps Qt's own defaults
+    only). The owner's already-exported QTWEBENGINE_CHROMIUM_FLAGS value is
+    APPENDED after the configured ones, never overwritten; an explicit
+    empty list disables the defaults but still keeps whatever the
+    environment carries. Must be called before QApplication is built.
+    """
+    env = os.environ if env is None else env
+    section = ((cfg.get("desktop") or {}).get("webengine") or {})
+    flags = section.get("chromium_flags", None)
+    if flags is None:
+        flags = list(WEBENGINE_FLAG_DEFAULTS)
+    elif not isinstance(flags, list):
+        print(f"[desktop] desktop.webengine.chromium_flags must be a list, "
+              f"got {type(flags).__name__} — using the defaults", flush=True)
+        flags = list(WEBENGINE_FLAG_DEFAULTS)
+    ours = " ".join(str(f) for f in flags if str(f).strip())
+    existing = (env.get("QTWEBENGINE_CHROMIUM_FLAGS") or "").strip()
+    merged = f"{ours} {existing}".strip()
+    if merged:
+        env["QTWEBENGINE_CHROMIUM_FLAGS"] = merged
+    return merged
+
 # Commands that need the Qt thread (they poke the page or the window). 'wave'
 # asks the page's director for a social wave (same one the W shortcut fires).
 PAGE_CMDS = {"type", "hide-input", "toggle", "show", "hide", "quit", "wave", "reset-size"}
@@ -1329,6 +1380,13 @@ def main():
     cfg = load_config()
     cfg["asr"] = args.asr or cfg["asr"]
     cfg["tts"] = args.tts or cfg["tts"]
+
+    # Chromium memory options (desktop.webengine) — must land in the
+    # environment before QApplication boots the WebEngine engine. Logged
+    # once here so the effective set is visible in the terminal.
+    _webengine_flags = apply_webengine_flags(cfg)
+    print(f"[desktop] QTWEBENGINE_CHROMIUM_FLAGS: {_webengine_flags or '(not set)'}",
+          flush=True)
 
     hub = hub_client.check(cfg)  # starts the hub in-process in local mode
     asr.check(cfg, fatal=False)  # typing still works if the ASR box is down

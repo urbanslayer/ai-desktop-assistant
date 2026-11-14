@@ -45,6 +45,38 @@ openai_tts:
   url: http://192.0.2.51:8880/v1
 ```
 
+## `desktop.webengine` — Chromium engine memory options
+
+`desktop.py` reads `desktop.webengine.chromium_flags` (a list of strings)
+once at start and writes them into `QTWEBENGINE_CHROMIUM_FLAGS` **before**
+`QApplication` boots the WebEngine engine — so changes need a restart. The
+effective set is printed once at startup
+(`[desktop] QTWEBENGINE_CHROMIUM_FLAGS: ...`).
+
+Merge rules (implemented by `desktop.apply_webengine_flags`, pinned by
+`tests/test_mem_webengine_flags.py`):
+
+- key absent → the shipped defaults are used;
+- a list → used verbatim; **`[]` disables the defaults entirely**;
+- a value already exported in your environment is **appended after** the
+  configured flags, never overwritten (last occurrence of a duplicated
+  Chromium switch wins);
+- a non-list value prints a warning and falls back to the defaults.
+
+Shipped defaults (each documented upstream; none touch WebGL or WebAudio):
+
+| flag | what it does | source |
+|---|---|---|
+| `--js-flags=--max-old-space-size=256` | caps the renderer's V8 old-space (JS object) heap at 256 MB — growth insurance, the idle JS heap measured ~39 MB | Chromium `kJavaScriptFlags` switch; V8 heap options (`max-old-space-size`) at v8.dev/docs/flags |
+| `--renderer-process-limit=2` | hard cap on renderer processes (each costs ~1.6 GB RSS here); the app shows one page | `content/public/common/content_switches.cc` (`kRendererProcessLimit`), peter.sh switch list |
+| `--disable-background-networking` | no browser-process background network loops (Chrome update/GAIA machinery the embedded engine does not ship) | `kDisableBackgroundNetworking`, peter.sh switch list |
+
+Effects are verified against the flag documentation only — this round ran
+no windowed launch (owner rule). Measure after the next real restart with
+`scripts/mem_report.py` (see docs/MEMORY.md). Flags are passed by Qt to
+Chromium via `QTWEBENGINE_CHROMIUM_FLAGS` ("Qt WebEngine Debugging and
+Profiling", Qt 6 docs).
+
 ## Who writes what
 
 Nothing in the app ever writes `character_config.yaml` (or the local file):
