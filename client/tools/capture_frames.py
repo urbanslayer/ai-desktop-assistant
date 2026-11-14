@@ -1270,7 +1270,7 @@ def main():
                          "/control/bbox housekeeping active)")
     ap.add_argument("--scale", type=float, default=None,
                     help="serve settings.avatar_scale = this (the owner's saved "
-                         "zoom, e.g. 1.335 for Jahoda): the page glides to it on "
+                         "zoom, e.g. 1.335 for rig A): the page glides to it on "
                          "load and FAKE_DESK sizes the fake window base x scale, "
                          "reproducing the LIVE grab framing (camera distance, "
                          "px-per-metre, grab plane depth). --size stays the FULL "
@@ -1289,13 +1289,13 @@ def main():
                     help="persona_switch scenario: 'pid=vrm-path:saved-scale[,...]' "
                          "(comma-separated; the FIRST entry is the persona she starts "
                          "with, so paths must not contain ',') e.g. "
-                         "'jahoda=/x/jahoda.vrm:1.335,riko=/x/riko.vrm:1.0'. /settings "
+                         "'rigA=/x/rigA.vrm:1.335,riko=/x/riko.vrm:1.0'. /settings "
                          "answers the persona active at request time; /avatar.vrm?v=<pid>-1 "
                          "serves that file.")
     ap.add_argument("--switches", default=None,
                     help="persona_switch scenario: 'secs=pid[,...]' — queue a "
                          "{type:'persona', id, avatar_version:1} page event that many "
-                         "seconds after harness start, e.g. '12=riko,26=jahoda'")
+                         "seconds after harness start, e.g. '12=riko,26=rigA'")
     ap.add_argument("--fakeresize", type=int, default=0,
                     help="FAKE_DESK: land the fake window resize this many ms AFTER the "
                          "scale request is adopted (real compositor timing: hyprctl resize "

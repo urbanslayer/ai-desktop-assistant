@@ -6,11 +6,11 @@
 // threw `vrm.dispose is not a function`, the persona handler's catch ran
 // `location.reload()`, and the freshly reloaded page derived the base
 // window size by DIVIDING THE CURRENT WINDOW by the new persona's saved
-// scale. Jahoda(1.335) -> Furina(1.0): the reload happens while the window
-// is still Jahoda's (baseH = 908/1.0 = 908 instead of 680). Switching BACK
+// scale. rig A(1.335) -> Furina(1.0): the reload happens while the window
+// is still rig A's (baseH = 908/1.0 = 908 instead of 680). Switching BACK
 // reloads again while the window is Furina's 1.0 size: baseH = 680/1.335 =
 // 509, and the visual framing (framingDistance/pixelsPerMetre scale with
-// baseH x scale) renders Jahoda at 509 x 1.335 / (680 x 1.335) = 0.749 of
+// baseH x scale) renders rig A at 509 x 1.335 / (680 x 1.335) = 0.749 of
 // her fresh-start pixel height — "she is shrunk compared to how she was
 // initially; close and reopen is fine" (reopen: the window opens at
 // base x saved scale BEFORE the page loads, so the division was honest).
@@ -61,7 +61,7 @@ test('persona swap never tears down the old body with an unguarded vrm.dispose()
 
 test('the rig fit is measured ONCE per persona and cached (fitCache)', () => {
   // Attach-time bone sampling is not bit-identical (startup attach vs a
-  // re-attach with the pose layer settled measured Jahoda ~2 % apart).
+  // re-attach with the pose layer settled measured rig A ~2 % apart).
   // applyFraming must reuse the persona's own first measurement.
   assert.match(HTML, /const fitCache = new Map\(\)/, 'fitCache missing');
   assert.match(HTML, /attachedKey \|\| INIT_FIT_KEY/, 'fit cache must key off the persona');

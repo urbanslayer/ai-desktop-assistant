@@ -462,7 +462,7 @@
       // ONCE per persona (per page life) and reuse it. The measurement reads
       // live bone positions, and the attach-time pose is not bit-identical
       // across re-attaches (first attach measures pre-idle, re-attaches
-      // carry the pose layer's settled state: Jahoda's envelope came out
+      // carry the pose layer's settled state: rig A's envelope came out
       // 2 % smaller on switch-back). Caching makes the acceptance rule true
       // by construction: a re-attach renders EXACTLY like the fresh start,
       // because it uses the fresh start's own numbers.
@@ -567,7 +567,7 @@
     // its own config base). Never divide the CURRENT window by the saved
     // scale: on a persona switch the page may reload (old-body teardown)
     // while the window still belongs to the PREVIOUS persona, and the
-    // division bakes that persona's size into the base (jahoda 1.335 ->
+    // division bakes that persona's size into the base (rigA 1.335 ->
     // furina 1.0 -> back gave baseH = 680/1.335 = 509 -> she re-rendered at
     // 0.75x her fresh-start height; close+reopen looked fine because the
     // window opens at base x scale BEFORE the page loads).

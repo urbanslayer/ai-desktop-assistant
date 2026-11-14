@@ -110,7 +110,7 @@ test('twistAngleDeg is non-vacuous: a rolled kneecap reads the roll', () => {
 
 // ── root cause 1: the forward vector must come from landmarks ──
 test('measureFrontWorld reads the facing from toes / eyes, not scene math', () => {
-  // +z rig (live Jahoda): scene-quaternion guess said -z (mirrored planes)
+  // +z rig (live rig A): scene-quaternion guess said -z (mirrored planes)
   const plusZ = measureFrontWorld({
     toes: [{ ankle: [0.08, 0.05, 0], toe: [0.08, 0.02, 0.14] },
            { ankle: [-0.08, 0.05, 0], toe: [-0.08, 0.02, 0.14] }],
