@@ -7,7 +7,8 @@ Rules from docs/DESKTOP_SENSE.md:
   Exec, quotes are unquoted per the desktop-entry spec, and the result runs
   as an argv list (no shell), so `foo; rm -rf /` in a Name/Exec is data;
 - launches are detached (start_new_session, /dev/null stdio) and inherit
-  the owner's environment;
+  the owner's environment — minus the allocator caps Riko set for her own
+  process (riko/memtuning.py);
 - she never starts a compositor, window manager, login session or display
   manager, and never pulls a system power/session lever: entries whose
   Exec/TryExec binary or desktop id names one (Hyprland, sway, kwin*,
@@ -25,6 +26,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .. import memtuning
 from .api_errors import ToolError
 
 _FIELD_CODE = re.compile(r"%[a-zA-Z]")
@@ -464,7 +466,7 @@ def detached_launch(argv: list[str], runner=None, env=None) -> str:
     if runner is not None:
         runner(["__launch__", *argv])   # tests: record exactly what would run
         return "detached"
-    e = dict(os.environ)
+    e = memtuning.owner_env()   # owner env, minus Riko's own tuning additions
     if env:
         e.update(env)
     try:

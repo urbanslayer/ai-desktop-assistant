@@ -65,6 +65,8 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from riko import memtuning
+
 DEFAULT_DEVICE_NAME = "Riko"
 DEFAULT_DUCK_FRACTION = 0.15
 DEFAULT_CACHE_SIZE_MB = 500
@@ -718,7 +720,7 @@ def _default_http(url: str, method: str = "GET", timeout: float = 30.0):
 
 def _default_runner(argv, timeout):
     return subprocess.run(list(argv), capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=memtuning.owner_env())
 
 
 class SoloistUpdater:
@@ -1005,7 +1007,8 @@ class SoloistPlayer:
                                stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT,
                                text=True,
-                               cwd=str(self.root))
+                               cwd=str(self.root),
+                               env=memtuning.owner_env())
         except OSError as e:
             self._proc = None
             return None, f"soloist would not start: {e}"

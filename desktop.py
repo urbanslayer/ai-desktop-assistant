@@ -47,7 +47,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QApplication, QInputDialog, QLineEdit, QMenu,
                                QSystemTrayIcon)
 
-from riko import appstate, asr, avatar_scale, client_tools, hub_client, memdiag, shortcuts, touch_desk
+from riko import appstate, asr, avatar_scale, client_tools, hub_client, memdiag, memtuning, shortcuts, touch_desk
 from riko import tts, viewer
 from riko import roam as roam_state
 from riko.config import load_config
@@ -137,7 +137,11 @@ def apply_memory_tuning(cfg):
     summary = {"blas": memdiag.apply_blas_thread_limits(cfg or {})}
     applied, detail = memdiag.set_malloc_arena_max(mem.get("malloc_arena_max", 0))
     if applied:  # also covers exec'd children (the zygote is forked; mallopt state carries)
-        os.environ.setdefault("MALLOC_ARENA_MAX", str(mem.get("malloc_arena_max")))
+        # setdefault via memtuning: an MALLOC_ARENA_MAX the owner exported
+        # stays hers; one WE added is recorded so owner-facing launches
+        # strip it again (riko/memtuning.py).
+        memtuning.setdefault(os.environ, "MALLOC_ARENA_MAX",
+                             mem.get("malloc_arena_max", 0))
     summary["arenas"] = detail
     return summary
 

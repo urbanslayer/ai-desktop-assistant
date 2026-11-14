@@ -56,6 +56,8 @@ import threading
 import time
 from pathlib import Path
 
+from riko import memtuning
+
 DEFAULT_DEVICE_NAME = "Riko"
 DEFAULT_BACKEND = "pulseaudio"          # PipeWire serves the PulseAudio protocol
 BACKEND_ALIASES = {"pipewire": "pulseaudio", "pipewire-pulse": "pulseaudio"}
@@ -329,7 +331,8 @@ class SpotifydPlayer:
                                stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT,
                                text=True,
-                               cwd=str(self.cache_dir))
+                               cwd=str(self.cache_dir),
+                               env=memtuning.owner_env())
         except OSError as e:
             self._proc = None
             return {"ok": False,

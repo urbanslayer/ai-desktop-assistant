@@ -34,6 +34,8 @@ import threading
 import tracemalloc
 from pathlib import Path
 
+from riko import memtuning
+
 TRACEMALLOC_ENV = "RIKO_TRACEMALLOC"
 TRACEMALLOC_NFRAMES = 16  # stack depth per recorded allocation
 
@@ -89,6 +91,9 @@ def apply_blas_thread_limits(cfg, env=None):
     futex forever, each thread with its own malloc arena. Values <= 0 leave
     the environment untouched (library default). Pre-set values win: we
     never overwrite what the operator exported.
+
+    Adds to the real os.environ are recorded via riko.memtuning so owner-
+    facing launches (riko/memtuning.owner_env) do not inherit her caps.
     """
     env = os.environ if env is None else env
     n = int(((cfg or {}).get("desktop", {}) or {}).get("memory", {})
@@ -96,8 +101,7 @@ def apply_blas_thread_limits(cfg, env=None):
     applied = []
     if n > 0:
         for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-            if key not in env:
-                env[key] = str(n)
+            if memtuning.setdefault(env, key, n):
                 applied.append(f"{key}={n}")
     return applied
 

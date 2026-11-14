@@ -38,7 +38,7 @@ import threading
 import time as _time
 from urllib.parse import urlparse
 
-from riko import hub_client
+from riko import hub_client, memtuning
 
 DEFAULT_BROWSER_PORT = 8766
 
@@ -232,7 +232,8 @@ def open_url(url):
         raise ToolError(f"only http(s) URLs are allowed, got {url!r}")
     try:
         done = subprocess.run(_open_command(url), capture_output=True,
-                              timeout=15, text=True)
+                              timeout=15, text=True,
+                              env=memtuning.owner_env())
     except subprocess.TimeoutExpired:
         raise ToolError("the open command never returned") from None
     if done.returncode != 0:
@@ -248,7 +249,8 @@ def _run_first(candidates, timeout=10, input_text=None):
             continue
         try:
             done = subprocess.run([exe, *argv[1:]], capture_output=True,
-                                  timeout=timeout, text=True, input=input_text)
+                                  timeout=timeout, text=True, input=input_text,
+                                  env=memtuning.owner_env())
         except subprocess.TimeoutExpired:
             raise ToolError(f"{argv[0]} timed out") from None
         if done.returncode != 0:
@@ -292,7 +294,8 @@ def notify(text, title="Riko"):
     exe = shutil.which("notify-send")
     if exe:
         done = subprocess.run([exe, str(title or "Riko"), text],
-                              capture_output=True, timeout=15, text=True)
+                              capture_output=True, timeout=15, text=True,
+                              env=memtuning.owner_env())
         if done.returncode != 0:
             raise ToolError(f"notify-send failed: {(done.stderr or '').strip()[:200]}")
         return "notified"

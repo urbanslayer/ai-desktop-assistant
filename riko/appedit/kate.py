@@ -35,6 +35,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from riko import memtuning
 from riko.client_tools import NeedConfirmation, ToolError
 
 KATE_APP_RE = re.compile(r"(^|\.)kate(\.desktop)?$", re.I)   # org.kde.kate
@@ -50,9 +51,10 @@ def _sessions_dir(home=None) -> Path:
 def _default_runner(argv):
     """Run the kate binary without blocking on the editor. Tests always
     inject their own fake runner; the conftest guard keeps them from
-    reaching a real kate."""
+    reaching a real kate. The env is the owner's, minus Riko's own
+    tuning caps (riko/memtuning)."""
     return subprocess.run([str(a) for a in argv], capture_output=True,
-                          timeout=15, text=True)
+                          timeout=15, text=True, env=memtuning.owner_env())
 
 
 def _kate_binary(runner):
