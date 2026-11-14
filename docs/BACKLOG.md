@@ -319,7 +319,7 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
     the biggest costs, e.g. avatar textures (downscale/compress, free CPU copies after GPU upload), Chromium
     flags/process model, Python-side imports and caches. Set a target from the measurements and keep a
     repeatable measurement script.
-    Next session starts here (owner asked to reduce memory after the bubble work).
+    In progress: contract, baseline and ownership in `docs/MEMORY.md` (round 1 dispatched 2026-11-14).
 17. **Converted Genshin VRMs (PMX → VRM 0.0 + 1.0)** — reference, done 2026-11-12, outside this repo: pipeline
     in the owner's local pmx2vrm scripts (Blender + mmd_tools + VRM add-on; sphere-only colliders because the
     owner's Godot viewer, godot-vrm, mis-projects capsules). Remaining known minor issues: Sandrone skirt grazes
