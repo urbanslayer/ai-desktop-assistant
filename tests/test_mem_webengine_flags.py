@@ -13,7 +13,7 @@ for _display_var in ("DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"
 
 import desktop  # noqa: E402
 
-DEFAULTS_STR = ("--js-flags=--max-old-space-size=256 --renderer-process-limit=2 "
+DEFAULTS_STR = ("--renderer-process-limit=2 "
                 "--disable-background-networking")
 
 

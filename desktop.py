@@ -66,10 +66,6 @@ APP_ID = "riko"  # Wayland app_id / X11 class; window rules match on these
 # the variable may even be set with qputenv "if called before" the engine
 # initializes). Every default is documented upstream and touches neither
 # WebGL nor WebAudio:
-#   --js-flags=--max-old-space-size=N
-#       Chromium's kJavaScriptFlags switch hands flags to V8 (v8.dev/docs:
-#       max-old-space-size caps the JS old-space heap). Baseline JS heap
-#       ~39 MB, so 256 is growth insurance, not a functional limit.
 #   --renderer-process-limit=2
 #       content/public/common/content_switches.cc (kRendererProcessLimit):
 #       hard cap on renderer processes; this app shows one page, 2 leaves
@@ -79,7 +75,6 @@ APP_ID = "riko"  # Wayland app_id / X11 class; window rules match on these
 #       kDisableBackgroundNetworking: no browser-process background network
 #       loops; QtWebEngine ships none of the Chrome components that use it.
 WEBENGINE_FLAG_DEFAULTS = [
-    "--js-flags=--max-old-space-size=256",
     "--renderer-process-limit=2",
     "--disable-background-networking",
 ]

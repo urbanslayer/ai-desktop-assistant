@@ -67,9 +67,15 @@ Shipped defaults (each documented upstream; none touch WebGL or WebAudio):
 
 | flag | what it does | source |
 |---|---|---|
-| `--js-flags=--max-old-space-size=256` | caps the renderer's V8 old-space (JS object) heap at 256 MB — growth insurance, the idle JS heap measured ~39 MB | Chromium `kJavaScriptFlags` switch; V8 heap options (`max-old-space-size`) at v8.dev/docs/flags |
 | `--renderer-process-limit=2` | hard cap on renderer processes (each costs ~1.6 GB RSS here); the app shows one page | `content/public/common/content_switches.cc` (`kRendererProcessLimit`), peter.sh switch list |
 | `--disable-background-networking` | no browser-process background network loops (Chrome update/GAIA machinery the embedded engine does not ship) | `kDisableBackgroundNetworking`, peter.sh switch list |
+
+You *can* add a V8 heap cap yourself (e.g.
+`--js-flags=--max-old-space-size=256`, Chromium's `kJavaScriptFlags` switch
+handing `max-old-space-size` to V8 — v8.dev/docs/flags), but it is **not
+recommended**: the idle JS heap measured ~39 MB, so the cap saves nothing,
+while a heavy avatar load (PMX-converted VRMs allocate hundreds of MB of
+typed arrays while loading) could hit the cap and crash the renderer.
 
 Effects are verified against the flag documentation only — this round ran
 no windowed launch (owner rule). Measure after the next real restart with
