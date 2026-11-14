@@ -1,0 +1,306 @@
+// Unit tests for js/morphprune.js — duck-typed three/three-vrm fixtures,
+// no DOM, no three. Run: cd client && /usr/bin/node --test js/
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { pruneMorphs, packedMorphBytes } from './morphprune.js';
+
+// ── fixtures ───────────────────────────────────────────────────────────────
+
+function attr(vals) {
+  return { array: Float32Array.from(vals), count: vals.length / 3, itemSize: 3 };
+}
+
+/** Geometry with `morphs` dense morph targets (position + normal), vertices
+ *  distinct per morph so arrays are identity-comparable. */
+function makeGeometry(verts, morphs) {
+  const g = {
+    attributes: { position: { count: verts } },
+    morphAttributes: { position: [], normal: [] },
+    morphTargetsRelative: true,
+    userData: {},
+  };
+  for (let m = 0; m < morphs; m++) {
+    g.morphAttributes.position.push(attr(new Array(verts * 3).fill(m + 1)));
+    g.morphAttributes.normal.push(attr(new Array(verts * 3).fill(-(m + 1))));
+  }
+  return g;
+}
+
+function makeMesh(name, geometry) {
+  const n = geometry.morphAttributes.position.length;
+  return {
+    name, isMesh: true, isSkinnedMesh: true, geometry,
+    morphTargetInfluences: new Array(n).fill(0).map((_, i) => (i + 1) / 100),
+    morphTargetDictionary: Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [`${name}_m${i}`, i])),
+    children: [],
+  };
+}
+
+function makeRoot(nodes) {
+  return {
+    children: nodes,
+    traverse(fn) {
+      const walk = (o) => { fn(o); (o.children || []).forEach(walk); };
+      this.children.forEach(walk);
+    },
+  };
+}
+
+/** three-vrm 3.4.x VRMExpression stand-in (binds getter returns the live
+ *  array, like upstream) + VRMExpressionMorphTargetBind stand-in. */
+function makePreset(name) {
+  return {
+    expressionName: name, _binds: [],
+    get binds() { return this._binds; },
+    addBind(b) { this._binds.push(b); },
+  };
+}
+function makeBind(primitives, index, weight = 1) {
+  return {
+    primitives, index, weight,
+    applyWeight(w) {
+      for (const p of primitives) {
+        const a = p.morphTargetInfluences;
+        if (a != null && a[this.index] != null) a[this.index] += this.weight * w;
+      }
+    },
+    clearAppliedWeight() {
+      for (const p of primitives) {
+        const a = p.morphTargetInfluences;
+        if (a != null && a[this.index] != null) a[this.index] = 0;
+      }
+    },
+  };
+}
+function makeManager(presets) {
+  return { get expressions() { return this._expressions.concat(); }, _expressions: presets };
+}
+function makeVRM(nodes, presets) {
+  return { scene: makeRoot(nodes), expressionManager: makeManager(presets) };
+}
+
+// ── packed byte math (WebGLMorphtargets: verts x attrsPerMorph x 4 floats
+//    x RGBA32F, one layer per morph, wrapped at maxTextureSize) ───────────
+
+test('packedMorphBytes matches WebGLMorphtargets sizing', () => {
+  const g = makeGeometry(100, 5);   // pos+normal -> 100*2*4=800 floats wide
+  assert.equal(packedMorphBytes(g, 2048), 800 * 1 * 5 * 16);
+  const big = makeGeometry(4000, 2100);   // 4000*2*4=32000 > 2048
+  assert.equal(packedMorphBytes(big, 2048), 2048 * Math.ceil(32000 / 2048) * 2100 * 16);
+  assert.equal(packedMorphBytes(makeGeometry(10, 0)), 0);
+});
+
+// ── pruning + index remap ──────────────────────────────────────────────────
+
+test('unbound morphs are pruned, binds remapped, kept data identical (VRM1 style)', () => {
+  const g1 = makeGeometry(4, 6);
+  const g2 = makeGeometry(3, 2);
+  const m1 = makeMesh('face', g1);
+  const m2 = makeMesh('eyes', g2);
+  const pHappy = makePreset('happy');
+  pHappy.addBind(makeBind([m1], 2, 1));
+  const pAA = makePreset('aa');
+  pAA.addBind(makeBind([m2], 0, 1));
+  pAA.addBind(makeBind([m2], 1, 0.5));
+  const vrm = makeVRM([m1, m2], [pHappy, pAA]);
+  const keptPos1 = g1.morphAttributes.position[2];
+  const keptPos20 = g2.morphAttributes.position[0];
+  const keptPos21 = g2.morphAttributes.position[1];
+
+  const stats = pruneMorphs(vrm, { maxTextureSize: 8192 });
+  assert.equal(stats.enabled, true);
+  assert.equal(stats.presets, 2);
+  assert.equal(stats.binds, 3);
+  assert.equal(stats.morphsBefore, 8);
+  assert.equal(stats.morphsAfter, 3);
+  assert.equal(stats.meshes, 2);
+
+  // geometry arrays: kept subset, SAME attribute objects, in old order
+  assert.deepEqual(g1.morphAttributes.position, [keptPos1]);
+  assert.deepEqual(g2.morphAttributes.position, [keptPos20, keptPos21]);
+  assert.equal(g1.morphAttributes.position[0].array[0], 3);   // morph idx 2 -> vals 3
+  assert.equal(g2.morphAttributes.normal.length, 2);           // normals kept by default
+
+  // influences shrink with the kept subset, old values preserved
+  assert.deepEqual(m1.morphTargetInfluences, [0.03]);          // old idx 2 -> 3/100
+  assert.deepEqual(m2.morphTargetInfluences, [0.01, 0.02]);    // old idx 0,1
+  // dictionary: pruned + remapped
+  assert.deepEqual(m1.morphTargetDictionary, { face_m2: 0 });
+  assert.deepEqual(m2.morphTargetDictionary, { eyes_m0: 0, eyes_m1: 1 });
+
+  // binds remapped
+  assert.equal(pHappy.binds[0].index, 0);
+  assert.equal(pAA.binds[0].index, 0);
+  assert.equal(pAA.binds[1].index, 1);
+
+  // keptOld maps new -> old for the harness round-trip check
+  const geos = stats.geometries.sort((a, b) => b.before - a.before);
+  assert.deepEqual(geos[0].keptOld, [2]);
+  assert.deepEqual(geos[1].keptOld, [0, 1]);
+
+  // applying a preset now writes EXACTLY the old-index influence value
+  m1.morphTargetInfluences = [0];
+  pHappy.binds[0].applyWeight(1);
+  assert.deepEqual(m1.morphTargetInfluences, [1]);
+  m2.morphTargetInfluences = [0, 0];
+  for (const b of pAA.binds) b.applyWeight(1);
+  assert.deepEqual(m2.morphTargetInfluences, [1, 0.5]);
+});
+
+test('VRM0-style binds behave the same; color binds untouched', () => {
+  const g = makeGeometry(2, 4);
+  const m = makeMesh('body', g);
+  const p = makePreset('blink');
+  p.addBind(makeBind([m], 3, 1));
+  const colorBind = { material: {}, type: 'Color', index: 99 };   // not a morph bind
+  p._binds.push(colorBind);
+  const vrm = makeVRM([m], [p]);
+  const stats = pruneMorphs(vrm, {});
+  assert.equal(stats.binds, 1);                       // the color bind is not a morph bind
+  assert.equal(m.morphTargetInfluences.length, 1);
+  assert.equal(p.binds[0].index, 0);
+  assert.equal(p.binds[1], colorBind);                // untouched, still there
+  assert.equal(p.binds.length, 2);
+});
+
+test('geometry shared by meshes: one index space for both meshes', () => {
+  const g = makeGeometry(3, 5);
+  const a = makeMesh('front', g);
+  const b = makeMesh('back', g);
+  const p = makePreset('happy');
+  p.addBind(makeBind([a], 4, 1));        // bound via mesh A only
+  const p2 = makePreset('blinkLeft');
+  p2.addBind(makeBind([b], 1, 1));       // bound via mesh B, same geometry
+  const vrm = makeVRM([a, b], [p, p2]);
+  pruneMorphs(vrm, {});
+  assert.deepEqual(a.morphTargetInfluences, [0.02, 0.05]);   // old 1,4
+  assert.deepEqual(b.morphTargetInfluences, [0.02, 0.05]);
+  assert.deepEqual(a.morphTargetDictionary, { front_m1: 0, front_m4: 1 });
+  assert.equal(p.binds[0].index, 1);
+  assert.equal(p2.binds[0].index, 0);
+});
+
+test('mesh with no kept morph loses morphs entirely (keys deleted)', () => {
+  const g1 = makeGeometry(2, 3);        // bound
+  const g2 = makeGeometry(2, 7);        // never bound
+  const m1 = makeMesh('a', g1);
+  const m2 = makeMesh('b', g2);
+  const p = makePreset('aa');
+  p.addBind(makeBind([m1], 1, 1));
+  const vrm = makeVRM([m1, m2], [p]);
+  const stats = pruneMorphs(vrm, { maxTextureSize: 8192 });
+  assert.ok(!('position' in g2.morphAttributes) && !('normal' in g2.morphAttributes));
+  assert.deepEqual(m2.morphTargetInfluences, []);
+  assert.deepEqual(m2.morphTargetDictionary, {});
+  assert.ok(stats.geometries.find((e) => e.before === 7 && e.after === 0));
+  // the bound geometry still counts its share of bytes
+  assert.ok(stats.packedBytesAfter > 0);
+});
+
+test('preset with zero registered expressions prunes EVERYTHING (Furina case)', () => {
+  const g = makeGeometry(10, 2100);
+  const m = makeMesh('all', g);
+  const vrm = makeVRM([m], []);
+  const stats = pruneMorphs(vrm, {});
+  assert.equal(stats.morphsBefore, 2100);
+  assert.equal(stats.morphsAfter, 0);
+  assert.equal(stats.packedBytesAfter, 0);
+  assert.ok(stats.packedBytesBefore > 1e6);
+  assert.ok(!('position' in g.morphAttributes));
+});
+
+test('enabled:false measures only (prune=0 QA runs)', () => {
+  const g = makeGeometry(4, 6);
+  const m = makeMesh('x', g);
+  const p = makePreset('happy');
+  p.addBind(makeBind([m], 2, 1));
+  const vrm = makeVRM([m], [p]);
+  const stats = pruneMorphs(vrm, { enabled: false, maxTextureSize: 8192 });
+  assert.equal(stats.morphsBefore, 6);
+  assert.equal(stats.morphsAfter, 6);
+  assert.equal(stats.packedBytesBefore, stats.packedBytesAfter);
+  assert.equal(g.morphAttributes.position.length, 6);
+  assert.equal(m.morphTargetInfluences.length, 6);
+  assert.equal(p.binds[0].index, 2);
+});
+
+test('dropNormals removes the normal morph set (halves packed bytes per morph)', () => {
+  const mk = () => {
+    const g = makeGeometry(4, 3);
+    const m = makeMesh('x', g);
+    const p = makePreset('blink');
+    p.addBind(makeBind([m], 1, 1));
+    return pruneMorphs(makeVRM([m], [p]), { maxTextureSize: 8192 });
+  };
+  const keep = mk();
+  const stats = mk2drop();
+  function mk2drop() {
+    const g = makeGeometry(4, 3);
+    const m = makeMesh('x', g);
+    const p = makePreset('blink');
+    p.addBind(makeBind([m], 1, 1));
+    const vrm = makeVRM([m], [p]);
+    const st = pruneMorphs(vrm, { dropNormals: true, maxTextureSize: 8192 });
+    assert.ok(!('normal' in g.morphAttributes));
+    assert.equal(g.morphAttributes.position.length, 1);
+    assert.equal(st.normalAttrsDropped, 3);
+    return st;
+  }
+  // SAME kept subset (1 morph): dropping normals halves the texture exactly
+  assert.equal(stats.packedBytesAfter * 2, keep.packedBytesAfter);
+  assert.equal(stats.packedBytesBefore, keep.packedBytesBefore);
+});
+
+test('bind over primitives with diverging kept indices SPLITS', () => {
+  const g1 = makeGeometry(2, 5);
+  const g2 = makeGeometry(2, 5);
+  const m1 = makeMesh('a', g1);
+  const m2 = makeMesh('b', g2);
+  const p = makePreset('lookUp');
+  p.addBind(makeBind([m1, m2], 3, 1));        // both share old index 3
+  const other = makePreset('other');
+  other.addBind(makeBind([m1], 0, 1));        // extra keep ONLY on g1 -> remap diverges
+  const vrm = makeVRM([m1, m2], [p, other]);
+  const stats = pruneMorphs(vrm, {});
+  assert.equal(stats.splits, 1);
+  assert.deepEqual(g1.morphAttributes.position.length, 2);   // kept old 0,3
+  assert.deepEqual(g2.morphAttributes.position.length, 1);   // kept old 3
+  assert.equal(p.binds.length, 2);
+  const [b1, b2] = p.binds;
+  assert.equal(b1.weight, 1);
+  const prim0 = b1.primitives[0], prim1 = b2.primitives[0];
+  m1.morphTargetInfluences = [0, 0];
+  m2.morphTargetInfluences = [0];
+  for (const b of p.binds) b.applyWeight(1);
+  if (prim0 === m1) {
+    assert.equal(b1.index, 1);                 // old 3 -> new 1 on g1
+    assert.equal(b2.index, 0);                 // old 3 -> new 0 on g2
+  } else {
+    assert.equal(b2.index, 1);
+    assert.equal(b1.index, 0);
+  }
+  assert.deepEqual(m1.morphTargetInfluences, [0, 1]);
+  assert.deepEqual(m2.morphTargetInfluences, [1]);
+});
+
+test('out-of-range bind index stays a no-op', () => {
+  const g = makeGeometry(2, 2);
+  const m = makeMesh('x', g);
+  const p = makePreset('ghost');
+  p.addBind(makeBind([m], 7, 1));            // loader-time invalid index
+  const good = makePreset('aa');
+  good.addBind(makeBind([m], 1, 1));
+  const vrm = makeVRM([m], [p, good]);
+  pruneMorphs(vrm, {});
+  assert.equal(p.binds[0].index, -1);
+  m.morphTargetInfluences = [0];
+  p.binds[0].applyWeight(1);
+  assert.deepEqual(m.morphTargetInfluences, [0]);   // still a no-op, as before
+  assert.equal(good.binds[0].index, 0);
+});
+
+test('pruneMorphs survives an expression-less / scene-less input', () => {
+  assert.equal(pruneMorphs(null).morphsBefore, 0);
+  assert.equal(pruneMorphs({}).morphsBefore, 0);
+});

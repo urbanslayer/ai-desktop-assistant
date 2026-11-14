@@ -25,6 +25,17 @@ Memory mode (docs/MEMORY.md): add --memory to any scenario to also
     seconds after startup (page ?ctxloss= hook; the webglcontextrestored
     handler re-loads + re-attaches the persona and POSTs a proof summary to
     /control/ctxloss — see touch-log.jsonl).
+    Round 2 (docs/MEMORY.md) additions:
+    --q 'KEY=VAL[&...]' appends raw page query params — prune=0 (measure
+      with morph pruning OFF), mnorm=1 (keep morph normals; dropped by
+      default), texmax=PX (downscale oversized textures before first upload;
+      page default 1024, texmax=0 restores native sizes).
+    --exprseq SECS drives the page's expression sequence: every registered
+      expression is held at weight 1 while a PNG + the live morph influence
+      vector POST to /capture?t=..&tag=NAME and /measure?t=..&tag=NAME.
+    --fastmem SECS (default 30, with --memory): PSS sampled every 100 ms
+      during startup and SECS after every persona switch; the report prints
+      the FAST-PEAK. Phase breakdowns list the largest individual maps.
     Example before/after runs:
       # one avatar alone
       client/tools/capture_frames.py idle /tmp/m-furina 10,40 --desktop \
@@ -1139,12 +1150,18 @@ class MemSampler:
 
     BUCKETS = ("[anon:partition_alloc]", "[heap]", "[anon:v8]")
 
-    def __init__(self, root_pid, profile, interval=1.0):
+    def __init__(self, root_pid, profile, interval=1.0, fast_windows=None,
+                 fast_interval=0.1):
         self.root_pid = root_pid
         self.profile = profile
         self.interval = interval
+        # fast_windows: [(t0, t1)] on the server clock — load windows and
+        # persona switches, where the ~900 MB CPU morph buffers flash up and
+        # a 1 s poll can miss the peak entirely (docs/MEMORY.md round 2).
+        self.fast_windows = sorted(fast_windows or [])
+        self.fast_interval = fast_interval
         self.stop = threading.Event()
-        self.samples = []        # {t, pss_kb, rss_kb, anon_kb, breakdown?}
+        self.samples = []        # {t, pss_kb, rss_kb, anon_kb, breakdown?, fast?}
         self.renderer_pid = None
         self.thread = None
 
@@ -1200,24 +1217,32 @@ class MemSampler:
         return out
 
     def breakdown(self, pid):
-        """Rss (kB) per mapping name, top buckets + other (full smaps parse)."""
-        hdr = re.compile(r"^[0-9a-f]+-[0-9a-f]+ \S+ \S+ \S+ \S+(.*)$")
+        """Rss (kB) per mapping name, top buckets + other (full smaps parse).
+        Also keeps the biggest INDIVIDUAL anon/file maps: a bucket total like
+        `[heap] 135 MB` or a lone 49 MB `[anon]` region only becomes
+        attributable when you can see the maps that make it up."""
+        hdr = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) \S+ \S+ \S+ \S+(.*)$")
         agg = {}
+        maps = []
         try:
             with open(f"/proc/{pid}/smaps") as f:
-                name = "[anon]"
+                name, size_kb = "[anon]", 0
                 for line in f:
                     m = hdr.match(line)
                     if m:
-                        name = m.group(1).strip() or "[anon]"
+                        name = m.group(3).strip() or "[anon]"
+                        size_kb = (int(m.group(2), 16) - int(m.group(1), 16)) // 1024
                     elif line.startswith("Rss:"):
-                        agg[name] = agg.get(name, 0) + int(line.split()[1])
+                        rss = int(line.split()[1])
+                        agg[name] = agg.get(name, 0) + rss
+                        maps.append({"name": name, "size_kb": size_kb, "rss_kb": rss})
         except OSError:
             return None
         # collapse per-file mappings into their bucket labels; keep anon names
         top = dict(sorted(agg.items(), key=lambda kv: -kv[1])[:8])
         other = sum(agg.values()) - sum(top.values())
         top["(other)"] = other
+        top["(largest maps)"] = sorted(maps, key=lambda m2: -m2["rss_kb"])[:6]
         return top
 
     def _loop(self, phase_times):
@@ -1233,10 +1258,29 @@ class MemSampler:
             return
         t0 = time.monotonic()
         next_phase = 0
+        last_resolve = time.monotonic()
         while not self.stop.is_set():
+            # Chromium spawns idle helper renderers (prerender/NTP) that are
+            # the ONLY --type=renderer a fraction of a second after launch;
+            # the avatar's renderer outgrows them seconds later. Re-resolve
+            # once a second and follow the biggest renderer (Jahoda round 2:
+            # a one-shot resolve latched onto a 60 MB helper while the page
+            # renderer peaked at 1.2 GB).
+            if time.monotonic() - last_resolve > 1.0:
+                last_resolve = time.monotonic()
+                bigger = self.find_renderer()
+                if bigger and bigger != pid:
+                    self.samples.append({"t": round(time.monotonic() - MemSampler._clock0, 2),
+                                         "pid_switch": f"{pid}->{bigger}"})
+                    pid = bigger
             r = self.rollup(pid)
             if r is None:
-                break
+                again = self.find_renderer()   # tracked renderer died/recycled
+                if again and again != pid:
+                    pid = again
+                    r = self.rollup(pid)
+                if r is None:
+                    break
             now = time.monotonic() - MemSampler._clock0
             rec = {"t": round(now, 2), "pss_kb": r.get("Pss"), "rss_kb": r.get("Rss"),
                    "anon_kb": r.get("Anonymous")}
@@ -1244,8 +1288,11 @@ class MemSampler:
                 rec["breakdown"] = self.breakdown(pid)
                 rec["phase"] = phase_times[next_phase][1]
                 next_phase += 1
+            fast = any(a <= now <= b for a, b in self.fast_windows)
+            if fast:
+                rec["fast"] = 1
             self.samples.append(rec)
-            self.stop.wait(self.interval)
+            self.stop.wait(self.fast_interval if fast else self.interval)
 
     def start(self, t0_monotonic, phase_times):
         # phase_times: [(t_since_server_t0, label)] sorted; page clock t0 ==
@@ -1351,7 +1398,7 @@ class Handler(SimpleHTTPRequestHandler):
             with open(os.path.join(self.outdir, "mem-page.jsonl"), "a") as f:
                 f.write(json.dumps(doc) + "\n")
             return self._json({"ok": True})
-        m = re.match(r"/(capture|measure)\?t=([\d.]+)", self.path)
+        m = re.match(r"/(capture|measure)\?t=([\d.]+)(?:&tag=([\w._-]+))?", self.path)
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n).decode() if n else ""
         if not m:
@@ -1363,7 +1410,8 @@ class Handler(SimpleHTTPRequestHandler):
                                         "path": self.path, "body": body[:2000]}) + "\n")
             return self._json({"ok": True})
         kind, t = m.group(1), float(m.group(2))
-        stem = f"{self.scenario}-t{t:06.2f}s-{self.shots}"
+        tag = m.group(3)   # ?exprseq frames carry the expression name
+        stem = f"{self.scenario}-t{t:06.2f}s-{self.shots}" + (f"-{tag}" if tag else "")
         if kind == "capture":
             data = body.split(",", 1)[1] if "," in body[:64] else body
             name = stem + ".png"
@@ -1492,10 +1540,31 @@ def write_memory_report(outdir, sampler):
               f"{p.get('sceneMeshes', '-'):>4} "
               f"{vo.get('plays', '-'):>5} {vo.get('ended', '-'):>4} "
               f"{p.get('texImageKinds') or ''}", flush=True)
+    # load/switch PEAK from the 100 ms fast samples (the ~900 MB CPU morph
+    # buffers only live between first render and the CPU release) and the
+    # morph-prune / computed-GPU summary from the page's prune stats.
+    fasts = [s for s in samples if s.get("fast") and s.get("pss_kb")]
+    if fasts:
+        pk = max(fasts, key=lambda s: s["pss_kb"])
+        print(f"[memory] FAST-PEAK pss={mb(pk['pss_kb'])}MB anon={mb(pk['anon_kb'])}MB "
+              f"at t={pk['t']}s", flush=True)
+    for d in page:
+        pr = d.get("prune")
+        if pr:
+            print(f"[memory] prune: enabled={pr.get('enabled')} presets={pr.get('presets')} "
+                  f"binds={pr.get('binds')} morphs {pr.get('morphsBefore')}->{pr.get('morphsAfter')} "
+                  f"packedMB {round((pr.get('packedBytesBefore') or 0) / 1048576)}"
+                  f"->{round((pr.get('packedBytesAfter') or 0) / 1048576)} "
+                  f"gpuMorphMB={round((d.get('gpuMorphBytes') or 0) / 1048576)} "
+                  f"gpuTexMB={round((d.get('gpuTexBytes') or 0) / 1048576)} "
+                  f"texCap={d.get('texCap') or ''}", flush=True)
+            break
     doc = {"scenario": Handler.scenario, "renderer_pid": sampler.renderer_pid,
            "samples": samples, "phases": phases,
+           "fast_peak": (max(fasts, key=lambda s: s["pss_kb"]) if fasts else None),
            "breakdown_note": "rollup rows with 'breakdown' carry Rss-kB per smaps "
-                             "mapping at that phase"}
+                             "mapping at that phase; '(largest maps)' lists the "
+                             "biggest individual maps (name/size_kb/rss_kb)"}
     out = Path(outdir) / "memory.json"
     out.write_text(json.dumps(doc, indent=1))
     print(f"[memory] wrote {out}", flush=True)
@@ -1602,6 +1671,15 @@ def main():
                     help="first reply at this many s after harness start (default 30)")
     ap.add_argument("--reply-gap", type=float, default=5.0,
                     help="seconds between replies (default 5)")
+    ap.add_argument("--q", default=None,
+                    help="raw extra query string appended to the page URL, e.g. "
+                         "'prune=0' (morph-prune baseline) or 'texmax=1024&mnorm=0'")
+    ap.add_argument("--exprseq", type=float, default=0,
+                    help="expression QA: page holds each registered expression at weight 1 "
+                         "for N seconds (scenario idle; runtime >= presets*N + load)")
+    ap.add_argument("--fastmem", type=float, default=30.0,
+                    help="with --memory: sample renderer PSS every 100 ms for this many "
+                         "seconds after startup and after each persona switch (0 = off)")
     args = ap.parse_args()
 
     force, events = SCENARIOS[args.scenario]
@@ -1752,6 +1830,10 @@ def main():
         url += "&memprobe=1"
     if args.ctxloss:
         url += f"&ctxloss={args.ctxloss}"
+    if args.exprseq:
+        url += f"&exprseq={args.exprseq}"
+    if args.q:
+        url += "&" + args.q.lstrip("&")
     maxsec = max(float(s) for s in args.secs.split(","))
     dur = args.runtime if args.runtime else maxsec + 8
     cmd = [
@@ -1787,7 +1869,12 @@ def main():
                 phase_times.append((at + 2.0, f"reply{j + 1}"))
         phase_times.append((max(15.0, dur - 12.0), "end"))
         phase_times.sort()
-        sampler = MemSampler(proc.pid, profile)
+        fast_windows = []
+        if args.fastmem > 0:
+            fast_windows.append((0.0, args.fastmem))          # startup load
+            for at, _pid in Handler.switches:                 # persona switches
+                fast_windows.append((max(0.0, at - 1.0), at + args.fastmem))
+        sampler = MemSampler(proc.pid, profile, fast_windows=fast_windows)
         sampler.start(Handler.t0, phase_times)
     try:
         time.sleep(dur)
