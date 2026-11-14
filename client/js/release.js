@@ -289,6 +289,69 @@ export function planContextRestore({ vrmAttached = false, reLoadInFlight = false
   return 'reload-avatar';
 }
 
+/**
+ * Downscale every texture whose longest side exceeds `cap` px, BEFORE the
+ * first upload, by stepping the image down into canvases (halving for
+ * mip-like quality). Replaces texture.image; the GPU copy is simply smaller
+ * from the first upload. ImageBitmap sources are closed after redraw.
+ * Opt-in via ?texmax=N (0 = off): the visible-difference decision belongs
+ * to the contact-sheet evidence, not to this function. canvasFactory is
+ * injectable for the node tests; the page uses the DOM.
+ */
+export function capTextureImages(root, cap, canvasFactory = null) {
+  const stats = { cap, downscaled: 0, kept: 0, bytesBefore: 0, bytesAfter: 0 };
+  if (!root || typeof root.traverse !== 'function' || !(cap > 0)) return stats;
+  const makeCanvas = canvasFactory || ((w, h) => {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    return c;
+  });
+  const draw = (img, w, h) => {
+    const c = makeCanvas(w, h);
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    return c;
+  };
+  const seen = new Set();
+  root.traverse((o) => {
+    const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    for (const m of mats) {
+      for (const t of texturesOf(m)) {
+        if (seen.has(t)) continue;
+        seen.add(t);
+        const img = t.image;
+        const w = img && img.width || 0, h = img && img.height || 0;
+        if (!w || !h) { stats.kept++; continue; }
+        stats.bytesBefore += w * h * 4;
+        if (w <= cap && h <= cap) {
+          stats.bytesAfter += w * h * 4;
+          stats.kept++;
+          continue;
+        }
+        const scale = cap / Math.max(w, h);
+        const nw = Math.max(1, Math.round(w * scale));
+        const nh = Math.max(1, Math.round(h * scale));
+        let src = img, cw = w, ch = h;
+        while (Math.ceil(cw / 2) > nw || Math.ceil(ch / 2) > nh) {
+          const dw = Math.max(nw, Math.ceil(cw / 2)), dh = Math.max(nh, Math.ceil(ch / 2));
+          const c = draw(src, dw, dh);
+          if (src !== img && typeof src.close === 'function') src.close();
+          src = c; cw = dw; ch = dh;
+        }
+        if (cw !== nw || ch !== nh) src = draw(src, nw, nh);
+        if (typeof img.close === 'function') img.close();
+        t.image = src;
+        stats.downscaled++;
+        stats.bytesAfter += nw * nh * 4;
+      }
+    }
+  });
+  return stats;
+}
+
 /** URL the current body came from: the persona event's exact URL (the
  *  ?v=<id>:<version> cache-buster included) so the re-load refetches the
  *  SAME body, or the plain active-avatar URL while the initial load (which

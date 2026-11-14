@@ -164,7 +164,8 @@
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
-             planContextRestore, avatarUrlFor } from './js/release.js';
+             planContextRestore, avatarUrlFor, capTextureImages } from './js/release.js';
+    import { pruneMorphs, packedMorphBytes } from './js/morphprune.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
@@ -211,6 +212,26 @@
     // Scripted touch QA steps for the capture harness (docs/TOUCH.md): see
     // runTouchSpec() for the step grammar.
     const TOUCH_SPEC = new URLSearchParams(location.search).get('touch');
+    // ── Morph pruning (docs/MEMORY.md round 2): drop every morph target no
+    // VRM expression binds, BEFORE the first render, and remap the binds'
+    // indices. The page drives morphs ONLY through expressionManager presets
+    // (blink/visemes/emotions/look*/custom), so unbound morphs are dead
+    // weight in CPU RAM AND in three's packed morph texture (VRAM).
+    // ?prune=0 turns it off (measurement baseline); ?mnorm=0 additionally
+    // drops morph NORMALS (halves the packed texture; default keeps them
+    // until the per-avatar contact sheets prove losslessness).
+    const PRUNE_MORPHS = (new URLSearchParams(location.search).get('prune') ?? '1') !== '0';
+    const DROP_MORPH_NORMALS = (new URLSearchParams(location.search).get('mnorm') ?? '1') === '0';
+    // Optional texture cap (?texmax=PX, 0 = off): oversized textures are
+    // downscaled into canvases before their FIRST upload, so the GPU copy is
+    // smaller from frame 1. Off by default until the live-framing contact
+    // sheets say a cap is visually free at the owner's zoom.
+    const TEXMAX = Math.max(0, Math.round(+(new URLSearchParams(location.search).get('texmax') || 0) || 0));
+    // Expression-sequence QA (harness --exprseq): every N seconds hold the
+    // next registered expression at weight 1 (all others pinned to 0), POST
+    // a tagged frame + the live influence vector. Proves pruning did not
+    // change what each preset renders.
+    const EXPR_SEQ = (+((new URLSearchParams(location.search).get('exprseq') || ''))) || 0;
     // Headless capture with ?desktop=1 fakes the DESKTOP side inside the
     // page: /control/avatar-scale resizes the CANVAS here (window = base x
     // scale, like the real window resize does) instead of being POSTed, so
@@ -430,6 +451,24 @@
       // exists, and waiting for frames guarantees WebGLMorphtargets has
       // uploaded its morph textures and every texture image has hit the GPU.
       releasePending = { vrm, after: -1 };
+      // Morph pruning BEFORE the first render (docs/MEMORY.md round 2):
+      // WebGLMorphtargets packs geometry.morphAttributes into one GPU texture
+      // on this geometry's first rendered frame, so morphs deleted here never
+      // reach the GPU and never inflate the packed texture three keeps for
+      // the whole session. Runs on EVERY attach (startup, persona switch,
+      // context-restore re-load) because each loads a fresh, unpruned model.
+      window.__rikoPruneStats = pruneMorphs(vrm, {
+        enabled: PRUNE_MORPHS,
+        dropNormals: DROP_MORPH_NORMALS,
+        maxTextureSize: renderer.capabilities.maxTextureSize,
+      });
+      // geometry identity for the expression QA round-trip (kept OUT of the
+      // stats object: geometries are circular and must not be serialized):
+      // window.__rikoGeoIndex maps geometry -> index into __rikoPruneStats.geometries
+      window.__rikoGeoIndex = new WeakMap(
+        (window.__rikoPruneStats._geos || []).map((g, i) => [g, i]));
+      window.__rikoTexCap = TEXMAX > 0
+        ? capTextureImages(vrm.scene, TEXMAX) : null;
       VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
       scene.add(vrm.scene);
 
@@ -2566,6 +2605,11 @@
     window.__rikoMemQA = () => {
       const info = renderer.info;
       let meshes = 0, bitmaps = 0, bitmapBytes = 0, influenceSum = 0;
+      // GPU-side bytes we can COMPUTE (swiftshader headless has no VRAM
+      // readout, QtWebEngine runs the GPU in-process on the owner's box):
+      // three's packed morph texture per geometry (RGBA32F == CPU buffer)
+      // and every unique texture WITH a mip chain (4/3 of the base level).
+      let gpuMorphBytes = 0, gpuTexBytes = 0;
       const imgKinds = {};       // per unique texture: what CPU-side image it keeps
       if (vrm) {
         const seen = new Set();
@@ -2586,6 +2630,7 @@
               imgKinds[kind] = (imgKinds[kind] || 0) + 1;
               const bytes = (img && img.width ? img.width : 0) * (img && img.height ? img.height : 0) * 4;
               bitmapBytes += bytes;
+              if (bytes > 0) gpuTexBytes += Math.round(bytes * 4 / 3);
               if (kind === 'ImageBitmap') bitmaps++;
             }
           }
@@ -2602,6 +2647,7 @@
           const g = o.geometry;
           if (!g || gseen.has(g)) return;
           gseen.add(g);
+          gpuMorphBytes += packedMorphBytes(g, renderer.capabilities.maxTextureSize);
           for (const k in g.attributes) {
             const a = g.attributes[k];
             attrBytes += (a && a.array && a.array.byteLength) || 0;
@@ -2639,6 +2685,13 @@
           imgMB: Math.round(r.imageBytes / 104857.6) / 10,
           closed: r.bitmapsClosed })),
         attrBytes, morphBytes, morphCount, morphTop,
+        gpuMorphBytes, gpuTexBytes,
+        prune: (() => {
+          if (!window.__rikoPruneStats) return null;
+          const { _geos, ...rest } = window.__rikoPruneStats;   // geometry refs are circular
+          return rest;
+        })(),
+        texCap: window.__rikoTexCap || null,
         audioCtxState: audioCtx.state,
         voice: { plays: voicePlays, ended: voiceEnded, readyState: voice.readyState,
                  src: voice.currentSrc ? voice.currentSrc.slice(-24) : null },
@@ -2660,6 +2713,65 @@
           method: 'POST', body: JSON.stringify(window.__rikoMemQA()),
         }).catch(() => {});
       }, 1000);
+    }
+
+    // ── Expression-sequence QA (?exprseq=SECS, harness --exprseq) ─────────
+    // Walks EVERY expression preset the attached file registers: holds it at
+    // weight 1 (all other presets pinned to 0 by the render-loop hook below)
+    // and POSTs a tagged frame + the live influence vector. Two runs of the
+    // same avatar (prune=0 vs prune=1) are compared per preset: frames by
+    // eye, influences numerically (a pruned influence at newIndex must equal
+    // the unpruned influence at keptOld[newIndex] — js/morphprune.js ships
+    // exactly that map in __rikoPruneStats.geometries).
+    const exprSeq = { active: false, names: [], target: null, done: 0 };
+    window.__rikoExprSnapshot = () => {
+      const infl = [];
+      if (vrm) {
+        let mi = 0;
+        vrm.scene.traverse((o) => {
+          if (Array.isArray(o.morphTargetInfluences) && o.morphTargetInfluences.length) {
+            const gz = window.__rikoGeoIndex ? window.__rikoGeoIndex.get(o.geometry) : undefined;
+            infl.push([mi, o.name || '', gz === undefined ? null : gz,
+                       o.morphTargetInfluences.flatMap((v, i) => (v !== 0 ? [i, v] : []))]);
+          }
+          mi++;
+        });
+      }
+      const { _geos, ...prune } = window.__rikoPruneStats || {};
+      return { expr: exprSeq.target, attached: attachedKey,
+               frames: framesRendered, prune, infl };
+    };
+    if (EXPR_SEQ > 0) {
+      (async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        while (!vrm || !releaseStats.length) await sleep(200);  // attach + release done
+        await sleep(1000);
+        exprSeq.names = (vrm.expressionManager
+          ? vrm.expressionManager.expressions.map((e) => e.expressionName) : []);
+        exprSeq.active = true;
+        for (const name of exprSeq.names) {
+          exprSeq.target = name;
+          await sleep(EXPR_SEQ * 600);         // half the step: settle + render
+          await new Promise((r) => requestAnimationFrame(r));
+          const t = (performance.now() / 1000).toFixed(2);
+          const tag = encodeURIComponent(name).replace(/%/g, '_');
+          await fetch(`/capture?t=${t}&tag=${tag}`, {
+            method: 'POST', headers: { 'Content-Type': 'text/plain' },
+            body: window.rikoCapture(),
+          }).catch(() => {});
+          await fetch(`/measure?t=${t}&tag=${tag}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(window.__rikoExprSnapshot()),
+          }).catch(() => {});
+          exprSeq.done++;
+          await sleep(EXPR_SEQ * 400);         // let it go before the next
+        }
+        exprSeq.active = false;
+        exprSeq.target = null;
+        fetch('/control/exprseq', {
+          method: 'POST', body: JSON.stringify({ names: exprSeq.names, done: exprSeq.done }),
+        }).catch(() => {});
+      })();
     }
 
     // ── WebGL context loss recovery (docs/MEMORY.md) ─────────────────────
@@ -3349,6 +3461,17 @@
       feedVowel();
       motion.update(dt);
       pose.apply(dt, { viewH: viewH() });   // pose layer on TOP of the life layer
+      // Expression-sequence QA (?exprseq): every preset the FILE registers is
+      // pinned to 0 except the one under test (weight 1), written AFTER the
+      // life/pose layers so ambient blink/vowel/emotion writes cannot leak
+      // into the frame. expressionManager.update() inside vrm.update applies
+      // these weights to the (pruned) morph influences every frame.
+      if (vrm && exprSeq.active) {
+        const em = vrm.expressionManager;
+        if (em) {
+          for (const n of exprSeq.names) em.setValue(n, n === exprSeq.target ? 1 : 0);
+        }
+      }
       vrm.update(dt);
       controls.update();  // runs the glide
       if (!ctxRenderSuspended) {   // context loss recovery: no frames while

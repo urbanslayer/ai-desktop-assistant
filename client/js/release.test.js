@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   texturesOf, dropTextureImage, releaseCpuAfterUpload, disposeVRMScene,
   releaseVoiceElement, cacheBoundingVolumes, planContextRestore, avatarUrlFor,
+  capTextureImages,
 } from './release.js';
 
 // ---- tiny duck-typed three stand-ins --------------------------------------
@@ -355,4 +356,49 @@ test('the page recovers the released avatar after a WebGL context restore', asyn
     'a failed re-load must fall back to location.reload()');
   assert.match(html, /getExtension\('WEBGL_lose_context'\)/,
     'the ?ctxloss= headless hook must drive WEBGL_lose_context');
+});
+
+// ---- capTextureImages (optional texture downscale, docs/MEMORY.md r2) ----
+
+const fakeCanvases = [];
+function fakeCanvasFactory(w, h) {
+  const drawn = [];
+  const c = {
+    width: w, height: h,
+    getContext: () => ({
+      imageSmoothingEnabled: false,
+      clearRect() {},
+      drawImage(img, x, y, dw, dh) { drawn.push({ img, dw, dh }); },
+    }),
+    _drawn: drawn,
+  };
+  fakeCanvases.push(c);
+  return c;
+}
+
+test('capTextureImages downscales oversized textures and closes the bitmap', () => {
+  const big = mkTexture(2048, 2048, 'bitmap');
+  const small = mkTexture(512, 512);
+  const bmp = big.image;
+  const mesh = mkMesh('body', { geo: null, mats: { map: big, uniforms: { shadowMat: { value: small } } } });
+  const stats = capTextureImages(mkGroup([mesh]), 1024, fakeCanvasFactory);
+  assert.equal(stats.downscaled, 1);
+  assert.equal(stats.kept, 1);
+  assert.equal(big.image.width, 1024);
+  assert.equal(big.image.height, 1024);
+  assert.equal(bmp.closed, 1);                           // old ImageBitmap freed
+  assert.equal(small.image.width, 512);                 // under cap untouched
+  assert.equal(stats.bytesBefore, (2048 * 2048 + 512 * 512) * 4);
+  assert.equal(stats.bytesAfter, (1024 * 1024 + 512 * 512) * 4);
+});
+
+test('capTextureImages: 0 cap is a no-op, shared textures capped once', () => {
+  const big = mkTexture(2048, 1024, 'bitmap');
+  const m1 = mkMesh('a', { geo: null, mats: { map: big } });
+  const m2 = mkMesh('b', { geo: null, mats: { map: big } });
+  assert.equal(capTextureImages(mkGroup([m1, m2]), 0, fakeCanvasFactory).downscaled, 0);
+  const st = capTextureImages(mkGroup([m1, m2]), 1024, fakeCanvasFactory);
+  assert.equal(st.downscaled, 1);                        // shared texture: once
+  assert.equal(big.image.width, 1024);
+  assert.equal(big.image.height, 512);                   // aspect preserved
 });

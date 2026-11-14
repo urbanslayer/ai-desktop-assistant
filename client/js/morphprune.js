@@ -255,5 +255,6 @@ export function pruneMorphs(vrm, opts = {}) {
     }
   }
   stats.meshes = seenMeshes.size;
+  stats._geos = geos;   // identity for QA round-trips; STRIP before JSON
   return stats;
 }
