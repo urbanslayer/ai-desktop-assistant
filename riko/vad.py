@@ -27,7 +27,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-import numpy as np
+from riko.lazy import lazy_module
+
+# numpy is only touched when audio actually flows (BACKLOG 16); class/field
+# annotations mentioning np are fine — this module uses postponed annotations.
+np = lazy_module("numpy")
 
 SAMPLE_RATE = 16000         # what both Whisper and Silero VAD want
 FRAME_SAMPLES = 512         # Silero's native frame (32 ms at 16 kHz)

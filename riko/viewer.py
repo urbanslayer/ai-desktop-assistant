@@ -26,11 +26,13 @@ import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-import sounddevice as sd
-import soundfile as sf
-
 from riko import appstate, hub_client, roam, shortcuts
 from riko.config import ROOT
+from riko.lazy import lazy_module
+
+# audio playback modules: loaded on first play, not at import (BACKLOG 16)
+sd = lazy_module("sounddevice")
+sf = lazy_module("soundfile")
 
 HOST = "127.0.0.1"  # 127.0.0.1, not localhost: behaves the same on Windows and Linux
 PORT = int(os.environ.get("RIKO_PORT") or 8080)  # override with RIKO_PORT=... (see start())

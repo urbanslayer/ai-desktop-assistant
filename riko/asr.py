@@ -15,13 +15,18 @@ import threading
 import time
 from collections import deque
 
-import numpy as np
-import sounddevice as sd
-import soundfile as sf
-from openai import OpenAI
+from riko.lazy import lazy_attr, lazy_module
 
-from riko import vad as vad_mod
-from riko.config import need_key
+# Heavy and only needed once voice is used (BACKLOG 16): resolve on first
+# use so `import desktop` (typing-only paths) never loads them. Names stay
+# module attributes so tests keep injecting fakes (asr.sd, asr.OpenAI).
+np = lazy_module("numpy")
+sd = lazy_module("sounddevice")
+sf = lazy_module("soundfile")
+OpenAI = lazy_attr("openai", "OpenAI")
+
+from riko import vad as vad_mod  # noqa: E402
+from riko.config import need_key  # noqa: E402
 
 SAMPLE_RATE = 16000                # what Whisper expects
 GROQ_MODEL = "whisper-large-v3-turbo"
