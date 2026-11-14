@@ -98,3 +98,22 @@ morph texture lives on the GPU too (~930 MB for Jahoda) plus 2048^2 textures wit
 |---|---|---|
 | A - page | `client/**` | strip morph targets nothing can drive (not referenced by any VRM expression / blend-shape group, nor drivable by the animation formats) BEFORE first render: cuts VRAM and the load-time RAM peak; account for the renderer `[heap]`; optional texture-size cap only if contact sheets at the owner's zoom are indistinguishable. Owns the ONE headless capture slot. |
 | B - desktop | `desktop.py`, `riko/**`, `bin/riko-ctl`, `scripts/mem_report.py`, `tests/test_mem_*` | VRAM + drm fdinfo in `mem_report.py`; opt-in in-process diagnostics (`RIKO_TRACEMALLOC=1` + a `riko-ctl mem` dump: tracemalloc top, gc, threads, big Python buffers); attribute the 149 MB of large anon maps from code + offscreen Python measurements; fix what is ours (buffers, caches, threads). No headless browser. |
+
+### Round 2 results (merged 9879040)
+
+Page: morph targets no VRM expression binds are pruned before the first render (binds remapped, VRM0 +
+VRM1), morph normals dropped (`?mnorm=1` keeps), textures capped at `desktop.avatar_texture_max` (1024;
+0 = native). Desktop: `mem_report.py` shows VRAM (drm fdinfo) + threads; `RIKO_TRACEMALLOC=1` +
+`riko-ctl mem` diagnostics; `desktop.memory` caps glibc arenas (4) and OpenBLAS threads (1, was 15 idle);
+viewer keep-alive; tuning env is stripped from every owner-facing launch (`riko/memtuning.py`).
+
+Headless (computed GPU bytes; renderer PSS):
+
+| avatar | morphs kept | GPU morph+tex before -> after | load peak PSS before -> after |
+|---|---|---|---|
+| Jahoda | 360 / 1488 | 3930 -> 957 MB | 1049 -> 460 MB |
+| Furina | 0 / 1050 (no expressions, backlog 18) | 3449 -> 168 MB | 955 -> 195 MB |
+| Mochi | 98 / 399 | 443 -> 146 MB | 282 -> 236 MB |
+| sample | 98 / 399 | 133 -> 57 MB | 209 -> 176 MB |
+
+Pending: live re-measurement after the owner's restart.
