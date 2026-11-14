@@ -163,6 +163,8 @@
     import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
+    import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
+             planContextRestore, avatarUrlFor } from './js/release.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
@@ -321,14 +323,40 @@
     // duplicated 'persona' events for the same body are ignored. Unknown
     // until the first event (the initial load always serves the active one).
     let attachedKey = null;
+    // WebGL context loss recovery (see webglcontextlost below): between a
+    // context RESTORE and the fresh attach NO frame may render — three would
+    // re-pack the morph DataArrayTextures of the OLD scene from the emptied
+    // CPU arrays (~900 MB allocated straight back, rendered as NaN). Declared
+    // up here because the startup attach() runs before the module's later
+    // top-level awaits resolve.
+    let ctxRenderSuspended = false;
 
     const motion = new AvatarMotion(THREE, { scene, camera });
     let vrm = null;
+
+    // ── Memory QA instrumentation (docs/MEMORY.md, capture harness
+    // ?memprobe=1): counters + a FinalizationRegistry over every fetched
+    // GLB ArrayBuffer, so the harness can tell RETAINED raw model bytes from
+    // bytes V8 has already garbage-collected (the callback fires on GC).
+    // Pure observation: nothing here changes what is kept alive. ──────────
+    let loadCount = 0, attachCount = 0;
+    const releaseLog = [];   // one entry per persona-switch disposal
+    const releaseStats = [];   // CPU-release reports (js/release.js, per persona)
+    let releasePending = null; // {vrm, after} — fired once framesRendered passes
+    const glbRecords = [];   // {bytes, released, at} — one per loadVRM
+    const glbFin = typeof FinalizationRegistry !== 'undefined'
+      ? new FinalizationRegistry((rec) => { rec.released = true; }) : null;
 
     async function loadVRM(url) {
       const res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) throw new Error(`avatar ${res.status}`);
       const data = await res.arrayBuffer();
+      loadCount++;
+      const rec = { bytes: data.byteLength, released: false, at: performance.now() };
+      glbRecords.push(rec);
+      // registered on the ArrayBuffer itself: geometry attributes are only
+      // VIEWS, so the whole GLB byte store lives until GC frees `data`
+      if (glbFin) glbFin.register(data, rec);
       const gltf = await new Promise((ok, bad) => loader.parse(data, '', ok, bad));
       if (!gltf.userData.vrm) throw new Error('not a VRM file');
       return gltf.userData.vrm;
@@ -380,14 +408,28 @@
       if (vrm) {  // old persona: out of the scene, GPU memory freed
         motion.detach(vrm);
         scene.remove(vrm.scene);
-        VRMUtils.deepDispose(vrm.scene);
+        // Full CPU+GPU teardown (js/release.js): closes ImageBitmaps, drops
+        // texture images and disposes geometries/materials exactly once even
+        // when meshes share them, then lets three's own deepDispose re-fire.
+        disposeVRMScene(vrm.scene, VRMUtils.deepDispose);
         // optional-chained on purpose: the vendored three-vrm build has NO
         // dispose() on the VRM instance, and an unguarded call threw on EVERY
         // persona switch — the persona handler's catch then reloaded the page
         // mid-switch (the 2026-11-14 switch-back shrink).
         vrm.dispose?.();
+        releaseLog.push({ at: performance.now(), oldAttached: attachedKey });
       }
       vrm = model;
+      ctxRenderSuspended = false;   // resume frames on EVERY attach path,
+                                    // incl. startup retry after a context loss
+      attachCount++;
+      // A few rendered frames from now, free the CPU-side morph/texture
+      // copies this persona no longer needs (see js/release.js). Scheduling
+      // happens in the render loop (after = -1 → armed on its first tick):
+      // attach() also runs during module evaluation, before framesRendered
+      // exists, and waiting for frames guarantees WebGLMorphtargets has
+      // uploaded its morph textures and every texture image has hit the GPU.
+      releasePending = { vrm, after: -1 };
       VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
       scene.add(vrm.scene);
 
@@ -2505,6 +2547,222 @@
         src: !!voice.currentSrc, frames: framesRendered, attached: !!vrm }), 100);
     }
 
+    // ── Memory QA seam (docs/MEMORY.md; harness: client/tools/capture_frames.py
+    // --memory, page flag ?memprobe=1). One snapshot per second POSTed to
+    // /mem: renderer.info (GPU object counts — the direct read on whether a
+    // switch actually DISPOSED the old VRM), performance.memory (V8 heap),
+    // the GLB-buffer FinalizationRegistry state (retained vs GC'd raw model
+    // bytes), and live ImageBitmap/mesh/audio counters. ?memprobe changes
+    // NOTHING about what the page keeps alive; it only reports. ────────────
+    const MEM_PROBE = new URLSearchParams(location.search).has('memprobe');
+    let voicePlays = 0, voiceEnded = 0;
+    voice.addEventListener('ended', () => {
+      voiceEnded++;
+      // Drop the finished clip's media resource (Chromium keeps the fetched
+      // file + decoded pipeline alive while src still points at it). Skip
+      // when the next reply already took the element (voicePending).
+      if (!voicePending) releaseVoiceElement(voice, voice.currentSrc);
+    });
+    window.__rikoMemQA = () => {
+      const info = renderer.info;
+      let meshes = 0, bitmaps = 0, bitmapBytes = 0, influenceSum = 0;
+      const imgKinds = {};       // per unique texture: what CPU-side image it keeps
+      if (vrm) {
+        const seen = new Set();
+        vrm.scene.traverse((o) => {
+          if (o.isMesh) meshes++;
+          if (o.morphTargetInfluences) {
+            for (const inf of o.morphTargetInfluences) influenceSum += inf;
+          }
+          const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+          for (const mt of mats) {
+            for (const t of texturesOf(mt)) {
+              if (seen.has(t)) continue;
+              seen.add(t);
+              const img = t.image;
+              const kind = !img ? 'null'
+                : typeof img.close === 'function' ? 'ImageBitmap'
+                : img.tagName || (img.constructor && img.constructor.name) || 'object';
+              imgKinds[kind] = (imgKinds[kind] || 0) + 1;
+              const bytes = (img && img.width ? img.width : 0) * (img && img.height ? img.height : 0) * 4;
+              bitmapBytes += bytes;
+              if (kind === 'ImageBitmap') bitmaps++;
+            }
+          }
+        });
+      }
+      const glbLive = glbRecords.filter((r) => !r.released);
+      // where does the JS heap actually go: live typed-array bytes of the
+      // loaded VRM (static attributes vs morph-target deltas, per mesh)
+      let attrBytes = 0, morphBytes = 0, morphCount = 0;
+      const morphTop = [];
+      if (vrm) {
+        const gseen = new Set();
+        vrm.scene.traverse((o) => {
+          const g = o.geometry;
+          if (!g || gseen.has(g)) return;
+          gseen.add(g);
+          for (const k in g.attributes) {
+            const a = g.attributes[k];
+            attrBytes += (a && a.array && a.array.byteLength) || 0;
+          }
+          const ma = g.morphAttributes || {};
+          let mb = 0, mc = 0;
+          for (const k in ma) for (const a of ma[k]) {
+            mb += (a && a.array && a.array.byteLength) || 0;
+            mc++;
+          }
+          morphBytes += mb; morphCount += mc;
+          if (mb > 1048576) morphTop.push([o.name || "(unnamed)",
+                                          Math.round(mb / 104857.6) / 10, mc]);
+        });
+      }
+      return {
+        t: performance.now() / 1000, attached: attachedKey,
+        loads: loadCount, attaches: attachCount, releases: releaseLog.length,
+        sceneMeshes: meshes, liveImageBitmaps: bitmaps, imageBitmapBytes: bitmapBytes,
+        influenceSum: Math.round(influenceSum * 1000) / 1000,
+        texImageKinds: imgKinds,
+        rendererInfo: { geometries: info.memory.geometries, textures: info.memory.textures,
+                        programs: info.programs.length },
+        jsHeap: performance.memory
+          ? { used: performance.memory.usedJSHeapSize,
+              total: performance.memory.totalJSHeapSize } : null,
+        glb: { loads: glbRecords.length, liveCount: glbLive.length,
+               liveBytes: glbLive.reduce((s, r) => s + r.bytes, 0),
+               released: glbRecords.length - glbLive.length },
+        clips: Object.keys(clips).length, vrmas: Object.keys(vrmas).length,
+        customAnims: customAnims.size, fitCache: fitCache.size,
+        cpuReleases: releaseStats.map((r) => ({ attached: r.attached,
+          morphMB: Math.round(r.morphBytes / 104857.6) / 10,
+          packedMB: Math.round(r.packedBytes / 104857.6) / 10,
+          imgMB: Math.round(r.imageBytes / 104857.6) / 10,
+          closed: r.bitmapsClosed })),
+        attrBytes, morphBytes, morphCount, morphTop,
+        audioCtxState: audioCtx.state,
+        voice: { plays: voicePlays, ended: voiceEnded, readyState: voice.readyState,
+                 src: voice.currentSrc ? voice.currentSrc.slice(-24) : null },
+      };
+    };
+    // ?expose-gc is added by the harness only (--js-flags=--expose-gc), so
+    // __rikoMemGC can separate "still referenced" from "awaiting GC".
+    window.__rikoMemGC = () => {
+      if (typeof gc === 'function') gc();
+      return window.__rikoMemQA();
+    };
+    if (MEM_PROBE) {
+      setInterval(() => {
+        // Measurement only (the probe flag is harness-set and --expose-gc is
+        // added only under --memory): force GC so PSS reflects what is truly
+        // retained rather than V8 garbage, on both sides of a before/after.
+        if (typeof gc === 'function') gc();
+        fetch('/mem?t=' + (performance.now() / 1000).toFixed(2), {
+          method: 'POST', body: JSON.stringify(window.__rikoMemQA()),
+        }).catch(() => {});
+      }, 1000);
+    }
+
+    // ── WebGL context loss recovery (docs/MEMORY.md) ─────────────────────
+    // The CPU release is only safe while the GL context lives: after a
+    // context LOSS + RESTORE (GPU reset, suspend/resume — QtWebEngine runs
+    // the GPU in-process with Mesa/AMD) three re-uploads everything from
+    // CPU memory, but the release already emptied the packed morph
+    // textures and dropped the texture images, so the restored scene would
+    // render broken (NaN morphs, blank maps) until a persona switch.
+    // Recovery: re-load the CURRENT persona from its URL and re-attach it
+    // through the normal load/attach path — that disposes the broken VRM,
+    // reuses the per-persona fit cache + the shown scale (framing and the
+    // bubble band stay exactly as they were) and re-arms the CPU release.
+    // If even the re-load fails, fall back to a full page reload.
+    let ctxReLoading = false;
+    const CTX_LOG = (window.__rikoCtxQA = []);   // QA seam (headless proof)
+    renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      // preventDefault is what lets the browser fire 'webglcontextrestored'
+      // at all — without it the canvas stays dead forever.
+      e.preventDefault();
+      ctxRenderSuspended = true;
+      CTX_LOG.push({ ev: 'lost', at: performance.now() });
+    });
+    renderer.domElement.addEventListener('webglcontextrestored', () => {
+      const act = planContextRestore({ vrmAttached: !!vrm, reLoadInFlight: ctxReLoading });
+      // QA snapshot of the BROKEN moment (all texture images null, morph CPU
+      // buffers empty) — what three alone would have re-uploaded from.
+      CTX_LOG.push({ ev: 'restored', at: performance.now(), action: act,
+                     qa: window.__rikoMemQA() });
+      if (act !== 'reload-avatar') return;   // nothing attached yet / reload in flight
+      ctxReLoading = true;
+      loadVRM(avatarUrlFor(attachedKey))
+        .then((model) => {
+          attach(model);   // SAME attachedKey: fit cache + scale/frame unchanged;
+                           // attach() disposes the broken VRM and re-arms the release
+          ctxReLoading = false;
+          // Snapshot BEFORE the re-armed release fires (it needs 5 more
+          // rendered frames): fresh decoded texture images present again.
+          CTX_LOG.push({ ev: 'reloaded', at: performance.now(), attached: attachedKey,
+                         qa: window.__rikoMemQA() });
+          // POST a COMPACT summary (the harness's touch-log truncates bodies):
+          // exactly the numbers the context-loss proof gates on.
+          fetch('/control/ctxloss', {
+            method: 'POST',
+            body: JSON.stringify(CTX_LOG.map(({ qa, ...r }) => ({
+              ...r,
+              texImageKinds: qa && qa.texImageKinds,
+              liveImageBitmaps: qa && qa.liveImageBitmaps,
+              influenceSum: qa && qa.influenceSum,
+              cpuReleases: qa && (qa.cpuReleases || []).length,
+            }))),
+          }).catch(() => {});   // capture harness records it; live app ignores
+        })
+        .catch((e) => {    // her body won't re-load either: last resort, same as
+          console.warn(`[ctxlost] re-load failed (${e && e.message}); reloading`, e);
+          CTX_LOG.push({ ev: 'reload-page', at: performance.now() });
+          location.reload();  // the persona switch's own recovery path
+        });
+    });
+    // ?ctxloss=LOSE_S,RESTORE_S (capture harness): force a context loss and
+    // a restore this many seconds after startup — the headless proof that
+    // the recovery above works (WEBGL_lose_context extension, client/tools/
+    // capture_frames.py --ctxloss).
+    const CTX_LOSS_SPEC = new URLSearchParams(location.search).get('ctxloss');
+    if (CTX_LOSS_SPEC) {
+      const [loseS, restoreS] = CTX_LOSS_SPEC.split(',').map(Number);
+      // grab the extension BEFORE the loss: getExtension() on a LOST context
+      // returns null, so fetching it inside the restore timer silently no-ops.
+      const loseExt = renderer.getContext().getExtension('WEBGL_lose_context');
+      if (loseExt) {
+        setTimeout(() => loseExt.loseContext(),
+                   (Number.isFinite(loseS) ? loseS : 10) * 1000);
+        setTimeout(() => loseExt.restoreContext(),
+                   (Number.isFinite(restoreS) ? restoreS : loseS + 3) * 1000);
+      }
+      // Morph-aliveness pulse: hold morph influence #0 > 0 across the
+      // loss/restore so __rikoMemQA's influenceSum is > 0 in the QA snapshots
+      // (idle morphs sit at exactly 0 and would not prove the morph chain
+      // works; and this persona's VRM registers no expressions at all — the
+      // expressionManager route writes nowhere). Writing influences is
+      // release-safe: WebGLMorphtargets only re-packs when the target COUNT
+      // changes, and the pulse keeps the same value between ticks. The
+      // interval re-walks the CURRENT vrm so it survives the recovery
+      // re-attach, and it ends well before the next capture frame so the
+      // compared frames stay both neutral.
+      const pulseInfluences = (w) => {
+        let n = 0;
+        if (vrm) vrm.scene.traverse((o) => {
+          if (o.morphTargetInfluences && o.morphTargetInfluences.length) {
+            o.morphTargetInfluences[0] = w; n++;
+          }
+        });
+        return n;
+      };
+      setTimeout(() => {
+        const meshes = pulseInfluences(0.6);
+        CTX_LOG.push({ ev: 'expr-pulse', at: performance.now(), meshes });
+        const iv = setInterval(() => pulseInfluences(0.6), 250);
+        setTimeout(() => { clearInterval(iv); pulseInfluences(0); },
+                   (restoreS + 12) * 1000);
+      }, Math.max(0, (Number.isFinite(loseS) ? loseS : 10) - 1) * 1000);
+    }
+
     function feedVowel() {
       analyser.getByteFrequencyData(freqBytes);
       for (let i = 0; i < freqBytes.length; i++) {
@@ -2999,6 +3257,7 @@
             vprobe({ ev: 'clipQueued', state: audioCtx.state,
                      ctxTime: +audioCtx.currentTime.toFixed(3), frames: framesRendered });
             voice.src = audio;
+            voicePlays++;
             await voice.play();
             vprobe({ ev: 'playResolved', voiceTime: +voice.currentTime.toFixed(3),
                      ctxTime: +audioCtx.currentTime.toFixed(3) });
@@ -3092,8 +3351,18 @@
       pose.apply(dt, { viewH: viewH() });   // pose layer on TOP of the life layer
       vrm.update(dt);
       controls.update();  // runs the glide
-      renderer.render(scene, camera);
-      framesRendered++;
+      if (!ctxRenderSuspended) {   // context loss recovery: no frames while
+        renderer.render(scene, camera);   // the scene is broken/rebuilding —
+        framesRendered++;                 // three would re-upload the emptied
+      }                                   // CPU copies back to the GPU
+      if (releasePending && releasePending.vrm === vrm) {
+        if (releasePending.after < 0) releasePending.after = framesRendered + 5;
+        else if (framesRendered >= releasePending.after) {
+          releaseStats.push({ at: performance.now(), attached: attachedKey,
+                              ...releaseCpuAfterUpload(releasePending.vrm.scene) });
+          releasePending = null;
+        }
+      }
       audioClock.sample(audioCtx.currentTime, performance.now());
       bubblePlacement(T());  // follows her head while she talks (cheap: only when shown)
     });
