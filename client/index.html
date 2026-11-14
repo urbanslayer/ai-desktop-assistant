@@ -469,6 +469,18 @@
         (window.__rikoPruneStats._geos || []).map((g, i) => [g, i]));
       window.__rikoTexCap = TEXMAX > 0
         ? capTextureImages(vrm.scene, TEXMAX) : null;
+      // GPU-side texture bytes can only be measured while the CPU images are
+      // alive (the release nulls them frames later) — cache at attach time.
+      {
+        const tseen = new Set();
+        let tb = 0;
+        for (const t of texturesOf(vrm.scene)) {
+          if (!t || tseen.has(t) || !t.image || !t.image.width) continue;
+          tseen.add(t);
+          tb += t.image.width * t.image.height * 4 * (t.generateMipmaps ? 4 / 3 : 1);
+        }
+        window.__rikoGpuTexBytesAtAttach = Math.round(tb);
+      }
       VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
       scene.add(vrm.scene);
 
@@ -2609,7 +2621,7 @@
       // readout, QtWebEngine runs the GPU in-process on the owner's box):
       // three's packed morph texture per geometry (RGBA32F == CPU buffer)
       // and every unique texture WITH a mip chain (4/3 of the base level).
-      let gpuMorphBytes = 0, gpuTexBytes = 0;
+      let gpuMorphBytes = 0, gpuTexBytes = window.__rikoGpuTexBytesAtAttach || 0;
       const imgKinds = {};       // per unique texture: what CPU-side image it keeps
       if (vrm) {
         const seen = new Set();
