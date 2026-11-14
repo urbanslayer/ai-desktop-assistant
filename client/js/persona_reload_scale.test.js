@@ -51,10 +51,10 @@ test('persona swap never tears down the old body with an unguarded vrm.dispose()
   // The vendored @pixiv/three-vrm build has no dispose() on the VRM
   // instance: an unguarded call throws, the persona handler's catch reloads
   // the page, and the reload re-poisons the base size (see header).
-  const calls = HTML.match(/vrm\.dispose\s*[(?]/g) || [];
+  const calls = HTML.match(/vrm\.dispose.{0,3}/g) || [];
   assert.ok(calls.length > 0, 'attach() should still release the old model');
   for (const c of calls) {
-    assert.ok(/vrm\.dispose\s*\?\./.test(c),
+    assert.ok(/^vrm\.dispose\s*\?\./.test(c),
       `old-body teardown must be optional-chained (found ${JSON.stringify(c)})`);
   }
 });

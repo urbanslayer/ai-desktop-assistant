@@ -196,6 +196,11 @@
     const GAZE_PARAM = new URLSearchParams(location.search).get('gaze');
     // QA hook (?roam=1): force roam-strip mode even without desktop settings.
     const ROAM_PARAM = new URLSearchParams(location.search).has('roam');
+    // QA hook (?fakeresize=ms): make the FAKE_DESK window resize land `ms`
+    // AFTER the scale reply instead of synchronously inside postScale() —
+    // the real compositor (Hyprland) resize always arrives asynchronously,
+    // after the /control/avatar-scale reply has already been adopted.
+    const FAKE_RESIZE_MS = Math.max(0, +(new URLSearchParams(location.search).get('fakeresize') || 0) || 0);
     // QA hook (?wheelzoom=startMs:count:deltaY:gapMs): fire real WheelEvents
     // at the canvas so a scroll-zoom gesture can be photographed frame by
     // frame (harness: client/tools/capture_frames.py --gestures).
@@ -219,6 +224,15 @@
       const bw = parseInt(FAKE_BASE.split('x')[0], 10);
       const bh = parseInt(FAKE_BASE.split('x')[1], 10);
       if (Number.isFinite(bw) && Number.isFinite(bh)) fakeWin = { w: bw, h: bh };
+    }
+    // The fake desk is PERSISTENT like a real one: a page reload (persona
+    // switch reload, crash) must see the window the desk is ACTUALLY at,
+    // not the URL's startup size.
+    if (FAKE_DESK) {
+      try {
+        const s = JSON.parse(sessionStorage.getItem('rikofakedesk') || 'null');
+        if (s && Number.isFinite(s.w) && Number.isFinite(s.h)) fakeWin = s;
+      } catch (e) { /* fresh tab: keep the URL window */ }
     }
     // Permanent speech-bubble band override for the harness (?headroom=N);
     // the real desktop gets the same number from settings.bubble_headroom.
@@ -366,7 +380,11 @@
         motion.detach(vrm);
         scene.remove(vrm.scene);
         VRMUtils.deepDispose(vrm.scene);
-        vrm.dispose();
+        // optional-chained on purpose: the vendored three-vrm build has NO
+        // dispose() on the VRM instance, and an unguarded call threw on EVERY
+        // persona switch — the persona handler's catch then reloaded the page
+        // mid-switch (the 2026-11-14 switch-back shrink).
+        vrm.dispose?.();
       }
       vrm = model;
       VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
@@ -501,10 +519,18 @@
     let pageMax = SCALE_MAX;            // monitor-fit ceiling from the desktop
     let manualFrame = false;            // Ctrl+scroll dolly owns the framing
     let fitMeasure = null;              // {dist, yBot} set by applyFraming
-    const baseW = Math.max(1, Math.round(viewW() / scaleTarget));  // window px at scale 1.0
+    // window px at scale 1.0 — READ FROM THE DESKTOP (/settings width/height,
+    // its own config base). Never divide the CURRENT window by the saved
+    // scale: on a persona switch the page may reload (old-body teardown)
+    // while the window still belongs to the PREVIOUS persona, and the
+    // division bakes that persona's size into the base (jahoda 1.335 ->
+    // furina 1.0 -> back gave baseH = 680/1.335 = 509 -> she re-rendered at
+    // 0.75x her fresh-start height; close+reopen looked fine because the
+    // window opens at base x scale BEFORE the page loads).
+    const baseW = Math.max(1, Math.round(+settings.width > 0 ? +settings.width : viewW() / scaleTarget));
     // Her BODY's window px at scale 1.0 — the bubble band is NOT part of it
     // (constant px at every scale, added on top by the desktop).
-    const baseH = Math.max(1, Math.round(bodyH() / scaleTarget));
+    const baseH = Math.max(1, Math.round(+settings.height > 0 ? +settings.height : bodyH() / scaleTarget));
     const sizeGesture = new GestureTracker();
     function applyScaleFrame(v) {
       // Visual zoom for THIS frame: distance keeps pixels-per-metre at
@@ -539,9 +565,26 @@
       windowAsk = w;   // gesture bookkeeping compares against what we ASKED
       if (FAKE_DESK) {   // capture harness: the page IS the desktop
         windowScale = w;
-        fakeWin = { w: Math.round(baseW * w),
-                    h: Math.round(baseH * w) + BUBBLE_HEADROOM };
-        dispatchEvent(new Event('resize'));  // same path a WM resize takes
+        const applyFake = () => {
+          // the fake desk sizes its window from ITS OWN constant base —
+          // settings.width/height, the desktop's config base — never from
+          // the page's base estimate, so a wrong page-side base surfaces in
+          // QA exactly like it does on the real desk (wrong render inside a
+          // right-sized window) instead of self-cancelling
+          const dW = (+settings.width > 0 ? Math.round(+settings.width) : baseW);
+          const dH = (+settings.height > 0 ? Math.round(+settings.height) : baseH);
+          fakeWin = { w: Math.round(dW * w),
+                      h: Math.round(dH * w) + BUBBLE_HEADROOM };
+          try { sessionStorage.setItem('rikofakedesk', JSON.stringify(fakeWin)); }
+          catch (e) { /* private mode: window state dies with the page */ }
+          dispatchEvent(new Event('resize'));  // same path a WM resize takes
+        };
+        if (FAKE_RESIZE_MS > 0 && window._fakedeskPending) clearTimeout(window._fakedeskPending);
+        if (FAKE_RESIZE_MS > 0) {
+          // real compositor timing: the reply is adopted NOW, the window
+          // (canvas) resize lands later, asynchronously
+          window._fakedeskPending = setTimeout(applyFake, FAKE_RESIZE_MS);
+        } else applyFake();
         return;
       }
       fetch('/control/avatar-scale', {
@@ -2081,6 +2124,11 @@
           visualScale: Math.round(scaleShown * 1000) / 1000,
           windowScale: Math.round(windowScale * 1000) / 1000,
           canvasH: viewH(),
+          // persona-switch QA (capture_frames persona_switch): which body
+          // this frame really shows + the size state the framing used
+          attached: attachedKey,
+          scaleTarget: Math.round(scaleTarget * 1000) / 1000,
+          baseH: baseH,
           // Custom keyframe evidence (docs/SELF_ANIMATION.md): per keyed
           // bone the live rest-relative offset quaternion AND the local-rest
           // parent chain, so the harness can compose its own independent
@@ -2864,7 +2912,10 @@
               postScale(s, s, false);   // resize event re-frames the camera
             }).catch(() => {});
           })
-          .catch(() => location.reload());  // if her new body won't load, reload the page
+          .catch((e) => {   // if her new body won't load, reload the page
+            console.warn(`[persona] load failed (${e && e.message}); reloading`, e);
+            location.reload();
+          });
       }
     }
 

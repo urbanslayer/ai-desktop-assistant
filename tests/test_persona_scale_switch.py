@@ -254,3 +254,41 @@ def test_failed_apply_saves_nothing(tmp_path, monkeypatch):
     r = desk.apply(1.3, 1.3, False)
     assert not r["ok"]
     assert appstate.load_scale("a") is None    # nothing persisted
+
+
+# ── 5: the page-side contract the switch-back shrink fix relies on ─────
+# (owner bug 2026-11-14, second layer: the page RELOADED on every persona
+# switch — unguarded vrm.dispose() — and re-derived its base window by
+# dividing the CURRENT (previous persona's) window by the new saved scale,
+# rendering Jahoda at 509/680 = 0.749 px height after switching back).
+
+def test_settings_serve_the_desk_base_not_just_a_scale(tmp_path, monkeypatch):
+    # /settings must hand the page width/height (the desktop's config base,
+    # its window at scale 1.0) so baseW/baseH never divide the CURRENT
+    # window; viewer passes the whole desktop: section through untouched.
+    from riko import viewer
+    settings = viewer._desktop_settings({"desktop": {
+        "width": BASE_W, "height": BASE_H, "avatar_scale": 1.0,
+        "bubble_headroom": HR, "shortcuts": {}}})
+    assert settings["width"] == BASE_W
+    assert settings["height"] == BASE_H      # BODY base, band added on top
+    assert settings["bubble_headroom"] == HR
+
+
+def test_reload_roundtrip_window_sequence(tmp_path, monkeypatch):
+    # what the reloaded page re-posts after each switch, desk side: the
+    # window must always end at base x SAVED scale + ONE band, anchored at
+    # the bottom — even through A -> reload -> B -> reload -> A round-trips.
+    desk, holder, _ = make_desk(tmp_path, monkeypatch, scale_a=1.2)
+    appstate.save_scale("b", 1.0)
+    bottom = 1080
+    desk.apply(1.2, 1.2, False)                  # fresh start on A
+    holder.pid = "b"                          # switch: page reloads, re-posts
+    rb = desk.apply(1.0, 1.0, False)
+    assert rb["geometry"][1] + rb["geometry"][3] == bottom
+    holder.pid = "a"                          # switch back, reload, re-post
+    ra = desk.apply(1.2, 1.2, False)
+    x, y, w, h = ra["geometry"]
+    assert (w, h) == (round(BASE_W * 1.2), asc.window_height(BASE_H, 1.2, HR))
+    assert y + h == bottom                    # feet anchored, one band
+    assert appstate.load_scale("a") == pytest.approx(1.2)
