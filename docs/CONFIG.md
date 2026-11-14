@@ -83,6 +83,46 @@ no windowed launch (owner rule). Measure after the next real restart with
 Chromium via `QTWEBENGINE_CHROMIUM_FLAGS` ("Qt WebEngine Debugging and
 Profiling", Qt 6 docs).
 
+Optional `http_cache_max_bytes` (same section) caps the default
+`QWebEngineProfile`'s HTTP cache via `setHttpCacheMaximumSize` (Qt 6 docs).
+That cache is a **disk** cache by default (`QWebEngineProfile::DefaultCache`),
+so it is not an RSS consumer; the key only bounds on-disk growth. Key absent
+= engine default, nothing is changed at startup.
+
+## `desktop.memory` — allocator shaping
+
+Applied by `desktop.apply_memory_tuning` immediately after the config loads
+— before threads, audio and Qt start, which is when it still matters. The
+effective values are printed at startup (`[desktop] memory tuning: ...`).
+
+| key | default | what it does |
+|---|---|---|
+| `malloc_arena_max` | `4` | Caps glibc malloc arenas via `mallopt(M_ARENA_MAX)` (mallopt(3); the in-process form of `MALLOC_ARENA_MAX`, so the forked QtWebEngine zygote inherits it too). glibc's default is `8 x ncpu` arenas, each with a private heap growing toward 64 MB — the round-2 live report found 15 arena heaps in her process, 8 of them grown to 7-30 MB, fed by the ~90 long-lived threads. Fewer arenas = fewer fragmented heaps. `0` disables (leave glibc alone). |
+| `blas_threads` | `1` | Written into `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` (OpenBLAS `set_config(3)`, libgomp(7)) before numpy is ever imported. Measured: numpy's OpenBLAS spawns `nproc-1` pool threads on first use (15 on a 16-core host) and they idle on a futex forever — the app only multiplies tiny audio/VAD arrays, where the pool buys nothing. Pre-set environment values always win. `0` disables. |
+
+Both effects are mechanism-verified (measured thread spawns / documented
+allocator knobs); the RSS win can only be confirmed against a restarted app
+via `scripts/mem_report.py` — same ownership rule as the webengine flags.
+
+## Memory diagnostics (all opt-in, zero cost while off)
+
+- `RIKO_TRACEMALLOC=1` in the environment **before starting the app**:
+  `desktop.main()` starts `tracemalloc` on its very first line, so startup
+  allocations are captured too. Never enabled by default (it taxes every
+  allocation).
+- `riko-ctl mem`: writes a report under the app's cache dir
+  (`$XDG_CACHE_HOME/riko/mem/`, or `$RIKO_MEM_REPORT_DIR` when set) and
+  prints the path. The report holds: tracemalloc top-30 by line and by file
+  (only when tracing is on), gc counts + largest object types, the known
+  Python-side buffer sizes (record chunks, always-listen ring, VAD state,
+  queue backlog, cached animations), the thread list (Python names *and*
+  OS comms, which expose native pools like OpenBLAS/Mesa), the QtWebEngine
+  profile cache settings, and this process's `smaps_rollup`.
+- `scripts/mem_report.py --top N`: outside-in per-process RSS/PSS, GPU
+  VRAM/GTT from DRM fdinfo (client-deduped), thread counts + names,
+  top memory mappings and an anonymous-map histogram, across the whole
+  app process tree. Read-only; works while she runs.
+
 ## Who writes what
 
 Nothing in the app ever writes `character_config.yaml` (or the local file):
