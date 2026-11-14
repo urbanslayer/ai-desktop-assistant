@@ -1,0 +1,259 @@
+// Morph-target pruning for loaded VRMs (docs/MEMORY.md round 2).
+//
+// A PMX-converted VRM carries ~2100 blendshape morphs, but the page can only
+// ever drive morphs that a VRM EXPRESSION binds: three-vrm's
+// expressionManager holds one preset per expression (VRM0 blendShapeGroups and
+// VRM1 expressions both load into it), and each preset's morphTargetBinds are
+// {primitives, index, weight} — the ONLY writers of mesh.morphTargetInfluences
+// at runtime (motion.js/pose.js go through em.setValue(name, w); nothing in
+// the page touches raw indices; glTF animations are not used, VRMA clips
+// animate presets by NAME). Every morph no bind references is dead weight:
+// GLTFLoader's dense Float32Array copies on the CPU AND three's packed
+// morph DataArrayTexture on the GPU (width = vertices x attrsPerMorph, one
+// RGBA32F texel per component, one layer per morph — the ~930 MB Jahoda
+// VRAM holder). Prune them after load, BEFORE the first render, and remap
+// every bind's index to its position in the kept subset.
+//
+// Pure module: duck-typed against three/three-vrm objects (no imports) so
+// js/morphprune.test.js runs with plain fixtures. Runs ONCE per loaded VRM,
+// before scene.add + first render (WebGLMorphtargets packs on first render
+// and keys its cache on the morph TARGET COUNT, so pruning after the first
+// render would need a repack — before it, the pack simply never happens for
+// dropped morphs).
+
+/** The morph-attribute list three sizes its packed texture by (same
+ *  precedence as WebGLMorphtargets.update: position || normal || color). */
+function morphList(geometry) {
+  const ma = (geometry && geometry.morphAttributes) || {};
+  return ma.position || ma.normal || ma.color || [];
+}
+
+/** Byte size of three's packed morph texture for a geometry (CPU buffer ==
+ *  GPU upload size for RGBA32F): width*height*4 floats*4 bytes*layerCount,
+ *  width = vertexCount * attrsPerMorph, wrapped to maxTextureSize rows. */
+export function packedMorphBytes(geometry, maxTextureSize = 2048) {
+  const ma = (geometry && geometry.morphAttributes) || {};
+  const count = morphList(geometry).length;
+  const verts = geometry && geometry.attributes && geometry.attributes.position
+    ? geometry.attributes.position.count : 0;
+  let attrs = 0;
+  if (ma.position) attrs += 1;
+  if (ma.normal) attrs += 1;
+  if (ma.color) attrs += 1;
+  if (!count || !verts || !attrs) return 0;
+  const rawWidth = verts * attrs * 4;              // floats per layer
+  const max = Math.max(1, maxTextureSize | 0);
+  const width = Math.min(rawWidth, max);
+  const height = Math.ceil(rawWidth / width);
+  return width * height * count * 16;              // 4 floats x 4 bytes
+}
+
+/** A VRMExpressionMorphTargetBind stand-in with the same apply semantics as
+ *  three-vrm's (influences[index] += weight*w / =0). Used only when one bind
+ *  must be SPLIT because its primitives got different kept indices. */
+function makeMorphBind(primitives, index, weight) {
+  return {
+    primitives, index, weight,
+    applyWeight(w) {
+      for (const p of primitives) {
+        const a = p && p.morphTargetInfluences;
+        if (a != null && a[this.index] != null) a[this.index] += this.weight * w;
+      }
+    },
+    clearAppliedWeight() {
+      for (const p of primitives) {
+        const a = p && p.morphTargetInfluences;
+        if (a != null && a[this.index] != null) a[this.index] = 0;
+      }
+    },
+  };
+}
+
+/**
+ * Measure (and optionally prune) the morph targets of an attached VRM.
+ *
+ * Keep set: every morph index referenced by any expression preset's
+ * morph-target bind (visemes aa/ih/ou/ee/oh, blink*, look*, emotions, custom
+ * presets — whatever the FILE registers; a persona file with zero registered
+ * expressions keeps zero morphs, matching its current dead-expression
+ * behaviour). Indices are REMAPPED to the kept subset: geometry arrays,
+ * each mesh's morphTargetInfluences + morphTargetDictionary, and every bind.
+ * A bind whose primitives no longer agree on one index is split into one
+ * bind per geometry (presets accept a binds list, so application is equal).
+ *
+ * opts:
+ *   enabled        false -> measure only (prune=0 QA runs); default true
+ *   dropNormals    also delete morphAttributes.normal (halves the packed
+ *                  texture; visual losslessness decided per avatar, so it is
+ *                  opt-in via ?mnorm=0 until proven)
+ *   maxTextureSize renderer.capabilities.maxTextureSize, for byte math only
+ *
+ * Returns a report incl. per-geometry keptOld lists — js code + the capture
+ * harness use `geometries[i].keptOld[newIndex] === oldIndex` to prove that a
+ * pruned influence vector maps back to exactly the unpruned one.
+ */
+export function pruneMorphs(vrm, opts = {}) {
+  const {
+    enabled = true, dropNormals = false, maxTextureSize = 2048,
+  } = opts;
+  const stats = {
+    enabled, dropNormals, presets: 0, binds: 0, meshes: 0,
+    morphsBefore: 0, morphsAfter: 0, normalAttrsDropped: 0,
+    packedBytesBefore: 0, packedBytesAfter: 0,
+    geometries: [],   // {vertices, keptOld, before, after, bytesBefore, bytesAfter}
+    splits: 0,
+  };
+  const scene = vrm && vrm.scene;
+  if (!scene || typeof scene.traverse !== 'function') return stats;
+
+  // Pass 1: what do the expressions actually bind? (manager.expressions is a
+  // getter copy in three-vrm 3.4.x; _expressions is the same array.)
+  const presets = (vrm.expressionManager
+    && (vrm.expressionManager.expressions || vrm.expressionManager._expressions)) || [];
+  const bindsByPreset = [];
+  for (const preset of presets) {
+    const binds = (preset && (preset.binds || preset._binds)) || [];
+    const morphBinds = binds.filter((b) => b && Array.isArray(b.primitives)
+                                       && Number.isFinite(b.index));
+    bindsByPreset.push({ preset, morphBinds, all: binds });
+    stats.presets++;
+    stats.binds += morphBinds.length;
+  }
+
+  // Pass 2: group scene meshes by geometry; collect kept indices per geometry.
+  const geos = [];                       // unique geometries, traverse order
+  const geoInfo = new Map();             // geometry -> {meshes, kept:Set}
+  const seenMeshes = new Set();
+  const addMesh = (mesh) => {
+    if (!mesh || seenMeshes.has(mesh)) return;
+    const g = mesh.geometry;
+    if (!g || !g.morphAttributes
+        || (!Array.isArray(mesh.morphTargetInfluences) && morphList(g).length === 0)) {
+      return;
+    }
+    seenMeshes.add(mesh);
+    let info = geoInfo.get(g);
+    if (!info) {
+      info = { meshes: [], kept: new Set(), index: geos.length };
+      geos.push(g);
+      geoInfo.set(g, info);
+    }
+    info.meshes.push(mesh);
+  };
+  scene.traverse(addMesh);
+  // bind primitives outside the scene graph still decide their geometry's set
+  for (const { morphBinds } of bindsByPreset) {
+    for (const b of morphBinds) for (const p of b.primitives) addMesh(p);
+  }
+  for (const { morphBinds } of bindsByPreset) {
+    for (const b of morphBinds) {
+      for (const p of b.primitives) {
+        const info = geoInfo.get(p.geometry);
+        if (info && b.index >= 0 && b.index < morphList(p.geometry).length) {
+          info.kept.add(b.index);
+        }
+      }
+    }
+  }
+
+  // Pass 3: rebuild each geometry + its meshes.
+  for (const g of geos) {
+    const info = geoInfo.get(g);
+    const list = morphList(g);
+    const oldCount = list.length;
+    const oldToNew = new Map();
+    const keptOld = [...info.kept].sort((a, b) => a - b);
+    keptOld.forEach((old, newIdx) => oldToNew.set(old, newIdx));
+    const entry = {
+      vertices: (g.attributes && g.attributes.position && g.attributes.position.count) || 0,
+      keptOld, before: oldCount, after: keptOld.length,
+      bytesBefore: packedMorphBytes(g, maxTextureSize),
+      bytesAfter: 0,
+    };
+    stats.morphsBefore += oldCount;
+    stats.packedBytesBefore += entry.bytesBefore;
+    if (oldCount > 0 && enabled) {
+      // DELETE attributes that go empty (three gates on `!== undefined`:
+      // a [] would still build a 0-layer DataArrayTexture) and drop the
+      // 'normal' key entirely when asked (halves the packed texture).
+      for (const name of Object.keys(g.morphAttributes)) {
+        const arr = g.morphAttributes[name];
+        if (name === 'normal' && dropNormals) {
+          stats.normalAttrsDropped += arr.length;
+          delete g.morphAttributes.normal;
+          continue;
+        }
+        if (!Array.isArray(arr)) continue;
+        if (keptOld.length === 0) delete g.morphAttributes[name];
+        else g.morphAttributes[name] = keptOld.map((i) => arr[i])
+          .filter((a) => a !== undefined);
+      }
+      for (const mesh of info.meshes) {
+        if (Array.isArray(mesh.morphTargetInfluences)) {
+          const oldInf = mesh.morphTargetInfluences;
+          mesh.morphTargetInfluences = keptOld.map((i) => (oldInf[i] != null ? oldInf[i] : 0));
+        }
+        if (mesh.morphTargetDictionary) {
+          const dict = {};
+          for (const [name, idx] of Object.entries(mesh.morphTargetDictionary)) {
+            if (oldToNew.has(idx)) dict[name] = oldToNew.get(idx);
+          }
+          mesh.morphTargetDictionary = dict;
+        }
+      }
+    }
+    entry.bytesAfter = enabled ? packedMorphBytes(g, maxTextureSize) : entry.bytesBefore;
+    entry.after = enabled ? entry.after : oldCount;   // measure-only: reality
+    stats.morphsAfter += entry.after;
+    stats.packedBytesAfter += entry.bytesAfter;
+    entry.oldToNew = Object.fromEntries(oldToNew);
+    stats.geometries.push(entry);
+    info.oldToNew = oldToNew;
+  }
+
+  // Pass 4: remap the binds. All primitives of a bind usually share one
+  // geometry (one index space) -> assign in place. When they disagree after
+  // remapping, split the bind into per-geometry binds with equal semantics.
+  if (enabled) {
+    for (const { preset, morphBinds, all } of bindsByPreset) {
+      const groups = new Map();
+      let changed = false;
+      for (const b of morphBinds) {
+        const byGeo = new Map();
+        for (const p of b.primitives) {
+          const info = geoInfo.get(p.geometry);
+          const ni = info && info.oldToNew ? info.oldToNew.get(b.index) : undefined;
+          const key = info ? info.index : -1;
+          if (!byGeo.has(key)) {
+            byGeo.set(key, { primitives: [], index: ni === undefined ? -1 : ni });
+          }
+          byGeo.get(key).primitives.push(p);
+        }
+        const gs = [...byGeo.values()];
+        groups.set(b, gs);
+        if (!gs.length || gs.length > 1 || gs[0].index !== b.index) changed = true;
+      }
+      if (!changed) continue;
+      // keep the preset's ORIGINAL bind order (three-vrm applies binds in
+      // order): morph binds are replaced in place by their (possibly split)
+      // groups, non-morph binds ride along untouched.
+      const merged = [];
+      for (const b of all) {
+        if (!groups.has(b)) { merged.push(b); continue; }
+        const gs = groups.get(b);
+        if (gs.length === 1) {
+          b.index = gs[0].index;
+          merged.push(b);
+        } else {
+          stats.splits++;
+          for (const grp of gs) merged.push(makeMorphBind(grp.primitives, grp.index, b.weight));
+        }
+      }
+      const target = Array.isArray(preset.binds) ? preset.binds : preset._binds;
+      target.length = 0;
+      target.push(...merged);
+    }
+  }
+  stats.meshes = seenMeshes.size;
+  return stats;
+}
