@@ -86,3 +86,15 @@ renderer 338 MB (was 1685), desktop.py 410 MB (unchanged), zygotes+audio ~59 MB.
 
 Open: round 2 for the last ~110 MB to the 700 MB target (owner restart, then `uv run scripts/mem_report.py`); the ~8 MB/switch
 residual; Furina's VRM registers no expressions (expression morphs are no-ops for that model).
+
+### Round 2 plan (2026-11-14)
+
+Live evidence (owner's app, Jahoda, read-only `/proc`): total PSS 807 MB. Browser process (`desktop.py`)
+anon 277 MB: six maps >= 8 MB hold 149 MB (largest 63, 28, 27 MB), 86 threads. Renderer: `[heap]` 135 MB,
+one 49 MB anon map. **VRAM: 1.82 GB** (drm fdinfo of the browser process, in-process GPU) - the packed
+morph texture lives on the GPU too (~930 MB for Jahoda) plus 2048^2 textures with mips.
+
+| child | files | work |
+|---|---|---|
+| A - page | `client/**` | strip morph targets nothing can drive (not referenced by any VRM expression / blend-shape group, nor drivable by the animation formats) BEFORE first render: cuts VRAM and the load-time RAM peak; account for the renderer `[heap]`; optional texture-size cap only if contact sheets at the owner's zoom are indistinguishable. Owns the ONE headless capture slot. |
+| B - desktop | `desktop.py`, `riko/**`, `bin/riko-ctl`, `scripts/mem_report.py`, `tests/test_mem_*` | VRAM + drm fdinfo in `mem_report.py`; opt-in in-process diagnostics (`RIKO_TRACEMALLOC=1` + a `riko-ctl mem` dump: tracemalloc top, gc, threads, big Python buffers); attribute the 149 MB of large anon maps from code + offscreen Python measurements; fix what is ours (buffers, caches, threads). No headless browser. |
