@@ -155,8 +155,10 @@ test('voice release is skipped when the next clip already took the element', () 
 test('the page schedules the release after rendered frames, not at attach', async () => {
   const { readFileSync } = await import('node:fs');
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-  assert.match(html, /releasePending = \{ vrm, after: framesRendered \+ 5 \}/,
-    'attach must schedule the CPU release a few frames out');
+  assert.match(html, /releasePending = \{ vrm, after: -1 \}/,
+    'attach must schedule the CPU release (armed by the render loop, not during module eval)');
+  assert.match(html, /releasePending\.after = framesRendered \+ 5/,
+    'the render loop must arm the release a few frames out');
   assert.match(html, /framesRendered >= releasePending\.after/,
     'the render loop must fire the pending release once frames are up');
   assert.match(html, /disposeVRMScene\(vrm\.scene, VRMUtils\.deepDispose\)/,

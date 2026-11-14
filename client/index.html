@@ -415,9 +415,11 @@
       attachCount++;
       // A few rendered frames from now, free the CPU-side morph/texture
       // copies this persona no longer needs (see js/release.js). Scheduling
-      // it here (not right away) guarantees WebGLMorphtargets has uploaded
-      // its morph textures and every texture image has hit the GPU first.
-      releasePending = { vrm, after: framesRendered + 5 };
+      // happens in the render loop (after = -1 → armed on its first tick):
+      // attach() also runs during module evaluation, before framesRendered
+      // exists, and waiting for frames guarantees WebGLMorphtargets has
+      // uploaded its morph textures and every texture image has hit the GPU.
+      releasePending = { vrm, after: -1 };
       VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
       scene.add(vrm.scene);
 
@@ -3231,11 +3233,13 @@
       controls.update();  // runs the glide
       renderer.render(scene, camera);
       framesRendered++;
-      if (releasePending && releasePending.vrm === vrm
-          && framesRendered >= releasePending.after) {
-        releaseStats.push({ at: performance.now(), attached: attachedKey,
-                            ...releaseCpuAfterUpload(releasePending.vrm.scene) });
-        releasePending = null;
+      if (releasePending && releasePending.vrm === vrm) {
+        if (releasePending.after < 0) releasePending.after = framesRendered + 5;
+        else if (framesRendered >= releasePending.after) {
+          releaseStats.push({ at: performance.now(), attached: attachedKey,
+                              ...releaseCpuAfterUpload(releasePending.vrm.scene) });
+          releasePending = null;
+        }
       }
       audioClock.sample(audioCtx.currentTime, performance.now());
       bubblePlacement(T());  // follows her head while she talks (cheap: only when shown)
