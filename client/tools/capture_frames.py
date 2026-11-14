@@ -12,6 +12,26 @@ Usage:
                                           [--force spec] [--runtime SECS]
                                           [--vrm PATH] [--size WxH] [--desktop]
 
+Memory mode (docs/MEMORY.md): add --memory to any scenario to also
+    * open the page with ?memprobe=1 (page POSTs window.__rikoMemQA every
+      second to /mem: renderer.info object counts, performance.memory,
+      retained-vs-GC'd GLB ArrayBuffers, live ImageBitmaps, audio counters),
+    * sample the renderer process' smaps_rollup (PSS/Rss/Anonymous) every
+      second from /proc, with a full smaps bucket breakdown at phase
+      boundaries (attach, each persona switch, reply checkpoints, end),
+    * write <outdir>/memory.json and print the phase table.
+    --replies N drives N real voice replies (generated WAV via /next).
+    Example before/after runs:
+      # one avatar alone
+      client/tools/capture_frames.py idle /tmp/m-furina 10,40 --desktop \
+          --vrm <avatar.vrm> --memory --replies 10 --runtime 120
+      # a switch cycle (10 switches across 3 avatars)
+      client/tools/capture_frames.py persona_switch /tmp/m-cycle 150 \
+          --personas "riko=<a>.vrm:1.0,sample=<b>.vrm:1.0,nicole=<c>.vrm:1.0" \
+          --switches "25=sample,37=nicole,49=riko,…" --memory --runtime 160
+    ONE headless capture at a time (owner rule). --js-flags=--expose-gc is
+    added in memory mode ONLY (measurement aid; the app never runs with it).
+
 Scenarios: idle | thinking | say | think | wave
   think/wave drive the page with ?force= (the director is silenced and the
   named gesture plays at a fixed time), so captures land at exact pose times.
@@ -39,6 +59,7 @@ spacing). Acceptance is RELATIVE to the attached rig (works on any VRM):
 """
 import argparse
 import base64
+import io
 import json
 import math
 import os
@@ -50,6 +71,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import wave
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -58,6 +80,21 @@ REPO = Path(__file__).resolve().parents[2]
 CLIENT = str(REPO / "client")
 DEFAULT_VRM = str(REPO / "character_files" / "sample_avatar.vrm")
 TMP = os.environ.get("TMPDIR", str(Path.home() / ".hermes/cache/scratch"))
+
+
+def make_clip_wav(seconds=0.8, rate=22050):
+    """A tiny audible sine WAV (stdlib) standing in for a TTS reply clip:
+    drives the page's REAL audio path (fetch /next -> voice.src -> play)
+    so per-reply media memory is measurable headlessly."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(
+            int(12000 * math.sin(2 * math.pi * 440 * i / rate)).to_bytes(2, "little", signed=True)
+            for i in range(int(seconds * rate))))
+    return buf.getvalue()
 
 # scenario -> (force spec for the page, queued /next events)
 SCENARIOS = {
@@ -1089,6 +1126,131 @@ def evaluate_persona_switch_gates(outdir, initial_pid, saved_scale):
     return fails
 
 
+class MemSampler:
+    """--memory mode: sample the harness browser's RENDERER process from
+    /proc (smaps_rollup every `interval` s, full smaps bucket breakdown at
+    phase boundaries) while the page runs. The renderer is found as a
+    descendant of the launched chromium carrying both `--type=renderer` and
+    the run's own --user-data-dir. Pure /proc reading; nothing is touched."""
+
+    BUCKETS = ("[anon:partition_alloc]", "[heap]", "[anon:v8]")
+
+    def __init__(self, root_pid, profile, interval=1.0):
+        self.root_pid = root_pid
+        self.profile = profile
+        self.interval = interval
+        self.stop = threading.Event()
+        self.samples = []        # {t, pss_kb, rss_kb, anon_kb, breakdown?}
+        self.renderer_pid = None
+        self.thread = None
+
+    def _descendants(self, root):
+        kids, allstat = {}, {}
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat", "rb") as f:
+                    ppid = int(f.read().rsplit(b")", 1)[1].split()[1])
+                kids.setdefault(ppid, []).append(int(d))
+                allstat[int(d)] = ppid
+            except (OSError, ValueError, IndexError):
+                continue
+        out, stack = {root}, [root]
+        while stack:
+            for k in kids.get(stack.pop(), []):
+                if k not in out:
+                    out.add(k)
+                    stack.append(k)
+        return out, allstat
+
+    def find_renderer(self):
+        pids, _ = self._descendants(self.root_pid)
+        best, best_rss = None, -1
+        for pid in pids:
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmd = f.read().decode(errors="replace")
+            except OSError:
+                continue
+            if "--type=renderer" in cmd and self.profile in cmd:
+                try:
+                    rss = int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * 4096
+                except (OSError, ValueError, IndexError):
+                    rss = 0
+                if rss > best_rss:
+                    best, best_rss = pid, rss
+        self.renderer_pid = best
+        return best
+
+    def rollup(self, pid):
+        out = {}
+        try:
+            with open(f"/proc/{pid}/smaps_rollup") as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    if k.strip() in ("Pss", "Rss", "Anonymous", "Pss_Dirty"):
+                        out[k.strip()] = int(v.split()[0])   # kB
+        except OSError:
+            return None
+        return out
+
+    def breakdown(self, pid):
+        """Rss (kB) per mapping name, top buckets + other (full smaps parse)."""
+        hdr = re.compile(r"^[0-9a-f]+-[0-9a-f]+ \S+ \S+ \S+ \S+(.*)$")
+        agg = {}
+        try:
+            with open(f"/proc/{pid}/smaps") as f:
+                name = "[anon]"
+                for line in f:
+                    m = hdr.match(line)
+                    if m:
+                        name = m.group(1).strip() or "[anon]"
+                    elif line.startswith("Rss:"):
+                        agg[name] = agg.get(name, 0) + int(line.split()[1])
+        except OSError:
+            return None
+        # collapse per-file mappings into their bucket labels; keep anon names
+        top = dict(sorted(agg.items(), key=lambda kv: -kv[1])[:8])
+        other = sum(agg.values()) - sum(top.values())
+        top["(other)"] = other
+        return top
+
+    def _loop(self, phase_times):
+        pid = None
+        for _ in range(60):
+            if self.stop.is_set():
+                return
+            pid = self.find_renderer()
+            if pid:
+                break
+            time.sleep(0.5)
+        if not pid:
+            return
+        t0 = time.monotonic()
+        next_phase = 0
+        while not self.stop.is_set():
+            r = self.rollup(pid)
+            if r is None:
+                break
+            now = time.monotonic() - MemSampler._clock0
+            rec = {"t": round(now, 2), "pss_kb": r.get("Pss"), "rss_kb": r.get("Rss"),
+                   "anon_kb": r.get("Anonymous")}
+            while next_phase < len(phase_times) and now >= phase_times[next_phase][0] - 0.75:
+                rec["breakdown"] = self.breakdown(pid)
+                rec["phase"] = phase_times[next_phase][1]
+                next_phase += 1
+            self.samples.append(rec)
+            self.stop.wait(self.interval)
+
+    def start(self, t0_monotonic, phase_times):
+        # phase_times: [(t_since_server_t0, label)] sorted; page clock t0 ==
+        # Handler.t0, sampler reports on the SAME server clock
+        MemSampler._clock0 = t0_monotonic
+        self.thread = threading.Thread(target=self._loop, args=(phase_times,), daemon=True)
+        self.thread.start()
+
+
 class Handler(SimpleHTTPRequestHandler):
     t0 = time.monotonic()
     queue = []
@@ -1110,6 +1272,11 @@ class Handler(SimpleHTTPRequestHandler):
     switches = []
     initial_pid = None
     persona_base = (420, 680)
+    # --memory: (at_s, url) pairs popped one per /next poll (each pop makes
+    # the page run its FULL reply path: ensureAudioRunning -> voice.src ->
+    # play), plus the generated sine WAV bytes served at /clip.wav
+    audio_clips = []
+    clip_wav = b""
 
     @classmethod
     def active_pid(cls):
@@ -1153,11 +1320,33 @@ class Handler(SimpleHTTPRequestHandler):
             p = Handler.personas.get(pid)
             with open(p["path"] if p else self.vrm_path, "rb") as f:
                 return self._send(f.read(), "model/gltf-binary")
+        if path == "/clip.wav":
+            return self._send(Handler.clip_wav, "audio/wav")
         if path == "/next":
-            return self._json({"audio": None, "events": self._due()})
+            audio = None
+            now = time.monotonic() - Handler.t0
+            for i, (at, url) in enumerate(Handler.audio_clips):
+                if at <= now:
+                    Handler.audio_clips = Handler.audio_clips[i + 1:]
+                    audio = url
+                    break
+            return self._json({"audio": audio, "events": self._due()})
         return super().do_GET()
 
     def do_POST(self):
+        if self.path.startswith("/mem"):
+            # ?memprobe=1 page snapshots (window.__rikoMemQA): one JSONL
+            # line per second, server-stamped on the same clock as /next
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n).decode() if n else "{}"
+            try:
+                doc = json.loads(body)
+            except json.JSONDecodeError:
+                doc = {"bad": body[:200]}
+            doc["_srv"] = {"t": round(time.monotonic() - Handler.t0, 2)}
+            with open(os.path.join(self.outdir, "mem-page.jsonl"), "a") as f:
+                f.write(json.dumps(doc) + "\n")
+            return self._json({"ok": True})
         m = re.match(r"/(capture|measure)\?t=([\d.]+)", self.path)
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n).decode() if n else ""
@@ -1225,6 +1414,87 @@ class Handler(SimpleHTTPRequestHandler):
         # debugging: watch the avatar.vrm?v= fetches and their statuses)
         if os.environ.get("RIKO_QA_HTTP_LOG"):
             print(f"[http] {format % a if a else format}", flush=True)
+
+
+def write_memory_report(outdir, sampler):
+    """Merge the /proc sampler timeline with the page's /mem JSONL and print
+    the phase table; also write <outdir>/memory.json (docs/MEMORY.md
+    headless page measurement). All sizes MB."""
+    page = []
+    pj = Path(outdir) / "mem-page.jsonl"
+    if pj.exists():
+        for line in pj.read_text().splitlines():
+            try:
+                page.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    samples = sampler.samples
+
+    def near_page(t):
+        best = None
+        for d in page:
+            dt = abs((d.get("_srv") or {}).get("t", 1e9) - t)
+            if best is None or dt < best[0]:
+                best = (dt, d)
+        return best[1] if best else None
+
+    def near_roll(t):
+        best = None
+        for s in samples:
+            dt = abs(s["t"] - t)
+            if best is None or dt < best[0]:
+                best = (dt, s)
+        return best[1] if best else None
+
+    phases = []
+    attach_t = next((d["_srv"]["t"] for d in page if d.get("attaches", 0) > 0), None)
+    if attach_t is not None:                     # steady state right after load
+        t = attach_t + 3.0
+        phases.append({"label": "after-attach", "t": t, "rollup": near_roll(t),
+                       "page": near_page(t)})
+    for s in samples:
+        if s.get("phase"):
+            phases.append({"label": s["phase"], "t": s["t"], "rollup": s,
+                           "breakdown": s.get("breakdown"), "page": near_page(s["t"])})
+    if samples:                                  # very last observation
+        s = samples[-1]
+        phases.append({"label": "final", "t": s["t"], "rollup": s,
+                       "page": near_page(s["t"])})
+    phases.sort(key=lambda p: p["t"])
+
+    def mb(kb):
+        return round((kb or 0) / 1024.0, 1) if kb is not None else None
+
+    print("[memory] renderer pid=" + str(sampler.renderer_pid)
+          + (" (NOT FOUND — chromium never exposed a renderer child)"
+             if sampler.renderer_pid is None else ""), flush=True)
+    hdr = (f"{'phase':>18} {'t':>7} {'PSS':>8} {'anon':>8} {'jsHeap':>8} "
+           f"{'geo':>4} {'tex':>4} {'prog':>4} {'glbLiveMB':>9} {'glbGCd':>6} "
+           f"{'bmp':>3} {'bmpMB':>7} {'mesh':>4} {'plays':>5} {'ends':>4}")
+    print(hdr, flush=True)
+    for ph in phases:
+        r, p = ph.get("rollup") or {}, ph.get("page") or {}
+        ri, js, glb, vo = (p.get("rendererInfo") or {}, p.get("jsHeap") or {},
+                           p.get("glb") or {}, p.get("voice") or {})
+        print(f"{ph['label']:>18} {ph['t']:>7.1f} "
+              f"{mb(r.get('pss_kb')):>8} {mb(r.get('anon_kb')):>8} "
+              f"{mb((js.get('used') or 0) / 1024):>8} "
+              f"{ri.get('geometries', '-'):>4} {ri.get('textures', '-'):>4} "
+              f"{ri.get('programs', '-'):>4} "
+              f"{round((glb.get('liveBytes') or 0) / 1048576, 1):>9} "
+              f"{glb.get('released', '-'):>6} "
+              f"{p.get('liveImageBitmaps', '-'):>3} "
+              f"{round((p.get('imageBitmapBytes') or 0) / 1048576, 1):>7} "
+              f"{p.get('sceneMeshes', '-'):>4} "
+              f"{vo.get('plays', '-'):>5} {vo.get('ended', '-'):>4}", flush=True)
+    doc = {"scenario": Handler.scenario, "renderer_pid": sampler.renderer_pid,
+           "samples": samples, "phases": phases,
+           "breakdown_note": "rollup rows with 'breakdown' carry Rss-kB per smaps "
+                             "mapping at that phase"}
+    out = Path(outdir) / "memory.json"
+    out.write_text(json.dumps(doc, indent=1))
+    print(f"[memory] wrote {out}", flush=True)
+    return doc
 
 
 def main():
@@ -1300,6 +1570,25 @@ def main():
                     help="FAKE_DESK: land the fake window resize this many ms AFTER the "
                          "scale request is adopted (real compositor timing: hyprctl resize "
                          "arrives asynchronously, after the /control/avatar-scale reply)")
+    ap.add_argument("--memory", action="store_true",
+                    help="memory measurement mode (docs/MEMORY.md): open the page "
+                         "with ?memprobe=1 (page POSTs window.__rikoMemQA every 1 s to "
+                         "/mem: renderer.info, performance.memory, retained-vs-GC'd GLB "
+                         "bytes, live ImageBitmaps, audio counters), add "
+                         "--js-flags=--expose-gc (enables window.__rikoMemGC; a "
+                         "measurement-only flag the real app never uses), sample the "
+                         "renderer process' smaps_rollup every 1 s and the full smaps "
+                         "bucket breakdown at phase boundaries, and write <outdir>/"
+                         "memory.json + a printed phase table. ONE capture at a time "
+                         "(owner rule).")
+    ap.add_argument("--replies", type=int, default=0,
+                    help="with --memory: pop N audio replies through /next (each = a "
+                         "generated sine WAV clip at /clip.wav + a short 'say' event), "
+                         "driving the real voice path N times")
+    ap.add_argument("--reply-start", type=float, default=30.0,
+                    help="first reply at this many s after harness start (default 30)")
+    ap.add_argument("--reply-gap", type=float, default=5.0,
+                    help="seconds between replies (default 5)")
     args = ap.parse_args()
 
     force, events = SCENARIOS[args.scenario]
@@ -1401,6 +1690,18 @@ def main():
                                 "cmd": "music:state "
                                        + json.dumps(_snap, ensure_ascii=False)})]
     Handler.t0 = time.monotonic()  # server clock vs page clock differ a bit; fine
+    Handler.clip_wav = make_clip_wav() if args.replies else b""
+    reply_times = []
+    if args.replies:
+        for i in range(args.replies):
+            at = args.reply_start + i * args.reply_gap
+            reply_times.append(at)
+            # unique URL per reply: every pop forces a FRESH media resource
+            # (a repeated URL could let the media cache mask per-reply cost)
+            Handler.audio_clips.append((at, f"/clip.wav?n={i}"))
+            Handler.queue = Handler.queue + [
+                (at, {"type": "say", "text": f"Reply {i + 1} for the memory probe.",
+                      "emotion": "happy", "seconds": 1})]
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]  # fresh port per run: strays from an old run hit nothing
@@ -1434,6 +1735,8 @@ def main():
         url += f"&fakebase={w}x{h}&headroom={args.headroom}"
     if args.scenario in ("custom_say", "custom_say_inline", "actions_preview_inline"):
         url += "&kfwatch=0.35,0.8"
+    if args.memory:
+        url += "&memprobe=1"
     maxsec = max(float(s) for s in args.secs.split(","))
     dur = args.runtime if args.runtime else maxsec + 8
     cmd = [
@@ -1443,11 +1746,27 @@ def main():
         "--disable-dev-shm-usage", "--hide-scrollbars", "--enable-logging=stderr",
         "--allow-file-access", url,
     ]
+    if args.memory:
+        # measurement-only: window.__rikoMemGC needs gc() exposed
+        cmd.insert(-1, "--js-flags=--expose-gc")
     print(f"[harness] chromium for {dur}s -> {args.outdir}", flush=True)
     errlog = open(os.path.join(args.outdir, "chromium.log"), "wb")  # console/stderr for debugging
     # own process group: chromium forks children that survive a plain proc.kill()
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errlog,
                             start_new_session=True)
+    sampler = None
+    if args.memory:
+        phase_times = [(10.0, "warm")]
+        for i, (at, pid) in enumerate(Handler.switches):
+            phase_times.append((at, f"switch{i + 1}->{pid}"))
+        n = len(reply_times)
+        for j, at in enumerate(reply_times):
+            if (j + 1) % 5 == 0 or j + 1 == n:
+                phase_times.append((at + 2.0, f"reply{j + 1}"))
+        phase_times.append((max(15.0, dur - 12.0), "end"))
+        phase_times.sort()
+        sampler = MemSampler(proc.pid, profile)
+        sampler.start(Handler.t0, phase_times)
     try:
         time.sleep(dur)
     finally:
@@ -1458,6 +1777,11 @@ def main():
         proc.wait()
     time.sleep(1.0)  # let in-flight /capture POSTs land
     srv.shutdown()
+    if sampler:
+        sampler.stop.set()
+        sampler.thread.join(timeout=5)
+        time.sleep(0.5)   # let the last /mem POSTs land
+        write_memory_report(args.outdir, sampler)
     shots = sorted(p for p in os.listdir(args.outdir) if p.endswith(".png"))
     gate_fails = evaluate_touch_gates(args.outdir)
     if args.scenario in ("custom", "custom_say", "custom_say_inline",

@@ -325,10 +325,27 @@
     const motion = new AvatarMotion(THREE, { scene, camera });
     let vrm = null;
 
+    // ── Memory QA instrumentation (docs/MEMORY.md, capture harness
+    // ?memprobe=1): counters + a FinalizationRegistry over every fetched
+    // GLB ArrayBuffer, so the harness can tell RETAINED raw model bytes from
+    // bytes V8 has already garbage-collected (the callback fires on GC).
+    // Pure observation: nothing here changes what is kept alive. ──────────
+    let loadCount = 0, attachCount = 0;
+    const releaseLog = [];   // one entry per persona-switch disposal
+    const glbRecords = [];   // {bytes, released, at} — one per loadVRM
+    const glbFin = typeof FinalizationRegistry !== 'undefined'
+      ? new FinalizationRegistry((rec) => { rec.released = true; }) : null;
+
     async function loadVRM(url) {
       const res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) throw new Error(`avatar ${res.status}`);
       const data = await res.arrayBuffer();
+      loadCount++;
+      const rec = { bytes: data.byteLength, released: false, at: performance.now() };
+      glbRecords.push(rec);
+      // registered on the ArrayBuffer itself: geometry attributes are only
+      // VIEWS, so the whole GLB byte store lives until GC frees `data`
+      if (glbFin) glbFin.register(data, rec);
       const gltf = await new Promise((ok, bad) => loader.parse(data, '', ok, bad));
       if (!gltf.userData.vrm) throw new Error('not a VRM file');
       return gltf.userData.vrm;
@@ -386,8 +403,10 @@
         // persona switch — the persona handler's catch then reloaded the page
         // mid-switch (the 2026-11-14 switch-back shrink).
         vrm.dispose?.();
+        releaseLog.push({ at: performance.now(), oldAttached: attachedKey });
       }
       vrm = model;
+      attachCount++;
       VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
       scene.add(vrm.scene);
 
@@ -2505,6 +2524,72 @@
         src: !!voice.currentSrc, frames: framesRendered, attached: !!vrm }), 100);
     }
 
+    // ── Memory QA seam (docs/MEMORY.md; harness: client/tools/capture_frames.py
+    // --memory, page flag ?memprobe=1). One snapshot per second POSTed to
+    // /mem: renderer.info (GPU object counts — the direct read on whether a
+    // switch actually DISPOSED the old VRM), performance.memory (V8 heap),
+    // the GLB-buffer FinalizationRegistry state (retained vs GC'd raw model
+    // bytes), and live ImageBitmap/mesh/audio counters. ?memprobe changes
+    // NOTHING about what the page keeps alive; it only reports. ────────────
+    const MEM_PROBE = new URLSearchParams(location.search).has('memprobe');
+    let voicePlays = 0, voiceEnded = 0;
+    voice.addEventListener('ended', () => { voiceEnded++; });
+    window.__rikoMemQA = () => {
+      const info = renderer.info;
+      let meshes = 0, bitmaps = 0, bitmapBytes = 0;
+      if (vrm) {
+        const seen = new Set();
+        vrm.scene.traverse((o) => {
+          if (o.isMesh) meshes++;
+          const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+          for (const mt of mats) {
+            for (const key of Object.keys(mt || {})) {
+              const t = mt[key];
+              if (t && t.isTexture && !seen.has(t)) {
+                seen.add(t);
+                if (t.image && typeof t.image.close === 'function') {
+                  bitmaps++;
+                  bitmapBytes += (t.image.width || 0) * (t.image.height || 0) * 4;
+                }
+              }
+            }
+          }
+        });
+      }
+      const glbLive = glbRecords.filter((r) => !r.released);
+      return {
+        t: performance.now() / 1000, attached: attachedKey,
+        loads: loadCount, attaches: attachCount, releases: releaseLog.length,
+        sceneMeshes: meshes, liveImageBitmaps: bitmaps, imageBitmapBytes: bitmapBytes,
+        rendererInfo: { geometries: info.memory.geometries, textures: info.memory.textures,
+                        programs: info.programs.length },
+        jsHeap: performance.memory
+          ? { used: performance.memory.usedJSHeapSize,
+              total: performance.memory.totalJSHeapSize } : null,
+        glb: { loads: glbRecords.length, liveCount: glbLive.length,
+               liveBytes: glbLive.reduce((s, r) => s + r.bytes, 0),
+               released: glbRecords.length - glbLive.length },
+        clips: Object.keys(clips).length, vrmas: Object.keys(vrmas).length,
+        customAnims: customAnims.size, fitCache: fitCache.size,
+        audioCtxState: audioCtx.state,
+        voice: { plays: voicePlays, ended: voiceEnded, readyState: voice.readyState,
+                 src: voice.currentSrc ? voice.currentSrc.slice(-24) : null },
+      };
+    };
+    // ?expose-gc is added by the harness only (--js-flags=--expose-gc), so
+    // __rikoMemGC can separate "still referenced" from "awaiting GC".
+    window.__rikoMemGC = () => {
+      if (typeof gc === 'function') gc();
+      return window.__rikoMemQA();
+    };
+    if (MEM_PROBE) {
+      setInterval(() => {
+        fetch('/mem?t=' + (performance.now() / 1000).toFixed(2), {
+          method: 'POST', body: JSON.stringify(window.__rikoMemQA()),
+        }).catch(() => {});
+      }, 1000);
+    }
+
     function feedVowel() {
       analyser.getByteFrequencyData(freqBytes);
       for (let i = 0; i < freqBytes.length; i++) {
@@ -2999,6 +3084,7 @@
             vprobe({ ev: 'clipQueued', state: audioCtx.state,
                      ctxTime: +audioCtx.currentTime.toFixed(3), frames: framesRendered });
             voice.src = audio;
+            voicePlays++;
             await voice.play();
             vprobe({ ev: 'playResolved', voiceTime: +voice.currentTime.toFixed(3),
                      ctxTime: +audioCtx.currentTime.toFixed(3) });
