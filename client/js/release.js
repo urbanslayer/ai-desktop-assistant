@@ -60,6 +60,65 @@ export function dropTextureImage(texture) {
 }
 
 /**
+ * Fill EVERY bounding-volume cache three may later read, BEFORE the morph
+ * arrays are emptied (call first; this is what makes the release safe for
+ * bounding-box readers):
+ *
+ * * `geometry.boundingBox` / `geometry.boundingSphere`: three computes them
+ *   lazily (frustum culling, Box3.setFromObject — used by motion.js measure()
+ *   for camera framing) and BufferGeometry.computeBoundingBox/
+ *   computeBoundingSphere fold in `morphAttributes.position` — reading
+ *   `morphAttribute.getX(i)`/`fromBufferAttribute` up to the attribute's
+ *   stale `count` over the EMPTY array gives undefined -> the whole cached
+ *   box/sphere becomes NaN, permanently (the cache is trusted once set);
+ * * the OBJECT-level `boundingBox` / `boundingSphere` of SkinnedMeshes
+ *   (VRM meshes): SkinnedMesh.computeBoundingSphere walks every vertex
+ *   through Mesh.getVertexPosition, which applies morphs weighted by
+ *   morphTargetInfluences — with a live expression (any non-zero influence)
+ *   the same empty-array read poisons the cache; frustum culling and
+ *   SkinnedMesh.raycast read this object-level cache, not the geometry's.
+ *
+ * The first rendered frames already warm the caches of every VISIBLE mesh,
+ * so in practice this only catches meshes that were hidden when the release
+ * fired — but those must be computed while the arrays are still alive, and
+ * shared geometries must be computed BEFORE any mesh released their arrays,
+ * which is why this runs as its own pass over the whole scene. Only
+ * `null` caches are computed (three's own compute-if-null semantics).
+ */
+export function cacheBoundingVolumes(root) {
+  const stats = { geometries: 0, skinned: 0 };
+  if (!root || typeof root.traverse !== 'function') return stats;
+  const seenGeo = new Set();
+  root.traverse((o) => {
+    const g = o.geometry;
+    if (g && !seenGeo.has(g)) {
+      seenGeo.add(g);
+      let did = false;
+      if (g.boundingBox === null && typeof g.computeBoundingBox === 'function') {
+        g.computeBoundingBox();
+        did = true;
+      }
+      if (g.boundingSphere === null && typeof g.computeBoundingSphere === 'function') {
+        g.computeBoundingSphere();
+        did = true;
+      }
+      if (did) stats.geometries++;
+    }
+    // object-level caches (SkinnedMesh has boundingBox/boundingSphere slots
+    // defaulting to null; a plain Mesh has no such properties at all)
+    if (o.isSkinnedMesh
+        && (o.boundingBox === null || o.boundingSphere === null)
+        && typeof o.computeBoundingBox === 'function'
+        && typeof o.computeBoundingSphere === 'function') {
+      if (o.boundingBox === null) o.computeBoundingBox();
+      if (o.boundingSphere === null) o.computeBoundingSphere();
+      stats.skinned++;
+    }
+  });
+  return stats;
+}
+
+/**
  * Free the CPU-side copies a rendered VRM no longer needs.
  * Call AFTER at least one rendered frame (the morph data textures and texture
  * uploads happen inside renderer.render), ONCE per attached VRM.
@@ -83,12 +142,22 @@ export function dropTextureImage(texture) {
  * NOT touched: static vertex attributes (small; position is read by
  * bounding-volume code paths), morphTargetInfluences (the animation lives
  * there), materials, geometries themselves (dispose handles those).
+ *
+ * cacheBoundingVolumes() runs FIRST, over the whole scene, so every
+ * boundingBox/boundingSphere three may later read (frustum culling,
+ * Box3.setFromObject in motion.js measure(), raycast) is cached from the
+ * still-alive morph arrays and later reads never touch the empties.
  */
 export function releaseCpuAfterUpload(root) {
   const stats = { morphBytes: 0, morphAttrs: 0, packedBytes: 0, packed: 0,
                   imageBytes: 0, images: 0, bitmapsClosed: 0, textures: 0,
                   meshes: 0 };
   if (!root || typeof root.traverse !== 'function') return stats;
+  // Pass 1: cache every bounding volume while the morph arrays are still
+  // alive (a shared geometry could otherwise be computed by a LATER mesh,
+  // after an earlier mesh's release emptied its arrays -> NaN forever).
+  stats.boundsCached = cacheBoundingVolumes(root);
+  // Pass 2: release.
   const seenGeo = new Set();
   const seenTex = new Set();
   root.traverse((o) => {

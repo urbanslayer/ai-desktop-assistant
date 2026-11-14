@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   texturesOf, dropTextureImage, releaseCpuAfterUpload, disposeVRMScene,
-  releaseVoiceElement,
+  releaseVoiceElement, cacheBoundingVolumes,
 } from './release.js';
 
 // ---- tiny duck-typed three stand-ins --------------------------------------
@@ -154,6 +154,138 @@ test('voice release is skipped when the next clip already took the element', () 
   };
   assert.equal(releaseVoiceElement(voice, '/clip.wav?n=1'), false);
   assert.deepEqual(calls, [], 'must not interrupt the next reply');
+});
+
+// ---- bounding volumes (Fix 2) -----------------------------------------------
+// Faithful mini-port of three's lazy bounds math: every read goes through
+// the attribute's typed array, so an out-of-range index (the EMPTY_F32 the
+// release swaps in, while attribute.count stays at its construction value)
+// yields undefined -> NaN, exactly like BufferGeometry.computeBoundingBox/
+// computeBoundingSphere and Mesh.getVertexPosition behave on a released mesh.
+const readV3 = (attr, i) => [attr.array[i * 3], attr.array[i * 3 + 1], attr.array[i * 3 + 2]];
+const boxNew = () => ({ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+const boxExpand = (box, v) => {
+  for (let k = 0; k < 3; k++) {
+    box.min[k] = Math.min(box.min[k], v[k]);   // Math.min propagates NaN
+    box.max[k] = Math.max(box.max[k], v[k]);
+  }
+};
+const boxFinite = (b) => b && b.min.every(Number.isFinite) && b.max.every(Number.isFinite);
+const sphereFinite = (s) => s && Number.isFinite(s.radius)
+  && Number.isFinite(s.center[0]) && Number.isFinite(s.center[1]) && Number.isFinite(s.center[2]);
+const sphereFrom = (pts) => {
+  const center = [0, 0, 0];
+  let radius = 0;
+  for (const v of pts) {
+    for (let k = 0; k < 3; k++) radius = Math.max(radius, Math.hypot(v[k] - center[k]));
+  }
+  return { center, radius };
+};
+
+const mkGeoB = () => {
+  const g = {
+    attributes: { position: { count: 2, itemSize: 3, array: new Float32Array([0, 0, 0, 1, 2, 3]) } },
+    morphAttributes: { position: [{ count: 2, itemSize: 3, array: new Float32Array([10, 20, 30, -1, -2, -3]) }] },
+    boundingBox: null, boundingSphere: null,
+    computed: 0, sawMorphBytes: [],   // evidence: byteLength alive at compute time
+  };
+  g.computeBoundingBox = () => {
+    g.computed++;
+    g.sawMorphBytes.push(g.morphAttributes.position[0].array.byteLength);
+    const box = boxNew();
+    for (let i = 0; i < 2; i++) boxExpand(box, readV3(g.attributes.position, i));
+    for (const m of g.morphAttributes.position)          // three folds morphs in
+      for (let i = 0; i < m.count; i++) boxExpand(box, readV3(m, i));
+    g.boundingBox = box;
+  };
+  g.computeBoundingSphere = () => {
+    if (g.boundingBox === null) g.computeBoundingBox();
+    const pts = [readV3(g.attributes.position, 0), readV3(g.attributes.position, 1),
+                 readV3(g.morphAttributes.position[0], 0), readV3(g.morphAttributes.position[0], 1)];
+    const s = sphereFrom(pts);
+    g.boundingSphere = s;   // NaN propagates exactly like three's radius loop
+  };
+  return g;
+};
+
+const mkSkelB = (geo, name = 'Skinned') => {
+  const o = {
+    name, isMesh: true, isSkinnedMesh: true, geometry: geo, material: [],
+    morphTargetInfluences: [0.5],   // live expression: getVertexPosition reads morphs
+    boundingBox: null, boundingSphere: null, sawMorphBytes: [],
+    traverse(fn) { fn(this); },
+  };
+  o.getVertexPosition = (i) => {   // Mesh.getVertexPosition + influence weighting
+    const v = readV3(geo.attributes.position, i);
+    const inf = o.morphTargetInfluences[0];
+    if (inf !== 0) {
+      const d = readV3(geo.morphAttributes.position[0], i);
+      for (let k = 0; k < 3; k++) v[k] += d[k] * inf;
+    }
+    return v;
+  };
+  o.computeBoundingBox = () => {
+    o.sawMorphBytes.push(geo.morphAttributes.position[0].array.byteLength);
+    const box = boxNew();
+    for (let i = 0; i < 2; i++) boxExpand(box, o.getVertexPosition(i));
+    o.boundingBox = box;
+  };
+  o.computeBoundingSphere = () => {
+    o.sawMorphBytes.push(geo.morphAttributes.position[0].array.byteLength);
+    o.boundingSphere = sphereFrom([o.getVertexPosition(0), o.getVertexPosition(1)]);
+  };
+  return o;
+};
+
+test('a release caches bounding volumes while the arrays are alive, so cached bounds stay finite', () => {
+  const geo = mkGeoB();
+  const skinned = mkSkelB(geo);
+  const s = releaseCpuAfterUpload(mkGroup([skinned]));
+  assert.deepEqual(s.boundsCached, { geometries: 1, skinned: 1 });
+  // arrays are gone ...
+  assert.equal(geo.morphAttributes.position[0].array.byteLength, 0, 'morph array released');
+  // ... but every cache later readers hit is populated and FINITE
+  assert.ok(boxFinite(geo.boundingBox), 'geometry.boundingBox must be finite');
+  assert.ok(sphereFinite(geo.boundingSphere), 'geometry.boundingSphere must be finite');
+  assert.ok(boxFinite(skinned.boundingBox), 'skinned mesh boundingBox must be finite');
+  assert.ok(sphereFinite(skinned.boundingSphere), 'skinned mesh boundingSphere must be finite');
+  // ordering proof: every compute saw NON-EMPTY morph arrays
+  assert.ok(geo.sawMorphBytes.length > 0 && geo.sawMorphBytes.every((b) => b > 0),
+    'geometry bounds must be computed BEFORE the morph arrays are emptied');
+  assert.ok(skinned.sawMorphBytes.length > 0 && skinned.sawMorphBytes.every((b) => b > 0),
+    'skinned-mesh bounds must be computed BEFORE the morph arrays are emptied');
+});
+
+test('bounding volumes recomputed AFTER a release would be NaN (why the cache pass matters)', () => {
+  const geo = mkGeoB();
+  releaseCpuAfterUpload(mkGroup([mkSkelB(geo)]));
+  geo.boundingBox = null;   // pretend the cache was never filled: three recomputes
+  geo.computeBoundingBox();
+  assert.ok(!boxFinite(geo.boundingBox), 'empty-array recompute must poison the box with NaN');
+});
+
+test('cacheBoundingVolumes computes only null caches, once per shared geometry', () => {
+  const geo = mkGeoB();
+  const a = mkSkelB(geo, 'a');
+  const b = mkSkelB(geo, 'b');          // shares the geometry
+  const root = mkGroup([a, b]);
+  const s1 = cacheBoundingVolumes(root);
+  assert.equal(geo.computed, 1, 'shared geometry computed exactly once');
+  assert.deepEqual(s1, { geometries: 1, skinned: 2 });
+  const box = a.boundingBox, sphere = a.boundingSphere;
+  const s2 = cacheBoundingVolumes(root);
+  assert.deepEqual(s2, { geometries: 0, skinned: 0 }, 'warm caches must not recompute');
+  assert.equal(a.boundingBox, box);
+  assert.equal(a.boundingSphere, sphere);
+  assert.equal(geo.computed, 1);
+});
+
+test('a second release pass re-computes nothing (caches already warm)', () => {
+  const root = mkGroup([mkSkelB(mkGeoB())]);
+  const first = releaseCpuAfterUpload(root);
+  assert.deepEqual(first.boundsCached, { geometries: 1, skinned: 1 });
+  const second = releaseCpuAfterUpload(root);
+  assert.deepEqual(second.boundsCached, { geometries: 0, skinned: 0 });
 });
 
 // ---- page wiring regression guards ------------------------------------------
