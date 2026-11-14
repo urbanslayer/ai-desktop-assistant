@@ -81,5 +81,8 @@ Headless renderer PSS (harness `--memory`, forced GC):
 | 10 switches (Furina/Jahoda/Mochi) | 1198 MB (peak 1485) | 172 MB (~8 MB/switch residual) |
 | Furina + 20 replies | 1060 MB | 105 MB |
 
-Open: live QtWebEngine numbers (owner restart, then `uv run scripts/mem_report.py`); the ~8 MB/switch
+Live (owner's app, Jahoda after some chat, 2026-11-14): total PSS **807 MB** (was ~2.15 GB);
+renderer 338 MB (was 1685), desktop.py 410 MB (unchanged), zygotes+audio ~59 MB.
+
+Open: round 2 for the last ~110 MB to the 700 MB target (owner restart, then `uv run scripts/mem_report.py`); the ~8 MB/switch
 residual; Furina's VRM registers no expressions (expression morphs are no-ops for that model).

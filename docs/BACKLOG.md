@@ -320,7 +320,13 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
     flags/process model, Python-side imports and caches. Set a target from the measurements and keep a
     repeatable measurement script.
     Round 1 merged 2026-11-14 (headless renderer 1047 -> 95 MB with Furina; details `docs/MEMORY.md`).
-    Left: confirm on the live app with `scripts/mem_report.py` after a restart.
+    Live check 2026-11-14 (Jahoda, after some chat): total PSS **2.15 GB -> 807 MB** (renderer 1685 -> 338 MB;
+    desktop.py 410 MB unchanged). Left for a round 2 to reach <= 700 MB: the browser process's 213 MB
+    `[anon]` (in-process GPU/Mesa side) and the renderer's 135 MB `[heap]`; ~8 MB/switch residual.
+18. **Furina's VRM has no expressions** (found 2026-11-14 during memory work): her VRM 0.x file registers
+    zero expressions (`expressionManager` empty), so happy/sad/blink and other expression changes are silent
+    no-ops for her. Check her blend-shape groups in the PMX->VRM pipeline (mmd_tools morphs -> VRM
+    BlendShapeMaster presets), re-export, and verify headlessly that each preset moves morphs.
 17. **Converted Genshin VRMs (PMX → VRM 0.0 + 1.0)** — reference, done 2026-11-12, outside this repo: pipeline
     in the owner's local pmx2vrm scripts (Blender + mmd_tools + VRM add-on; sphere-only colliders because the
     owner's Godot viewer, godot-vrm, mis-projects capsules). Remaining known minor issues: Sandrone skirt grazes
