@@ -491,10 +491,17 @@ A reply whose paragraphs were all links/details speaks a short fallback line
 ("I put the link on screen."). The rule set is versioned (the hub's audio
 cache keys on it); clients that run their own TTS (`tts: openai/sovits/fish`)
 must speak `speech` — never `reply` — or apply the identical cleaner
-(`riko/speech.py`). Display `reply` in full: links stay visible.
+(`riko/speech.py`). Display `reply` in full: links stay visible. Roleplay
+stage directions are NOT spoken (`*glances up through her bangs*`,
+`(sighs)`, clause-start `[looks away]` vanish from `speech`; one-word
+emphasis like `*everything*` is spoken without its marks — docs/VOICE.md
+"Stage directions"). A reply that is ONLY a stage direction has `speech:
+""` and `audio_url: null`: she gestures, stays silent, the bubble shows
+the direction; a direct audio GET of such a message answers `409`.
 
-`audio_url` is `null` when `speak: false`, when TTS is off/unconfigured, or
-when that persona's `voice.mode` is `off`. **The chat never waits for
+`audio_url` is `null` when `speak: false`, when TTS is off/unconfigured,
+when that persona's `voice.mode` is `off`, or when the reply speaks
+nothing (emote-only, as above). **The chat never waits for
 speech** — synthesis happens lazily on the first audio fetch (see *Voice &
 audio*), so fetch it only if you actually play it.
 
@@ -699,9 +706,12 @@ attempts stay empty, `chat` answers with the placeholder
 `"...sorry senpai, I lost my train of thought."`.
 
 Server-side floor (`POST /api/chat`): after emotion/action stripping the
-stored `reply` and the cleaned `speech` are never empty either — a tag-only
-or wordless reply is replaced by the same placeholder, so an audio route can
-never hand `''` to Breeze (`breeze-tts HTTP 400 input is required`). The log
+stored `reply` is never empty, and neither is `speech` for a worded reply —
+a wordless reply is replaced by the same placeholder, so an audio route can
+never hand `''` to Breeze (`breeze-tts HTTP 400 input is required`). The one
+deliberate exception: a reply that is ONLY a roleplay stage direction keeps
+`speech: ""` and gets `audio_url: null` (silence, docs/VOICE.md "Stage
+directions"). The log
 records `[hub-brain] reply looked cut off (<n> chars, finish=<f>); retrying
 once` and, on the server, `empty reply persona=<id>; storing the
 empty-reply placeholder`.
