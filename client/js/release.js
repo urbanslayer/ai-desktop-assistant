@@ -1,0 +1,171 @@
+// CPU-side memory release for loaded VRMs (docs/MEMORY.md backlog 16).
+//
+// Measurements (client/tools/capture_frames.py --memory) showed the page's
+// JS heap is dominated by ONE thing: morph-target CPU copies. A PMX-converted
+// VRM (Furina: 2100 morph attributes) arrives as GLTF *sparse* accessors, and
+// GLTFLoader expands every morph to a DENSE Float32Array: ~595 MB of
+// Float32Array backing stores (renderer [anon:partition_alloc]) for a 34.6 MB
+// file. Every persona switch adds another copy. The GPU gets its morph data
+// through WebGLMorphtargets, which packs all attributes of a geometry into one
+// DataArrayTexture on the FIRST render of that geometry; after that upload
+// three never reads `morphAttributes[*].array` again for this scene graph
+// (the packed texture keeps its own copy and survives a WebGL context loss —
+// only a morphTargetsCount CHANGE would rebuild it, and static VRMs never
+// change morph sets at runtime). Same story for decoded texture images: once
+// a texture is uploaded, `texture.image` is only re-read when needsUpdate is
+// raised, which a VRM never does after load — and on a real context loss
+// every texture re-uploads from `texture.image` anyway, so image drops here
+// are for textures that are about to be disposed or whose loss on a (rare,
+// never observed here) context loss we accept, see the call sites.
+//
+// Pure module: duck-typed against three objects (no imports), so the node
+// tests (release.test.js) run without DOM or three.
+
+const EMPTY_F32 = typeof Float32Array !== 'undefined' ? new Float32Array(0) : null;
+
+/** Every texture a material references — enumerable own properties (map,
+ *  normalMap, …) AND the uniforms table: three-vrm's MToonMaterial is a
+ *  ShaderMaterial whose textures live in `uniforms.*.value`, invisible to a
+ *  plain key scan of the material. */
+export function texturesOf(material) {
+  const out = [];
+  if (!material) return out;
+  for (const key of Object.keys(material)) {
+    const v = material[key];
+    if (v && v.isTexture) out.push(v);
+  }
+  const u = material.uniforms;
+  if (u && typeof u === 'object') {
+    for (const key of Object.keys(u)) {
+      const v = u[key] && u[key].value;
+      if (v && v.isTexture) out.push(v);
+    }
+  }
+  return out;
+}
+
+/** Drop a texture's CPU-side image: close() an ImageBitmap (frees its backing
+ *  store immediately, without waiting for GC) and null the reference. Returns
+ *  the decoded RGBA size freed (0 when nothing was there). Safe AFTER upload:
+ *  three re-reads texture.image only on a needsUpdate raise or a full context
+ *  re-upload — for a disposed or already-released texture that only matters
+ *  on a WebGL context loss, which this app never hits (documented trade-off). */
+export function dropTextureImage(texture) {
+  const img = texture && texture.image;
+  if (!img) return { bytes: 0, closed: false };
+  const bytes = ((img.width || 0) * (img.height || 0) * 4) | 0;
+  if (typeof img.close === 'function') { img.close(); texture.image = null; return { bytes, closed: true }; }
+  texture.image = null;
+  return { bytes, closed: false };
+}
+
+/**
+ * Free the CPU-side copies a rendered VRM no longer needs.
+ * Call AFTER at least one rendered frame (the morph data textures and texture
+ * uploads happen inside renderer.render), ONCE per attached VRM.
+ *
+ * * every morph attribute's typed array is replaced by a shared empty
+ *   Float32Array (three's BufferAttribute.count is a snapshot taken at
+ *   construction, so WebGLMorphtargets still sizes its textures right —
+ *   and it does not read the arrays again anyway);
+ * * every reachable texture's decoded image is dropped (ImageBitmaps closed).
+ *   The GPU copies are untouched: the look does not change at all.
+ *
+ * NOT touched: static vertex attributes (small; position is read by
+ * bounding-volume code paths), morphTargetInfluences (the animation lives
+ * there), materials, geometries themselves (dispose handles those).
+ */
+export function releaseCpuAfterUpload(root) {
+  const stats = { morphBytes: 0, morphAttrs: 0, imageBytes: 0, images: 0,
+                  bitmapsClosed: 0, textures: 0, meshes: 0 };
+  if (!root || typeof root.traverse !== 'function') return stats;
+  const seenGeo = new Set();
+  const seenTex = new Set();
+  root.traverse((o) => {
+    if (o.isMesh) stats.meshes++;
+    const g = o.geometry;
+    if (g && !seenGeo.has(g)) {
+      seenGeo.add(g);
+      const ma = g.morphAttributes || {};
+      for (const name of Object.keys(ma)) {
+        for (const attr of ma[name] || []) {
+          const bytes = (attr && attr.array && attr.array.byteLength) || 0;
+          if (bytes > 0) {
+            attr.array = EMPTY_F32;
+            stats.morphBytes += bytes;
+            stats.morphAttrs++;
+          }
+        }
+      }
+    }
+    const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+    for (const m of mats) {
+      for (const t of texturesOf(m)) {
+        if (seenTex.has(t)) continue;
+        seenTex.add(t);
+        stats.textures++;
+        const { bytes, closed } = dropTextureImage(t);
+        stats.imageBytes += bytes;
+        if (bytes > 0) stats.images++;
+        if (closed) stats.bitmapsClosed++;
+      }
+    }
+  });
+  return stats;
+}
+
+/**
+ * Full teardown of an old persona's VRM on a persona switch. Complements
+ * VRMUtils.deepDispose (which fires geometry/material/texture GPU dispose but
+ * never closes ImageBitmaps): close + drop every image, then dispose
+ * geometries and materials exactly once even when meshes share them.
+ * `deepDispose` is injected (the page passes VRMUtils.deepDispose) so the
+ * module stays import-free for the node tests; pass null to run without it.
+ */
+export function disposeVRMScene(root, deepDispose) {
+  const stats = { geometries: 0, materials: 0, imagesClosed: 0 };
+  if (!root) return stats;
+  const seen = new Set();
+  if (typeof root.traverse === 'function') {
+    root.traverse((o) => {
+      const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+      for (const m of mats) {
+        if (seen.has(m)) continue;
+        seen.add(m);
+        for (const t of texturesOf(m)) {
+          const { closed } = dropTextureImage(t);
+          if (closed) stats.imagesClosed++;
+          if (!seen.has(t) && typeof t.dispose === 'function') { seen.add(t); t.dispose(); }
+        }
+        if (typeof m.dispose === 'function') m.dispose();
+        stats.materials++;
+      }
+      const g = o.geometry;
+      if (g && !seen.has(g)) {
+        seen.add(g);
+        if (typeof g.dispose === 'function') g.dispose();
+        stats.geometries++;
+      }
+    });
+  }
+  // three's own path (also removes skinned-mesh GPU state); our traverse made
+  // dispose idempotent for shared resources, deepDispose re-fires it safely.
+  if (typeof deepDispose === 'function') deepDispose(root);
+  return stats;
+}
+
+/**
+ * Release the <audio> element's media resource after a clip finished:
+ * src + load() drops the fetched file and its decoded pipeline (Chromium
+ * keeps both alive while src still points at the clip). Returns whether the
+ * media element was actually cleared (false when a new clip already took
+ * its place — never interrupt the next reply).
+ */
+export function releaseVoiceElement(voice, currentSrcAtEnd) {
+  if (!voice || typeof voice.removeAttribute !== 'function'
+      || typeof voice.load !== 'function') return false;
+  if (currentSrcAtEnd != null && voice.currentSrc !== currentSrcAtEnd) return false;
+  voice.removeAttribute('src');
+  voice.load();
+  return true;
+}

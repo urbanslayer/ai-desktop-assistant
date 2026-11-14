@@ -163,6 +163,7 @@
     import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
+    import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf } from './js/release.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
@@ -332,6 +333,8 @@
     // Pure observation: nothing here changes what is kept alive. ──────────
     let loadCount = 0, attachCount = 0;
     const releaseLog = [];   // one entry per persona-switch disposal
+    const releaseStats = [];   // CPU-release reports (js/release.js, per persona)
+    let releasePending = null; // {vrm, after} — fired once framesRendered passes
     const glbRecords = [];   // {bytes, released, at} — one per loadVRM
     const glbFin = typeof FinalizationRegistry !== 'undefined'
       ? new FinalizationRegistry((rec) => { rec.released = true; }) : null;
@@ -397,7 +400,10 @@
       if (vrm) {  // old persona: out of the scene, GPU memory freed
         motion.detach(vrm);
         scene.remove(vrm.scene);
-        VRMUtils.deepDispose(vrm.scene);
+        // Full CPU+GPU teardown (js/release.js): closes ImageBitmaps, drops
+        // texture images and disposes geometries/materials exactly once even
+        // when meshes share them, then lets three's own deepDispose re-fire.
+        disposeVRMScene(vrm.scene, VRMUtils.deepDispose);
         // optional-chained on purpose: the vendored three-vrm build has NO
         // dispose() on the VRM instance, and an unguarded call threw on EVERY
         // persona switch — the persona handler's catch then reloaded the page
@@ -407,6 +413,11 @@
       }
       vrm = model;
       attachCount++;
+      // A few rendered frames from now, free the CPU-side morph/texture
+      // copies this persona no longer needs (see js/release.js). Scheduling
+      // it here (not right away) guarantees WebGLMorphtargets has uploaded
+      // its morph textures and every texture image has hit the GPU first.
+      releasePending = { vrm, after: framesRendered + 5 };
       VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
       scene.add(vrm.scene);
 
@@ -2533,7 +2544,13 @@
     // NOTHING about what the page keeps alive; it only reports. ────────────
     const MEM_PROBE = new URLSearchParams(location.search).has('memprobe');
     let voicePlays = 0, voiceEnded = 0;
-    voice.addEventListener('ended', () => { voiceEnded++; });
+    voice.addEventListener('ended', () => {
+      voiceEnded++;
+      // Drop the finished clip's media resource (Chromium keeps the fetched
+      // file + decoded pipeline alive while src still points at it). Skip
+      // when the next reply already took the element (voicePending).
+      if (!voicePending) releaseVoiceElement(voice, voice.currentSrc);
+    });
     window.__rikoMemQA = () => {
       const info = renderer.info;
       let meshes = 0, bitmaps = 0, bitmapBytes = 0;
@@ -2544,24 +2561,47 @@
           if (o.isMesh) meshes++;
           const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
           for (const mt of mats) {
-            for (const key of Object.keys(mt || {})) {
-              const t = mt[key];
-              if (t && t.isTexture && !seen.has(t)) {
-                seen.add(t);
-                const img = t.image;
-                const kind = !img ? 'null'
-                  : typeof img.close === 'function' ? 'ImageBitmap'
-                  : img.tagName || (img.constructor && img.constructor.name) || 'object';
-                imgKinds[kind] = (imgKinds[kind] || 0) + 1;
-                const bytes = (img && img.width ? img.width : 0) * (img && img.height ? img.height : 0) * 4;
-                bitmapBytes += bytes;
-                if (kind === 'ImageBitmap') bitmaps++;
-              }
+            for (const t of texturesOf(mt)) {
+              if (seen.has(t)) continue;
+              seen.add(t);
+              const img = t.image;
+              const kind = !img ? 'null'
+                : typeof img.close === 'function' ? 'ImageBitmap'
+                : img.tagName || (img.constructor && img.constructor.name) || 'object';
+              imgKinds[kind] = (imgKinds[kind] || 0) + 1;
+              const bytes = (img && img.width ? img.width : 0) * (img && img.height ? img.height : 0) * 4;
+              bitmapBytes += bytes;
+              if (kind === 'ImageBitmap') bitmaps++;
             }
           }
         });
       }
       const glbLive = glbRecords.filter((r) => !r.released);
+      // where does the JS heap actually go: live typed-array bytes of the
+      // loaded VRM (static attributes vs morph-target deltas, per mesh)
+      let attrBytes = 0, morphBytes = 0, morphCount = 0;
+      const morphTop = [];
+      if (vrm) {
+        const gseen = new Set();
+        vrm.scene.traverse((o) => {
+          const g = o.geometry;
+          if (!g || gseen.has(g)) return;
+          gseen.add(g);
+          for (const k in g.attributes) {
+            const a = g.attributes[k];
+            attrBytes += (a && a.array && a.array.byteLength) || 0;
+          }
+          const ma = g.morphAttributes || {};
+          let mb = 0, mc = 0;
+          for (const k in ma) for (const a of ma[k]) {
+            mb += (a && a.array && a.array.byteLength) || 0;
+            mc++;
+          }
+          morphBytes += mb; morphCount += mc;
+          if (mb > 1048576) morphTop.push([o.name || "(unnamed)",
+                                          Math.round(mb / 104857.6) / 10, mc]);
+        });
+      }
       return {
         t: performance.now() / 1000, attached: attachedKey,
         loads: loadCount, attaches: attachCount, releases: releaseLog.length,
@@ -2577,6 +2617,11 @@
                released: glbRecords.length - glbLive.length },
         clips: Object.keys(clips).length, vrmas: Object.keys(vrmas).length,
         customAnims: customAnims.size, fitCache: fitCache.size,
+        cpuReleases: releaseStats.map((r) => ({ attached: r.attached,
+          morphMB: Math.round(r.morphBytes / 104857.6) / 10,
+          imgMB: Math.round(r.imageBytes / 104857.6) / 10,
+          closed: r.bitmapsClosed })),
+        attrBytes, morphBytes, morphCount, morphTop,
         audioCtxState: audioCtx.state,
         voice: { plays: voicePlays, ended: voiceEnded, readyState: voice.readyState,
                  src: voice.currentSrc ? voice.currentSrc.slice(-24) : null },
@@ -3186,6 +3231,12 @@
       controls.update();  // runs the glide
       renderer.render(scene, camera);
       framesRendered++;
+      if (releasePending && releasePending.vrm === vrm
+          && framesRendered >= releasePending.after) {
+        releaseStats.push({ at: performance.now(), attached: attachedKey,
+                            ...releaseCpuAfterUpload(releasePending.vrm.scene) });
+        releasePending = null;
+      }
       audioClock.sample(audioCtx.currentTime, performance.now());
       bubblePlacement(T());  // follows her head while she talks (cheap: only when shown)
     });
