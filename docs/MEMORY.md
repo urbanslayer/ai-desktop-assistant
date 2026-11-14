@@ -1,6 +1,6 @@
 # Desktop memory use (BACKLOG item 16)
 
-Status: in progress (round 1 dispatched 2026-11-14).
+Status: round 1 merged 2026-11-14 (c794092); awaiting live re-measurement with `scripts/mem_report.py`.
 
 ## Baseline (owner's live app, 2026-11-14, ~8 min after launch, read-only `/proc/<pid>/smaps_rollup`)
 
@@ -54,4 +54,32 @@ home paths or usernames); third-party avatar renders stay in `$TMPDIR`.
 
 ## Results
 
-(Children report before/after tables in their summaries; the reviewer records them here after merge.)
+### Round 1 (merged c794092)
+
+**Cause:** three's `WebGLMorphtargets` packs all morph targets of a geometry into a DataArrayTexture
+and keeps the CPU `Float32Array` (vertices x attrs x 4 x morphCount): **~919 MB for Furina**, 930 MB
+for Jahoda, 100 MB Mochi, 7 MB sample, plus dense morph arrays (28 MB) and decoded texture images
+(16-128 MB). The GPU copy is what renders; the CPU copies were dead weight.
+
+**Fix:** `client/js/release.js` frees them 5 frames after attach (vendored three LOCAL PATCH exposes
+`geometry.userData.morphDataTexture`, see `client/vendor/README.md`), after caching bounding volumes
+(skinned bbox reads morph arrays). WebGL context loss: frames suspend on loss, the current persona
+re-loads on restore (headless proof: textures + morphs back, release re-armed). Voice element drops
+its finished clip. Desktop: `scripts/mem_report.py` (live per-process PSS + top mappings, `--watch`),
+voice-only imports lazy (-52 MB for sessions that never use voice), `desktop.webengine.chromium_flags`
+default `--renderer-process-limit=2 --disable-background-networking` (no V8 heap cap: saves nothing,
+risks crashing a heavy load).
+
+Headless renderer PSS (harness `--memory`, forced GC):
+
+| scenario | before | after |
+|---|---|---|
+| Furina load | 1047 MB | 95 MB |
+| Jahoda load | 1193 MB | 122 MB |
+| Mochi load | 322 MB | 115 MB |
+| sample load | 172 MB | 92 MB |
+| 10 switches (Furina/Jahoda/Mochi) | 1198 MB (peak 1485) | 172 MB (~8 MB/switch residual) |
+| Furina + 20 replies | 1060 MB | 105 MB |
+
+Open: live QtWebEngine numbers (owner restart, then `uv run scripts/mem_report.py`); the ~8 MB/switch
+residual; Furina's VRM registers no expressions (expression morphs are no-ops for that model).
