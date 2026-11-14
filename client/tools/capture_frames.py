@@ -21,6 +21,10 @@ Memory mode (docs/MEMORY.md): add --memory to any scenario to also
       boundaries (attach, each persona switch, reply checkpoints, end),
     * write <outdir>/memory.json and print the phase table.
     --replies N drives N real voice replies (generated WAV via /next).
+    --ctxloss LOSE,RESTORE forces a WebGL context loss + restore that many
+    seconds after startup (page ?ctxloss= hook; the webglcontextrestored
+    handler re-loads + re-attaches the persona and POSTs a proof summary to
+    /control/ctxloss — see touch-log.jsonl).
     Example before/after runs:
       # one avatar alone
       client/tools/capture_frames.py idle /tmp/m-furina 10,40 --desktop \
@@ -1571,6 +1575,14 @@ def main():
                     help="FAKE_DESK: land the fake window resize this many ms AFTER the "
                          "scale request is adopted (real compositor timing: hyprctl resize "
                          "arrives asynchronously, after the /control/avatar-scale reply)")
+    ap.add_argument("--ctxloss", default=None,
+                    help="memory-recovery proof (docs/MEMORY.md): page ?ctxloss="
+                         "<LOSE_S>,<RESTORE_S> — force a WebGL context loss and a "
+                         "restore this many seconds after startup via the "
+                         "WEBGL_lose_context extension; the page's "
+                         "webglcontextrestored handler re-loads + re-attaches the "
+                         "current persona (client/js/release.js planContextRestore) "
+                         "and posts a summary to /control/ctxloss (touch-log.jsonl)")
     ap.add_argument("--memory", action="store_true",
                     help="memory measurement mode (docs/MEMORY.md): open the page "
                          "with ?memprobe=1 (page POSTs window.__rikoMemQA every 1 s to "
@@ -1738,6 +1750,8 @@ def main():
         url += "&kfwatch=0.35,0.8"
     if args.memory:
         url += "&memprobe=1"
+    if args.ctxloss:
+        url += f"&ctxloss={args.ctxloss}"
     maxsec = max(float(s) for s in args.secs.split(","))
     dur = args.runtime if args.runtime else maxsec + 8
     cmd = [

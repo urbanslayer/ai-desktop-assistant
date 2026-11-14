@@ -8,15 +8,19 @@
 // file. Every persona switch adds another copy. The GPU gets its morph data
 // through WebGLMorphtargets, which packs all attributes of a geometry into one
 // DataArrayTexture on the FIRST render of that geometry; after that upload
-// three never reads `morphAttributes[*].array` again for this scene graph
-// (the packed texture keeps its own copy and survives a WebGL context loss —
-// only a morphTargetsCount CHANGE would rebuild it, and static VRMs never
-// change morph sets at runtime). Same story for decoded texture images: once
-// a texture is uploaded, `texture.image` is only re-read when needsUpdate is
-// raised, which a VRM never does after load — and on a real context loss
-// every texture re-uploads from `texture.image` anyway, so image drops here
-// are for textures that are about to be disposed or whose loss on a (rare,
-// never observed here) context loss we accept, see the call sites.
+// three never reads `morphAttributes[*].array` again for this scene graph —
+// the shader samples the packed texture, and only a morphTargetsCount CHANGE
+// would rebuild it, which static VRMs never do at runtime. Same story for
+// decoded texture images: once a texture is uploaded, `texture.image` is only
+// re-read when needsUpdate is raised, which a VRM never does after load.
+// The ONE thing that would re-read all of this is a real WebGL context
+// loss/restore (GPU reset, suspend/resume — QtWebEngine runs the GPU
+// in-process with Mesa): three would rebuild the morph textures from the
+// EMPTY arrays and re-upload every texture from its dropped (null) image, so
+// the released scene renders broken after a restore. index.html therefore
+// listens for 'webglcontextlost'/'webglcontextrestored' and recovers by
+// re-loading + re-attaching the CURRENT persona through the normal
+// load/attach path (decision table: planContextRestore below).
 //
 // Pure module: duck-typed against three objects (no imports), so the node
 // tests (release.test.js) run without DOM or three.
@@ -47,9 +51,9 @@ export function texturesOf(material) {
 /** Drop a texture's CPU-side image: close() an ImageBitmap (frees its backing
  *  store immediately, without waiting for GC) and null the reference. Returns
  *  the decoded RGBA size freed (0 when nothing was there). Safe AFTER upload:
- *  three re-reads texture.image only on a needsUpdate raise or a full context
- *  re-upload — for a disposed or already-released texture that only matters
- *  on a WebGL context loss, which this app never hits (documented trade-off). */
+ *  three re-reads texture.image only on a needsUpdate raise or after a WebGL
+ *  context restore — and the page never lets a restored-but-released scene
+ *  stand: the webglcontextrestored handler re-loads fresh textures first. */
 export function dropTextureImage(texture) {
   const img = texture && texture.image;
   if (!img) return { bytes: 0, closed: false };
@@ -133,9 +137,11 @@ export function cacheBoundingVolumes(root) {
  *   allocates width(=vertices x attrs) x 4 floats x morphTargetsCount per
  *   geometry — ~900 MB for a PMX-converted avatar whose sparse morphs are
  *   only ~30 MB of deltas. The GPU copy is what the shader samples; the CPU
- *   buffer is only re-read on a needsUpdate raise or a full WebGL context
- *   re-upload (never observed here; a context loss would need one persona
- *   switch to restore — documented trade-off, same as dropped images).
+ *   buffer is only re-read on a needsUpdate raise or after a full WebGL
+ *   context RESTORE, where three would rebuild it from the emptied morph
+ *   arrays — the page's webglcontextrestored handler re-loads the persona
+ *   before that matters (index.html), so the empty CPU buffer is never read
+ *   back.
  * * every reachable texture's decoded image is dropped (ImageBitmaps closed).
  *   The GPU copies are untouched: the look does not change at all.
  *
@@ -256,4 +262,37 @@ export function releaseVoiceElement(voice, currentSrcAtEnd) {
   voice.removeAttribute('src');
   voice.load();
   return true;
+}
+
+/**
+ * Decision table for the WebGL 'webglcontextrestored' listener in
+ * index.html (the CPU release above makes a bare three re-upload rebuild
+ * the avatar from empty morph arrays / null texture images, so a restore
+ * must re-load the body, not just re-render it):
+ *
+ *  * 'none'          — nothing to recover: no VRM attached yet (the startup
+ *                      load loop keeps retrying anyway), or a re-load from
+ *                      an earlier restore event is already in flight
+ *                      (Chromium can fire the event more than once);
+ *  * 'reload-avatar' — re-load the CURRENT persona from its URL and
+ *                      re-attach it through the normal load/attach path:
+ *                      attach() disposes the broken VRM, retargets motion/
+ *                      pose, reuses the per-persona fit cache + the shown
+ *                      scale (framing unchanged) and re-arms the CPU
+ *                      release. The page caller falls back to
+ *                      location.reload() when that re-load itself fails.
+ *
+ * Pure so js/release.test.js covers the table without a DOM.
+ */
+export function planContextRestore({ vrmAttached = false, reLoadInFlight = false } = {}) {
+  if (reLoadInFlight || !vrmAttached) return 'none';
+  return 'reload-avatar';
+}
+
+/** URL the current body came from: the persona event's exact URL (the
+ *  ?v=<id>:<version> cache-buster included) so the re-load refetches the
+ *  SAME body, or the plain active-avatar URL while the initial load (which
+ *  carries no key) is what's attached. */
+export function avatarUrlFor(attachedKey) {
+  return attachedKey ? `avatar.vrm?v=${encodeURIComponent(attachedKey)}` : 'avatar.vrm';
 }

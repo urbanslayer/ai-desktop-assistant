@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   texturesOf, dropTextureImage, releaseCpuAfterUpload, disposeVRMScene,
-  releaseVoiceElement, cacheBoundingVolumes,
+  releaseVoiceElement, cacheBoundingVolumes, planContextRestore, avatarUrlFor,
 } from './release.js';
 
 // ---- tiny duck-typed three stand-ins --------------------------------------
@@ -288,6 +288,28 @@ test('a second release pass re-computes nothing (caches already warm)', () => {
   assert.deepEqual(second.boundsCached, { geometries: 0, skinned: 0 });
 });
 
+// ---- WebGL context-loss recovery (Fix 1) ------------------------------------
+test('planContextRestore: the decision table', () => {
+  // a released VRM is attached -> the broken scene must be REPLACED, not
+  // merely re-rendered (three alone would rebuild morphs from empty arrays)
+  assert.equal(planContextRestore({ vrmAttached: true, reLoadInFlight: false }),
+               'reload-avatar');
+  // nothing attached yet: the startup load loop keeps retrying; nothing lost
+  assert.equal(planContextRestore({ vrmAttached: false, reLoadInFlight: false }), 'none');
+  // Chromium may fire the restore event more than once: never two re-loads
+  assert.equal(planContextRestore({ vrmAttached: true, reLoadInFlight: true }), 'none');
+  assert.equal(planContextRestore({}), 'none', 'defaults: nothing attached, nothing in flight');
+});
+
+test('avatarUrlFor refetches the exact body the page is showing', () => {
+  // initial load (no persona key): the plain active-avatar URL
+  assert.equal(avatarUrlFor(null), 'avatar.vrm');
+  assert.equal(avatarUrlFor(undefined), 'avatar.vrm');
+  // a persona event body: the SAME versioned URL (cache-buster included,
+  // ':' percent-encoded exactly like the persona handler builds it)
+  assert.equal(avatarUrlFor('rigA:2'), 'avatar.vrm?v=rigA%3A2');
+});
+
 // ---- page wiring regression guards ------------------------------------------
 test('every headless chromium launch is muted (owner rule: captures are silent)', async () => {
   const { readFileSync } = await import('node:fs');
@@ -314,4 +336,23 @@ test('the page schedules the release after rendered frames, not at attach', asyn
     'persona switch must run the full teardown, not only deepDispose');
   assert.match(html, /releaseVoiceElement\(voice, voice\.currentSrc\)/,
     'voice ended must release the media resource');
+});
+
+test('the page recovers the released avatar after a WebGL context restore', async () => {
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /addEventListener\('webglcontextlost'/,
+    'the canvas must listen for webglcontextlost');
+  assert.match(html, /webglcontextlost[\s\S]{0,400}?e\.preventDefault\(\)/,
+    'the lost handler must preventDefault or no restore event ever fires');
+  assert.match(html, /addEventListener\('webglcontextrestored'/,
+    'the canvas must listen for webglcontextrestored');
+  assert.match(html, /planContextRestore\(\{ vrmAttached: !!vrm, reLoadInFlight: ctxReLoading \}\)/,
+    'the restore decision must come from the tested planContextRestore table');
+  assert.match(html, /loadVRM\(avatarUrlFor\(attachedKey\)\)/,
+    'recovery must re-load the CURRENT persona from its exact URL');
+  assert.match(html, /location\.reload\(\);  \/\/ the persona switch's own recovery path/,
+    'a failed re-load must fall back to location.reload()');
+  assert.match(html, /getExtension\('WEBGL_lose_context'\)/,
+    'the ?ctxloss= headless hook must drive WEBGL_lose_context');
 });

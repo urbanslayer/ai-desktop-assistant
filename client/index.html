@@ -163,7 +163,8 @@
     import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
-    import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf } from './js/release.js';
+    import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
+             planContextRestore, avatarUrlFor } from './js/release.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
@@ -2650,6 +2651,79 @@
           method: 'POST', body: JSON.stringify(window.__rikoMemQA()),
         }).catch(() => {});
       }, 1000);
+    }
+
+    // ── WebGL context loss recovery (docs/MEMORY.md) ─────────────────────
+    // The CPU release is only safe while the GL context lives: after a
+    // context LOSS + RESTORE (GPU reset, suspend/resume — QtWebEngine runs
+    // the GPU in-process with Mesa/AMD) three re-uploads everything from
+    // CPU memory, but the release already emptied the packed morph
+    // textures and dropped the texture images, so the restored scene would
+    // render broken (NaN morphs, blank maps) until a persona switch.
+    // Recovery: re-load the CURRENT persona from its URL and re-attach it
+    // through the normal load/attach path — that disposes the broken VRM,
+    // reuses the per-persona fit cache + the shown scale (framing and the
+    // bubble band stay exactly as they were) and re-arms the CPU release.
+    // If even the re-load fails, fall back to a full page reload.
+    let ctxReLoading = false;
+    const CTX_LOG = (window.__rikoCtxQA = []);   // QA seam (headless proof)
+    renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      // preventDefault is what lets the browser fire 'webglcontextrestored'
+      // at all — without it the canvas stays dead forever.
+      e.preventDefault();
+      CTX_LOG.push({ ev: 'lost', at: performance.now() });
+    });
+    renderer.domElement.addEventListener('webglcontextrestored', () => {
+      const act = planContextRestore({ vrmAttached: !!vrm, reLoadInFlight: ctxReLoading });
+      // QA snapshot of the BROKEN moment (all texture images null, morph CPU
+      // buffers empty) — what three alone would have re-uploaded from.
+      CTX_LOG.push({ ev: 'restored', at: performance.now(), action: act,
+                     qa: window.__rikoMemQA() });
+      if (act !== 'reload-avatar') return;   // nothing attached yet / reload in flight
+      ctxReLoading = true;
+      loadVRM(avatarUrlFor(attachedKey))
+        .then((model) => {
+          attach(model);   // SAME attachedKey: fit cache + scale/frame unchanged;
+                           // attach() disposes the broken VRM and re-arms the release
+          ctxReLoading = false;
+          // Snapshot BEFORE the re-armed release fires (it needs 5 more
+          // rendered frames): fresh decoded texture images present again.
+          CTX_LOG.push({ ev: 'reloaded', at: performance.now(), attached: attachedKey,
+                         qa: window.__rikoMemQA() });
+          // POST a COMPACT summary (the harness's touch-log truncates bodies):
+          // exactly the numbers the context-loss proof gates on.
+          fetch('/control/ctxloss', {
+            method: 'POST',
+            body: JSON.stringify(CTX_LOG.map(({ qa, ...r }) => ({
+              ...r,
+              texImageKinds: qa && qa.texImageKinds,
+              liveImageBitmaps: qa && qa.liveImageBitmaps,
+              influenceSum: qa && qa.influenceSum,
+              cpuReleases: qa && (qa.cpuReleases || []).length,
+            }))),
+          }).catch(() => {});   // capture harness records it; live app ignores
+        })
+        .catch((e) => {    // her body won't re-load either: last resort, same as
+          console.warn(`[ctxlost] re-load failed (${e && e.message}); reloading`, e);
+          CTX_LOG.push({ ev: 'reload-page', at: performance.now() });
+          location.reload();  // the persona switch's own recovery path
+        });
+    });
+    // ?ctxloss=LOSE_S,RESTORE_S (capture harness): force a context loss and
+    // a restore this many seconds after startup — the headless proof that
+    // the recovery above works (WEBGL_lose_context extension, client/tools/
+    // capture_frames.py --ctxloss).
+    const CTX_LOSS_SPEC = new URLSearchParams(location.search).get('ctxloss');
+    if (CTX_LOSS_SPEC) {
+      const [loseS, restoreS] = CTX_LOSS_SPEC.split(',').map(Number);
+      setTimeout(() => {
+        const ext = renderer.getContext().getExtension('WEBGL_lose_context');
+        if (ext) ext.loseContext();
+      }, (Number.isFinite(loseS) ? loseS : 10) * 1000);
+      setTimeout(() => {
+        const ext = renderer.getContext().getExtension('WEBGL_lose_context');
+        if (ext) ext.restoreContext();
+      }, (Number.isFinite(restoreS) ? restoreS : loseS + 3) * 1000);
     }
 
     function feedVowel() {
