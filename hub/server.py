@@ -2055,8 +2055,10 @@ def create_app(data_dir, api_key: str | None = None,
                     if persona.get("embodied", True)
                     and "wave" in clients_hub.body_actions()
                     else [])
+                greet_spoken = _speech.speech_text(reply)
                 audio_url = None
-                if speak and tts_on() and (persona.get("voice") or {}).get("mode") != "off":
+                if (speak and greet_spoken.strip() and tts_on()
+                        and (persona.get("voice") or {}).get("mode") != "off"):
                     audio_url = (f"/api/personas/{target}/greeting/audio"
                                  f"?v={persona.get('voice_version', 1)}")
                 events.publish("turn_started", persona=target, source=source)
@@ -2065,7 +2067,7 @@ def create_app(data_dir, api_key: str | None = None,
                                actions=greet_actions)
                 return ("ok", {"reply": reply, "persona": target, "switched": True,
                                "emotion": None, "tools_used": [], "actions": greet_actions,
-                               "speech": _speech.speech_text(reply),
+                               "speech": greet_spoken,
                                "message_ids": [], "state_version": store.version(),
                                "timers_set": [], "audio_url": audio_url})
 
