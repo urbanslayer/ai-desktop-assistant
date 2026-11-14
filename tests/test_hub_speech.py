@@ -42,6 +42,11 @@ def test_rules_are_idempotent():
 
 def test_worded_reply_never_ends_up_empty():
     for case in CASES:
+        if case.get("silent"):
+            # an emote-only reply deliberately speaks nothing
+            assert case["expect"] == "", case["name"]
+            assert speech_mod.emote_only(case["input"]), case["name"]
+            continue
         if any(ch.isalnum() for ch in case["input"]):
             assert case["expect"], case["name"]
 
@@ -208,3 +213,44 @@ def test_spoken_text_is_capped_at_a_sentence_end(tmp_path, fake_llm, fake_breeze
     assert spoken.endswith(unit)               # cut exactly at a sentence end
     client.get(res["audio_url"])
     assert fake_breeze.speech_requests[-1]["input"] == spoken
+
+# ── stage directions (docs/VOICE.md "Stage directions") ─────────────────────
+
+OWNER_STAGE = ("*fidgets, tucking a braid behind her ear* W-well \u2014 yeah, obviously. "
+               "The Curatorium's number-one employee looks amazing doing *everything*, "
+               "hopping especially. You don't gotta spell it out... but uh... *glances "
+               "up through her bangs*...I don't hate hearing it, okay?")
+OWNER_SPOKEN = ("W-well \u2014 yeah, obviously. The Curatorium's number-one employee "
+                "looks amazing doing everything, hopping especially. You don't gotta "
+                "spell it out... but uh... I don't hate hearing it, okay?")
+
+
+def test_chat_speech_never_reads_stage_directions(tmp_path, fake_llm, fake_breeze):
+    fake_llm.reply = OWNER_STAGE
+    client = make_client(tmp_path, llm=fake_llm, tts=fake_breeze)
+    res = client.post("/api/chat", json={"text": "compliment me"}).json()
+    # the bubble keeps her stage directions and the emphasis marks
+    assert res["reply"] == OWNER_STAGE
+    # the audio text: directions gone, emphasis word spoken, seams tidy
+    assert res["speech"] == OWNER_SPOKEN
+    assert "fidgets" not in res["speech"] and "glances" not in res["speech"]
+    assert "... but uh... I don't" in res["speech"]
+    assert res["audio_url"]                        # she still speaks
+    assert client.get(res["audio_url"]).status_code == 200
+    said = fake_breeze.speech_requests[-1]["input"]
+    assert said == OWNER_SPOKEN                    # breeze reads exactly this
+
+
+def test_emote_only_reply_stays_silent(tmp_path, fake_llm, fake_breeze):
+    fake_llm.reply = "*fidgets, tucking a braid behind her ear*"
+    client = make_client(tmp_path, llm=fake_llm, tts=fake_breeze)
+    res = client.post("/api/chat", json={"text": "say something"}).json()
+    assert res["reply"] == "*fidgets, tucking a braid behind her ear*"
+    assert res["speech"] == ""
+    assert res["audio_url"] is None                # nothing to play
+    assert fake_breeze.speech_requests == []       # breeze never asked
+    aid = res["message_ids"][1]
+    assert client.get(f"/api/messages/{aid}/audio").status_code == 409
+    msgs = client.get("/api/history").json()["messages"]
+    assistant = [m for m in msgs if m["role"] == "assistant"][-1]
+    assert assistant["speech"] == ""               # history agrees: silence
