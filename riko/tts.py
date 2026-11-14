@@ -16,11 +16,13 @@ import os
 import sys
 
 import requests
-import soundfile as sf
 
 from riko import hub_client
 from riko.config import ROOT, need_key
+from riko.lazy import lazy_module
 from riko.speech import speech_text
+
+sf = lazy_module("soundfile")  # only when audio actually lands (BACKLOG 16)
 
 VOICE_FILE = ROOT / "client" / "audio" / "riko.wav"  # inside client/ so the avatar page can load it
 
