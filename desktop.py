@@ -168,6 +168,40 @@ def apply_http_cache_settings(cfg):
     except Exception as exc:  # noqa: BLE001 - QtWebEngine missing / app not yet up
         return False, f"http cache cap failed: {exc!r}"
 
+# ── avatar texture cap (docs/CONFIG.md, desktop.avatar_texture_max) ─────────
+# The page downscales oversized textures into canvases BEFORE their first
+# GPU upload (?texmax in client/index.html — round-2 contact sheets at the
+# owner's live framing were indistinguishable at 1024, so that ships as the
+# default). 0 = native resolution: raise the cap or set 0 when zooming her
+# large. We only build the URL; the page owns the downscale.
+TEXTURE_MAX_DEFAULT = 1024
+
+
+def avatar_texture_max(cfg):
+    """desktop.avatar_texture_max, validated: non-int/negative warns and
+    falls back to TEXTURE_MAX_DEFAULT (0 = native is valid)."""
+    v = ((cfg or {}).get("desktop") or {}).get("avatar_texture_max",
+                                               TEXTURE_MAX_DEFAULT)
+    if v is None:  # key present but empty in the YAML: just use the default
+        return TEXTURE_MAX_DEFAULT
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        print(f"[desktop] desktop.avatar_texture_max must be a non-negative "
+              f"integer, got {v!r} — using {TEXTURE_MAX_DEFAULT}", flush=True)
+        return TEXTURE_MAX_DEFAULT
+    return v
+
+
+def avatar_page_url(cfg, host=None, port=None):
+    """The avatar page URL: desktop=1 plus the configured texture cap.
+
+    Pure string builder (host/port injectable for tests); the live call
+    uses viewer.HOST/PORT exactly like the old f-string did.
+    """
+    host = viewer.HOST if host is None else host
+    port = viewer.PORT if port is None else port
+    return f"http://{host}:{port}/?desktop=1&texmax={avatar_texture_max(cfg)}"
+
+
 # Commands that need the Qt thread (they poke the page or the window). 'wave'
 # asks the page's director for a social wave (same one the W shortcut fires).
 PAGE_CMDS = {"type", "hide-input", "toggle", "show", "hide", "quit", "wave", "reset-size"}
@@ -282,7 +316,7 @@ class AvatarWindow(QWebEngineView):
         s.setAttribute(QWebEngineSettings.WebAttribute.ShowScrollBars, False)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self.loadFinished.connect(self._hook_mouse)
-        self.load(QUrl(f"http://{viewer.HOST}:{viewer.PORT}/?desktop=1"))
+        self.load(QUrl(avatar_page_url(cfg)))
         # No QShortcut here: every key, quit included, goes through the page and
         # its configurable shortcut map (desktop.shortcuts) — one source of truth.
 

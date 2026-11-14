@@ -89,6 +89,25 @@ That cache is a **disk** cache by default (`QWebEngineProfile::DefaultCache`),
 so it is not an RSS consumer; the key only bounds on-disk growth. Key absent
 = engine default, nothing is changed at startup.
 
+## `desktop.avatar_texture_max` — page texture cap
+
+`desktop.py` builds the avatar page URL once at window creation as
+`http://127.0.0.1:<port>/?desktop=1&texmax=<n>` (`desktop.avatar_page_url`,
+pinned by `tests/test_mem_texmax_url.py`). The page
+(`client/index.html`, BACKLOG 16 round 2) downscales every texture larger
+than `texmax` px into a canvas **before its first GPU upload**, cutting VRAM
+and the load-time RAM peak from frame 1.
+
+| value | meaning |
+|---|---|
+| key absent or `1024` | shipped default — the round-2 contact sheets at the owner's live framing (head ~60 px, far below the sampled mip) were indistinguishable from native |
+| larger integer | bigger cap, for zoomed-in framings |
+| `0` | native resolution (cap off) |
+| non-int / negative | prints a `[desktop]` warning at startup, falls back to `1024` |
+
+Restart required (the URL is built once). Nothing is re-uploaded when
+`avatar_scale` grows later, so if you keep her large, raise this or set 0.
+
 ## `desktop.memory` — allocator shaping
 
 Applied by `desktop.apply_memory_tuning` immediately after the config loads
@@ -103,6 +122,13 @@ effective values are printed at startup (`[desktop] memory tuning: ...`).
 Both effects are mechanism-verified (measured thread spawns / documented
 allocator knobs); the RSS win can only be confirmed against a restarted app
 via `scripts/mem_report.py` — same ownership rule as the webengine flags.
+
+These are **her** process's knobs: the forked QtWebEngine zygote/renderers
+keep them, but programs Riko launches for you (`open_app`, `run_command`,
+the typing/clipboard/Kate helpers, `xdg-open`/`notify-send`, the managed
+music players) get the environment as YOU exported it — values WE added are
+stripped from those launches (`riko/memtuning.py`); a value you exported
+yourself is never touched anywhere.
 
 ## Memory diagnostics (all opt-in, zero cost while off)
 

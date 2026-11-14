@@ -116,6 +116,14 @@ desktop:
   # remembered PER PERSONA in ~/.config/riko/avatar_scale.json and wins from
   # then on. In roam strip mode the band's height follows the scale too.
   avatar_scale: 1.0
+  # Avatar texture cap in px, handed to the page as ?texmax (docs/CONFIG.md
+  # "desktop.avatar_texture_max"). Oversized textures are downscaled BEFORE
+  # their first GPU upload (VRAM + load-time RAM, docs/MEMORY.md round 2).
+  # 1024 is indistinguishable at the owner's live contact sheets; 0 = native
+  # resolution — raise it or set 0 when you zoom her large. A non-integer
+  # or negative value warns at startup and falls back to 1024. Restart to
+  # apply (the URL is built once at window creation).
+  avatar_texture_max: 1024
   # Permanent empty band ABOVE her head, in window pixels (owner decision
   # 2026-11-13, revised; docs/TOUCH.md "Speech bubble headroom"). The speech
   # bubble always lives in this band: the window is width x height PLUS this
