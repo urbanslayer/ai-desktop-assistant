@@ -28,7 +28,8 @@ Memory mode (docs/MEMORY.md): add --memory to any scenario to also
     Round 2 (docs/MEMORY.md) additions:
     --q 'KEY=VAL[&...]' appends raw page query params — prune=0 (measure
       with morph pruning OFF), mnorm=1 (keep morph normals; dropped by
-      default), texmax=PX (downscale oversized textures before first upload).
+      default), texmax=PX (downscale oversized textures before first upload;
+      page default 1024, texmax=0 restores native sizes).
     --exprseq SECS drives the page's expression sequence: every registered
       expression is held at weight 1 while a PNG + the live morph influence
       vector POST to /capture?t=..&tag=NAME and /measure?t=..&tag=NAME.

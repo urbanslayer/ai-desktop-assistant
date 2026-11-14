@@ -225,11 +225,13 @@
     // difference when dropped, and PMX-converted files (Jahoda) carry no
     // morph normals at all — dropped by default, ?mnorm=1 keeps them.
     const DROP_MORPH_NORMALS = (new URLSearchParams(location.search).get('mnorm') ?? '0') !== '1';
-    // Optional texture cap (?texmax=PX, 0 = off): oversized textures are
-    // downscaled into canvases before their FIRST upload, so the GPU copy is
-    // smaller from frame 1. Off by default until the live-framing contact
-    // sheets say a cap is visually free at the owner's zoom.
-    const TEXMAX = Math.max(0, Math.round(+(new URLSearchParams(location.search).get('texmax') || 0) || 0));
+    // Texture cap (?texmax=PX, 0 = off): oversized textures are downscaled
+    // into canvases before their FIRST upload, so the GPU copy is smaller
+    // from frame 1. Default 1024: the owner live-framing contact sheets
+    // (420x680, headroom 160, scale 1.335; Jahoda 2048^2 vs 1024 cap, full
+    // frame + head close-ups) are indistinguishable — the face is ~60 px,
+    // far below the mip actually sampled. ?texmax=0 restores native sizes.
+    const TEXMAX = Math.max(0, Math.round(+(new URLSearchParams(location.search).get('texmax') ?? 1024) || 0));
     // Expression-sequence QA (harness --exprseq): every N seconds hold the
     // next registered expression at weight 1 (all others pinned to 0), POST
     // a tagged frame + the live influence vector. Proves pruning did not
