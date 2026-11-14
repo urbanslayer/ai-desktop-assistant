@@ -2621,6 +2621,7 @@
         customAnims: customAnims.size, fitCache: fitCache.size,
         cpuReleases: releaseStats.map((r) => ({ attached: r.attached,
           morphMB: Math.round(r.morphBytes / 104857.6) / 10,
+          packedMB: Math.round(r.packedBytes / 104857.6) / 10,
           imgMB: Math.round(r.imageBytes / 104857.6) / 10,
           closed: r.bitmapsClosed })),
         attrBytes, morphBytes, morphCount, morphTop,
@@ -2637,6 +2638,10 @@
     };
     if (MEM_PROBE) {
       setInterval(() => {
+        // Measurement only (the probe flag is harness-set and --expose-gc is
+        // added only under --memory): force GC so PSS reflects what is truly
+        // retained rather than V8 garbage, on both sides of a before/after.
+        if (typeof gc === 'function') gc();
         fetch('/mem?t=' + (performance.now() / 1000).toFixed(2), {
           method: 'POST', body: JSON.stringify(window.__rikoMemQA()),
         }).catch(() => {});

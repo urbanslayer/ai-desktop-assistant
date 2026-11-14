@@ -87,13 +87,18 @@ test('a release frees morph arrays and texture images, counting bytes', () => {
 });
 
 test('release runs exactly once: a second pass frees nothing', () => {
-  const geo = { morphAttributes: { position: [mkAttr(900)] }, attributes: {} };
+  const geo = { morphAttributes: { position: [mkAttr(900)] }, attributes: {},
+                userData: { morphDataTexture: { image: { data: new Float32Array(4096),
+                                                        width: 64, height: 1, depth: 1 } } } };
   const root = mkGroup([mkMesh('X', { geo, mats: { map: mkTexture() } })]);
   const first = releaseCpuAfterUpload(root);
   assert.ok(first.morphBytes > 0 && first.imageBytes > 0);
+  assert.equal(first.packedBytes, 4096 * 4, 'packed morph texture CPU buffer must go');
+  assert.equal(first.packed, 1);
   const second = releaseCpuAfterUpload(root);
   assert.equal(second.morphBytes, 0, 'morph bytes must not be double-counted');
   assert.equal(second.imageBytes, 0, 'images must not be double-counted');
+  assert.equal(second.packedBytes, 0, 'packed buffer must not be double-counted');
 });
 
 test('shared geometry/material across meshes is released once', () => {
@@ -132,22 +137,22 @@ test('disposeVRMScene disposes textures and works without deepDispose', () => {
 test('voice element releases its media resource after playback', () => {
   const calls = [];
   const voice = {
-    currentSrc: 'http://x/clip.wav?n=1',
+    currentSrc: '/clip.wav?n=1',
     removeAttribute: (k) => calls.push(['rm', k]),
     load: () => calls.push(['load']),
   };
-  assert.equal(releaseVoiceElement(voice, 'http://x/clip.wav?n=1'), true);
+  assert.equal(releaseVoiceElement(voice, '/clip.wav?n=1'), true);
   assert.deepEqual(calls, [['rm', 'src'], ['load']]);
 });
 
 test('voice release is skipped when the next clip already took the element', () => {
   const calls = [];
   const voice = {
-    currentSrc: 'http://x/clip.wav?n=2',   // new reply already queued
+    currentSrc: '/clip.wav?n=2',   // new reply already queued
     removeAttribute: (k) => calls.push(['rm', k]),
     load: () => calls.push(['load']),
   };
-  assert.equal(releaseVoiceElement(voice, 'http://x/clip.wav?n=1'), false);
+  assert.equal(releaseVoiceElement(voice, '/clip.wav?n=1'), false);
   assert.deepEqual(calls, [], 'must not interrupt the next reply');
 });
 

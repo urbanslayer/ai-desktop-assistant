@@ -68,6 +68,15 @@ export function dropTextureImage(texture) {
  *   Float32Array (three's BufferAttribute.count is a snapshot taken at
  *   construction, so WebGLMorphtargets still sizes its textures right —
  *   and it does not read the arrays again anyway);
+ * * the packed morph DATA TEXTURE three built on the first render releases
+ *   its CPU-side Float32Array too (vendor/three LOCAL PATCH hands it to
+ *   geometry.userData.morphDataTexture). This is the dominant one: three
+ *   allocates width(=vertices x attrs) x 4 floats x morphTargetsCount per
+ *   geometry — ~900 MB for a PMX-converted avatar whose sparse morphs are
+ *   only ~30 MB of deltas. The GPU copy is what the shader samples; the CPU
+ *   buffer is only re-read on a needsUpdate raise or a full WebGL context
+ *   re-upload (never observed here; a context loss would need one persona
+ *   switch to restore — documented trade-off, same as dropped images).
  * * every reachable texture's decoded image is dropped (ImageBitmaps closed).
  *   The GPU copies are untouched: the look does not change at all.
  *
@@ -76,8 +85,9 @@ export function dropTextureImage(texture) {
  * there), materials, geometries themselves (dispose handles those).
  */
 export function releaseCpuAfterUpload(root) {
-  const stats = { morphBytes: 0, morphAttrs: 0, imageBytes: 0, images: 0,
-                  bitmapsClosed: 0, textures: 0, meshes: 0 };
+  const stats = { morphBytes: 0, morphAttrs: 0, packedBytes: 0, packed: 0,
+                  imageBytes: 0, images: 0, bitmapsClosed: 0, textures: 0,
+                  meshes: 0 };
   if (!root || typeof root.traverse !== 'function') return stats;
   const seenGeo = new Set();
   const seenTex = new Set();
@@ -96,6 +106,15 @@ export function releaseCpuAfterUpload(root) {
             stats.morphAttrs++;
           }
         }
+      }
+      // three's packed morph texture (vendor LOCAL PATCH handle): release its
+      // CPU buffer once the data texture is uploaded to the GPU.
+      const dt = g.userData && g.userData.morphDataTexture;
+      const packed = dt && dt.image && dt.image.data;
+      if (packed && packed.byteLength > 0 && packed !== EMPTY_F32) {
+        dt.image.data = EMPTY_F32;
+        stats.packedBytes += packed.byteLength;
+        stats.packed++;
       }
     }
     const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];

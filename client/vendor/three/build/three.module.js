@@ -4269,6 +4269,12 @@ function WebGLMorphtargets( gl, capabilities, textures ) {
 
 			morphTextures.set( geometry, entry );
 
+			// LOCAL PATCH (Riko): hand the packed data texture to the geometry so
+			// the app can free its CPU-side Float32Array after three uploaded it
+			// to the GPU (see client/js/release.js + vendor/README.md). Upstream
+			// never reads image.data again while the morph set stays the same.
+			geometry.userData.morphDataTexture = texture;
+
 			function disposeTexture() {
 
 				texture.dispose();
