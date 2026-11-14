@@ -27,8 +27,8 @@ Memory mode (docs/MEMORY.md): add --memory to any scenario to also
     /control/ctxloss — see touch-log.jsonl).
     Round 2 (docs/MEMORY.md) additions:
     --q 'KEY=VAL[&...]' appends raw page query params — prune=0 (measure
-      with morph pruning OFF), mnorm=0 (also drop morph normals), texmax=PX
-      (downscale oversized textures before first upload).
+      with morph pruning OFF), mnorm=1 (keep morph normals; dropped by
+      default), texmax=PX (downscale oversized textures before first upload).
     --exprseq SECS drives the page's expression sequence: every registered
       expression is held at weight 1 while a PNG + the live morph influence
       vector POST to /capture?t=..&tag=NAME and /measure?t=..&tag=NAME.

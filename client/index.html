@@ -217,11 +217,14 @@
     // indices. The page drives morphs ONLY through expressionManager presets
     // (blink/visemes/emotions/look*/custom), so unbound morphs are dead
     // weight in CPU RAM AND in three's packed morph texture (VRAM).
-    // ?prune=0 turns it off (measurement baseline); ?mnorm=0 additionally
-    // drops morph NORMALS (halves the packed texture; default keeps them
-    // until the per-avatar contact sheets prove losslessness).
+    // ?prune=0 turns it off (measurement baseline); ?mnorm=1 keeps morph
+    // NORMALS (see the drop-default note below).
     const PRUNE_MORPHS = (new URLSearchParams(location.search).get('prune') ?? '1') !== '0';
-    const DROP_MORPH_NORMALS = (new URLSearchParams(location.search).get('mnorm') ?? '1') === '0';
+    // Morph NORMALS double the packed morph texture but the live contact
+    // sheets (sample/nicole rig, 9 presets, round 2) show NO visual
+    // difference when dropped, and PMX-converted files (Jahoda) carry no
+    // morph normals at all — dropped by default, ?mnorm=1 keeps them.
+    const DROP_MORPH_NORMALS = (new URLSearchParams(location.search).get('mnorm') ?? '0') !== '1';
     // Optional texture cap (?texmax=PX, 0 = off): oversized textures are
     // downscaled into canvases before their FIRST upload, so the GPU copy is
     // smaller from frame 1. Off by default until the live-framing contact
