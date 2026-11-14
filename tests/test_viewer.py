@@ -78,11 +78,17 @@ def test_page_ready_tracks_the_next_r1_flag(base_url):
 
 def test_settings_returns_desktop_section_plus_active_persona(base_url, hub_connected):
     from riko.shortcuts import resolve
+    from riko import hub_client
     defaults, _ = resolve(None, warn=False)
+    active = hub_client.active_persona() or {}
     body = requests.get(f"{base_url}/settings", timeout=5).json()
     assert body == {"width": 420, "height": 680, "bubble_seconds": 8,
                     "shortcuts": defaults, "persona_name": "Riko", "roam_x": None,
-                    "avatar_scale": 1.0}  # nobody scrolled yet -> plain default
+                    "avatar_scale": 1.0,  # nobody scrolled yet -> plain default
+                    # persona-switch fix: /settings also names the persona so the
+                    # page can key its per-persona rig-fit cache on reload
+                    "persona_id": active.get("id"),
+                    "avatar_version": active.get("avatar_version")}
 
 
 def test_settings_echoes_saved_avatar_scale(base_url, hub_connected,

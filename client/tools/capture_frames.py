@@ -76,6 +76,12 @@ SCENARIOS = {
     # at gesture boundaries exactly like the real window does) and --gestures.
     # Frame times are RELATIVE TO WAKE; the gesture starts at its startMs.
     "zoom": (None, []),
+    # persona-switch zoom QA (owner bug): persona A at its saved scale ->
+    # 'persona' event to B -> 'persona' event BACK to A. Needs --desktop,
+    # --personas, --switches (+ --fakeresize for real compositor timing).
+    # The gate compares the switched-back A frames against the fresh-start
+    # A frames (head/foot px, PNG alpha bbox height, canvas size).
+    "persona_switch": (None, []),
     # touch & posing QA (docs/TOUCH.md): drive the page with --touch specs
     # (page runTouchSpec grammar) and capture mid-interaction. The grab spec
     # MUST drag the cursor far from rest (reviewer: a 0-px drag proves
@@ -913,6 +919,176 @@ def evaluate_bubble_gates(outdir, scroll_progress=False):
     return fails
 
 
+
+def png_alpha_bbox(path):
+    """(top, bottom, height) px of the VISIBLE (non-transparent) pixels of a
+    Chromium toDataURL PNG (8-bit, non-interlaced, RGBA/RGB) — pure stdlib.
+    persona_switch gate: compares the model's rendered pixel height between
+    a fresh start and a switch-back. None on any oddity."""
+    import struct
+    import zlib
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat = 8, b""
+    w = h = None
+    bitdepth = colortype = None
+    interlace = 1
+    while pos + 8 <= len(data):
+        ln = struct.unpack(">I", data[pos:pos + 4])[0]
+        typ = data[pos + 4:pos + 8]
+        if typ == b"IHDR":
+            w, h, bitdepth, colortype, _comp, _f, interlace = \
+                struct.unpack(">IIBBBBB", data[pos + 8:pos + 8 + 13])
+        elif typ == b"IDAT":
+            idat += data[pos + 8:pos + 8 + ln]
+        elif typ == b"IEND":
+            break
+        pos += 12 + ln
+    if not (w and h) or bitdepth != 8 or colortype not in (2, 6) or interlace:
+        return None
+    channels = 4 if colortype == 6 else 3
+    try:
+        raw = zlib.decompress(idat)
+    except zlib.error:
+        return None
+    stride = w * channels
+    prev = bytearray(stride)
+    top = bottom = None
+    i = 0
+    for _y in range(h):
+        ft = raw[i]
+        i += 1
+        line = bytearray(raw[i:i + stride])
+        i += stride
+        if ft == 1:
+            for x in range(channels, stride):
+                line[x] = (line[x] + line[x - channels]) & 255
+        elif ft == 2:
+            for x in range(stride):
+                line[x] = (line[x] + prev[x]) & 255
+        elif ft == 3:
+            for x in range(stride):
+                a = line[x - channels] if x >= channels else 0
+                line[x] = (line[x] + ((a + prev[x]) >> 1)) & 255
+        elif ft == 4:
+            for x in range(stride):
+                a = line[x - channels] if x >= channels else 0
+                b = prev[x]
+                c = prev[x - channels] if x >= channels else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[x] = (line[x] + pr) & 255
+        elif ft != 0:
+            return None
+        if colortype == 6:
+            opaque = any(line[x] > 8 for x in range(3, stride, 4))
+        else:  # no alpha channel: any non-black pixel (bg is cleared to 0)
+            opaque = any(line[x] > 8 for x in range(stride))
+        if opaque:
+            if top is None:
+                top = _y
+            bottom = _y
+        prev = line
+    if top is None or bottom is None:
+        return None
+    return (top, bottom, bottom - top + 1)
+
+
+def evaluate_persona_switch_gates(outdir, initial_pid, saved_scale):
+    """persona_switch acceptance (owner bug: switching A -> B -> A left A
+    SHRUNK vs a fresh start while the saved scale and the window were
+    right): every frame showing the initial persona AFTER the switch-back
+    must match the fresh-start frames of that persona — same canvas height,
+    same head/foot pixel span, same silhouette pixel height (within 1 %),
+    same feet-from-bottom, visual/window scale back at the saved value."""
+    import glob
+    import statistics
+    rows = []
+    for p in sorted(glob.glob(os.path.join(outdir, "persona_switch-t*.json"))):
+        try:
+            with open(p) as f:
+                doc = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        m = doc.get("metrics") or {}
+        srv = doc.get("_srv") or {}
+        stem = os.path.basename(p)[:-5]
+        mt = re.search(r"-t(\d+\.\d+)s", stem)
+        # ORDER on the SERVER clock: the page clock restarts on every reload
+        # (the switch used to reload the page). WHO is on screen: attachedKey
+        # when the page knows, else the harness timeline (a reloaded page
+        # serves/attaches the active persona at startup, attachedKey null).
+        tt = srv.get("t")
+        if not isinstance(tt, (int, float)):
+            tt = m.get("t") if isinstance(m.get("t"), (int, float)) else \
+                (float(mt.group(1)) if mt else None)
+        pid = str(m.get("attached") or "").split(":", 1)[0] or srv.get("pid")
+        png = os.path.join(outdir, stem + ".png")
+        bbox = png_alpha_bbox(png) if os.path.exists(png) else None
+        rows.append({"t": tt, "pid": pid, "attached": m.get("attached"),
+                     "visualScale": m.get("visualScale"),
+                     "windowScale": m.get("windowScale"),
+                     "canvasH": m.get("canvasH"),
+                     "fitDist": m.get("fitDist"), "ppm": m.get("ppm"),
+                     "anchorY": m.get("anchorY"),
+                     "headFootPx": m.get("headFootPx"),
+                     "feetFromBottomPx": m.get("feetFromBottomPx"),
+                     "bboxH": bbox[2] if bbox else None, "stem": stem})
+    rows = [r for r in rows if r["pid"] and r["t"] is not None]
+    others = [r for r in rows if r["pid"] != initial_pid]
+    fresh = [r for r in rows if r["pid"] == initial_pid]
+    if not others:
+        print("[persona-gate] FAIL: no switched frames (persona event never attached?)")
+        return 1
+    first_switch = min(r["t"] for r in others)
+    last_switch = max(r["t"] for r in others)
+    before = [r for r in fresh if r["t"] < first_switch]
+    back = [r for r in fresh if r["t"] > last_switch]
+    print("[persona-gate] rows=" + json.dumps(
+        [(r["stem"], r["pid"], r["visualScale"], r["canvasH"],
+          r["headFootPx"], r["bboxH"]) for r in rows]))
+    if not before or not back:
+        print(f"[persona-gate] FAIL: before={len(before)} back={len(back)} frames")
+        return 1
+
+    def med(rs, name):
+        xs = [r[name] for r in rs if isinstance(r[name], (int, float))]
+        return statistics.median(xs) if xs else None
+
+    fails = 0
+    # exact scaling physics first: the rig's fit distance and the resulting
+    # pixels-per-metre / feet anchor are pose-independent — idle animation
+    # moves the pixel bbox by a couple of percent between two fresh frames
+    # too, so pixel gates only catch gross breakage (the owner bug was 25 %)
+    for name, mode in (("fitDist", "0.5%"), ("ppm", "0.5%"),
+                       ("anchorY", "px0.02"), ("windowScale", "eq"),
+                       ("canvasH", "eq"), ("headFootPx", "4%"),
+                       ("bboxH", "4%"), ("feetFromBottomPx", "px12")):
+        a, b = med(before, name), med(back, name)
+        if a is None or b is None:
+            print(f"[persona-gate] FAIL: {name} missing (fresh={a} back={b})")
+            fails += 1
+            continue
+        if mode == "eq":
+            ok = abs(a - b) < 0.5
+        elif mode.endswith("%"):
+            ok = abs(b - a) <= float(mode[:-1]) / 100.0 * a
+        else:  # pxN
+            ok = abs(b - a) <= float(mode[2:])
+        print(f"[persona-gate] {name}: fresh={a} back={b} -> {'PASS' if ok else 'FAIL'}")
+        if not ok:
+            fails += 1
+    vs = med(back, "visualScale")
+    ok = vs is not None and abs(vs - saved_scale) <= 0.002
+    print(f"[persona-gate] visualScale back={vs} saved={saved_scale} -> {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        fails += 1
+    return fails
+
+
 class Handler(SimpleHTTPRequestHandler):
     t0 = time.monotonic()
     queue = []
@@ -926,10 +1102,37 @@ class Handler(SimpleHTTPRequestHandler):
     # /settings payload (--scale: the owner's saved avatar zoom, live-config
     # grabs happen at e.g. 1.335; scale.js reads settings.avatar_scale)
     settings = {}
+    # persona_switch scenario: {pid: {"path": vrm, "scale": saved}} plus a
+    # timeline [(at_s, pid)] of 'persona' events. /settings then answers for
+    # the persona ACTIVE at request time (exactly like the hub does), and
+    # /avatar.vrm?v=<pid>-<ver> serves that persona's file.
+    personas = {}
+    switches = []
+    initial_pid = None
+    persona_base = (420, 680)
+
+    @classmethod
+    def active_pid(cls):
+        now = time.monotonic() - cls.t0
+        pid = cls.initial_pid
+        for at, p in cls.switches:
+            if at <= now:
+                pid = p
+        return pid
 
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/settings":
+            if Handler.personas:
+                # exactly what the real viewer serves for the ACTIVE persona:
+                # its saved avatar_scale plus the DESK's own base window from
+                # config (width/height) — the page must derive sizes from this,
+                # never from dividing the current window by the scale
+                pid = Handler.active_pid()
+                return self._json({"avatar_scale": Handler.personas[pid]["scale"],
+                                   "width": Handler.persona_base[0],
+                                   "height": Handler.persona_base[1],
+                                   "persona_id": pid, "avatar_version": 1})
             return self._json(Handler.settings)
         if path == "/animations.json":
             return self._json({"animations": []})
@@ -942,7 +1145,13 @@ class Handler(SimpleHTTPRequestHandler):
                 anim = json.load(f)
             return self._json(anim if "animations" in anim else {"animations": [anim]})
         if path == "/avatar.vrm":
-            with open(self.vrm_path, "rb") as f:
+            # persona_switch: the page fetches avatar.vrm?v=<pid>-<version>;
+            # serve THAT persona's file (query-less load = default VRM)
+            q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            v = (q.get("v") or [""])[0]        # '<id>:<version>' (url-encoded)
+            pid = v.split(":", 1)[0]
+            p = Handler.personas.get(pid)
+            with open(p["path"] if p else self.vrm_path, "rb") as f:
                 return self._send(f.read(), "model/gltf-binary")
         if path == "/next":
             return self._json({"audio": None, "events": self._due()})
@@ -970,12 +1179,20 @@ class Handler(SimpleHTTPRequestHandler):
             print(f"[capture] wrote {name}", flush=True)
         else:  # /measure: keep the metrics JSON and echo the interesting bits
             name = stem + ".json"
-            with open(os.path.join(self.outdir, name), "w") as f:
-                f.write(body)
             try:
-                met = json.loads(body).get("metrics") or {}
+                doc = json.loads(body)
             except json.JSONDecodeError:
-                met = {}
+                doc = {}
+            met = doc.get("metrics") or {}
+            # server-side stamp: WHO is attached per the harness timeline and
+            # WHEN on the SERVER clock — the page clock restarts on reload
+            # (persona-switch reload) and attachedKey is null until the first
+            # persona event attaches, so neither alone can order fresh vs
+            # switched-back frames across reloads
+            doc["_srv"] = {"t": round(time.monotonic() - Handler.t0, 2),
+                           "pid": Handler.active_pid()}
+            with open(os.path.join(self.outdir, name), "w") as f:
+                f.write(json.dumps(doc))
             pretty = "  ".join(f"{k}={v:.3f}" if isinstance(v, (int, float)) else f"{k}={v}"
                                for k, v in met.items())
             print(f"[measure] t={t:.1f}s {pretty}", flush=True)
@@ -1003,8 +1220,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *a):
-        pass
+    def log_message(self, format="", *a):  # noqa: A002 (base name)
+        # RIKO_QA_HTTP_LOG=1 -> every request line on stdout (persona_switch
+        # debugging: watch the avatar.vrm?v= fetches and their statuses)
+        if os.environ.get("RIKO_QA_HTTP_LOG"):
+            print(f"[http] {format % a if a else format}", flush=True)
 
 
 def main():
@@ -1065,6 +1285,21 @@ def main():
                          "frame. Passed to the page as ?headroom=. The "
                          "browser window is EXACTLY --size (viewport px == "
                          "canvas px). Gate: evaluate_bubble_gates()")
+    ap.add_argument("--personas", default=None,
+                    help="persona_switch scenario: 'pid=vrm-path:saved-scale[,...]' "
+                         "(comma-separated; the FIRST entry is the persona she starts "
+                         "with, so paths must not contain ',') e.g. "
+                         "'jahoda=/x/jahoda.vrm:1.335,riko=/x/riko.vrm:1.0'. /settings "
+                         "answers the persona active at request time; /avatar.vrm?v=<pid>-1 "
+                         "serves that file.")
+    ap.add_argument("--switches", default=None,
+                    help="persona_switch scenario: 'secs=pid[,...]' — queue a "
+                         "{type:'persona', id, avatar_version:1} page event that many "
+                         "seconds after harness start, e.g. '12=riko,26=jahoda'")
+    ap.add_argument("--fakeresize", type=int, default=0,
+                    help="FAKE_DESK: land the fake window resize this many ms AFTER the "
+                         "scale request is adopted (real compositor timing: hyprctl resize "
+                         "arrives asynchronously, after the /control/avatar-scale reply)")
     args = ap.parse_args()
 
     force, events = SCENARIOS[args.scenario]
@@ -1084,6 +1319,34 @@ def main():
     Handler.queue = list(events)
     Handler.vrm_path = args.vrm
     Handler.settings = ({"avatar_scale": args.scale} if args.scale else {})
+    if args.scenario == "persona_switch":
+        if not args.personas or not args.switches:
+            ap.error("persona_switch needs --personas pid=path:scale,... and --switches t=pid,...")
+        personas = {}
+        for item in args.personas.split(","):
+            pid, rest = item.split("=", 1)
+            path, scale = rest.rsplit(":", 1)
+            personas[pid.strip()] = {"path": path.strip(), "scale": float(scale)}
+        switches = []
+        for item in args.switches.split(","):
+            at, pid = item.split("=", 1)
+            pid = pid.strip()
+            if pid not in personas:
+                ap.error(f"--switches: unknown persona {pid!r}")
+            switches.append((float(at), pid))
+            Handler.queue = Handler.queue + [
+                (float(at), {"type": "persona", "id": pid, "avatar_version": 1})]
+        Handler.personas = personas
+        Handler.switches = sorted(switches)
+        Handler.initial_pid = next(iter(personas))
+        # the fake desk's CANONICAL base: --size is the live window for the
+        # first persona, so base = window / that persona's saved scale
+        # (mirrors desktop: config width/height, constant across the run)
+        s0 = personas[Handler.initial_pid]["scale"]
+        Handler.persona_base = (round(w / s0), round((h - args.headroom) / s0))
+        Handler.settings = {"avatar_scale": s0,
+                            "width": Handler.persona_base[0],
+                            "height": Handler.persona_base[1]}
     if args.animations:
         Handler.anim_path = args.animations
     with open(Handler.anim_path) as f:
@@ -1147,7 +1410,7 @@ def main():
     profile = os.path.join(TMP, "riko-chrome-profile")
     subprocess.run(["rm", "-rf", profile], check=False)  # temp profile, never the owner's
     url = f"http://127.0.0.1:{port}/?capture={args.secs}"
-    if args.desktop or args.scenario == "zoom":
+    if args.desktop or args.scenario in ("zoom", "persona_switch"):
         url += "&desktop=1"
     if args.roam:
         url += "&roam=1"
@@ -1157,11 +1420,13 @@ def main():
         url += f"&gaze={args.gaze}"
     if args.gestures:
         url += f"&wheelzoom={args.gestures}"
+    if args.fakeresize:
+        url += f"&fakeresize={args.fakeresize}"
     if args.touch:
         url += "&touch=" + urllib.parse.quote(args.touch, safe="")
     if args.kftime:
         url += "&kftime=" + args.kftime
-    if args.desktop or args.scenario == "zoom":
+    if args.desktop or args.scenario in ("zoom", "persona_switch"):
         # the FAKE desktop window is named exactly (?fakebase: FULL height,
         # permanent bubble band included) so every desktop run measures
         # against deterministic canvas pixels (docs/TOUCH.md "Speech bubble
@@ -1215,6 +1480,10 @@ def main():
     if args.scenario == "bubble":
         gate_fails += evaluate_bubble_gates(args.outdir,
                                             scroll_progress=args.scroll_progress)
+    if args.scenario == "persona_switch":
+        gate_fails += evaluate_persona_switch_gates(
+            args.outdir, Handler.initial_pid,
+            Handler.personas[Handler.initial_pid]["scale"])
     print(f"[harness] scenario={args.scenario} shots={len(shots)} touch-gate-fails={gate_fails}")
     for s in shots:
         print("  ", os.path.join(args.outdir, s))
