@@ -2537,6 +2537,7 @@
     window.__rikoMemQA = () => {
       const info = renderer.info;
       let meshes = 0, bitmaps = 0, bitmapBytes = 0;
+      const imgKinds = {};       // per unique texture: what CPU-side image it keeps
       if (vrm) {
         const seen = new Set();
         vrm.scene.traverse((o) => {
@@ -2547,10 +2548,14 @@
               const t = mt[key];
               if (t && t.isTexture && !seen.has(t)) {
                 seen.add(t);
-                if (t.image && typeof t.image.close === 'function') {
-                  bitmaps++;
-                  bitmapBytes += (t.image.width || 0) * (t.image.height || 0) * 4;
-                }
+                const img = t.image;
+                const kind = !img ? 'null'
+                  : typeof img.close === 'function' ? 'ImageBitmap'
+                  : img.tagName || (img.constructor && img.constructor.name) || 'object';
+                imgKinds[kind] = (imgKinds[kind] || 0) + 1;
+                const bytes = (img && img.width ? img.width : 0) * (img && img.height ? img.height : 0) * 4;
+                bitmapBytes += bytes;
+                if (kind === 'ImageBitmap') bitmaps++;
               }
             }
           }
@@ -2561,6 +2566,7 @@
         t: performance.now() / 1000, attached: attachedKey,
         loads: loadCount, attaches: attachCount, releases: releaseLog.length,
         sceneMeshes: meshes, liveImageBitmaps: bitmaps, imageBitmapBytes: bitmapBytes,
+        texImageKinds: imgKinds,
         rendererInfo: { geometries: info.memory.geometries, textures: info.memory.textures,
                         programs: info.programs.length },
         jsHeap: performance.memory

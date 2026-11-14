@@ -1470,7 +1470,7 @@ def write_memory_report(outdir, sampler):
              if sampler.renderer_pid is None else ""), flush=True)
     hdr = (f"{'phase':>18} {'t':>7} {'PSS':>8} {'anon':>8} {'jsHeap':>8} "
            f"{'geo':>4} {'tex':>4} {'prog':>4} {'glbLiveMB':>9} {'glbGCd':>6} "
-           f"{'bmp':>3} {'bmpMB':>7} {'mesh':>4} {'plays':>5} {'ends':>4}")
+           f"{'bmp':>3} {'bmpMB':>7} {'mesh':>4} {'plays':>5} {'ends':>4} kinds")
     print(hdr, flush=True)
     for ph in phases:
         r, p = ph.get("rollup") or {}, ph.get("page") or {}
@@ -1486,7 +1486,8 @@ def write_memory_report(outdir, sampler):
               f"{p.get('liveImageBitmaps', '-'):>3} "
               f"{round((p.get('imageBitmapBytes') or 0) / 1048576, 1):>7} "
               f"{p.get('sceneMeshes', '-'):>4} "
-              f"{vo.get('plays', '-'):>5} {vo.get('ended', '-'):>4}", flush=True)
+              f"{vo.get('plays', '-'):>5} {vo.get('ended', '-'):>4} "
+              f"{p.get('texImageKinds') or ''}", flush=True)
     doc = {"scenario": Handler.scenario, "renderer_pid": sampler.renderer_pid,
            "samples": samples, "phases": phases,
            "breakdown_note": "rollup rows with 'breakdown' carry Rss-kB per smaps "
