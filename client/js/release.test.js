@@ -157,6 +157,18 @@ test('voice release is skipped when the next clip already took the element', () 
 });
 
 // ---- page wiring regression guards ------------------------------------------
+test('every headless chromium launch is muted (owner rule: captures are silent)', async () => {
+  const { readFileSync } = await import('node:fs');
+  for (const tool of ['capture_frames.py', 'wave_check.py', 'actions_check.py',
+                      'listen_timing_check.py']) {
+    const src = readFileSync(new URL(`../tools/${tool}`, import.meta.url), 'utf8');
+    assert.match(src, /--mute-audio/, `${tool} must launch chromium with --mute-audio`);
+  }
+  const cap = readFileSync(new URL('../tools/capture_frames.py', import.meta.url), 'utf8');
+  assert.match(cap, /assert "--mute-audio" in cmd/,
+    'capture_frames.py must hard-assert the mute flag before launch');
+});
+
 test('the page schedules the release after rendered frames, not at attach', async () => {
   const { readFileSync } = await import('node:fs');
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
