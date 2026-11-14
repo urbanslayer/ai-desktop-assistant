@@ -21,6 +21,15 @@ text keeps everything; the AUDIO gets this cleaned text instead:
     markers, emphasis '**' '*' '_' '~~', horizontal rules (the WORDS of
     prose lines all stay),
   * emoji and other pictographs are dropped (breeze reads their names),
+  * roleplay stage directions are NOT spoken: a *...* / _..._ span that
+    holds several words or opens with a narration verb (*fidgets, tucking
+    a braid...*, *glances up through her bangs*), a verb-first (sighs) and
+    a clause-start [looks away] all vanish from the audio; single-word
+    in-sentence emphasis (*everything*, *really*) keeps its word without
+    the marks, and normal parentheses / "I typed [wave]" keep speaking
+    (docs/VOICE.md "Stage directions"). A reply that is ONLY a stage
+    direction speaks nothing ('' — the client stays silent, the bubble
+    shows the gesture);
   * per docs/TOOLS.md A EVERY prose paragraph is spoken, not just the first
     one — a multi-paragraph answer must not be cut after sentence two. What
     gets dropped instead are DETAILS blocks: paragraphs that, after removing
@@ -49,7 +58,7 @@ a spoken URL in them) are regenerated.
 """
 import re
 
-SPEECH_RULES_VERSION = 7
+SPEECH_RULES_VERSION = 8
 
 # Upper bound on what one reply says out loud; text past it is cut at the
 # last sentence end inside the cap (then at a word boundary). Documented in
@@ -119,6 +128,112 @@ _CITE = re.compile(
     r"""[\[(]\s*(?:\^?\d+(?:\s*[,\-–—]\s*\^?\d+)*   # [1] [2, 3] [1-3]
               |(?:note|source|citation|ref)s?\b[^)\]]*)\s*[\])]""",
     re.I | re.X)
+
+# ── roleplay stage directions (docs/VOICE.md "Stage directions") ───────────
+# She narrates gestures: `*fidgets, tucking a braid behind her ear*`,
+# `*glances up through her bangs*`, sometimes `(sighs)` or `[looks away]`.
+# The bubble keeps them (that is her personality); TTS must never read them
+# aloud. A *...* / _..._ span is a stage direction when it holds several
+# words or starts with a narration verb; a single non-verb word —
+# *everything*, *really*, *so* — is in-sentence emphasis: the word stays,
+# the marks go. (Parens) are stripped only when they open with a narration
+# verb and [brackets] only at a clause start, so "(the big one)" and
+# "I typed [wave]" keep speaking. `**bold**` / `__bold__` are emphasis:
+# the single-mark guards below skip them and _BOLD/_UNDER keep the words.
+_RP_VERBS = {
+    "fidget", "glance", "sigh", "hop", "laugh", "smile", "blush", "look",
+    "tilt", "wave", "nod", "shrug", "grin", "pout", "gasp", "groan", "wince",
+    "beam", "giggle", "chuckle", "mutter", "mumble", "hum", "fiddle", "lean",
+    "turn", "spin", "bounce", "twirl", "pause", "hesitate", "gulp", "squirm",
+    "blink", "stare", "yawn", "stretch", "sniffle", "peek", "peer", "flutter",
+    "stamp", "sway", "shimmy", "dance", "skip", "curtsy", "clap", "stomp",
+    "wobble", "freeze", "sulk", "whine", "whimper", "snort", "scoff",
+    "listen", "think", "shiver", "tremble", "quiver", "perk", "nuzzle",
+    "cower", "puff",
+}
+_RP_PRONOUNS = {"she", "he", "they"}
+
+
+def _emote_words(inner: str) -> list[str]:
+    return re.findall(r"[a-zà-˿]+", str(inner or "").lower())
+
+
+def _verbish(word: str) -> bool:
+    """A narration verb or its -s/-es/-ing/-ed form ('fidgets', 'blushes',
+    'hopping', 'glancing') — the shape stage directions open with."""
+    if word in _RP_VERBS:
+        return True
+    for suf in ("es", "s", "ing", "ed"):
+        if word.endswith(suf) and len(word) > len(suf):
+            stem = word[:-len(suf)]
+            if stem in _RP_VERBS or stem + "e" in _RP_VERBS:
+                return True
+    return False
+
+
+def _is_star_emote(inner: str) -> bool:
+    """*...* / _..._ span: stage direction (True) or in-sentence emphasis."""
+    words = _emote_words(inner)
+    if not words:
+        return False
+    return len(words) >= 2 or _verbish(words[0])
+
+
+def _is_paren_emote(inner: str) -> bool:
+    """(sighs) / (fidgets with her sleeve) / (she twirls) — spoken content
+    like (the big one) or (looks like fun!) mid-sentence stays speakable, so
+    only a narration verb at the FRONT counts (conservative)."""
+    words = _emote_words(inner)
+    if not words or len(words) > 8:
+        return False
+    if _verbish(words[0]):
+        return True
+    return (len(words) > 1 and words[0] in _RP_PRONOUNS
+            and _verbish(words[1]))
+
+
+_STAR_EMOTE = re.compile(
+    r"(?<![\w*])\*(?=\S)([^*\n]{1,120}?(?<=\S))\*(?![\w*])")
+_UNDER_EMOTE = re.compile(
+    r"(?<![\w_])_(?=\S)([^_\n]{1,120}?(?<=\S))_(?![\w_])")
+_PAREN_EMOTE = re.compile(r"\(\s*([^()\n]{1,80}?)\s*\)"
+                          r"|\[\s*([^\[\]\n]{1,80}?)\s*\](?!\()")
+_CLAUSE_START = re.compile(r"(?:^|[.!?:;,\n])\s*$")
+_ELLIPSIS_RUN = re.compile(r"(?:\.{3}|\u2026)(?:[ \t]*(?:\.{3}|\u2026))+")
+
+
+def _star_emote_sub(text: str) -> tuple[str, int]:
+    """Drop stage-direction asterisk/underscore spans; unwrap emphasis to
+    its words. Returns (text, removed_emote_count)."""
+    n = 0
+
+    def rep(m):
+        nonlocal n
+        if _is_star_emote(m.group(1)):
+            n += 1
+            return " "
+        return m.group(1)
+
+    text = _STAR_EMOTE.sub(rep, text)
+    return _UNDER_EMOTE.sub(rep, text), n
+
+
+def _paren_emote_sub(text: str) -> tuple[str, int]:
+    n = 0
+
+    def rep(m):
+        nonlocal n
+        if m.group(2) is not None and not _CLAUSE_START.search(
+                m.string[:m.start()]):
+            return m.group(0)      # brackets count only at a clause start
+        inner = m.group(1) if m.group(1) is not None else m.group(2)
+        if not _is_paren_emote(inner):
+            return m.group(0)
+        n += 1
+        return " "
+
+    return _PAREN_EMOTE.sub(rep, text), n
+
 
 # ── markdown furniture (markers only; the words stay) ───────────────────────
 _HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+")
@@ -440,6 +555,11 @@ def clean_prose(text: str) -> str:
     # did a link-shaped removal strand a preposition or dash on the seam?
     left_gaps = bool(n_angle or n_url or n_mail or n_dom)
     text = _CITE.sub(" ", text)
+    # stage directions go before the generic marker stripping so emphasis
+    # unwrap and emote removal see the original asterisks/underscores
+    text, n_star = _star_emote_sub(text)
+    text, n_paren = _paren_emote_sub(text)
+    emotes = bool(n_star or n_paren)
     text = _HEADING.sub("", text)
     text = _QUOTE.sub("", text)
     text = _BULLET.sub("", text)
@@ -483,6 +603,14 @@ def clean_prose(text: str) -> str:
         # a line that now ENDS on a stranded separator gets a real ending:
         # "the link is," -> "the link is.", "link:" -> "link."
         text = re.sub(r"(?m)[ \t]*[,;:]+[ \t]*$", ".", text)
+    if emotes:
+        # seams left by REMOVED stage directions: "spell it out... *sighs*
+        # ...I" must not come out stuttered ("... ...I") or squeezed
+        # ("...I") — one ellipsis, one clean pause before the next words.
+        text = _ELLIPSIS_RUN.sub(
+            lambda m: "..." if "." in m.group(0) else "\u2026", text)
+        text = re.sub(r"((?:\.{3}|\u2026))(?=[^\s.,;:!?)\]}–\u2026])",
+                      "\\1 ", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     return text
 
@@ -545,5 +673,21 @@ def speech_text(reply: str) -> str:
         return out
     # every paragraph survived as nothing speakable — say where the rest is
     if _HAS_WORD.search(text):
-        return LINK_FALLBACK if contains_url(text) else DETAIL_FALLBACK
+        if contains_url(text):
+            return LINK_FALLBACK
+        if emote_only(text):
+            return ""       # the reply was ONLY a stage direction: silence
+        return DETAIL_FALLBACK
     return ""
+
+
+def emote_only(text: str) -> bool:
+    """True when the reply's only words are stage directions: she gestured
+    and said nothing, so speech is '' and the client stays silent (the
+    bubble still shows the gesture)."""
+    t = _strip_blocks(str(text or ""))
+    if not _HAS_WORD.search(t):
+        return False
+    t, n_star = _star_emote_sub(t)
+    t, n_paren = _paren_emote_sub(t)
+    return bool(n_star or n_paren) and not _HAS_WORD.search(t)

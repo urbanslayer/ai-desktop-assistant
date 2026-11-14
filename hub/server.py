@@ -1978,10 +1978,12 @@ def create_app(data_dir, api_key: str | None = None,
         # the spoken text is the cleaned reply (hub/speech.py): audio and any
         # client-side TTS use it, the bubble keeps all of it.
         spoken = _speech.speech_text(answer)
-        if not spoken.strip():
+        if not spoken.strip() and not _speech.emote_only(answer):
             # nothing speakable survived the cleaner (a wordless reply):
             # never hand '' to TTS, speak the placeholder instead; the bubble
-            # keeps what the model wrote (e.g. a bare link)
+            # keeps what the model wrote (e.g. a bare link). A reply that is
+            # ONLY a stage direction (docs/VOICE.md "Stage directions")
+            # stays silent: the bubble shows the gesture.
             spoken = _speech.speech_text(_brain.EMPTY_REPLY)
         assistant_id = store.add_message(pid, "assistant", answer, source,
                                          emotion=emotion, tools=tools_used,
@@ -1992,7 +1994,8 @@ def create_app(data_dir, api_key: str | None = None,
         # The chat never waits for audio: audio_url points at the audio route,
         # which synthesises lazily (and caches on disk).
         audio_url = None
-        if speak and tts_on() and (persona.get("voice") or {}).get("mode") != "off":
+        if (speak and spoken.strip() and tts_on()
+                and (persona.get("voice") or {}).get("mode") != "off"):
             audio_url = f"/api/messages/{assistant_id}/audio"
         finish = {"persona": pid, "message_id": assistant_id,
                   "emotion": emotion, "actions": actions}
@@ -2052,8 +2055,10 @@ def create_app(data_dir, api_key: str | None = None,
                     if persona.get("embodied", True)
                     and "wave" in clients_hub.body_actions()
                     else [])
+                greet_spoken = _speech.speech_text(reply)
                 audio_url = None
-                if speak and tts_on() and (persona.get("voice") or {}).get("mode") != "off":
+                if (speak and greet_spoken.strip() and tts_on()
+                        and (persona.get("voice") or {}).get("mode") != "off"):
                     audio_url = (f"/api/personas/{target}/greeting/audio"
                                  f"?v={persona.get('voice_version', 1)}")
                 events.publish("turn_started", persona=target, source=source)
@@ -2062,7 +2067,7 @@ def create_app(data_dir, api_key: str | None = None,
                                actions=greet_actions)
                 return ("ok", {"reply": reply, "persona": target, "switched": True,
                                "emotion": None, "tools_used": [], "actions": greet_actions,
-                               "speech": _speech.speech_text(reply),
+                               "speech": greet_spoken,
                                "message_ids": [], "state_version": store.version(),
                                "timers_set": [], "audio_url": audio_url})
 
@@ -2183,7 +2188,9 @@ def create_app(data_dir, api_key: str | None = None,
                 if not answer.strip():
                     answer = _brain.EMPTY_REPLY
                 spoken_text = _speech.speech_text(answer)
-                if not spoken_text.strip():
+                if not spoken_text.strip() and not _speech.emote_only(answer):
+                    # emote-only answers stay silent (docs/VOICE.md);
+                    # anything else wordless speaks the placeholder
                     spoken_text = _speech.speech_text(_brain.EMPTY_REPLY)
                 note_id = store.add_message(
                     pid, "system", _touch.note_text(kind_, mode), "touch",
@@ -2194,7 +2201,8 @@ def create_app(data_dir, api_key: str | None = None,
                     meta={"touch": {**touch_meta, "note_id": note_id}})
                 bump_state()
                 audio_url = None
-                if tts_on() and (persona.get("voice") or {}).get("mode") != "off":
+                if (spoken_text.strip() and tts_on()
+                        and (persona.get("voice") or {}).get("mode") != "off"):
                     audio_url = f"/api/messages/{assistant_id}/audio"
                 if actions:
                     # the page plays the gesture even when the client's own
@@ -2817,6 +2825,10 @@ def create_app(data_dir, api_key: str | None = None,
         blocked = tts_gate(persona)
         if blocked is not None:
             return blocked
+        if not str(text or "").strip():
+            # emote-only message (docs/VOICE.md "Stage directions"): nothing
+            # to say, and breeze would reject the empty input with a 400.
+            return err(409, "nothing speakable in that text")
         path = audio_cache_path(name)
         if not path.exists():
             try:

@@ -643,5 +643,67 @@
     "name": "bare degree sign spoken as degrees",
     "input": "Around 3° at dusk.",
     "expect": "Around 3 degrees at dusk."
+  },
+  {
+    "name": "owner example stage directions stripped emphasis kept",
+    "input": "*fidgets, tucking a braid behind her ear* W-well — yeah, obviously. The Curatorium's number-one employee looks amazing doing *everything*, hopping especially. You don't gotta spell it out... but uh... *glances up through her bangs*...I don't hate hearing it, okay?",
+    "expect": "W-well — yeah, obviously. The Curatorium's number-one employee looks amazing doing everything, hopping especially. You don't gotta spell it out... but uh... I don't hate hearing it, okay?"
+  },
+  {
+    "name": "single word emphasis spoken without marks",
+    "input": "It was *really* good, *so* good, and _nice_ too.",
+    "expect": "It was really good, so good, and nice too."
+  },
+  {
+    "name": "single verb emote stripped",
+    "input": "*sighs* fine, I'll do it.",
+    "expect": "fine, I'll do it."
+  },
+  {
+    "name": "underscore stage direction stripped",
+    "input": "he _fidgets with her sleeve_ quietly",
+    "expect": "he quietly"
+  },
+  {
+    "name": "verb parenthetical stage direction stripped",
+    "input": "I guess so (fidgets with her sleeve).",
+    "expect": "I guess so."
+  },
+  {
+    "name": "pronoun parenthetical stage direction stripped",
+    "input": "Maybe tomorrow (she twirls).",
+    "expect": "Maybe tomorrow."
+  },
+  {
+    "name": "spoken parentheses still spoken",
+    "input": "The Curatorium (the big archive tower) opens tomorrow.",
+    "expect": "The Curatorium (the big archive tower) opens tomorrow."
+  },
+  {
+    "name": "bracket emote at clause start stripped",
+    "input": "[glances at the clock] Time flies.",
+    "expect": "Time flies."
+  },
+  {
+    "name": "emote seam ellipsis tidied",
+    "input": "You don't gotta spell it out... but uh... *glances up through her bangs*...I don't hate it.",
+    "expect": "You don't gotta spell it out... but uh... I don't hate it."
+  },
+  {
+    "name": "emote only reply is silent",
+    "input": "*fidgets, tucking a braid behind her ear*",
+    "expect": "",
+    "silent": true
+  },
+  {
+    "name": "single verb emote only reply is silent",
+    "input": "*sighs*",
+    "expect": "",
+    "silent": true
+  },
+  {
+    "name": "multi word italic mid sentence treated as stage direction",
+    "input": "She did the *victory pose* for me.",
+    "expect": "She did the for me."
   }
 ]

@@ -60,6 +60,13 @@ include the actual names:
   names by their words with the same conservative request grammar — built-in request wins
   ties, kept beats draft, newest first. A stripped stage direction never reaches speech.
   Drafts play ONLY when asked: the prompt lists them on a separate "not kept yet" line.
+- **Stage directions as gestures** (2026-11, docs/VOICE.md "Stage directions"). A
+  clause-initial asterisk span whose **first word** maps through the (extended) verb
+  table to a gesture in the body set — `*fidgets, tucking a braid behind her ear*` →
+  `fidget`, `*glances up through her bangs*` → `look_around` — is stripped and recorded
+  like the custom-move role-play guard, so she acts the direction. Clause-start only;
+  unknown verbs and in-sentence emphasis (`*everything*`) stay prose (speech-level
+  stripping handles them; they are never played).
 - **Clean text.** No tags or asterisk actions in the stored or spoken text. Collapse double spaces and stray
   punctuation.
 - **Timing.** Each action gets the character offset where it appeared in the cleaned text:

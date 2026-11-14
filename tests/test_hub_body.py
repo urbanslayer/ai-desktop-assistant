@@ -646,3 +646,31 @@ def test_custom_request_hint_text():
     assert body_mod.custom_request_hint("simple_hop") == (
         "The user just asked you to play your custom move simple_hop: "
         "include [act:simple_hop] in your reply.")
+
+def test_clause_start_stage_direction_maps_to_gesture():
+    # the owner-shape reply: the direction names a playable gesture and is
+    # stripped from text/speech AND played (docs/VOICE.md Stage directions)
+    clean, acts, ign = body_mod.parse_actions(
+        "*fidgets, tucking a braid behind her ear* W-well, fine then.", B)
+    assert clean == "W-well, fine then."
+    assert acts == [{"name": "fidget", "at": 0.0}] and ign == []
+    # mid-reply clause after an ellipsis: glances -> look_around
+    clean, acts, _ = body_mod.parse_actions(
+        "spell it out... but uh... *glances up through her bangs* "
+        "I don't hate it.", B)
+    assert "glances" not in clean
+    assert acts and acts[0]["name"] == "look_around"
+    # a gesture nobody online can play: the direction stays prose
+    clean, acts, ign = body_mod.parse_actions("*fidgets a bit* ok", ["wave"])
+    assert "fidgets" in clean and acts == [] and ign == []
+    # unknown verbs stay prose (handled at speech level, not as an action)
+    clean, acts, _ = body_mod.parse_actions("*hums a little* there we go", B)
+    assert "*hums a little*" in clean and acts == []
+    # in-sentence emphasis never becomes an action
+    clean, acts, _ = body_mod.parse_actions(
+        "you look amazing doing *everything* today", B)
+    assert "*everything*" in clean and acts == []
+    # mid-sentence multi-word spans are not converted either (clause start only)
+    clean, acts, _ = body_mod.parse_actions("he *nods along to the song* loudly",
+                                            B)
+    assert "*nods along" in clean and acts == []

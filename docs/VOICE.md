@@ -132,6 +132,37 @@ bubble and voice always start together; `begin()` pre-opens the sink. Measure he
 `?voiceprobe=1` (console timeline in chromium.log, harness flags as
 `client/tools/capture_frames.py`).
 
+## Stage directions are never spoken (2026-11 fix)
+
+Her replies carry roleplay stage directions (`*fidgets, tucking a braid behind
+her ear*`). The **displayed** text keeps them (bubble personality); the **audio**
+must not read them. `speech_text` (hub/speech.py and the riko/speech.py mirror,
+`SPEECH_RULES_VERSION` 8) removes a span from the spoken text when it is:
+
+- a `*...*` / `_..._` span with **several words** (`*glances up through her
+  bangs*`) or whose **first word is a narration verb** (`*sighs*`, `*blushes*`,
+  incl. -s/-es/-ing/-ed forms);
+- a **verb-first parenthetical** (`(sighs)`, `(fidgets with her sleeve)`,
+  `(she twirls)`);
+- a **clause-start bracketed direction** (`[looks away]`).
+
+Everything else keeps speaking: single-word in-sentence **emphasis**
+(`*everything*`, `*really*`) is spoken without the marks, normal parentheses
+(`(the big one)`) and mid-sentence brackets (`I typed [wave]`) are untouched,
+`**bold**` / `__bold__` are emphasis. Seams left by removals are tidied
+(`out... *sighs*...I` → `out... I`; no doubled or squeezed ellipses). A reply
+that is **only** a stage direction is **silent**: `speech_text` returns `''`
+(`emote_only()`), `/api/chat` keeps `speech: ""` + `audio_url: null` (no
+empty-reply placeholder), and a direct audio GET answers `409`. The case table
+`tests/data/speech_cases.json` pins both mirrors (`"silent": true` marks the
+emote-only cases). Client display files were not changed.
+
+Companion (docs/BODY.md §3): a clause-start direction whose first word names a
+**playable built-in gesture** (`*fidgets, ...*` → `fidget`,
+`*glances ...*` → `look_around`) is also stripped by `parse_actions` and
+recorded as an action, so she acts it; the body prompt states that stage
+directions go in asterisks and are never spoken.
+
 ## Deployment (`tts/` directory, new)
 
 `tts/Dockerfile`, `tts/compose.yaml`, `tts/.env.example`, `tts/entrypoint.sh`,
