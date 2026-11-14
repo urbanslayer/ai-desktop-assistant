@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 
+from riko import memtuning
+
 # ── environment scrub (rule 3) ─────────────────────────────────
 # The desktop process loads the checkout's .env (the hub key lives there);
 # none of that may leak into a command the model chose.
@@ -33,9 +35,16 @@ def env_is_secret(name: str) -> bool:
 
 
 def scrub_env(env) -> dict:
-    """User env minus secrets, plus a non-interactive, unpaginated base."""
+    """User env minus secrets, plus a non-interactive, unpaginated base.
+
+    Riko's OWN memory-tuning additions (riko/memtuning: MALLOC_ARENA_MAX,
+    OPENBLAS/OMP/MKL_NUM_THREADS she set for herself) are stripped too —
+    a command the model runs for the owner must not inherit her caps.
+    """
     out = {k: v for k, v in (env or {}).items()
            if not env_is_secret(k) and k != "_"}
+    for key in memtuning.added_keys():
+        out.pop(key, None)
     out.update(_CLEAN_ENV)
     # keep the binary path so `git`/`uv` still resolve
     for keep in ("PATH", "HOME", "USER", "SHELL", "XDG_RUNTIME_DIR",

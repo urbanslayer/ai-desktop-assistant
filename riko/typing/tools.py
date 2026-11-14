@@ -16,8 +16,7 @@ app-editing pack use the same hook).
 """
 from __future__ import annotations
 
-import os
-
+from .. import memtuning
 from ..client_tools import ToolError
 from ..client_tools import NeedConfirmation as HubStyleConfirm
 from .dictation import DictationController
@@ -191,7 +190,8 @@ def install(sense, *, cfg=None, bridge=None, runtime=None, runner=None,
     except (TypeError, ValueError):
         settle_ms = DEFAULT_SETTLE_MS
     engine = TypingEngine(sense, runner=runner,
-                          env=env if env is not None else os.environ,
+                          # None = owner env minus Riko's own tuning caps
+                          env=env if env is not None else memtuning.owner_env(),
                           layout=layout, printer=printer,
                           settle_ms=settle_ms)
 

@@ -10,6 +10,7 @@ import os
 import shutil
 import socket
 
+from .. import memtuning
 from ..desktop_sense.util import run as _util_run
 
 OWNER_SETUP = (
@@ -189,7 +190,9 @@ class YdotoolBackend:
 
     def __init__(self, runner=None, env=None, key_delay_ms=8):
         self.runner = runner or _util_run
-        self.env = dict(env if env is not None else os.environ)
+        # None = the OWNER's env as exported, minus Riko's own tuning caps
+        # (riko/memtuning); an explicit env dict is taken verbatim.
+        self.env = dict(env) if env is not None else memtuning.owner_env()
         self.key_delay_ms = max(1, int(key_delay_ms))
 
     # ── availability (§2: detect, fail cleanly, tell the owner) ──

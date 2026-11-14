@@ -3,9 +3,9 @@
 
 The clipboard is hers: save it before, restore it after, always. Paste is
 Ctrl+V — Ctrl+Shift+V inside terminals, single line only there."""
-import os
 import shutil
 
+from .. import memtuning
 from ..desktop_sense.util import run as _util_run
 
 _TOOLS = {
@@ -32,7 +32,9 @@ class Clipboard:
 
     def __init__(self, runner=None, env=None):
         self.runner = runner or _util_run
-        self.env = dict(env if env is not None else os.environ)
+        # None = the OWNER's env as exported, minus Riko's own tuning caps
+        # (riko/memtuning); an explicit env dict is taken verbatim.
+        self.env = dict(env) if env is not None else memtuning.owner_env()
 
     def tool(self):
         for name in (("wayland", "x11", "x11sel")
