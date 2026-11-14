@@ -96,6 +96,12 @@ class _Handler(SimpleHTTPRequestHandler):
             settings = dict(_settings)
             active = hub_client.active_persona() or {}
             settings["persona_name"] = active.get("name")
+            # id+version too: the page names its per-persona FIT CACHE with
+            # them (the persona the page LOADED with), so switching back to
+            # a persona reuses that persona's fresh-start framing numbers
+            # instead of re-measuring the rig under a different live pose.
+            settings["persona_id"] = active.get("id")
+            settings["avatar_version"] = active.get("avatar_version")
             # the size the owner last scrolled her to FOR THIS PERSONA
             # (~/.config/riko/avatar_scale.json); the page seeds its scale
             # from this on load and after every persona switch, so the

@@ -1032,6 +1032,8 @@ def evaluate_persona_switch_gates(outdir, initial_pid, saved_scale):
                      "visualScale": m.get("visualScale"),
                      "windowScale": m.get("windowScale"),
                      "canvasH": m.get("canvasH"),
+                     "fitDist": m.get("fitDist"), "ppm": m.get("ppm"),
+                     "anchorY": m.get("anchorY"),
                      "headFootPx": m.get("headFootPx"),
                      "feetFromBottomPx": m.get("feetFromBottomPx"),
                      "bboxH": bbox[2] if bbox else None, "stem": stem})
@@ -1057,8 +1059,14 @@ def evaluate_persona_switch_gates(outdir, initial_pid, saved_scale):
         return statistics.median(xs) if xs else None
 
     fails = 0
-    for name, mode in (("canvasH", "eq"), ("headFootPx", "1%"),
-                       ("bboxH", "1%"), ("feetFromBottomPx", "px4")):
+    # exact scaling physics first: the rig's fit distance and the resulting
+    # pixels-per-metre / feet anchor are pose-independent — idle animation
+    # moves the pixel bbox by a couple of percent between two fresh frames
+    # too, so pixel gates only catch gross breakage (the owner bug was 25 %)
+    for name, mode in (("fitDist", "0.5%"), ("ppm", "0.5%"),
+                       ("anchorY", "px0.02"), ("windowScale", "eq"),
+                       ("canvasH", "eq"), ("headFootPx", "4%"),
+                       ("bboxH", "4%"), ("feetFromBottomPx", "px12")):
         a, b = med(before, name), med(back, name)
         if a is None or b is None:
             print(f"[persona-gate] FAIL: {name} missing (fresh={a} back={b})")
@@ -1066,10 +1074,10 @@ def evaluate_persona_switch_gates(outdir, initial_pid, saved_scale):
             continue
         if mode == "eq":
             ok = abs(a - b) < 0.5
-        elif mode == "1%":
-            ok = abs(b - a) <= 0.01 * a
-        else:
-            ok = abs(b - a) <= 4
+        elif mode.endswith("%"):
+            ok = abs(b - a) <= float(mode[:-1]) / 100.0 * a
+        else:  # pxN
+            ok = abs(b - a) <= float(mode[2:])
         print(f"[persona-gate] {name}: fresh={a} back={b} -> {'PASS' if ok else 'FAIL'}")
         if not ok:
             fails += 1
@@ -1123,7 +1131,8 @@ class Handler(SimpleHTTPRequestHandler):
                 pid = Handler.active_pid()
                 return self._json({"avatar_scale": Handler.personas[pid]["scale"],
                                    "width": Handler.persona_base[0],
-                                   "height": Handler.persona_base[1]})
+                                   "height": Handler.persona_base[1],
+                                   "persona_id": pid, "avatar_version": 1})
             return self._json(Handler.settings)
         if path == "/animations.json":
             return self._json({"animations": []})

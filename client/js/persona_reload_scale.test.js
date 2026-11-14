@@ -59,6 +59,22 @@ test('persona swap never tears down the old body with an unguarded vrm.dispose()
   }
 });
 
+test('the rig fit is measured ONCE per persona and cached (fitCache)', () => {
+  // Attach-time bone sampling is not bit-identical (startup attach vs a
+  // re-attach with the pose layer settled measured Jahoda ~2 % apart).
+  // applyFraming must reuse the persona's own first measurement.
+  assert.match(HTML, /const fitCache = new Map\(\)/, 'fitCache missing');
+  assert.match(HTML, /attachedKey \|\| INIT_FIT_KEY/, 'fit cache must key off the persona');
+  assert.match(HTML, /fitCache\.set\(ck, fitMeasure\)/, 'fit must be cached when measured');
+  assert.match(HTML, /fitCache\.has\(ck\)/, 'cached fit must be reused');
+  // INIT_FIT_KEY comes from /settings identity so the page-loaded persona
+  // reuses ITS OWN startup measurement on switch-back
+  assert.match(HTML, /settings\.persona_id/, 'INIT_FIT_KEY must use /settings persona_id');
+  // the fit aspect is the BASE window, never the live canvas
+  const fa = /const fitAspect = ([\s\S]*?);/.exec(HTML);
+  assert.ok(fa && /baseW \/ baseH/.test(fa[1]), 'fitAspect must use the base window');
+});
+
 // ── behavioral replay of the reload + resize-after-reply ordering ──────
 // A minimal transcription of the page's state around a persona event,
 // using the REAL scale.js functions. The fake desktop mirrors desktop.py:

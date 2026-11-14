@@ -171,7 +171,8 @@
     import { clampScale, stepScale, dollyDistance, approachScale,
              GestureTracker, framingDistance, feetAnchorTarget,
              sizeChanged, controlsDistanceBand, adoptApplied,
-             GESTURE_HEADROOM, FOOT_MARGIN_PX, SCALE_MAX } from './js/scale.js';
+             GESTURE_HEADROOM, FOOT_MARGIN_PX, SCALE_MAX,
+             pixelsPerMetre } from './js/scale.js';
     import { createAudioClockWatch, audioPlaybackReady } from './js/voice_gate.js';
 
     // desktop.py opens this page with ?desktop=1: see-through background, no click-to-start,
@@ -449,8 +450,37 @@
     //    scales width AND height), so the fit-to-body framing is constant
     //    and she is never cropped by a bigger or smaller window. Also the
     //    camera reset the double-click / tray Reset size runs.
+    // One fit measurement per persona per page life (see applyFraming).
+    // INIT_FIT_KEY names the persona the PAGE LOADED with (from /settings),
+    // so a switch back to it reuses the fresh start's own fit numbers.
+    const fitCache = new Map();
+    const INIT_FIT_KEY = settings.persona_id != null
+      ? `${settings.persona_id}:${settings.avatar_version}` : null;
     function applyFraming() {
       if (!vrm) return;
+      // The fit is a PROPERTY OF THE BODY, not of the moment: measure it
+      // ONCE per persona (per page life) and reuse it. The measurement reads
+      // live bone positions, and the attach-time pose is not bit-identical
+      // across re-attaches (first attach measures pre-idle, re-attaches
+      // carry the pose layer's settled state: Jahoda's envelope came out
+      // 2 % smaller on switch-back). Caching makes the acceptance rule true
+      // by construction: a re-attach renders EXACTLY like the fresh start,
+      // because it uses the fresh start's own numbers.
+      const ck = (DESKTOP || FAKE_DESK) ? (attachedKey || INIT_FIT_KEY) : null;
+      if (ck && fitCache.has(ck)) {
+        fitMeasure = fitCache.get(ck);
+        const qa = fitMeasure.qa || {};
+        camera.near = Math.max(0.02, Math.min(0.1, fitMeasure.dist * 0.01));
+        camera.far = Math.max(20, fitMeasure.dist * 6);
+        camera.position.set(0, (qa.yTop + qa.yBot) / 2 || fitMeasure.yBot + 0.8, fitMeasure.dist);
+        controls.target.set(0, (qa.yTop + qa.yBot) / 2 || fitMeasure.yBot + 0.8, 0);
+        camera.updateProjectionMatrix();
+        if (director.walk) {
+          updateWalkBounds();
+          vrm.scene.position.x = director.walk.x;
+        }
+        return;
+      }
       const rig = motion.rig;
       if (rig) {
         const durs = Object.fromEntries(Object.entries(IK_ARM_GESTURES).map(([n, g]) => [n, g.duration]));
@@ -465,8 +495,15 @@
         // so the horizontal envelope term uses the body-area aspect — the
         // band must not shrink her (applyScaleFrame bottom-anchors right
         // after this on the desktop, so only `dist` matters here).
+        // fitMeasure is the RIG'S base-window fit (dist = fit at scale 1.0
+        // in the base window), so measure against the BASE window, not the
+        // CURRENT one: a persona re-attach happens while the window is still
+        // the PREVIOUS persona's size (the resize lands after the reply) —
+        // a live canvas here shifts the whole zoom ladder (switch-back
+        // rendered 2 % off and feet 8 px low even with baseH fixed).
         const fitAspect = BUBBLE_HEADROOM > 0
-          ? camera.aspect * viewH() / bodyH() : camera.aspect;
+          ? ((DESKTOP || FAKE_DESK) ? baseW / baseH : viewW() / bodyH())
+          : camera.aspect;
         const dist = Math.max(needH / 2 / halfFovY,
                               needW / 2 / (halfFovY * fitAspect), 0.8);
         // the fit reference for the visual-scale framing (applyScaleFrame):
@@ -474,6 +511,9 @@
         // feet height in world units. Both are rig constants — window size
         // cancels out, which is exactly what keeps zoom continuous.
         fitMeasure = { dist, yBot };
+        // QA seam: which envelope term set the fit (fresh vs re-attach diff)
+        fitMeasure.qa = { yTop, yBot, needH, needW, fitAspect };
+        if (ck) fitCache.set(ck, fitMeasure);
         // near plane close enough that her raised hand never clips when the
         // camera sits at this distance; far plane keeps room for user zoom-out
         camera.near = Math.max(0.02, Math.min(0.1, dist * 0.01));
@@ -519,6 +559,10 @@
     let pageMax = SCALE_MAX;            // monitor-fit ceiling from the desktop
     let manualFrame = false;            // Ctrl+scroll dolly owns the framing
     let fitMeasure = null;              // {dist, yBot} set by applyFraming
+    // QA seam: the exact numbers the LAST applyScaleFrame used — the
+    // switch-back gate compares these (rig/zoom physics) instead of trusting
+    // pixel bboxes, which idle animation moves by a couple of percent.
+    let scaleFrameState = null;         // {fitDist, dist, ppm, anchorY, scaleShown}
     // window px at scale 1.0 — READ FROM THE DESKTOP (/settings width/height,
     // its own config base). Never divide the CURRENT window by the saved
     // scale: on a persona switch the page may reload (old-body teardown)
@@ -541,6 +585,9 @@
       const W = viewW(), H = viewH();
       const dist = framingDistance(fitMeasure.dist, H, baseH, v);
       const yt = feetAnchorTarget(fitMeasure.yBot, dist, camera.fov, H, FOOT_MARGIN_PX);
+      scaleFrameState = { fitDist: fitMeasure.dist, dist, yt,
+                          ppm: pixelsPerMetre(H, dist, camera.fov),
+                          scaleShown: v, canvasH: H };
       // controls.update() clamps the camera radius to its distance band
       // EVERY frame and rewrites camera.position — the stock 0.5..6 cap
       // yanked a headroom window's ~8-unit framing distance back to 6 and
@@ -2129,6 +2176,17 @@
           attached: attachedKey,
           scaleTarget: Math.round(scaleTarget * 1000) / 1000,
           baseH: baseH,
+          fitDist: scaleFrameState && Math.round(scaleFrameState.fitDist * 1e4) / 1e4,
+          camDist: scaleFrameState && Math.round(scaleFrameState.dist * 1e4) / 1e4,
+          ppm: scaleFrameState && Math.round(scaleFrameState.ppm * 100) / 100,
+          anchorY: scaleFrameState && Math.round(scaleFrameState.yt * 1e4) / 1e4,
+          fitQA: fitMeasure && fitMeasure.qa && {
+            yTop: Math.round(fitMeasure.qa.yTop * 1e4) / 1e4,
+            yBot: Math.round(fitMeasure.qa.yBot * 1e4) / 1e4,
+            needH: Math.round(fitMeasure.qa.needH * 1e4) / 1e4,
+            needW: Math.round(fitMeasure.qa.needW * 1e4) / 1e4,
+            fitAspect: Math.round(fitMeasure.qa.fitAspect * 1e6) / 1e6,
+          },
           // Custom keyframe evidence (docs/SELF_ANIMATION.md): per keyed
           // bone the live rest-relative offset quaternion AND the local-rest
           // parent chain, so the harness can compose its own independent
@@ -2892,8 +2950,10 @@
         }
         loadVRM(`avatar.vrm?v=${encodeURIComponent(key)}`)
           .then((model) => {
-            attach(model);          // motion re-targets gestures + expression on the new bones
+            // stamp BEFORE attach: applyFraming inside attach() names the
+            // per-persona fit cache with attachedKey
             attachedKey = key;
+            attach(model);          // motion re-targets gestures + expression on the new bones
             feed(director.persona(T(), ev));
             // ...and wear her saved SIZE: /settings answers for the NEW
             // active persona, so re-read the scale and let the desktop

@@ -162,6 +162,24 @@ when she talks: no window dispatch on show/hide, no chest-first frame, no ease-i
   and after loading it ALWAYS re-POSTs the new persona's saved scale — never skip on numerical
   equality, because the window may not match the page's target. Desktop-initiated switches
   retarget `scale_state["cur"]` via `note_persona`; the window follows through the re-post.
+- **Switch-back must EQUAL a fresh start** (owner bug 2026-11-14: persona at 1.335 → switch away →
+  back → she rendered 0.75× her fresh-start height, saved scale and window still correct, close +
+  reopen fine). Three page-side layers, all fixed in `client/index.html`:
+  1. old-body teardown must never throw — the vendored three-vrm build has no `VRM.dispose()`, and
+     the unguarded `vrm.dispose()` made EVERY persona switch throw and `location.reload()` the page
+     (call it as `vrm.dispose?.()`);
+  2. `baseW/baseH` are the DESKTOP's base window — read `settings.width/height` (the `desktop:`
+     section on `/settings`, which also carries `persona_id`/`avatar_version`); NEVER divide the
+     current window by the saved scale: after a switch/reload the window still belongs to the
+     PREVIOUS persona and the division bakes its size in (680/1.335 = 509 → 0.749× render);
+  3. the rig fit (`applyFraming` → `fitMeasure`) is a property of the BODY: measure it ONCE per
+     persona per page life and cache it (`fitCache`, keyed `attachedKey || INIT_FIT_KEY` from
+     `/settings`) — attach-time bone sampling differs (~2 %) between the startup attach and a
+     re-attach with the pose layer settled. `fitAspect` also uses the base window, never the live
+     canvas. The QA seam `metrics.{fitDist,ppm,anchorY,fitQA}` + `tools/capture_frames.py
+     persona_switch` (with `--personas/--switches/--fakeresize` for real async-resize-after-reply
+     timing) gate switch-back against fresh at ppm/anchor equality (tests
+     `client/js/persona_reload_scale.test.js`, `client/js/scale_persona.test.js`).
 - **Desktop** (`desktop.py`): the band is applied ONCE at launch (initial resize and the startup
   Hyprland size rule both use `window_height(base_h, scale, headroom)`) and on every scale apply via
   `HyprlandSizer`. The whole dynamic grow mechanism is DELETED (`riko/bubble_room.py`,
