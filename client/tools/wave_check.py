@@ -148,7 +148,8 @@ def main():
     cmd = [
         "chromium", "--headless=new", f"--user-data-dir={profile}", "--no-sandbox",
         "--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader",
-        "--autoplay-policy=no-user-gesture-required", "--window-size=420,680",
+        "--autoplay-policy=no-user-gesture-required", "--mute-audio",
+        "--window-size=420,680",
         "--disable-dev-shm-usage", "--hide-scrollbars", "--allow-file-access", url,
     ]
     print(f"[wave_check] chromium for {args.secs}s", flush=True)

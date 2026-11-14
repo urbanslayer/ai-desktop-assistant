@@ -1743,10 +1743,17 @@ def main():
     cmd = [
         "chromium", "--headless=new", f"--user-data-dir={profile}", "--no-sandbox",
         "--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader",
-        "--autoplay-policy=no-user-gesture-required", f"--window-size={w},{win_h}",
+        "--autoplay-policy=no-user-gesture-required", "--mute-audio",
+        f"--window-size={w},{win_h}",
         "--disable-dev-shm-usage", "--hide-scrollbars", "--enable-logging=stderr",
         "--allow-file-access", url,
     ]
+    # OWNER RULE: headless captures are SILENT. Without --mute-audio the
+    # voice-path scenarios (say/--replies) open a real PulseAudio sink-input
+    # ("Chromium") and the TTS stand-in plays out of the owner's speakers.
+    # --mute-audio keeps the full audio pipeline (clock advances, clips
+    # play/ended) but zeroes the output. Hard assert, never a silent opt-out.
+    assert "--mute-audio" in cmd, "headless captures must never play audio"
     if args.memory:
         # measurement-only: window.__rikoMemGC needs gc() exposed
         cmd.insert(-1, "--js-flags=--expose-gc")

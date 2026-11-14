@@ -194,7 +194,8 @@ def main():
         url = f"http://127.0.0.1:{port}/?desktop=1"
         cmd = ["chromium", "--headless=new", f"--user-data-dir={profile}", "--no-sandbox",
                "--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader",
-               "--autoplay-policy=no-user-gesture-required", "--window-size=500,700",
+               "--autoplay-policy=no-user-gesture-required", "--mute-audio",
+               "--window-size=500,700",
                "--disable-dev-shm-usage", "--hide-scrollbars", "--allow-file-access", url]
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
