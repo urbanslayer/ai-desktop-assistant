@@ -2555,12 +2555,15 @@
     });
     window.__rikoMemQA = () => {
       const info = renderer.info;
-      let meshes = 0, bitmaps = 0, bitmapBytes = 0;
+      let meshes = 0, bitmaps = 0, bitmapBytes = 0, influenceSum = 0;
       const imgKinds = {};       // per unique texture: what CPU-side image it keeps
       if (vrm) {
         const seen = new Set();
         vrm.scene.traverse((o) => {
           if (o.isMesh) meshes++;
+          if (o.morphTargetInfluences) {
+            for (const inf of o.morphTargetInfluences) influenceSum += inf;
+          }
           const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
           for (const mt of mats) {
             for (const t of texturesOf(mt)) {
@@ -2608,6 +2611,7 @@
         t: performance.now() / 1000, attached: attachedKey,
         loads: loadCount, attaches: attachCount, releases: releaseLog.length,
         sceneMeshes: meshes, liveImageBitmaps: bitmaps, imageBitmapBytes: bitmapBytes,
+        influenceSum: Math.round(influenceSum * 1000) / 1000,
         texImageKinds: imgKinds,
         rendererInfo: { geometries: info.memory.geometries, textures: info.memory.textures,
                         programs: info.programs.length },
