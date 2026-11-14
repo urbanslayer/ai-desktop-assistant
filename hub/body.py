@@ -13,6 +13,11 @@ Rules (docs/BODY.md §3, applied AFTER emotion-tag stripping):
   stripped, recorded as an action with an `at` fraction (the character
   offset where it appeared, divided by the cleaned reply's length).
 * `*waves*`-style asterisks map through a small verb table and go too.
+  A clause-start stage direction whose FIRST word maps to a playable
+  gesture (`*fidgets, tucking a braid behind her ear*` -> `fidget`,
+  `*glances up through her bangs*` -> `look_around`) is the role-play form
+  of that gesture too: stripped and recorded (docs/VOICE.md "Stage
+  directions").
   A clause-start asterisk span naming a custom move (`*does the simple
   hop*` for `simple_hop`) is the role-play form of that move: stripped and
   recorded as the custom action too (docs/SELF_ANIMATION.md role-play
@@ -54,6 +59,16 @@ ACTION_VERBS = {
     "touch hair": "hair_touch", "touches hair": "hair_touch",
     "touching hair": "hair_touch", "think": "think", "thinks": "think",
     "thinking": "think",
+    # stage-direction aliases (docs/VOICE.md "Stage directions"): narration
+    # verbs that name a built-in gesture. The first-word rule (parse_actions)
+    # also maps `*glances up through her bangs*` -> look_around at clause
+    # start, so a roleplay direction ACTS as well as staying out of speech.
+    "fidget": "fidget", "fidgets": "fidget", "fidgeting": "fidget",
+    "listen": "listen", "listens": "listen", "listening": "listen",
+    "look": "look_around", "looks": "look_around", "looking": "look_around",
+    "glance": "look_around", "glances": "look_around",
+    "glancing": "look_around", "peek": "look_around", "peeks": "look_around",
+    "peeking": "look_around",
 }
 
 MAX_ACTIONS = 3
@@ -69,7 +84,9 @@ PROMPT_TEMPLATE = (
     "\"[wave] Hey senpai!\" (you may say a few words about it). Otherwise "
     "use them sparingly and naturally, like a person gesturing while "
     "talking; usually zero or one per reply. Never search the web for a GIF "
-    "or picture of a gesture to 'show' one: the tag IS the gesture."
+    "or picture of a gesture to 'show' one: the tag IS the gesture. "
+    "Stage directions go in *asterisks*, never spoken; put what you want "
+    "heard in plain words."
 )
 
 
@@ -462,15 +479,29 @@ def parse_actions(text: str, body_actions: list[str],
             continue                              # overlaps a bracket tag
         hit = verb_hit(m.group(1))
         if hit is None:
+            clause = _CLAUSE_START.search(raw[:m.start()])
             # role-play guard for custom moves (docs/SELF_ANIMATION.md):
             # `*does the simple hop*` / `*hops*` at a clause start IS the
             # gesture when that move exists — record it and strip the stage
             # direction, so speech never reads it aloud. Clause-start-only:
             # mid-sentence asterisks stay prose.
-            if custom_ordered and _CLAUSE_START.search(raw[:m.start()]):
+            if custom_ordered and clause:
                 cname = _custom_star_hit(m.group(1), custom_ordered)
                 if cname:
                     pieces.append((m.start(), m.end(), cname, True))
+            elif clause:
+                # a stage direction whose FIRST word names a built-in gesture
+                # (`*fidgets, tucking a braid behind her ear*` -> fidget,
+                # `*glances up through her bangs*` -> look_around): record
+                # the gesture and strip the direction, so she acts it and
+                # TTS never reads it (docs/VOICE.md "Stage directions").
+                # Clause start only, playable body-set names only.
+                words = [w for w in re.split(
+                    r"[\s_\-\u2014\u2013.,!?]+", m.group(1).strip().lower())
+                    if w]
+                canon = ACTION_VERBS.get(words[0]) if words else None
+                if canon and canon in body_set:
+                    pieces.append((m.start(), m.end(), canon, False))
             continue                              # *smiles* stays verbatim
         canon, playable = hit
         if playable:
