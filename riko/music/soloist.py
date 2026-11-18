@@ -653,13 +653,27 @@ class SoloistDuck:
         # confirm through the WS state: Connect/WS echo can drop a write.
         # Only resend when the reported volume is still the DUCKED level —
         # anything else (even the user's own change) stays untouched.
-        try:
-            time.sleep(0.05)
-            reported = float((self.ws.playback_state() or {}).get("volume") or 0)
-        except (TypeError, ValueError):
-            return
-        if ducked is not None and abs(reported - ducked) <= abs(reported - target):
+        # (bug 2026-11-18: one 50 ms check lost a race under memory
+        # pressure and the Soloist sink sat ducked for hours) Poll briefly
+        # so a slow session echo still ends up confirmed.
+        deadline = time.monotonic() + 2.5
+        first = True
+        while True:
+            time.sleep(0.05 if first else 0.5)
+            first = False
+            raw = (self.ws.playback_state() or {}).get("volume")
+            try:
+                reported = float(raw if raw is not None else "")
+            except (TypeError, ValueError):
+                return                      # no volume in the state: nothing to verify
+            if abs(reported - target) <= 2:
+                return                      # restored, confirmed
+            if ducked is None or abs(reported - ducked) > 2:
+                return                      # someone else owns the level now
             self.ws.set_volume(target)
+            if time.monotonic() >= deadline:
+                print("[duck] restore unconfirmed; last try sent")
+                return
 
     def restore_now(self) -> None:
         """Shutdown hook: drop any nesting bookkeeping and restore whatever

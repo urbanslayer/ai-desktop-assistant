@@ -605,11 +605,17 @@ class Session:
             # same VAD hold / echo tail as any other turn.
             reply = str(payload.get("reply") or "").strip()
             if not reply:
+                deferred = self._arm_deferred_music(payload.get("music_after_speech"))
+                if deferred is not None:
+                    deferred()          # nothing to say: the music need not wait
                 return
+            # same contract as the chat path: the reply arrived in this event
+            deferred = self._arm_deferred_music(payload.get("music_after_speech"))
             self._speak(reply, audio_url=payload.get("audio_url"),
                         emotion=payload.get("emotion") or "neutral",
                         actions=payload.get("actions") or [],
-                        speech=payload.get("speech"))
+                        speech=payload.get("speech"),
+                        after_speech=deferred)
             return
         if kind == "audio":
             wav, source, vad_stats = payload
@@ -669,7 +675,11 @@ class Session:
         viewer.emit("status", state="thinking")
         # voice=True (docs/API.md): this text came off a mic — the hub tells
         # her never to comment on misheard names, and marks the 🎤 flag
-        result = self.hub.chat(text, source=self.source, voice=kind == "audio")
+        # speak_client=True: THIS client will speak the reply out loud
+        # (docs/SOLOIST.md "Music starts after her announcement") — with any
+        # real voice configured we always do; the hub may defer a music start.
+        result = self.hub.chat(text, source=self.source, voice=kind == "audio",
+                               speak_client=self.cfg["tts"] != "none")
         # 'switch to asuka' and bare keywords come back as switched, with the
         # greeting as the reply; a persona change also reloads the avatar page.
         switched = bool(result.get("switched")) or result.get("persona") != self._active_id()
@@ -679,10 +689,16 @@ class Session:
         # is null when TTS is off or this persona's voice is, so: bubble only.
         # emotion may be absent from older hubs: the viewer treats that as neutral.
         # actions (docs/BODY.md §3) may be absent from older hubs too: [] then.
+        # music_after_speech (docs/SOLOIST.md "Music starts after her
+        # announcement"): the hub deferred a spotify_play for this turn because
+        # we said we speak (speak_client: true). The hard fallback countdown
+        # starts when the reply ARRIVES, not when she starts talking.
+        deferred = self._arm_deferred_music(result.get("music_after_speech"))
         self._speak(result["reply"], audio_url=result.get("audio_url"),
                     emotion=result.get("emotion") or "neutral",
                     actions=result.get("actions") or [],
-                    speech=result.get("speech"))
+                    speech=result.get("speech"),
+                    after_speech=deferred)
         # Follow-up window: she just answered, so for a moment she keeps
         # hearing you without the name (0 s disables it). A mid-turn persona
         # switch closes the window instead — new persona, new name to say.
@@ -693,17 +709,31 @@ class Session:
             self._gate_window.restart()
 
     def _speak(self, answer, audio_url=None, emotion="neutral", actions=None,
-               speech=None):
+               speech=None, after_speech=None):
         """Bubble + voice for one reply. The bubble always shows the full
         `answer`; the voice gets the hub's cleaned `speech` (ChatResult.speech)
-        or, on an older hub, our own cleaned copy (riko/tts.py → riko/speech.py)."""
+        or, on an older hub, our own cleaned copy (riko/tts.py → riko/speech.py).
+        `after_speech` (if not None) is a once-callable that runs when this
+        speech run is OVER — clip ended, speech skipped, TTS failed, viewer
+        error or page timeout (docs/SOLOIST.md deferred music start)."""
         persona = hub_client.active_persona() or {}
         print(f"{persona.get('name', 'Riko')}: {answer}")
-        if self.cfg["tts"] == "hub":
-            wav = self._hub_audio(audio_url)
-        else:
-            wav = tts.speak(answer, self.cfg, voice=persona.get("tts_voice") or None,
-                            speech=speech)
+        try:
+            if self.cfg["tts"] == "hub":
+                wav = self._hub_audio(audio_url)
+            else:
+                wav = tts.speak(answer, self.cfg, voice=persona.get("tts_voice") or None,
+                                speech=speech)
+        except Exception:
+            # a TTS blow-up is an end of this speech run too (contract:
+            # "TTS failed" starts the deferred music); the worker still
+            # surfaces the error itself
+            if after_speech is not None:
+                try:
+                    after_speech()
+                except Exception:
+                    pass
+            raise
         viewer.emit("status", state="speaking")
         self._spoke_last_turn = wav is not None
         # duck the desktop music player while she talks (best-effort; the
@@ -714,16 +744,74 @@ class Session:
                 self.on_speak(True)
             except Exception:
                 pass
-        viewer.play(wav, answer, emotion=emotion, actions=actions or [])
-        if self.on_speak is not None:
-            try:
-                self.on_speak(False)
-            except Exception:
-                pass
+        try:
+            viewer.play(wav, answer, emotion=emotion, actions=actions or [])
+        finally:
+            # EVERY way out of a speech run restores the duck (clip ended,
+            # error, page timeout / carry-on, viewer raise): a stuck page
+            # must never hold the music quiet past viewer.play's bound.
+            if self.on_speak is not None:
+                try:
+                    self.on_speak(False)
+                except Exception:
+                    pass
+            if after_speech is not None:
+                try:
+                    after_speech()
+                except Exception:
+                    pass
         if self._vad is not None and wav is not None:
             # Her voice is really over NOW (the page reported it): audio from
             # here on is echo-era and may pre-roll the next VAD segment.
             self._vad.tail()
+
+    # docs/SOLOIST.md "Music starts after her announcement": fallback when
+    # the hub's block carries no usable fallback_s.
+    DEFERRED_FALLBACK_S = 20.0
+
+    def _arm_deferred_music(self, spec):
+        """Arm the deferred music start a reply carries in `music_after_speech`
+        = {token, label, fallback_s} (docs/SOLOIST.md). Returns a once-callable
+        that POSTs /api/spotify/deferred/<token>/start — NOW (speech run over)
+        or on the hard fallback timer `fallback_s` s after the reply arrived,
+        whichever comes first. Exactly one call per token (the hub's route is
+        one-shot too); failures are printed, never fatal — the hub expires the
+        token if we can't reach it. None when the reply carries no deferral."""
+        if not isinstance(spec, dict):
+            return None
+        token = str(spec.get("token") or "").strip()
+        if not token:
+            return None
+        try:
+            fallback = float(spec.get("fallback_s") or 0)
+        except (TypeError, ValueError):
+            fallback = 0.0
+        if not (fallback > 0):
+            fallback = self.DEFERRED_FALLBACK_S
+        label = str(spec.get("label") or "").strip() or token
+        state = {"done": False}
+        lock = threading.Lock()
+
+        def fire(reason):
+            with lock:
+                if state["done"]:
+                    return
+                state["done"] = True
+            try:
+                self.hub.deferred_start(token)
+                print(f"[music] deferred start fired ({reason}): {label}")
+            except Exception as e:  # hub down / token expired: say so and move on
+                print(f"[music] deferred start failed ({reason}): "
+                      f"{type(e).__name__}: {e}")
+
+        timer = threading.Timer(fallback, lambda: fire("fallback timer"))
+        timer.daemon = True
+        timer.start()
+
+        def finish():
+            timer.cancel()
+            fire("speech done")
+        return finish
 
     def _hub_audio(self, audio_url):
         """Fetch reply/greeting audio the hub made. None = speech bubble only;

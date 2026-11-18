@@ -225,6 +225,22 @@ jeepney was already a transitive dep via keyring).
 - **`external` mode** expects you to run soloist yourself; Riko reaches its
   API via the same `<data-dir>/ws.addr`+`ws.port` discovery files the daemon
   writes (or `soloist.ws_port` if you point `-D` somewhere else).
+- **Deferred music start (desktop side, 2026-11-18)**: the chat request tells
+  the hub the reply WILL be spoken here with `speak_client: true` on
+  `/api/chat` (there was no other field meaning this — `voice: true` only
+  marks mic-origin text); we set it whenever `tts` is not `none`. A reply
+  (`/api/chat` or the events-stream `turn` for timer turns) carrying
+  `music_after_speech: {token, label, fallback_s}` arms
+  `Session._arm_deferred_music`: a once-callable that POSTs
+  `/api/spotify/deferred/<token>/start` (hub auth as usual) when the speech
+  run ends — clip ended, speech skipped, TTS failed, viewer error or the
+  page's carry-on — or on `fallback_s` s after the reply arrived, whichever
+  comes first (missing/bad `fallback_s` → 20 s). Exactly one call per token;
+  hub failures print, never fatal. `_speak()` restores the duck in a
+  `finally`, so no speech-run exit path can leave the music dipped, and
+  `SoloistDuck.restore()` confirms the restore through the WS player state,
+  re-sending while the state still reports the ducked level (bounded 2.5 s)
+  — a single 50 ms echo check once left the Soloist sink at 40 % for hours.
 
 ## Live verification (2026-11-11)
 Owner confirmed: Soloist (pid owns the "Spotify" PipeWire stream) plays the Dance playlist on device "Riko", and the volume dips while she speaks and restores after. spotifyd no longer runs.

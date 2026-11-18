@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import {
   texturesOf, dropTextureImage, releaseCpuAfterUpload, disposeVRMScene,
   releaseVoiceElement, cacheBoundingVolumes, planContextRestore, avatarUrlFor,
-  capTextureImages,
+  capTextureImages, armFetchBodyGuard,
 } from './release.js';
 
 // ---- tiny duck-typed three stand-ins --------------------------------------
@@ -401,4 +401,57 @@ test('capTextureImages: 0 cap is a no-op, shared textures capped once', () => {
   assert.equal(st.downscaled, 1);                        // shared texture: once
   assert.equal(big.image.width, 1024);
   assert.equal(big.image.height, 512);                   // aspect preserved
+});
+
+// ---- armFetchBodyGuard -----------------------------------------------------
+// Duck-typed window: fetch returns a fake Response; setTimeout is real.
+const mkWin = () => {
+  const calls = [];
+  const win = {
+    fetch: (input, init) => {
+      const body = { bodyUsed: false, cancelled: 0, cancel() { this.cancelled++; this.bodyUsed = true; return Promise.resolve(); } };
+      const resp = { body: calls.length % 2 === 0 ? body : null, bodyUsed: false };
+      calls.push({ input, init, resp, body });
+      return Promise.resolve(resp);
+    },
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+  };
+  return { win, calls };
+};
+const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+
+test('armFetchBodyGuard cancels a POST body nobody read', async () => {
+  const { win, calls } = mkWin();
+  assert.equal(armFetchBodyGuard(win, 5), 'armed');
+  await win.fetch('/done', { method: 'POST' });
+  await tick();
+  assert.equal(calls[0].body.cancelled, 1);            // fire-and-forget released
+  assert.equal(armFetchBodyGuard(win, 5), 'already');   // idempotent
+});
+
+test('armFetchBodyGuard leaves a GET body alone', async () => {
+  const { win, calls } = mkWin();
+  armFetchBodyGuard(win, 5);
+  await win.fetch('/next');
+  await tick();
+  assert.equal(calls[0].body.cancelled, 0);
+});
+
+test('armFetchBodyGuard does not cancel a body the caller consumed first', async () => {
+  const { win, calls } = mkWin();
+  armFetchBodyGuard(win, 30);
+  const r = await win.fetch('/say', { method: 'POST', body: '{}' });
+  r.bodyUsed = true;                                    // like a real .json()
+  await tick(80);
+  assert.equal(calls[0].body.cancelled, 0);
+});
+
+test('armFetchBodyGuard survives a rejecting fetch and a bodiless response', async () => {
+  const win = {
+    fetch: () => Promise.reject(new Error('offline')),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+  };
+  assert.equal(armFetchBodyGuard(win, 5), 'armed');
+  await win.fetch('/done', { method: 'POST' }).catch(() => {});
+  await tick();                                          // no unhandled rejection
 });

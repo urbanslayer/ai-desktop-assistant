@@ -121,7 +121,8 @@ class HubClient:
         anims = data.get("animations") if isinstance(data, dict) else data
         return [a for a in (anims or []) if isinstance(a, dict)]
 
-    def chat(self, text, source="desktop", persona=None, voice=False):
+    def chat(self, text, source="desktop", persona=None, voice=False,
+             speak_client=False):
         """One turn. Returns the ChatResult: {reply, speech, persona, switched,
         message_ids, state_version}. `speech` is the cleaned spoken text
         (docs/API.md): speak it, display `reply`. A keyword turn (e.g.
@@ -129,12 +130,18 @@ class HubClient:
         greeting as reply. `voice=True` marks the text as speech-recognised
         (docs/API.md): the hub adds a never-comment-on-misheard-names line
         to the system prompt and stores a 🎤 flag on the user message;
-        hubs before this field simply ignore it."""
+        hubs before this field simply ignore it. `speak_client=True` says
+        THIS embodied client will speak the reply out loud (docs/SOLOIST.md
+        "Music starts after her announcement"): the hub may then defer a
+        music start in the reply's `music_after_speech` block, which this
+        client starts when its speech run ends."""
         body = {"text": text, "source": source}
         if persona:
             body["persona"] = persona
         if voice:
             body["voice"] = True
+        if speak_client:
+            body["speak_client"] = True
         return self._json("POST", "/api/chat", json=body, timeout=CHAT_TIMEOUT)
 
     def touch(self, kind, part=None, hold_ms=None, persona=None, sitting=None):
@@ -295,6 +302,20 @@ class HubClient:
             body["value"] = value
         return self._json("POST", "/api/spotify/control",
                           json=body, timeout=timeout)
+
+    def deferred_start(self, token, timeout=30):
+        """POST /api/spotify/deferred/<token>/start (docs/SOLOIST.md "Music
+        starts after her announcement"): begin the music start the hub
+        deferred for this turn, now that the client's speech run is over.
+        One-shot; a second call for the same token answers without starting
+        twice. Raises HubError on anything but 2xx (unknown/expired token
+        included) — the caller logs and moves on."""
+        resp = self._call("POST", f"/api/spotify/deferred/{token}/start",
+                          timeout=timeout)
+        try:
+            return resp.json()
+        except ValueError:
+            return {}
 
     def tts_audio(self, text, persona=None):
         """POST /api/tts: WAV bytes of `text` in a persona's voice (no cache)."""

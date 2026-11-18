@@ -265,6 +265,44 @@ export function releaseVoiceElement(voice, currentSrcAtEnd) {
 }
 
 /**
+ * One global fetch() guard: every POST whose Response body is never read
+ * (fire-and-forget control posts: /done, /control/bbox, /control/sit-state,
+ * /say, ...) makes Chromium keep the WHOLE in-flight request stack alive
+ * forever under HTTP/1.1 keep-alive — heap snapshots of a 2.5 h desktop
+ * session showed one leaked blink::RawResource + ThreadableLoader +
+ * BodyStreamBuffer + DataPipeBytesConsumer per POST (measured ~3 stacks/s
+ * at the bbox post rate; the memory-round-2 keep-alive handler made this
+ * reachable). Cancelling the body shortly after the caller had their turn
+ * releases it. The grace window runs AFTER the caller's own consumption
+ * microtask, so callers doing `const r = await fetch(...); await r.json()`
+ * are untouched (bodyUsed is already true by then); anything still
+ * unconsumed after `graceMs` never will be. Idempotent.
+ */
+export function armFetchBodyGuard(win = globalThis, graceMs = 500) {
+  const w = (win && win.window) || win;
+  if (!w || typeof w.fetch !== 'function' || w.__rikoFetchBodyGuard) {
+    return 'already';
+  }
+  w.__rikoFetchBodyGuard = true;
+  const orig = w.fetch.bind(w);
+  w.fetch = (input, init) => {
+    const p = orig(input, init);
+    const method = String((init && init.method) || (input && input.method) || 'GET');
+    if (method.toUpperCase() === 'POST') {
+      p.then((r) => {
+        w.setTimeout(() => {
+          try {
+            if (r && r.body && !r.bodyUsed) r.body.cancel();
+          } catch (e) { /* page already gone/done with it */ }
+        }, graceMs);
+      }, () => {});
+    }
+    return p;
+  };
+  return 'armed';
+}
+
+/**
  * Decision table for the WebGL 'webglcontextrestored' listener in
  * index.html (the CPU release above makes a bare three re-upload rebuild
  * the avatar from empty morph arrays / null texture images, so a restore

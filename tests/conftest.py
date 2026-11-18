@@ -436,6 +436,12 @@ class FakeHub:
         self.emotion = None           # when set, chat replies carry this ChatResult.emotion
         self.actions = None           # when set, chat replies carry this ChatResult.actions
         self.speech = None            # when set, chat replies carry this ChatResult.speech
+        # Deferred music start (docs/SOLOIST.md "Music starts after her
+        # announcement"): when set, chat replies carry this music_after_speech
+        # block; every POST /api/spotify/deferred/<token>/start is recorded.
+        self.music_after_speech = None
+        self.deferred_starts = []     # {token, auth} of every deferred start POST
+        self.deferred_status = 200    # tests flip this to 404 (expired token)
         self.register_count = 0       # how many register POSTs arrived
         self.last_auth = None         # Authorization header of the last API call
         self.read_requests = []       # JSON body of every POST /api/chat/read (docs/TIMERS.md)
@@ -620,6 +626,14 @@ class FakeHub:
                             n += 1
                         outer.version += 1
                     return self._send({"imported": n})
+                if m := re.fullmatch(r"/api/spotify/deferred/([\w.-]+)/start", self.path):
+                    if outer.deferred_status != 200:
+                        return self._send({"detail": "no such deferred start"},
+                                          outer.deferred_status)
+                    with outer.lock:
+                        outer.deferred_starts.append(
+                            {"token": m[1], "auth": self.headers.get("Authorization")})
+                    return self._send({"ok": True, "started": True})
                 if m := re.fullmatch(r"/api/clients/([\w-]+)/register", self.path):
                     tools = body.get("tools")
                     if not isinstance(tools, list):
@@ -754,6 +768,8 @@ class FakeHub:
                 resp["actions"] = self.actions
             if self.speech is not None:  # spoken-text-aware hub (hub/speech.py)
                 resp["speech"] = self.speech
+            if self.music_after_speech is not None:  # deferred-music-aware hub
+                resp["music_after_speech"] = self.music_after_speech
             return resp
 
     def _greeting_audio_url(self, p):
