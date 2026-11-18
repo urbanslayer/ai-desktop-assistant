@@ -117,3 +117,8 @@ Headless (computed GPU bytes; renderer PSS):
 | sample | 98 / 399 | 133 -> 57 MB | 209 -> 176 MB |
 
 Pending: live re-measurement after the owner's restart.
+
+### Live check after the leak fix (2026-11-18)
+
+Owner app (Jahoda) after 47 min: renderer Pss_Anon 207.9 -> 209.0 MB, Swap 0 (was ~1 MB/s into swap before
+the fetch body guard). Total PSS 747 MB incl. Soloist 46 MB; VRAM 577 MB (was 1.82 GB).
