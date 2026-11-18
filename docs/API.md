@@ -131,7 +131,9 @@ body-action list (see *Body actions*, where an action may carry the additive
 action tags either; `tools_used` is the compact trace of which tools the turn
 called — `{tool, label, args}` (`args` = the arguments the tool was called
 with, so a later "try that again" can replay them; full history in
-`/api/tools/log`); `memory_writes` lists the long-term
+`/api/tools/log`; a **failed** call additionally carries `error: "<failure
+text>"`, which the retry-after-failure replay looks for, and a chip the hub
+pre-acted itself carries `auto: true`); `memory_writes` lists the long-term
 facts the turn saved via `remember` — render it as a "remembered" chip (see
 *Memory*).
 
@@ -642,14 +644,24 @@ were offered (and the server did not reject them):
   the tool-backed action kinds: switch/go to workspace|desktop N (incl. bare
   `switch to 4`, number words and ordinals: `And switch to workspace one.`),
   open/launch an app, focus/bring up a window, turn/toggle a device on/off,
-  set a timer / `remind me`. The message goes through the same
+  set a timer / `remind me`, **play music** (`play X`, `could you play X by
+  Y please`, `put on X`, `can you put some X on`, `play my X playlist`,
+  `play it here` / `play it on the House` — the refusal twin maps this kind
+  to `spotify_play`; mentions and questions like `I played X yesterday` or
+  `what's playing?` never match). The message goes through the same
   `normalize_workspace_text` as the pre-act, so filler-prefixed and
   word-number asks the pre-act catches, the guard catches too. Questions
   *about* such an action (`what workspace am I on?`, `did you open Firefox?`),
   past mentions and plain chat never match.
 * `claims_completed_action(final reply)` — the reply claims completion
   (`done`, `switched`, `opened`, `launched`, `you're on workspace …`, `it's
-  up`, `turned on`, `timer set`, `there you go`, …).
+  up`, `turned on`, `timer set`, `there you go`, …) **or that music is
+  playing/queued/started** (`is now playing`, `is playing on`, `spinning`,
+  `queued up`, `starts right after`, `up next`, `dropping it on`, `firing
+  it up`, … — live case 2026-11-18: `Could you play You Oughta Know by
+  Alanis Morissette please?` failed on an offline player, the retry turn
+  called no tool and announced `"You Oughta Know" … is now playing on
+  Riko`; nothing played).
 
 On a hit the hub re-runs the model **once** in the same turn with the nudge
 "You claimed to do it but called no tool. Call the right tool now; never
@@ -686,6 +698,59 @@ tool this turn; don't cite tool results you didn't get. Call the tool or
 say you don't know." — same shared cap (promise → claim → refusal →
 tool-talk, first hit wins), same discard rules; the hub log records
 `[turn] nudged: cited tool results without a tool call persona=<id>`.
+
+#### Retry-after-failure replay
+
+The owner fixes the blocker and asks again in one breath (`I've started the
+player, do it here please.`, `it's on now, try again`, `ok do it now`, `go
+ahead`, `try that again`, `on the desktop please`). When the **previous
+assistant turn of this persona chat** has a FAILED tool call in its
+`tools_used` trace (an entry with `error` set) and the WHOLE message is an
+acknowledge-the-blocker clause plus a short do-it-again ask
+(`hub/intents.detect_retry_followup`), the hub **replays that stored call
+itself** with the args saved in the failed entry — before the model writes
+her reply — and injects the real result (or the real error when it fails
+again) as a system message, so she describes what actually happened instead
+of announcing a playback that never started (live case 2026-11-18). The
+replay is logged and traced exactly like the workspace repeat: tool log
+`approval: "auto (hub pre-act)"`, and the ChatResult/`turn_finished`
+`tools_used` carries the chip first with `auto: true` and label
+`retrying …`. A `spotify_play` replay runs through the same deferred-start
+logic (`speak_client` → `music_after_speech` on the reply, docs/SOLOIST.md).
+Location hints in the follow-up retarget ONLY tools that have a `device`
+argument and only when the name is resolvable: `here` / `on the desktop` =
+the fixed desktop player (Spotify settings `device_name`, default `Riko`);
+`on the <word>` = a **known** Spotify device (unique exact/substring name
+match, else the stored args stay). Deferred asks (`do it later`), fresh
+asks (`play something else`), timer-fired turns and turns without a failed
+previous call never replay. The hub log records
+`[turn] retry-after-failure persona=<id> tool=<name> ok=<bool> ms=<n>`.
+
+**Replay gate (never bypass approvals).** `go ahead` is exactly what people
+say to APPROVE an action, so the hub only ever replays when all three hold
+(`hub/server.py`, `RETRY_REPLAY_SAFE_TOOLS`):
+
+* the failed call's tool is on the **allow-list** — the hub-source Spotify
+  playback/control tools `spotify_play`, `spotify_control`,
+  `spotify_transfer`, `spotify_like_current` (safe, idempotent, failures
+  typically environmental). Client tools (`run_command`, `typing`,
+  `switch_workspace`, …) and MCP tools (Home Assistant `call_action`, …)
+  are **never** replayed pre-LLM; their retry goes through the normal model
+  path, where the tool's own permission applies;
+* the tool's **current effective permission** (the same `permission_for`
+  the tool loop uses, settings map included) is `always`. `ask` or `never`
+  ⇒ no replay — the hub never assumes the approval and never dispatches
+  with `needs_approval=False`; the model path re-asks normally instead;
+* the failure was **not a refusal**: error text matching approval denial /
+  approval timeout / permission block (`did not approve`, `denied this
+  action`, `not approved`, `no approval within …`, `permission: never`)
+  means the owner or the rules said no — a decision, not a blocker — and
+  is never second-guessed by a replay.
+
+Skipped replays log `[turn] retry-after-failure skipped persona=<id>
+tool=<name>: …` and the turn continues as a plain model turn (the
+claimed-action guard still keeps her from announcing a success she did not
+perform).
 
 #### Cut-off reply guard
 

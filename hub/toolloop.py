@@ -191,7 +191,10 @@ def execute_call(call: dict, by_name: dict, permissions: dict, cap: int,
         ok=ok, error=error or "", ms=ms, approval=approval)
     ctx["tools_used"].append({"tool": name, "label": label,
                               "args": args if isinstance(args, dict)
-                              else {}})
+                              else {},
+                              # the retry-after-failure replay needs to spot
+                              # failed calls in the STORED tools_used trace
+                              **({"error": str(error)} if error else {})})
     return {"role": "tool", "tool_call_id": call_id, "name": name,
             "content": _tool_content(name, source, payload, error, cap)}
 
