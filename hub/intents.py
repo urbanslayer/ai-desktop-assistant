@@ -361,6 +361,9 @@ _PROMISE_RES = [re.compile(p, re.IGNORECASE) for p in [
     r"|playlists?|tunes?|on)\b",
     r"\bi(?:'|\u2019)?m\s+(?:just\s+)?(?:queuing|cueing|putting|dropping"
     r"|spinning)\s+(?:up\s+)?(?:it|that|this|some|my|the|a)\b",
+    # subject-less music promises ('Queuing it up on the speakers.')
+    r"^(?:queuing|cueing|putting|dropping|spinning|firing)\b[^.!?\n]{0,30}"
+    r"\b(?:it|that|this|some|my|the|up)\b",
 ]]
 
 PROMISE_NUDGE = ("You said you would check but didn't call a tool. Call "
@@ -1023,7 +1026,9 @@ _RETRY_NOT = re.compile(
 
 _RETRY_FOLLOWUP = re.compile(
     r"^\s*" + _RETRY_FILLER + r"(?:" + _RETRY_ACK + r")?"
-    r"(?:(?P<ask>" + _RETRY_ASK + r")\s*)?(?P<loc>" + _RETRY_LOC + r")?"
+    r"(?:(?P<ask>" + _RETRY_ASK + r")\s*)?"
+    r"(?:\s+(?:now|right\s+away|please)\b)?"       # 'do it now on the X'
+    r"(?P<loc>" + _RETRY_LOC + r")?"
     + _RETRY_TAIL + r"[,.!?\s]*$", re.IGNORECASE)
 
 # place words that mean the fixed desktop player, not a named device
