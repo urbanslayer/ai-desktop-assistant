@@ -48,6 +48,23 @@ pre-act", "Promised-action guard", "Claimed-action guard"):
   ``args`` in the assistant turn's ``tools_used`` entry) when the previous
   assistant turn switched a workspace.
 
+* ``detect_music_request`` — IMPERATIVE play asks ("play X", "could you
+  play X by Y please", "put on X", "can you put some X on", "play my X
+  playlist", "play it here") act as the ``music`` action kind: a
+  zero-tool-call reply claiming the music is playing is a fabricated
+  completion and gets the guard re-run. Mentions ("I played X yesterday")
+  and questions ("what's playing?") never match.
+
+* ``detect_retry_followup`` — the retry-after-failure follow-up: the
+  previous assistant turn's ``tools_used`` has a FAILED call (its trace
+  entry carries ``error``) and the owner resolves the blocker and asks
+  again ("I've started the player, do it here please", "it's on now, try
+  again", "go ahead", "on the desktop please"). The server replays that
+  call with the stored args itself and injects the real result before the
+  model writes her reply. Carries an optional device hint:
+  ``"default"`` (here/desktop = the fixed desktop player) or a device-name
+  word ("on the House") the server matches against known devices.
+
 * ``detect_workspace_complaint`` — the owner says the switch did not show
   ("it isn't", "nothing happened", "still on"…). When the previous
   assistant turn switched a workspace the hub pre-acts a READ
@@ -336,6 +353,14 @@ _PROMISE_RES = [re.compile(p, re.IGNORECASE) for p in [
     r"\bi(?:'|\u2019)l[lI]\s+pull\b[^.!?\n]{0,24}\bup\b",
     r"\b(?:fetching|searching|looking)\s+(?:it\s+up|that\s+up|now"
     r"|for\s+(?:it|that|the|you))\b",
+    # music promises: "I'll play that for you", "I'll put it on" with zero
+    # tool calls (the music action kind pairs with the claim twins)
+    r"\bi(?:'|\u2019)l[lI]\s+(?:just\s+|right\s+|now\s+)?"
+    r"(?:play|drop|put|queue|cue|spin|blast)\b[^.!?\n]{0,30}"
+    r"\b(?:it|that|this|those|some|my|music|songs?|tracks?|albums?"
+    r"|playlists?|tunes?|on)\b",
+    r"\bi(?:'|\u2019)?m\s+(?:just\s+)?(?:queuing|cueing|putting|dropping"
+    r"|spinning)\s+(?:up\s+)?(?:it|that|this|some|my|the|a)\b",
 ]]
 
 PROMISE_NUDGE = ("You said you would check but didn't call a tool. Call "
@@ -456,18 +481,20 @@ _ACTION_CASES = [(kind, re.compile(a, re.IGNORECASE),
 
 def detect_action_request_kind(text: str, vocative_names=()) -> str | None:
     """Which tool-backed action kind the message imperatively asks for
-    ('workspace' | 'open' | 'focus' | 'window' | 'device' | 'timer'), or
-    None. Same contract as ``detect_action_request``, plus the identity the
-    refusal guard needs to check whether a matching tool was offered. The
-    text goes through ``normalize_workspace_text`` first, so the guard sees
-    exactly what the workspace pre-act sees ('And switch to workspace one.'
-    -> 'switch to workspace 1')."""
+    ('music' | 'workspace' | 'open' | 'focus' | 'window' | 'device' |
+    'timer'), or None. Same contract as ``detect_action_request``, plus the
+    identity the refusal guard needs to check whether a matching tool was
+    offered. The text goes through ``normalize_workspace_text`` first, so
+    the guard sees exactly what the workspace pre-act sees ('And switch to
+    workspace one.' -> 'switch to workspace 1')."""
     raw = str(text or "").strip()
     if not raw or _REQUEST_NEGATIVES.search(raw):
         return None
     norm = normalize_workspace_text(raw, vocative_names)
     if not norm or _REQUEST_NEGATIVES.search(norm):
         return None
+    if _music_request(raw, norm):
+        return "music"
     gated = any(g.search(s) for g in (_GATE_A, _GATE_B, _GATE_C)
                 for s in (raw, norm))
     if not gated:
@@ -527,6 +554,142 @@ def claims_completed_action(reply: str) -> bool:
     the turn made no tool call while tools were offered."""
     text = str(reply or "")
     return any(p.search(text) for p in _CLAIM_RES)
+
+
+# ── music request matcher ──────────────────────────────────────────────────
+#
+# The live bug (2026-11-18): 'Could you play You Oughta Know by Alanis
+# Morissette please?' -> spotify_play failed (player offline), the owner
+# started it and said 'I've started the player, do it here please.' — zero
+# tool calls, yet she answered '"You Oughta Know" ... is now playing on
+# Riko'. Nothing played. Music is not a known action kind and 'is now
+# playing' claimed nothing the claim detector knew, so the guard chain saw
+# a clean turn. This matcher makes imperative play asks the 'music' action
+# kind (pairing with the music lines added to _MUSIC_CLAIM_RES below); a
+# zero-tool reply that claims the music is playing gets the one guard
+# re-run. Misses cost nothing, so the matcher stays conservative: past
+# mentions ('I played X yesterday'), questions ('what's playing?', 'did you
+# play it?') and non-music 'play/put on' uses ('play chess', 'put the
+# heating on', 'put on your shoes') never match.
+_MUSIC_VERBS = (r"(?:play|put|drop|queue|cue|spin|blast|fire|start|line\s+up)")
+_MUSIC_GATE = re.compile(
+    rf"^\s*(?:(?:so|then|now|please|pls|just|quickly|try\s+to"
+    rf"|go\s+ahead\s+and|could\s+you\s+please|could\s+you|can\s+you\s+please"
+    rf"|can\s+you|would\s+you|will\s+you)\s+)?{_MUSIC_VERBS}\b",
+    re.IGNORECASE)
+_MUSIC_GATE_B = re.compile(
+    rf"\b(?:can|could|will|would)\s+you\s+(?:please\s+|just\s+|also\s+"
+    rf"|simply\s+)?{_MUSIC_VERBS}\b", re.IGNORECASE)
+_MUSIC_GATE_C = re.compile(
+    rf"\bi\s+(?:want|need|would\s+like|ask)\s+you\s+to\s+(?:please\s+|just\s+)?"
+    rf"{_MUSIC_VERBS}\b", re.IGNORECASE)
+
+# verb + object shapes (checked on the normalised text)
+_MUSIC_CASES = [re.compile(p, re.IGNORECASE) for p in [
+    r"\bplay\b\s+\S",
+    r"\bputs?\b[^.!?\n]{0,24}?\bon\b",
+    r"\bdrops?\b[^.!?\n]{0,16}\bon\b",
+    r"\bqueues?(?:\s+up)?\b\s*\S",
+    r"\bcues?(?:\s+up)?\b\s+\S",
+    r"\bfire\b[^.!?\n]{0,8}\bup\b",
+    r"\b(?:spin|blast)\b\s+(?:me\s+|some\s+)?\S",
+    r"\bstart\b[^.!?\n]{0,16}\b(?:playing|music)\b",
+]]
+
+# a music anchor proves the object is music: named music words, 'play X by
+# Y', pronoun objects ('play it'), or a speaker/device context
+_MUSIC_ANCHOR = re.compile(
+    r"\b(?:music|songs?|tracks?|albums?|playlists?|tunes?|records?|vinyl"
+    r"|cassette|mixtapes?|artists?|bands?|singers?|dj|spotify|radio"
+    r"|earworms?|bangers?)\b"
+    r"|\b(?:liked|saved)\s+songs\b|\bsaved\s+tracks\b"
+    r"|\bby\s+[a-z][a-z0-9'’-]+"
+    r"|\b(?:play|put|drop|queue|cue|spin|blast)\s+(?:it|that|this|these"
+    r"|those|something|anything)\b"
+    r"|\bon\s+(?:the|my|your|this|her|his)\s+(?:speakers?|desktop|house|pc"
+    r"|echo[\w'-]*|phone|sonos|player|computer|riko)\b"
+    r"|\b(?:right\s+)?here\b", re.IGNORECASE)
+# 'play it by ear' is improvisation, not the player
+_MUSIC_BY_EAR = re.compile(r"\bby\s+ear\b", re.IGNORECASE)
+# idioms 'play' rides on that are not music asks
+_MUSIC_IDIOMS = re.compile(
+    r"\bplay\s+(?:with|nice|dead|dumb|fair|safe|hooky|possum|fool)\b",
+    re.IGNORECASE)
+# bare 'put on / play <thing>' objects that are plainly not music
+_MUSIC_NOT_OBJECT = re.compile(
+    r"\b(?:heater|heating|fan|lights?|lamps?|tv|television|kettle|oven"
+    r"|stove|cooker|dishwasher|washer|dryer|microwave|radiator|humidifier"
+    r"|air\s*con(?:ditioning)?|air\s*freshener|jacket|coat|jumpers?|shirts?"
+    r"|shoes|trainers?|socks?|hat|gloves?|scarf|trousers|jeans|pyjamas?"
+    r"|pajamas?|make-?up|perfume|aftershave|sunscreen|weight|face|smile"
+    r"|movie|movies|films?|shows?|episodes?|videos?|podcasts?|dvd|news"
+    r"|ads?|advertisements?|trailers?|documentar(?:y|ies)|games?|chess"
+    r"|cards?|football|soccer|basketball|tennis|darts|poker|pool|guitar"
+    r"|piano|violin|drums|instrument|instruments|wii|xbox|playstation)\b",
+    re.IGNORECASE)
+
+
+def _music_request(raw: str, norm: str) -> bool:
+    """True when the (raw, normalised) message is an imperative music play
+    ask. Caller has already rejected the shared _REQUEST_NEGATIVES."""
+    gated = (any(_MUSIC_GATE.match(s) for s in (raw, norm))
+             or _MUSIC_GATE_B.search(raw) or _MUSIC_GATE_B.search(norm)
+             or _MUSIC_GATE_C.search(raw) or _MUSIC_GATE_C.search(norm))
+    if not gated:
+        return False
+    if _MUSIC_BY_EAR.search(norm) or _MUSIC_IDIOMS.search(norm):
+        return False
+    if not any(p.search(norm) for p in _MUSIC_CASES):
+        return False
+    if _MUSIC_ANCHOR.search(norm):
+        return True
+    # bare title ask ('put on Kind of Blue'): only music-shaped when the
+    # object is not a plainly non-music noun
+    return not _MUSIC_NOT_OBJECT.search(norm)
+
+
+def detect_music_request(text: str, vocative_names=()) -> bool:
+    """True when the USER message IMPERATIVELY asks for music to play
+    ('play X', 'could you play X by Y please', 'put on X', 'can you put
+    some X on', 'play my X playlist', 'play it here'). Questions about
+    what is playing and past mentions never match."""
+    raw = str(text or "").strip()
+    if not raw or _REQUEST_NEGATIVES.search(raw):
+        return False
+    norm = normalize_workspace_text(raw, vocative_names)
+    if not norm or _REQUEST_NEGATIVES.search(norm):
+        return False
+    return _music_request(raw, norm)
+
+
+# music completion claims: the fabricated-success wording this persona
+# actually uses when no spotify_play ran (live reply 2026-11-18: '"You
+# Oughta Know" ... is now playing on Riko'). Paired with the music action
+# kind: the guard only consults them on a zero-tool-call turn that answered
+# a music ask, so honest 'what is playing?' answers (which ran
+# spotify_now_playing) are untouched.
+_MUSIC_CLAIM_RES = [re.compile(p, re.IGNORECASE) for p in [
+    r"\b(?:is|'s|\u2019s|are)\s+(?:now\s+|up\s+and\s+|currently\s+|already\s+)?"
+    r"playing\b",
+    r"\bnow\s+playing\b",
+    r"\bplaying\b[^.!?\n]{0,16}\bon\b",
+    r"\bspinning\b",
+    r"\bqueued\b",
+    r"\bstarts?\b[^.!?\n]{0,24}\bafter\b",
+    r"\bup\s+next\b",
+    r"\bdrop(?:s|ping)?\b[^.!?\n]{0,12}\bon\b",
+    r"\bfir(?:e|ing)\b[^.!?\n]{0,12}\bup\b",
+]]
+_CLAIM_RES = _CLAIM_RES + _MUSIC_CLAIM_RES
+
+
+def claims_music_action(reply: str) -> bool:
+    """True when a final reply claims MUSIC specifically is playing /
+    queued / started ('is now playing', 'spinning', 'queued up', 'up
+    next', 'firing it up'…). Already part of ``claims_completed_action``;
+    exposed separately for tests and logging."""
+    text = str(reply or "")
+    return any(p.search(text) for p in _MUSIC_CLAIM_RES)
 
 
 # ── refusal guard ───────────────────────────────────────────────────────────
@@ -802,6 +965,111 @@ def detect_repeat_request(text: str) -> bool:
     time', …). The server re-runs the last workspace pre-act with the same
     args only when the previous assistant turn switched a workspace."""
     return bool(_WS_REPEAT.match(str(text or "").strip()))
+
+
+# ── retry-after-failure follow-up matcher ──────────────────────────────────
+#
+# The live case (2026-11-18): spotify_play failed with 'no Spotify Connect
+# device named "Riko" is online', the owner started the player and said
+# 'I've started the player, do it here please.' — she FABRICATED the success
+# instead of re-running the call. When the previous assistant turn's
+# tools_used carries a FAILED call (its trace entry has an `error` — set by
+# hub/toolloop.py) and the whole message is an acknowledge-the-blocker
+# clause plus a short do-it-again ask, the hub replays that call itself with
+# the stored args (the incident's 'do it here' retargets the device). The
+# WHOLE message must be the follow-up, so new asks ('play something else',
+# 'open firefox') never match; deferred ('later', 'in five minutes') does
+# not either. Returns {"device": None | "default" | "<name word>"}:
+# 'here'/'on the desktop' = "default" (the fixed desktop player),
+# 'on the House' = the name word for the server to match against known
+# devices.
+
+_RETRY_FILLER = (r"(?:(?:and|so|then|now|ok|okay|alright|right|yeah|yes"
+                 r"|well|sure|great|cool|perfect|fine|good|understood"
+                 r"|anyway|um|uh|erm|nice)[,.\s]+)*")
+# the blocker-resolved clause: 'I've started the player', 'it's on now',
+# 'the player is back up' — optional, followed by a comma/pause
+_RETRY_ACK = (r"(?:(?:i(?:'ve|\u2019ve|\s+have|\s+just)?\s+(?:just\s+|back\s+)?"
+              r"(?:started|launched|opened|booted|restarted|reconnected"
+              r"|rebooted|fixed|turned|switched|woke|woken|spun)"
+              r"[\w'\u2019\s-]{0,24}"
+              r"|(?:the\s+|our\s+|your\s+|my\s+)?(?:player|app|desktop"
+              r"|computer|machine|pc|spotify|speaker|box)[\w'\u2019\s-]{0,16}"
+              r"(?:is|\u2019s|\s+is)\s+(?:now\s+|back\s+|all\s+|finally\s+)?"
+              r"(?:on|up|online|started|running|ready|back|awake)"
+              r"|it(?:'s|\u2019s|\s+is|\s+was)?\s+(?:now\s+|back\s+|all\s+)?"
+              r"(?:on|up|online|started|ready|back)(?:\s+now)?))"
+              r"\s*[,;]?\s*(?:(?:and|so)\s+)?")
+# the do-it-again ask
+_RETRY_ASK = (r"(?:go\s+ahead(?:\s+and\s+do\s+it)?|go\s+on|do\s+(?:it|that"
+              r"|this|so)(?:\s+again)?|try\s+(?:to\s+)?(?:do\s+|run\s+|play\s+)?"
+              r"(?:it|that|this|again)(?:\s+again)?|have\s+another\s+go"
+              r"|give\s+it\s+another\s+(?:try|go)|run\s+(?:it|that)\s+again"
+              r"|again|once\s+more(?:\s+please)?|one\s+more\s+time"
+              r"|re[\s-]?try(?:\s+(?:that|it|this|again))?|same\s+again"
+              r"|play\s+it(?:\s+again)?|put\s+it(?:\s+on)?|start\s+it(?:\s+again)?"
+              r"|fire\s+it\s+up)")
+# the optional place: 'here' names no device; 'on the <word>' carries one.
+# The dev branch may start the message ('on the desktop please'), the
+# 'here' branch always follows the ask.
+_RETRY_LOC = (r"(?:\s+(?P<here>(?:right\s+)?here)\b"
+              r"|[\s,;]*(?:in|on)\s+(?:the|my|this|our|your)\s+"
+              r"(?P<dev>[a-z][\w'-]{1,19}))")
+_RETRY_TAIL = r"(?:\s+(?:please|pls|now|for\s+me|then|babe))?"
+# a deferred ask is not 'do it now'
+_RETRY_NOT = re.compile(
+    r"\b(?:later|tonight|tomorrow|afterwards|eventually|again\s+in"
+    r"|in\s+\w+\s+(?:minutes?|hours?|secs?|seconds?))\b", re.IGNORECASE)
+
+_RETRY_FOLLOWUP = re.compile(
+    r"^\s*" + _RETRY_FILLER + r"(?:" + _RETRY_ACK + r")?"
+    r"(?:(?P<ask>" + _RETRY_ASK + r")\s*)?(?P<loc>" + _RETRY_LOC + r")?"
+    + _RETRY_TAIL + r"[,.!?\s]*$", re.IGNORECASE)
+
+# place words that mean the fixed desktop player, not a named device
+_RETRY_DEFAULT_DEV = {"desktop", "pc", "machine", "computer", "speaker",
+                      "speakers", "room", "riko", "house-desktop"}
+
+
+def detect_retry_followup(text: str) -> dict | None:
+    """{'device': None | 'default' | '<name word>'} when the WHOLE message
+    is a retry-after-failure follow-up ('I've started the player, do it
+    here please', 'it's on now, try again', 'ok do it now', 'go ahead',
+    'try that again', 'on the desktop please', 'do it here'), or None. The
+    server fires only when the previous assistant turn's tools_used holds a
+    failed call ('error' set); bare 'here' alone is never enough."""
+    m = _RETRY_FOLLOWUP.match(str(text or "").strip())
+    if not m or _RETRY_NOT.search(str(text or "")):
+        return None
+    ask = m.group("ask")
+    dev = (m.group("dev") or "").lower()
+    here = bool(m.group("here"))
+    if not ask and not dev:
+        return None                      # bare 'here' is not an ask
+    device = None
+    if dev and dev not in _RETRY_DEFAULT_DEV:
+        device = dev
+    elif dev or here:
+        device = "default"
+    return {"device": device}
+
+
+def retry_replay_block(tool: str, label: str, result_line: str = "",
+                       error: str = "") -> str:
+    """The system-message block carrying the hub's own replay of the last
+    failed call: the real result line the tool produced, or the real error
+    when it failed again. She must describe THIS, nothing else."""
+    if error:
+        return ("The owner asked you to retry the action that failed last "
+                f"turn and the hub replayed it for you ({label}). It "
+                "failed again: " + str(error) + ". Tell the owner plainly "
+                "and in character what failed; never claim the action "
+                f"succeeded, and do not call {tool} again for this.")
+    return ("The owner asked you to retry the action that failed last turn "
+            f"and the hub replayed it for you ({label}). Real result: "
+            + str(result_line) + ". Base your reply on this exact result "
+            "and nothing else; do not call " + str(tool) + " again for "
+            "this request.")
 
 
 # ── workspace-complaint matcher ────────────────────────────────────────────
