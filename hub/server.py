@@ -236,6 +236,7 @@ _REFUSAL_TOOL_HINTS = {
     "focus": ("focus_window",),
     "window": ("focus_window", "open_app"),
     "timer": ("timer",),
+    "music": ("spotify_play",),
 }
 
 
@@ -1838,6 +1839,24 @@ def create_app(data_dir, api_key: str | None = None,
                     + [{"role": m["role"], "content": m["content"]} for m in history]
                     + [{"role": "user", "content": text}])
 
+        # retry-after-failure detection (docs/API.md "Retry-after-failure
+        # replay"): the last assistant turn of this persona chat has a
+        # FAILED tool call in its tools_used trace (entry carries 'error' —
+        # hub/toolloop.py) and the WHOLE message is the owner resolving the
+        # blocker and asking again ('I've started the player, do it here
+        # please.'). The hub replays that stored call itself below — before
+        # the model writes her reply — so she reports what actually
+        # happened instead of fabricating success. Skipped on timer-fired
+        # turns and when the workspace pre-act/repeat path already fired.
+        prev_failed = next(
+            (t for t in reversed(
+                (last_assistant or {}).get("tools_used") or [])
+             if isinstance(t, dict) and str(t.get("error") or "").strip()),
+            None)
+        retry_ask = (_intents.detect_retry_followup(text)
+                     if (prev_failed is not None and timer is None
+                         and ws_ask is None) else None)
+
         events.publish("turn_started", persona=pid, source=source)
         # docs/SOLOIST.md "Music starts after her announcement": a reply
         # the requester says it will speak itself (`speak_client`) — or a
@@ -1855,6 +1874,93 @@ def create_app(data_dir, api_key: str | None = None,
                "deferred": [],       # spotify_play tokens deferred this turn
                "deadline": time.monotonic()
                            + float(tools_cfg.get("max_seconds") or 120)}
+        # retry-after-failure replay (docs/API.md "Retry-after-failure
+        # replay"): re-run the previous turn's failed call with its stored
+        # args (logged like the workspace repeat: auto / hub pre-act) and
+        # inject the REAL result before the model speaks. A failed replay
+        # injects the real error. Location hints only override a tool that
+        # has a device argument: 'here'/'on the desktop' retargets the
+        # fixed desktop player (Settings device_name, default 'Riko');
+        # 'on the <word>' may retarget a KNOWN Spotify device. spotify_play
+        # runs through the same deferred-start path (speak_client ->
+        # music_after_speech on the reply).
+        retry_used = None
+        if retry_ask is not None:
+            r_name = str((prev_failed or {}).get("tool") or "")
+            r_spec = next((s for s in specs if s.available
+                           and str(s.name).lower() == r_name.lower()), None)
+            if r_spec is not None:
+                r_args = dict((prev_failed or {}).get("args") or {})
+                hint = retry_ask.get("device")
+                r_props = ((getattr(r_spec, "parameters", None)
+                            or {}).get("properties") or {})
+                if (hint and "device" in r_props
+                        and str(r_spec.name).lower().startswith("spotify")):
+                    if hint == "default":
+                        r_args["device"] = (
+                            str(spotify_settings().get("device_name") or "")
+                            .strip() or _spotify.DEFAULT_DEVICE_NAME)
+                    else:
+                        try:
+                            hits = [d for d in spotify_hub.devices()
+                                    if str(d.get("name") or "").lower()
+                                    == hint]
+                            if not hits:
+                                hits = [d for d in spotify_hub.devices()
+                                        if hint in
+                                        str(d.get("name") or "").lower()]
+                            if len(hits) == 1:
+                                r_args["device"] = str(hits[0]["name"])
+                        except Exception:
+                            pass
+                try:
+                    r_label = f"retrying {r_spec.label(r_args)}"
+                except Exception:
+                    r_label = f"retrying {r_name}"
+                call_id = f"hub-retry-{int(time.time() * 1000) % 1000000}"
+                events.publish("tool_started", call_id=call_id,
+                               tool=r_spec.name, label=r_label)
+                t0 = time.monotonic()
+                r_line, r_error = "", ""
+                try:
+                    if r_spec.source == "client":
+                        out_r = clients_hub.dispatch(
+                            r_spec, r_args, needs_approval=False,
+                            summary=r_label,
+                            wait_seconds=max(
+                                5.0, ctx["deadline"] - time.monotonic()))
+                        if out_r.get("ok"):
+                            r_line = json.dumps(out_r.get("result"),
+                                                ensure_ascii=False,
+                                                default=str)
+                        else:
+                            r_error = str(out_r.get("error")
+                                          or "client tool failed")
+                    elif getattr(r_spec, "needs_ctx", False):
+                        r_line = str(r_spec.run(r_args, ctx))
+                    else:
+                        r_line = str(r_spec.run(r_args))
+                except Exception as e:  # the injected error IS the answer
+                    r_error = f"{type(e).__name__}: {e}"
+                ms = int((time.monotonic() - t0) * 1000)
+                events.publish("tool_finished", call_id=call_id,
+                               tool=r_spec.name, ok=not r_error, ms=ms)
+                store.log_tool(persona=pid, tool=r_spec.name,
+                               source=r_spec.source,
+                               arguments=json.dumps(r_args),
+                               ok=not r_error, error=r_error, ms=ms,
+                               approval="auto (hub pre-act)")
+                retry_used = {"tool": r_spec.name, "label": r_label,
+                              "source": r_spec.source, "auto": True,
+                              "args": r_args,
+                              **({"error": r_error} if r_error else {})}
+                messages = messages + [{"role": "system", "content":
+                                        _intents.retry_replay_block(
+                                            r_spec.name, r_label,
+                                            result_line=r_line,
+                                            error=r_error)}]
+                log.info("[turn] retry-after-failure persona=%s tool=%s "
+                         "ok=%s ms=%d", pid, r_spec.name, not r_error, ms)
         try:
             out = run_turn(brain, settings, tools_cfg, specs, messages, ctx)
         except Exception as e:
@@ -1874,13 +1980,15 @@ def create_app(data_dir, api_key: str | None = None,
         guard_nudge = ""
         guard_why = ""
         if (not out["tools_used"] and not ws_used and not state_used
-                and offered_names and not out.get("tools_rejected")):
+                and not retry_used and offered_names
+                and not out.get("tools_rejected")):
             if _intents.promises_action(out["text"]):
                 guard_nudge, guard_why = (
                     _intents.PROMISE_NUDGE,
                     "promised action without a tool call")
             elif (timer is None
-                    and _intents.detect_action_request(text, vocative)
+                    and (_intents.detect_action_request(text, vocative)
+                         or retry_ask is not None)
                     and _intents.claims_completed_action(out["text"])):
                 guard_nudge, guard_why = (
                     _intents.CLAIM_NUDGE,
@@ -1968,6 +2076,10 @@ def create_app(data_dir, api_key: str | None = None,
             tools_used.insert(0, ws_used)
         if state_used:
             tools_used.insert(0, state_used)
+        if retry_used:
+            # the hub's own replay of the previous turn's failed call: same
+            # auto-labelled chip/trace as the workspace repeat path
+            tools_used.insert(0, retry_used)
 
         # asked-for fallback (docs/TIMERS.md "Reviewer additions"): she
         # answered "remind me in 20 seconds…" as if the timer existed but
