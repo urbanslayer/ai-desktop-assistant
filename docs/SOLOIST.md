@@ -116,6 +116,28 @@ Docs: docs/SPOTIFY_NOTES.md gets a pointer here; docs/API.md/TOOLS.md only if
 anything user-visible changes; README/setup steps for the owner: create the
 key, write the key file, Start player, pick "Riko" once on the phone.
 
+## Music starts after her announcement (owner decision, 2026-11-18)
+
+Owner report: "play Ironic" started the song, the music then sat ducked/silent for a long time, her
+reply (8.5 s of hub TTS) was never heard, and the desktop logged
+`[viewer] the page never said the clip ended; carrying on`. Afterwards the Soloist stream sat at 40 %.
+Two parts:
+
+1. **Bug:** her voice clip did not play (or its end was never reported) while music was ducked, and the
+   duck was held until the viewer's timeout. Round 2 of the memory work (2026-11-14) changed the viewer
+   (HTTP/1.1 keep-alive, body drains) and the page's voice element (`releaseVoiceElement` on `ended`);
+   both are suspects. Every path out of a speech run (ended, error, timeout, carry-on) must restore the
+   duck, and a missing clip end must never silence music for longer than the clip length + a short grace.
+2. **Owner decision: don't start the music until she has said what's playing.** When her reply will be
+   spoken by an embodied desktop client, `spotify_play` resolves the track/context and target device and
+   checks they are valid, but the hub DEFERS the actual start. The tool result says it will start right
+   after her reply, so she can still say "Ironic is up next" truthfully. The reply carries the pending
+   start; the desktop starts it when the reply's speech has finished (clip ended or speech skipped/failed),
+   with a hard fallback (start anyway after speech duration + 5 s, or 20 s if unknown). The hub then
+   verifies playback the usual way (transfer-first/retry rules above). With no speaking client
+   (web/text chat, voice off), playback starts immediately as before. No ducking happens for a deferred
+   start, because nothing is playing yet from this request.
+
 ## Desktop media controls (MPRIS)
 
 Soloist has no MPRIS of its own (official docs, 2026-11-11), so the desktop
