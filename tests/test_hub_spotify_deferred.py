@@ -383,7 +383,7 @@ def _fire_due_timer(env, prompt_query):
 def test_timer_fired_turn_defers_when_a_desktop_client_is_online(chat):
     env = chat([play_step("hide and seek"), {"content": "time for music ♪"}])
     r = env.client.post("/api/clients/desktop-1/register",
-                        json={"kind": "desktop", "name": "lain-box"})
+                        json={"kind": "desktop", "name": "desk-box"})
     assert r.status_code == 200
     _fire_due_timer(env, "hide and seek")
     assert not env.fake.last("PUT", "/v1/me/player/play")      # deferred
