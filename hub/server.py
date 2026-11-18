@@ -1902,11 +1902,11 @@ def create_app(data_dir, api_key: str | None = None,
                             .strip() or _spotify.DEFAULT_DEVICE_NAME)
                     else:
                         try:
-                            hits = [d for d in spotify_hub.devices()
+                            hits = [d for d in spotify_hub.devices(force=True)
                                     if str(d.get("name") or "").lower()
                                     == hint]
                             if not hits:
-                                hits = [d for d in spotify_hub.devices()
+                                hits = [d for d in spotify_hub.devices(force=True)
                                         if hint in
                                         str(d.get("name") or "").lower()]
                             if len(hits) == 1:
