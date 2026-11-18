@@ -462,3 +462,65 @@ speech, prompt carries the draft line + hint — and `test_chat_turn_custom_ment
 - The page stays offline (`tests/test_client_vendor.py` green).
 - Commit after each green milestone; do not merge; never run `git stash` in the main checkout
   (`~/Development/riko_project` itself) — work only inside your own worktree.
+
+## Tier 2: text-to-motion on eve → VRMA (round M1, started 2026-11-18)
+
+Status: **started 2026-11-18** (owner: "work on items 6, 7 and 9 overnight"; Tier 2 was the recommended option of
+a question that timed out: default, owner skipped). Round **M1** builds and proves the motion service; round **M2**
+wires it into the hub tools / animation store / page (after M1 is reviewed).
+
+### Model choice (checked 2026-11-18)
+
+| model | licence / health | fit |
+|---|---|---|
+| **MoMask** (EricGuo5513/momask-codes, CVPR 2024) | MIT code, 1.35k★, last push 2024-09; weights from the authors' official links (Google Drive in `prepare/download_models.sh`, or the authors' HF Space `MeYourHint/MoMask`) | **Chosen.** Small (runs even on CPU per the authors), HumanML3D 22-joint output at 20 fps + BVH export. |
+| HY-Motion 1.0 / Lite (Tencent) | licence NOASSERTION, active | **Rejected:** 24–26 GB VRAM minimum; eve has a 16 GB RTX 5060 Ti shared with Breeze/ASR/LLM. |
+| MotionGPT (OpenMotionLab) | MIT, 2k★ | Fallback if MoMask can't run on current PyTorch. |
+| T2M-GPT | Apache-2.0, 782★ | Older/lower quality than MoMask. |
+
+Weights are trained on HumanML3D (AMASS-derived, research licences): fine for the owner's personal use; never
+bundled in the repo or the public fork — the service downloads them at build/first start from the official
+links only. No SMPL body model is needed (MoMask's joints → our own IK).
+
+### Why VRMA
+
+The page already plays `.vrma` clips through `createVRMAnimationClip` (three-vrm-animation), which retargets
+humanoid rotations to ANY model, VRM0 or VRM1, with the correct axis handling. LLM-authored keyframes suffer
+from per-rig axis signs (Layer 4 notes above); generated motion avoids that entirely by being written as a
+humanoid VRMA. One file plays on every model, so Tier-2 animations need no per-model adapt step.
+
+### Service contract (`motion/`, deployed on eve as `riko-motion`, compose project `~/AI/Docker/riko-motion`)
+
+- `GET /health` → `{ok, model: "momask", device: "cuda"|"cpu", vram_mb, loaded: bool}` (no auth).
+- `POST /generate` (bearer key `RIKO_MOTION_KEY`) `{text, seconds: 1..8 (default 4), seed?: int, loop?: bool}` →
+  `{fps: 20, frames: N, seconds, ms, joints_url?, vrma_b64}` — `vrma_b64` = a binary glTF (`.vrma`) with
+  `VRMC_vrm_animation` (specVersion 1.0): humanoid bone map, a rest skeleton, rotation tracks per bone + hips
+  translation; `meta.loop` honoured. Errors are JSON `{error}` with 4xx/5xx.
+- GPU memory: load lazily, one request at a time (a lock), `torch.cuda.empty_cache()` after each, and refuse
+  with 503 `{error: "gpu busy"}` when free VRAM < 1.5 GB instead of OOM-ing Breeze/ASR. CPU fallback setting.
+- Port `8003` on eve (8001 ASR, 8002 hub are taken); `restart: unless-stopped`; healthcheck.
+- Retarget (pure numpy, unit-tested): HumanML3D 22 joints (positions) → per-bone local rotations via swing/twist
+  IK against a T-pose rest (hips, spine, chest, upperChest?, neck, head, shoulders, upper/lower arms, hands,
+  upper/lower legs, feet, toes), root yaw/translation normalised so the clip starts at the origin facing +Z
+  (VRM 1.0 convention), feet kept on the floor (ground contact from the lowest foot), jitter filtered.
+
+### Round M1 acceptance
+
+1. Unit tests: retarget round-trip (synthetic joints from known rotations → recovered within 3°), VRMA writer
+   (parses with a pure-Python glTF reader; the page's `GLTFLoader + VRMAnimationLoaderPlugin` parse it in node).
+2. Image builds and runs on eve (`docker compose build && up -d`), `/health` ok on cuda, five prompts generate
+   (`"waves hello with the right hand"`, `"does a little happy hop"`, `"bows politely"`, `"spins around once"`,
+   `"stretches both arms above the head"`), each < 15 s, VRAM back to the pre-request level ±300 MB after.
+3. Headless page proof (ONE capture at a time, muted): each VRMA played on `character_files/sample_avatar.vrm`
+   AND the owner's active persona avatar (VRM 0.x), contact sheet at 4 times per clip; gates: the waving hand is
+   the RIGHT hand on both rigs (independent landmark check, not the clip's own data), hand above shoulder for
+   wave/stretch, feet within 3 cm of the floor except during the hop, no bone flips (frame-to-frame rotation
+   jump < 40°), facing preserved (character-forward from toes/eyes landmarks).
+
+### Round M2 (after M1 review) — plan
+
+Hub tool `generate_animation(name, description, seconds?)` (act / ALWAYS; offered only when the motion service
+is configured and healthy) → calls the service → stores the VRMA as a `kind: "vrma"` animation row (draft, same
+preview/keep/delete/rename flow, model-independent) → desktop cache serves it to the page, which registers it in
+the director's playable library like VRMA drop-ins. Plus web page tag "generated", tools-log entry, an
+`animations_changed` event on every path (route AND tool).
