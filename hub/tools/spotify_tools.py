@@ -30,7 +30,9 @@ DESCRIPTIONS = {
         "'Riko'). Resolves the best hit and starts it; the result names "
         "what is now playing and where. Requires Spotify Premium. A "
         "spotify:<type>:<id> URI or open.spotify.com link plays DIRECTLY "
-        "(no search)."),
+        "(no search). When her reply will be spoken aloud, the result may "
+        "instead say the track is QUEUED and starts right after she "
+        "finishes speaking — announce it; do not claim it is playing yet."),
     "spotify_control": (
         "Control Spotify playback: action = pause | resume | next | prev | "
         "seek | volume | shuffle. value: seconds from track start for seek, "
@@ -117,6 +119,38 @@ def _fmt_track(snap: dict) -> str:
     return f"'{snap.get('track') or '?'}'{who}"
 
 
+def _label_for_result(r: dict) -> str:
+    """The reply field's log/bubble label for a resolved play:
+    '<track> - <artists>' ('Liked Songs' for the liked-songs context)."""
+    name = str(r.get("name") or "")
+    artists = str(r.get("artists") or "")
+    return f"{name} - {artists}" if artists else name
+
+
+def _queued_line(r: dict) -> str:
+    """The truthful tool result for a DEFERRED start (docs/SOLOIST.md
+    'Music starts after her announcement'): nothing is playing yet — say
+    what is queued and that it starts right after her reply, so she can
+    announce it honestly."""
+    if r["kind"] == "liked":
+        how = " shuffled" if r.get("shuffle") else ""
+        where = f"{r['count']} of your Liked Songs{how}"
+    elif r.get("source") == "library":
+        where = f"your playlist “{r['name']}”"
+    elif r["kind"] != "track":
+        where = f"{r['kind']} “{r['name']}”"
+    else:
+        who = f" by {r['artists']}" if r.get("artists") else ""
+        where = r["name"] + who
+    line = (f"Queued {where} on Spotify device “{r['device']}” — it starts "
+            "right after you finish speaking. Tell the user what's coming up.")
+    alts = [x for x in (r.get("alternatives") or []) if x]
+    if alts:
+        line += (" You also have " + ", ".join(f"“{x}”" for x in alts)
+                 + " — say which one you meant if it wasn't this.")
+    return line
+
+
 def build_spotify_specs(hub, tools_cfg: dict | None = None) -> list[ToolSpec]:
     """The seven spotify_* specs bound to a SpotifyHub (hub/spotify.py).
     They are ALWAYS listed (permissions must stay editable while Spotify is
@@ -130,25 +164,39 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None) -> list[ToolSpec]:
         except Exception:
             return False
 
-    def play(args: dict):
+    def play(args: dict, ctx: dict | None = None):
+        """resolve → start NOW, or DEFER when this turn's reply will be
+        spoken by an embodied client (ctx['speak_client'], docs/SOLOIST.md
+        'Music starts after her announcement'): the token rides the reply's
+        music_after_speech field (server collects it from
+        ctx['deferred']) and the desktop starts it after her speech, with
+        the hub safety net as backstop. Failures (bad query, offline
+        device…) happen at resolve time and fail exactly as today — a
+        deferred start is only queued once everything checks out."""
         a = args or {}
-        r = hub.play(str(a.get("query") or ""),
-                     str(a.get("kind") or "track"),
-                     str(a.get("device") or ""),
-                     shuffle=bool(a.get("shuffle")))
-        if r["kind"] == "liked":
-            how = " shuffled" if r.get("shuffle") else ""
-            return (f"Playing {r['count']} of your Liked Songs{how} on "
-                    f"Spotify device “{r['device']}”.")
-        who = f" by {r['artists']}" if r.get("artists") else ""
-        if r.get("source") == "library":
-            where = f"your playlist “{r['name']}”"
-        elif r["kind"] != "track":
-            where = f"{r['kind']} “{r['name']}”"
+        result, start = hub.resolve_play(str(a.get("query") or ""),
+                                         str(a.get("kind") or "track"),
+                                         str(a.get("device") or ""),
+                                         shuffle=bool(a.get("shuffle")))
+        turn_ctx = ctx if isinstance(ctx, dict) else {}
+        if turn_ctx.get("speak_client"):
+            info = hub.defer_play(start, _label_for_result(result))
+            turn_ctx.setdefault("deferred", []).append(info["token"])
+            return _queued_line(result)
+        hub.start_resolved(start)
+        if result["kind"] == "liked":
+            how = " shuffled" if result.get("shuffle") else ""
+            return (f"Playing {result['count']} of your Liked Songs{how} on "
+                    f"Spotify device “{result['device']}”.")
+        who = f" by {result['artists']}" if result.get("artists") else ""
+        if result.get("source") == "library":
+            where = f"your playlist “{result['name']}”"
+        elif result["kind"] != "track":
+            where = f"{result['kind']} “{result['name']}”"
         else:
-            where = r["name"] + who
-        line = f"Playing {where} on Spotify device “{r['device']}”."
-        alts = [x for x in (r.get("alternatives") or []) if x]
+            where = result["name"] + who
+        line = f"Playing {where} on Spotify device “{result['device']}”."
+        alts = [x for x in (result.get("alternatives") or []) if x]
         if alts:
             line += (" You also have " + ", ".join(f"“{x}”" for x in alts)
                      + " — say which one you meant if it wasn't this.")
@@ -228,6 +276,7 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None) -> list[ToolSpec]:
             name=name, display=name, description=DESCRIPTIONS[name],
             parameters=params, source="hub", risk=risk,
             available=_available(),
+            needs_ctx=(name == "spotify_play"),
             run=runs[name], label=label))
     del cfg
     return specs

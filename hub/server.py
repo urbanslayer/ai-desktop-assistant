@@ -172,6 +172,11 @@ SPOTIFY_DEFAULTS = {
     # slow now_playing watch while NOT playing (external play detection,
     # docs/SPOTIFY_NOTES.md): seconds; 0 disables, floor 15 s
     "idle_poll_s": _spotify.IDLE_POLL_S,
+    # deferred music starts (docs/SOLOIST.md "Music starts after her
+    # announcement"): the fallback_s hint the desktop gets — start the
+    # queued music anyway this many seconds after her speech ends; the
+    # hub's own safety net fires at this + 10 s
+    "deferred_fallback_s": _spotify.DEFERRED_FALLBACK_S,
 }
 
 # Seed persona: the system prompt copied from character_config.yaml at build
@@ -1432,14 +1437,19 @@ def create_app(data_dir, api_key: str | None = None,
                 "actions": data["actions"], "audio_url": data["audio_url"]}
 
     def run_chat_turn(pid: str, text: str, source: str, speak: bool,
-                      voice_flag: bool, timer: dict | None = None):
+                      voice_flag: bool, timer: dict | None = None,
+                      speak_client: bool = False):
         """One normal chat turn for persona `pid` — the shared body of
         POST /api/chat and of fired timers (docs/TIMERS.md: same path, so a
         timer turn gets emotion, actions, speech, audio_url, memory and
         tools). A timer turn runs with the SET-turn's captured settings and
         tool ids and must not be cancelled by its own user message (the
         cancel hook lives in post_chat, not here). Caller holds
-        persona_lock_for(pid). Returns ("ok", data) | ("err", code, detail).
+        persona_lock_for(pid). `speak_client: true` says the requester will
+        speak the reply itself (POST /api/chat body field): spotify_play
+        then DEFERS its start to after her speech
+        (docs/SOLOIST.md 'Music starts after her announcement').
+        Returns ("ok", data) | ("err", code, detail).
         """
         persona = store.get_persona(pid)
         if not persona:
@@ -1829,8 +1839,20 @@ def create_app(data_dir, api_key: str | None = None,
                     + [{"role": "user", "content": text}])
 
         events.publish("turn_started", persona=pid, source=source)
+        # docs/SOLOIST.md "Music starts after her announcement": a reply
+        # the requester says it will speak itself (`speak_client`) — or a
+        # FIRED timer's reply with an embodied desktop client online (it
+        # speaks timer turns from turn_finished) — makes spotify_play
+        # DEFER its start to after her speech. A persona whose voice mode
+        # is off is never spoken: music starts immediately, as before.
+        defer_speech = bool(speak_client) or (
+            timer is not None and _spotify_desktop_online())
+        if defer_speech and (persona.get("voice") or {}).get("mode") == "off":
+            defer_speech = False
         ctx = {"persona": pid, "events": events, "log": store.log_tool,
                "status": tools_status, "clients": clients_hub,
+               "speak_client": defer_speech,
+               "deferred": [],       # spotify_play tokens deferred this turn
                "deadline": time.monotonic()
                            + float(tools_cfg.get("max_seconds") or 120)}
         try:
@@ -1997,8 +2019,19 @@ def create_app(data_dir, api_key: str | None = None,
         if (speak and spoken.strip() and tts_on()
                 and (persona.get("voice") or {}).get("mode") != "off"):
             audio_url = f"/api/messages/{assistant_id}/audio"
+        # music-after-speech (docs/SOLOIST.md): if this turn's reply
+        # deferred a spotify_play start, only the LAST token survives and
+        # the hub safety net re-arms fallback_s + 10 s from NOW (the reply
+        # is on its way to the speaker). The desktop claims it after her
+        # speech ends; if the desktop never calls, the hub starts the music.
+        music_after_speech = None
+        if ctx.get("deferred"):
+            music_after_speech = spotify_hub.finalize_deferred_play(
+                ctx["deferred"])
         finish = {"persona": pid, "message_id": assistant_id,
                   "emotion": emotion, "actions": actions}
+        if music_after_speech:
+            finish["music_after_speech"] = music_after_speech
         if timer:
             # docs/TIMERS.md: a fired timer's turn_finished carries the FULL
             # speak payload so clients can play it without another round-trip
@@ -2014,6 +2047,8 @@ def create_app(data_dir, api_key: str | None = None,
                 "message_ids": [user_id, assistant_id],
                 "state_version": store.version(),
                 "audio_url": audio_url}
+        if music_after_speech:
+            data["music_after_speech"] = music_after_speech
         if timer:
             data["timer"] = {"id": timer["id"], "label": timer["label"]}
         return ("ok", data)
@@ -2033,6 +2068,11 @@ def create_app(data_dir, api_key: str | None = None,
         override = str(body.get("persona") or "")
         speak = body.get("speak", True) is not False  # default true (docs/VOICE.md)
         voice = bool(body.get("voice"))  # speech-recognised text (docs/API.md)
+        # docs/SOLOIST.md "Music starts after her announcement": the sender
+        # (the embodied desktop client) says it will speak the reply itself
+        # — spotify_play then queues instead of starting, and the reply
+        # carries music_after_speech for the client to claim after speech.
+        speak_client = body.get("speak_client") is True
         norm = normalize_switch_text(text)
 
         def turn():  # blocking section: store + LLM, one turn per persona at a time
@@ -2080,7 +2120,8 @@ def create_app(data_dir, api_key: str | None = None,
             # run; a FIRED timer's own turn never runs this hook)
             with persona_lock_for(pid):
                 cancel_timers_on_event(pid, "chat.user_message", "user_message")
-                return run_chat_turn(pid, text, source, speak, voice)
+                return run_chat_turn(pid, text, source, speak, voice,
+                                     speak_client=speak_client)
 
         kind, *rest = await run_in_threadpool(turn)
         return rest[0] if kind == "ok" else err(rest[0], rest[1])
@@ -2737,6 +2778,15 @@ def create_app(data_dir, api_key: str | None = None,
                                     "of seconds >= 0 (0 disables the "
                                     "idle watch)")
                 saved_sp["idle_poll_s"] = float(v)
+            if "deferred_fallback_s" in sp:
+                # music-after-speech (docs/SOLOIST.md): the desktop's
+                # hard-fallback hint in seconds; the hub clamps to [1, 600]
+                v = sp["deferred_fallback_s"]
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or v != v or v <= 0 or v > 3600:
+                    return err(422, "spotify.deferred_fallback_s must be a "
+                                    "number of seconds > 0")
+                saved_sp["deferred_fallback_s"] = float(v)
             store.set_json("spotify", saved_sp)
             if sp.get("enabled"):
                 spotify_hub.wake()   # re-check playback right after enabling
@@ -3332,6 +3382,27 @@ def create_app(data_dir, api_key: str | None = None,
             snap = await run_in_threadpool(spotify_hub.now_playing, True)
             return {"ok": True, "action": done.get("action"),
                     "now_playing": snap}
+        except _spotify.SpotifyError as e:
+            return spotify_error_response(e)
+
+    @app.post("/api/spotify/deferred/{token}/start")
+    async def post_spotify_deferred_start(token: str):
+        """Claim a deferred music start (docs/SOLOIST.md 'Music starts
+        after her announcement'): the desktop calls this when the reply's
+        speech has finished (clip ended, or speech skipped/failed, or its
+        own fallback_s timer fired). Performs the real start with the
+        existing transfer-first + retry-once rules and verifies playback
+        with one currently-playing check: {ok:true, label, error:''} —
+        ok:true with a non-empty `error` means Spotify accepted the start
+        but the snapshot can't confirm it yet. Single-use token: second
+        claim -> 409; unknown/expired -> 404; a Spotify failure answers
+        400/403/409/429 the usual way AFTER consuming the token."""
+        try:
+            return await run_in_threadpool(spotify_hub.claim_deferred, token)
+        except _spotify.DeferredPlayUsed as e:
+            return err(409, str(e))
+        except _spotify.DeferredPlayNotFound as e:
+            return err(404, str(e))
         except _spotify.SpotifyError as e:
             return spotify_error_response(e)
 

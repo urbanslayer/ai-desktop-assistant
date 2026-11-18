@@ -174,7 +174,10 @@ def execute_call(call: dict, by_name: dict, permissions: dict, cap: int,
                     error = gate_error
             if error is None:
                 try:
-                    payload = spec.run(args)
+                    if getattr(spec, "needs_ctx", False):
+                        payload = spec.run(args, ctx)
+                    else:
+                        payload = spec.run(args)
                     approval = approval or "not needed"
                 except Exception as e:  # tool bugs surface to the model, not 500s
                     error = f"{type(e).__name__}: {e}"
