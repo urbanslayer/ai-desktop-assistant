@@ -380,6 +380,10 @@ def main():
     ap.add_argument("--probe", action="store_true",
                     help="page ?voiceprobe=1 (console spam every 100 ms; off by "
                          "default so soak runs match the owner page exactly)")
+    ap.add_argument("--no-memprobe", action="store_true",
+                    help="with --soak: don't add the page ?memprobe=1 probe "
+                         "(exact owner parity: he doesn't run it; sampling "
+                         "reads /proc anyway)")
     ap.add_argument("--fetchstat", action="store_true",
                     help="with --soak: wrap window.fetch/URL.createObjectURL, print per-URL "
                          "fetch counts + bodies never consumed at the end of the soak")
@@ -405,7 +409,7 @@ def main():
     profile = tempfile.mkdtemp(prefix="e2e-chrome-")
     url = (f"http://127.0.0.1:{viewer.PORT}/?desktop=1"
            + ("&voiceprobe=1" if args.probe else "")
-           + ("&memprobe=1" if args.soak else ""))
+           + ("&memprobe=1" if args.soak and not args.no_memprobe else ""))
     cmd = ["chromium", "--headless=new", f"--user-data-dir={profile}", "--no-sandbox",
            "--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader",
            "--autoplay-policy=no-user-gesture-required", "--mute-audio",
