@@ -406,12 +406,17 @@ Appends (or with `replace: true`, clears then appends) with `source:
 
 Body: `{"text": "…", "source": "android", "persona": optional id,
 "speak": optional bool (default true), "voice": optional bool (default
-false)}`. `voice: true` says the text came off speech recognition: the hub
+false), "speak_client": optional bool (default false)}`. `voice: true` says the text came off speech recognition: the hub
 adds one line to the system prompt telling her names may be misheard
 (e.g. *Farina* for *Furina*, with the hub's persona names listed) and that
 she must silently assume the closest name instead of commenting, and the
 stored user message carries `voice: true` (🎤 on the web page). Clients on
 older hubs may send it anyway — the field is simply ignored there.
+`speak_client: true` says the SENDER will speak this reply itself (the
+embodied desktop client): `spotify_play` then queues its start instead of
+playing during the turn, and the ChatResult gains `music_after_speech`
+(see *Spotify — music after her speech*). Timer-fired turns defer too
+whenever a desktop client is online, without any request field.
 
 ```json
 {
@@ -1088,11 +1093,15 @@ only, no client secret, so the hub can hold the flow safely.
 Settings block (GET /api/settings projection `spotify` — schema keys only;
 tokens live in the store under a write-only key, mirror of the api_key
 rule): `{enabled, client_id, device_name (default "Riko"), accounts_url,
-api_url, idle_poll_s}`. `accounts_url`/`api_url` default to the real Spotify
+api_url, idle_poll_s, deferred_fallback_s}`. `accounts_url`/`api_url` default to the real Spotify
 hosts; `RIKO_SPOTIFY_ACCOUNTS_URL` / `RIKO_SPOTIFY_API_URL` override them
 (tests point them at the in-repo fake server). `idle_poll_s` is the slow
 now_playing watch while NOT playing — seconds between checks, default 30,
-floor 15, `0` disables (docs/SPOTIFY_NOTES.md song-ticker section). PUT
+floor 15, `0` disables (docs/SPOTIFY_NOTES.md song-ticker section).
+`deferred_fallback_s` is the desktop's hard-fallback hint for deferred
+music starts (see *Music after her speech*): seconds after her speech the
+client starts the queued music anyway if the clip-end never arrived —
+default 20, clamped to [1, 600]. PUT
 accepts the same keys plus `clear_client_id`; a blank `client_id` never
 wipes a saved one. Resetting settings drops stored settings but keeps the
 tokens (disconnect drops those).
@@ -1111,7 +1120,8 @@ curl -s -H "$AUTH" "$HUB/api/spotify/status"
 #  "scopes":"…","missing_scopes":["playlist-read-private",…],
 #  "default_redirect_uri":"http://127.0.0.1:8911/callback",
 #  "device_name":"Riko","token_expires_at":1762400000.0,
-#  "quota_backoff_left":0,"now_playing":{…snapshot…}|null,"polling":true}
+#  "quota_backoff_left":0,"now_playing":{…snapshot…}|null,"polling":true,
+#  "deferred_pending":0,"deferred_fallback_s":20.0}
 # booleans/expiry only — a token string NEVER appears in any GET.
 # `missing_scopes` = required scopes the granted token lacks: a connection
 # made BEFORE the 2026-11-10 scope change lacks the playlist/library scopes,
@@ -1162,6 +1172,58 @@ curl -s -H "$AUTH" "$HUB/api/spotify/devices"
 curl -s -H "$AUTH" -X POST "$HUB/api/spotify/transfer" -d '{"device":"Riko"}'
 # make that device the player ("make this the player" on the card)
 ```
+
+### Music after her speech (deferred starts)
+
+When the reply will be **spoken aloud**, the music must not fight her
+announcement: `spotify_play` then resolves everything as always (search /
+library match, URIs, target device incl. the default Connect name "Riko",
+device-online check — anything wrong fails the tool exactly as today) but
+**parks the start** under a random opaque token instead of calling play.
+A reply is "spoken" when `POST /api/chat` carries `speak_client: true`
+(the desktop sibling sets it when it will speak the reply itself; a
+persona with `voice.mode: "off"` is never deferred), or when the turn is
+a **fired timer's** reply and a desktop client is online (the desktop
+speaks timer turns from `turn_finished`). Web/text chat sends neither and
+hears the music immediately, exactly as before.
+
+The delivered reply gains one field (`POST /api/chat` result **and** the
+`turn_finished` event of timer turns):
+
+```json
+"music_after_speech": {"token": "Zk3f…", "label": "Ironic - Alanis Morissette",
+                       "fallback_s": 20.0}
+```
+
+`label` is `"track - artists"` (or the playlist/Liked-Songs wording) for
+the log/speech bubble; `fallback_s` is the current
+`spotify.deferred_fallback_s`. Several plays deferred in one turn: only
+the LAST one survives. Token TTL is 120 s; a Disconnect clears the queue.
+
+The desktop starts it the moment her speech clip ends (speech skipped or
+failed → immediately; its own `fallback_s` timer → anyway):
+
+```bash
+curl -s -H "$AUTH" -X POST "$HUB/api/spotify/deferred/$TOKEN/start"
+# {"ok":true,"label":"Ironic - Alanis Morissette","error":""}
+# performs the REAL start: transfer-first + retry-once rules, then ONE
+# currently-playing check. ok:true with a non-empty `error` means Spotify
+# accepted the start but the snapshot can't confirm it yet — do NOT
+# re-claim (the token is already consumed).
+# 404 unknown/expired token (plain message; nothing queued under it)
+# 409 token already used (second claim, replaced, or started by the hub
+#    safety net) — a documented no-op
+# 400/403/409/429 the usual Spotify errors AFTER the token was consumed
+```
+
+Safety net: the hub itself starts a queued play `fallback_s + 10 s` after
+the reply carrying it was returned, so music is never lost when the
+desktop crashes mid-sentence; the token is then used (its claim answers
+409). The tool result on a deferred turn reads
+`Queued <what> on Spotify device “Riko” — it starts right after you finish
+speaking. Tell the user what's coming up.` — she announces it, the claim
+starts it. `GET /api/spotify/status` exposes `deferred_pending` (count)
+for debugging.
 
 Dev-mode rules baked into `hub/spotify.py` (docs/SPOTIFY_NOTES.md): search
 `limit` ≤ 10, no batch-fetch endpoints, likes go through

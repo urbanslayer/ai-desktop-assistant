@@ -37,6 +37,10 @@ class ToolSpec:
     # Home Assistant preset's "always"): loses to an explicit settings entry,
     # beats the risk-based fallback
     permission_default: str = ""
+    # True: this tool's run takes the turn ctx as a second argument —
+    # run(args, ctx) — so it can read per-turn state (e.g. spotify_play
+    # deferring when the reply will be spoken: docs/SOLOIST.md)
+    needs_ctx: bool = False
 
 
 def full_tool_name(kind: str, name: str) -> str:

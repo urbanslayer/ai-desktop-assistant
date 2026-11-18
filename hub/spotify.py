@@ -43,6 +43,7 @@ from __future__ import annotations
 import base64
 import difflib
 import hashlib
+import logging
 import random
 import re
 import secrets
@@ -52,6 +53,8 @@ import unicodedata
 import urllib.parse
 
 import requests
+
+log = logging.getLogger("riko.hub.spotify")
 
 DEFAULT_ACCOUNTS_BASE = "https://accounts.spotify.com"
 DEFAULT_API_BASE = "https://api.spotify.com/v1"
@@ -88,6 +91,14 @@ USER_AGENT = "riko-hub/1 spotify"
 PENDING_TTL_S = 900.0          # a PKCE handshake is single-use and short
 PLAYLIST_CACHE_S = 300.0       # /me/playlists cache (~5 min; quota discipline)
 OWN_PAGE_LIMIT = 50            # /me/playlists + /me/tracks page size
+# Deferred music starts (docs/SOLOIST.md "Music starts after her
+# announcement"): when the reply will be spoken by an embodied client, the
+# hub resolves the play but hands the START to the desktop after her speech.
+DEFERRED_TTL_S = 120.0         # a pending token lives this long unclaimed
+DEFERRED_FALLBACK_S = 20.0     # desktop hard fallback: start anyway after
+                               # speech (0 fallback_s = hub can't know)
+SAFETY_NET_EXTRA_S = 10.0      # hub safety net fires fallback_s + this
+DEFERRED_USED_KEEP_S = 3600.0  # remember used/replaced tokens this long (409)
 
 
 class SpotifyError(RuntimeError):
@@ -114,6 +125,25 @@ class SpotifyQuota(SpotifyError):
 class SpotifyPremium(SpotifyError):
     """403/404 on a player call: GET /me no longer reports Premium, so the
     subscription is the first suspect (docs/SPOTIFY_NOTES.md)."""
+
+
+class DeferredPlayNotFound(SpotifyError):
+    """Claim for an unknown/expired token — nothing to start (HTTP 404)."""
+
+
+class DeferredPlayUsed(RuntimeError):
+    """The token was already started (claimed or safety-net fired):
+    deferred starts are single-use (HTTP 409, documented no-op)."""
+
+
+def _thread_scheduler(delay: float, fn):
+    """Default safety-net scheduler: one daemon threading.Timer; returns its
+    cancel. Tests inject their own `scheduler(delay, fn) -> cancel` (hub/
+    SpotifyHub kwarg) so no test ever sleeps (docs/SOLOIST.md)."""
+    t = threading.Timer(max(0.0, float(delay)), fn)
+    t.daemon = True
+    t.start()
+    return t.cancel
 
 
 # ── pure helpers (scopes, owner-name matching) ──────────────────────────────
@@ -705,7 +735,8 @@ class SpotifyHub:
     the idle watch, so a hub nobody watches burns zero Spotify calls."""
 
     def __init__(self, store, events, settings_fn, *, defaults: dict | None = None,
-                 on_change=None, interest_hook=None, clock=time.monotonic):
+                 on_change=None, interest_hook=None, clock=time.monotonic,
+                 scheduler=None):
         self.store = store
         self.events = events
         self.settings_fn = settings_fn      # -> merged spotify settings dict
@@ -713,6 +744,9 @@ class SpotifyHub:
         self.interest_hook = interest_hook  # () -> bool: a desktop is online
         self._clock = clock                 # fake-clock seam (idle cadence)
         d = dict(defaults or {})
+        # safety-net scheduler for deferred starts:
+        # scheduler(delay_seconds, fn) -> cancel_callable (tests fake it)
+        self._scheduler = scheduler or d.get("scheduler") or _thread_scheduler
         self.poll_s = max(MIN_POLL_S, float(d.get("poll_s") or POLL_S))
         self._quota_until = 0.0             # monotonic deadline after a 429
         self._quota_left = 0.0
@@ -725,6 +759,11 @@ class SpotifyHub:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._np_requested = 0.0            # last GET now-playing (clock)
+        # deferred starts (docs/SOLOIST.md "Music starts after her
+        # announcement"): token -> {start, label, fallback_s, created, cancel}
+        self._deferred: dict[str, dict] = {}
+        self._deferred_used: dict[str, float] = {}   # token -> used-at clock
+        self._deferred_lock = threading.Lock()
 
     # -- settings / state -------------------------------------------------
     def settings(self) -> dict:
@@ -915,6 +954,12 @@ class SpotifyHub:
         with self._lock:
             self._devices_cache = (0.0, [])
             self._playlists_cache = (0.0, [])
+        # unclaimed deferred starts die with the connection: cancel their
+        # safety nets so nothing starts music against a logged-out hub
+        with self._deferred_lock:
+            for rec in self._deferred.values():
+                self._cancel_deferred(rec)
+            self._deferred.clear()
         if gone and self.on_change:
             self.on_change()
         return self.status()
@@ -943,6 +988,10 @@ class SpotifyHub:
             # slow idle watch: period (0 = off) + whether it is live now
             "idle_poll_s": self.idle_poll_s(),
             "idle_watch": bool(self.idle_poll_s() > 0 and self.interested()),
+            # deferred music starts (docs/SOLOIST.md): how many are queued
+            # right now + the current fallback hint the desktop gets
+            "deferred_pending": len(self._deferred),
+            "deferred_fallback_s": self.deferred_fallback_s(),
         }
 
     # -- devices / playback ---------------------------------------------------
@@ -1018,18 +1067,48 @@ class SpotifyHub:
         self.call(self.client().transfer, wanted["id"], False)
         return wanted["id"]
 
+    def start_resolved(self, start: dict) -> None:
+        """Perform a fully-resolved start NOW (the non-deferred path):
+        transfer-first onto the resolved device (the existing rule), then
+        start_playback, then the fast-poll wake."""
+        wanted = {"id": str(start.get("device_id") or ""),
+                  "name": str(start.get("device_name") or "")}
+        dev_id = self._playback_device(wanted)
+        if start.get("uris"):
+            self.call(self.client().start_playback,
+                      uris=list(start["uris"]), device_id=dev_id)
+        else:
+            self.call(self.client().start_playback,
+                      context_uri=str(start.get("context_uri") or ""),
+                      device_id=dev_id)
+        self.wake()
+
     def play(self, query: str, kind: str = "track",
              device: str = "", shuffle: bool = False) -> dict:
-        """query → what to play. The OWNER's library is searched first:
-        'my liked/saved songs' plays the saved tracks (GET /me/tracks →
-        uris — the Web API can't start the Liked Songs context directly),
-        and a playlist query is matched against the owner's own playlists
-        first (catalogue /search does NOT reliably surface the user's own,
-        esp. private, playlists). Otherwise: catalogue search (limit ≤ 10,
-        null entries filtered) → top hit → start it on the chosen device.
-        A query mentioning 'playlist' forces kind=playlist ('play my X
-        playlist' arrives as track otherwise). Returns {uri, name, artists,
-        device, kind, source, alternatives}."""
+        """Immediate path: resolve_play + start_resolved. Returns the same
+        result dict as resolve_play."""
+        result, start = self.resolve_play(query, kind, device, shuffle)
+        self.start_resolved(start)
+        return result
+
+    def resolve_play(self, query: str, kind: str = "track",
+                     device: str = "",
+                     shuffle: bool = False) -> tuple[dict, dict]:
+        """query → (result, start). Everything that can fail happens HERE:
+        the OWNER's library is searched first — 'my liked/saved songs'
+        resolves to the saved tracks (GET /me/tracks → uris — the Web API
+        can't start the Liked Songs context directly), and a playlist query
+        is matched against the owner's own playlists first (catalogue
+        /search does NOT reliably surface the owner's own, esp. private,
+        playlists). Otherwise: catalogue search (limit ≤ 10, null entries
+        filtered) → top hit. A query mentioning 'playlist' forces
+        kind=playlist ('play my X playlist' arrives as track otherwise).
+        The target device is resolved here too (default device_name 'Riko',
+        online check, transfer-first) so a deferred start fails exactly as
+        an immediate one would. `start` is the payload start_resolved / the
+        deferred claim performs: {uris} | {context_uri, device_id,
+        device_name}. Returns (result, start) where result is
+        {uri, name, artists, device, kind, source, alternatives}."""
         self.require()
         query = str(query or "").strip()
         if not query:
@@ -1048,36 +1127,31 @@ class SpotifyHub:
                                 for a in (info.get("artists") or [])
                                 if isinstance(a, dict) and a.get("name"))
             wanted = self.resolve_device(device)
-            dev_id = self._playback_device(wanted)
-            if kind == "track":
-                self.call(self.client().start_playback, uris=[uri],
-                          device_id=dev_id)
-            else:
-                self.call(self.client().start_playback, context_uri=uri,
-                          device_id=dev_id)
-            self.wake()
-            return {"uri": uri, "name": name, "artists": artists,
-                    "device": wanted["name"], "kind": kind,
-                    "source": "uri", "alternatives": []}
+            start = ({"uris": [uri], "device_id": wanted["id"],
+                      "device_name": wanted["name"]} if kind == "track"
+                     else {"context_uri": uri, "device_id": wanted["id"],
+                           "device_name": wanted["name"]})
+            return ({"uri": uri, "name": name, "artists": artists,
+                     "device": wanted["name"], "kind": kind,
+                     "source": "uri", "alternatives": []}, start)
         kind = str(kind or "track").strip().lower()
         if kind not in ("track", "album", "playlist", "artist"):
             raise SpotifyError("kind must be track, album, playlist or artist")
         if "playlist" in query.lower():
             kind = "playlist"        # 'play my dance playlist' says track
         if kind != "playlist" and is_liked_songs(query):
-            return self.play_liked_songs(device=device, shuffle=shuffle)
+            return self.resolve_liked_songs(device=device, shuffle=shuffle)
         if kind == "playlist":
             best, alternatives = match_playlists(query, self.playlists())
             if best:
                 wanted = self.resolve_device(device)
-                dev_id = self._playback_device(wanted)
-                self.call(self.client().start_playback,
-                          context_uri=best["uri"], device_id=dev_id)
-                self.wake()
-                return {"uri": best["uri"], "name": best["name"],
-                        "artists": "", "device": wanted["name"],
-                        "kind": "playlist", "source": "library",
-                        "alternatives": alternatives}
+                start = {"context_uri": best["uri"],
+                         "device_id": wanted["id"],
+                         "device_name": wanted["name"]}
+                return ({"uri": best["uri"], "name": best["name"],
+                         "artists": "", "device": wanted["name"],
+                         "kind": "playlist", "source": "library",
+                         "alternatives": alternatives}, start)
         artists = ""
         # 'title by artist' (the owner's spoken shape): ask Spotify with its
         # own field filters — 'track:"hide && seek" artist:"i-dle"' beats
@@ -1124,23 +1198,28 @@ class SpotifyHub:
         if not uri:
             raise SpotifyError("Spotify returned no playable uri")
         wanted = self.resolve_device(device)
-        dev_id = self._playback_device(wanted)
         if kind == "track" and uri.startswith("spotify:track:"):
-            self.call(self.client().start_playback, uris=[uri],
-                      device_id=dev_id)
+            start = {"uris": [uri], "device_id": wanted["id"],
+                     "device_name": wanted["name"]}
         else:
-            self.call(self.client().start_playback, context_uri=uri,
-                      device_id=dev_id)
-        self.wake()
-        return {"uri": uri, "name": name, "artists": artists,
-                "device": wanted["name"], "kind": kind, "source": "search",
-                "alternatives": []}
+            start = {"context_uri": uri, "device_id": wanted["id"],
+                     "device_name": wanted["name"]}
+        return ({"uri": uri, "name": name, "artists": artists,
+                 "device": wanted["name"], "kind": kind, "source": "search",
+                 "alternatives": []}, start)
 
     def play_liked_songs(self, device: str = "",
                          shuffle: bool = False) -> dict:
+        result, start = self.resolve_liked_songs(device=device,
+                                                 shuffle=shuffle)
+        self.start_resolved(start)
+        return result
+
+    def resolve_liked_songs(self, device: str = "",
+                            shuffle: bool = False) -> tuple[dict, dict]:
         """'my liked/saved songs': first page of GET /me/tracks (≤ 50) →
-        start_playback with the uris (the Web API can't start the Liked
-        Songs context directly). shuffle=True shuffles the uris first.
+        uris for start_resolved (the Web API can't start the Liked Songs
+        context directly). shuffle=True shuffles the uris first.
         needs user-library-read."""
         self.require()
         self.require_scope(LIKED_SCOPES, "liked songs")
@@ -1151,13 +1230,12 @@ class SpotifyHub:
         if shuffle:
             random.shuffle(uris)
         wanted = self.resolve_device(device)
-        dev_id = self._playback_device(wanted)
-        self.call(self.client().start_playback, uris=uris, device_id=dev_id)
-        self.wake()
-        return {"uri": "", "name": "Liked Songs", "artists": "",
-                "device": wanted["name"], "kind": "liked",
-                "source": "library", "count": len(uris),
-                "shuffle": bool(shuffle), "alternatives": []}
+        start = {"uris": uris, "device_id": wanted["id"],
+                 "device_name": wanted["name"]}
+        return ({"uri": "", "name": "Liked Songs", "artists": "",
+                 "device": wanted["name"], "kind": "liked",
+                 "source": "library", "count": len(uris),
+                 "shuffle": bool(shuffle), "alternatives": []}, start)
 
     def control(self, action: str, value=None) -> dict:
         """pause|resume|next|prev|seek|volume|shuffle|toggle. seek/volume take
@@ -1230,6 +1308,215 @@ class SpotifyHub:
         self.call(self.client().transfer, wanted["id"], True)
         self.wake()
         return {"device": wanted["name"], "id": wanted["id"]}
+
+    # -- deferred starts (docs/SOLOIST.md "Music starts after her
+    #    announcement") ---------------------------------------------------
+    def deferred_fallback_s(self) -> float:
+        """The desktop's hard-fallback hint (seconds) it gets with every
+        deferred start: start the music anyway this long after her speech
+        ends even if the clip's end never arrives. Settings key
+        `spotify.deferred_fallback_s`, default 20, clamped to [1, 600]."""
+        try:
+            v = float(self.settings().get("deferred_fallback_s",
+                                          DEFERRED_FALLBACK_S))
+        except (TypeError, ValueError):
+            v = DEFERRED_FALLBACK_S
+        if v <= 0:
+            v = DEFERRED_FALLBACK_S
+        return min(max(v, 1.0), 600.0)
+
+    def defer_play(self, start: dict, label: str) -> dict:
+        """Park a fully-resolved start under a random opaque token instead
+        of starting it: the reply will be spoken by an embodied client, and
+        the music must wait for her announcement. Returns the reply's
+        `music_after_speech` field: {token, label, fallback_s}. The hub
+        safety net is armed at defer time (re-armed from finalize the moment
+        the reply is returned) so a crashed/never-returned reply still
+        starts the music."""
+        self._purge_deferred()
+        token = secrets.token_urlsafe(24)
+        rec = {"start": dict(start), "label": str(label or ""),
+               "fallback_s": self.deferred_fallback_s(),
+               "created": self._clock(), "cancel": None}
+        with self._deferred_lock:
+            self._deferred[token] = rec
+        self._arm_deferred(token, rec,
+                           rec["fallback_s"] + SAFETY_NET_EXTRA_S)
+        return {"token": token, "label": rec["label"],
+                "fallback_s": rec["fallback_s"]}
+
+    def finalize_deferred_play(self, tokens, fallback_s=None) -> dict | None:
+        """The reply carrying the deferred start(s) was just returned: only
+        the LAST token survives (several plays deferred in one turn — the
+        owner hears one announcement, so one song starts), and the hub
+        safety net re-arms at `fallback_s + 10 s` from NOW (the reply's
+        clock, not the tool call's). Returns the delivered
+        `music_after_speech` field, or None when nothing is pending."""
+        tokens = [t for t in (tokens or []) if t]
+        if not tokens:
+            return None
+        keep = str(tokens[-1])
+        with self._deferred_lock:
+            for tk in tokens[:-1]:
+                rec = self._deferred.pop(tk, None)
+                self._deferred_used[tk] = self._clock()
+                if rec is not None:
+                    self._cancel_deferred(rec)
+            rec = self._deferred.get(keep)
+        if rec is None:
+            return None
+        if fallback_s is not None:
+            try:
+                rec["fallback_s"] = min(max(float(fallback_s), 1.0), 600.0)
+            except (TypeError, ValueError):
+                pass
+        self._arm_deferred(keep, rec,
+                           rec["fallback_s"] + SAFETY_NET_EXTRA_S)
+        return {"token": keep, "label": rec["label"],
+                "fallback_s": rec["fallback_s"]}
+
+    def claim_deferred(self, token: str) -> dict:
+        """The desktop's claim (POST /api/spotify/deferred/{token}/start):
+        consume the token and perform the real start now. Single-use: a
+        second call — or a claim after the safety net started the music —
+        raises DeferredPlayUsed (HTTP 409); unknown/expired raises
+        DeferredPlayNotFound (HTTP 404). A Spotify failure (device gone
+        offline, quota, Premium) raises the usual SpotifyError AFTER the
+        token is consumed: the start is not replayable blindly."""
+        token = str(token or "")
+        with self._deferred_lock:
+            rec = self._deferred.get(token)
+            if rec is None:
+                if token in self._deferred_used:
+                    raise DeferredPlayUsed(
+                        "that music start was already started — deferred "
+                        "starts are single-use")
+                raise DeferredPlayNotFound(
+                    "no music is queued under this token (unknown, expired, "
+                    "or already started)")
+            if self._clock() - float(rec.get("created") or 0) > DEFERRED_TTL_S:
+                self._deferred.pop(token, None)
+                self._deferred_used[token] = self._clock()
+                self._cancel_deferred(rec)
+                raise DeferredPlayNotFound(
+                    "that queued music start expired unclaimed — ask her to "
+                    "play it again")
+            self._deferred.pop(token, None)
+            self._deferred_used[token] = self._clock()
+        self._cancel_deferred(rec)
+        return self._start_deferred(rec)
+
+    def _start_deferred(self, rec: dict) -> dict:
+        """Run the real start for a deferred record: re-resolve the device
+        by name (the desktop player may have restarted between her reply
+        and the claim), apply the existing transfer-first + retry-once
+        rules, start, wake the poller, then verify with one
+        currently-playing fetch. The start itself failing raises; a start
+        Spotify accepted but the snapshot can't confirm returns
+        ok:true with a plain `error` line (the music may be starting a
+        beat later — the caller's claim must not double-start)."""
+        start = dict(rec.get("start") or {})
+        dev_name = str(start.get("device_name") or "")
+        dev_id = str(start.get("device_id") or "")
+        try:
+            wanted = self.resolve_device(dev_name or dev_id)
+        except SpotifyError:
+            wanted = {"id": dev_id, "name": dev_name}
+        self.require()
+        wanted["id"] = self._playback_device(wanted)
+        if start.get("uris"):
+            self.call(self.client().start_playback,
+                      uris=list(start["uris"]), device_id=wanted["id"])
+        else:
+            self.call(self.client().start_playback,
+                      context_uri=str(start.get("context_uri") or ""),
+                      device_id=wanted["id"])
+        self.wake()
+        error = ""
+        try:
+            snap = self._fetch_snapshot()
+            if not snap.get("playing"):
+                error = ("Spotify accepted the start but its snapshot still "
+                         "says nothing is playing — if the music stays "
+                         "silent, start the desktop player (tray Music > "
+                         "Start player) and ask again")
+        except SpotifyError as e:
+            error = str(e)
+        return {"ok": True, "label": str(rec.get("label") or ""),
+                "error": error}
+
+    def _arm_deferred(self, token: str, rec: dict, delay: float) -> None:
+        """(Re-)arm the hub safety net: if the desktop never claims, the
+        hub starts the music itself `delay` s from now."""
+        self._cancel_deferred(rec)
+        try:
+            rec["cancel"] = self._scheduler(max(0.0, float(delay)),
+                                            lambda tk=token:
+                                            self._deferred_timeout(tk))
+        except Exception:
+            log.warning("[spotify] deferred safety net could not arm "
+                        "token=%s: %s", token[:8], "")
+
+    def _cancel_deferred(self, rec: dict) -> None:
+        cancel = rec.get("cancel")
+        rec["cancel"] = None
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+
+    def _deferred_timeout(self, token: str) -> None:
+        """Safety-net fire: consume the token and start anyway, so the
+        music is never lost when the desktop crashes mid-speech."""
+        with self._deferred_lock:
+            rec = self._deferred.pop(token, None)
+            if rec is None:
+                return                     # claimed/replaced meanwhile
+            self._deferred_used[token] = self._clock()
+        if not (self.connected() and self.configured() and self.enabled()):
+            log.info("[spotify] deferred start dropped (not connected) "
+                     "token=%s label=%s", token[:8], rec.get("label"))
+            return
+        try:
+            out = self._start_deferred(rec)
+            log.info("[spotify] deferred start begun by the safety net "
+                     "label=%s error=%s", rec.get("label"),
+                     out.get("error") or "")
+        except SpotifyError as e:
+            log.warning("[spotify] deferred safety-net start failed "
+                        "label=%s: %s", rec.get("label"), e)
+
+    def _purge_deferred(self) -> None:
+        """Drop stale records so a desktop that never claims can't leak:
+        pending entries past their TTL (the safety net normally consumes
+        them far sooner), used tokens after DEFERRED_USED_KEEP_S."""
+        now = self._clock()
+        stale, stale_used = [], []
+        with self._deferred_lock:
+            for tk, rec in self._deferred.items():
+                if now - float(rec.get("created") or 0) > DEFERRED_TTL_S:
+                    stale.append((tk, rec))
+            for tk, used_at in self._deferred_used.items():
+                if now - used_at > DEFERRED_USED_KEEP_S:
+                    stale_used.append(tk)
+            for tk in stale:
+                self._deferred.pop(tk, None)
+                self._deferred_used[tk] = now
+            for tk in stale_used:
+                self._deferred_used.pop(tk, None)
+        for _tk, rec in stale:
+            self._cancel_deferred(rec)
+
+    def deferred_pending(self) -> list[dict]:
+        """[{token, label, fallback_s, age_s}] for queued starts (status /
+        debugging only — the token itself is the claim credential)."""
+        now = self._clock()
+        with self._deferred_lock:
+            return [{"token": tk, "label": rec.get("label", ""),
+                     "fallback_s": rec.get("fallback_s"),
+                     "age_s": round(now - float(rec.get("created") or 0), 1)}
+                    for tk, rec in self._deferred.items()]
 
     def now_playing(self, force: bool = False) -> dict:
         """Fresh-enough snapshot for late clients: the cache when young, else
