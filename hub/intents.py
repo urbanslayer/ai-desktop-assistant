@@ -61,7 +61,11 @@ pre-act", "Promised-action guard", "Claimed-action guard"):
   again ("I've started the player, do it here please", "it's on now, try
   again", "go ahead", "on the desktop please"). The server replays that
   call with the stored args itself and injects the real result before the
-  model writes her reply. Carries an optional device hint:
+  model writes her reply — but ONLY for the retry-replay allow-list of safe
+  spotify playback tools at permission `always` whose failure was not an
+  approval/permission refusal (hub/server.py RETRY_REPLAY_SAFE_TOOLS,
+  docs/API.md "Replay gate"); for anything else this matcher only arms
+  the claimed-action guard. Carries an optional device hint:
   ``"default"`` (here/desktop = the fixed desktop player) or a device-name
   word ("on the House") the server matches against known devices.
 

@@ -726,6 +726,32 @@ asks (`play something else`), timer-fired turns and turns without a failed
 previous call never replay. The hub log records
 `[turn] retry-after-failure persona=<id> tool=<name> ok=<bool> ms=<n>`.
 
+**Replay gate (never bypass approvals).** `go ahead` is exactly what people
+say to APPROVE an action, so the hub only ever replays when all three hold
+(`hub/server.py`, `RETRY_REPLAY_SAFE_TOOLS`):
+
+* the failed call's tool is on the **allow-list** — the hub-source Spotify
+  playback/control tools `spotify_play`, `spotify_control`,
+  `spotify_transfer`, `spotify_like_current` (safe, idempotent, failures
+  typically environmental). Client tools (`run_command`, `typing`,
+  `switch_workspace`, …) and MCP tools (Home Assistant `call_action`, …)
+  are **never** replayed pre-LLM; their retry goes through the normal model
+  path, where the tool's own permission applies;
+* the tool's **current effective permission** (the same `permission_for`
+  the tool loop uses, settings map included) is `always`. `ask` or `never`
+  ⇒ no replay — the hub never assumes the approval and never dispatches
+  with `needs_approval=False`; the model path re-asks normally instead;
+* the failure was **not a refusal**: error text matching approval denial /
+  approval timeout / permission block (`did not approve`, `denied this
+  action`, `not approved`, `no approval within …`, `permission: never`)
+  means the owner or the rules said no — a decision, not a blocker — and
+  is never second-guessed by a replay.
+
+Skipped replays log `[turn] retry-after-failure skipped persona=<id>
+tool=<name>: …` and the turn continues as a plain model turn (the
+claimed-action guard still keeps her from announcing a success she did not
+perform).
+
 #### Cut-off reply guard
 
 Some template builds end the stream after a couple of words with

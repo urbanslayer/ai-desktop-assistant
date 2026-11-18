@@ -13,18 +13,28 @@ Covered here: the music matcher (positives + mentions/questions), the
 music claim lines, the hub's own replay of the previous turn's FAILED tool
 call with its stored args (deferred-start token included, real error
 injected when it fails again, known-device retargeting through the
-location hint), and the negatives (no failed tool => no replay; timer-
-fired turns skip the retry path).
+location hint), the negatives (no failed tool => no replay; timer-
+fired turns skip the retry path), and the REPLAY GATE (docs/API.md
+"Replay gate"): only the allow-listed spotify playback tools replay;
+client/MCP tools, `ask` permissions and denied approvals never do.
 """
 import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import requests
+import uvicorn
 
-from fake_spotify import DEVICE_ECHO, DEVICE_RIKO, playing_snapshot
+from fake_spotify import (DEVICE_ECHO, DEVICE_RIKO, FakeSpotify,
+                          playing_snapshot)
 from hub import intents
-from test_hub_spotify_deferred import ChatEnv
-from test_hub_tools import ScriptedLLM
+from hub.server import create_app
+from test_hub_clients import FakeDesktop, LiveHub
+from test_hub_spotify import CID
+from test_hub_spotify_deferred import ChatEnv, FakeScheduler, seed_tokens
+from test_hub_tools import ScriptedLLM, call_step
 
 # ── the exact incident lines ───────────────────────────────────────────────
 
@@ -285,3 +295,189 @@ def test_timer_fired_turn_skips_retry_replay(chat_env):
     assert not any("retrying" in str(t.get("label", ""))
                    for t in tf[0].get("tools_used") or [])
     assert not env.fake.last("PUT", "/v1/me/player/play")
+
+
+# ── replay gate: 'go ahead' never bypasses approvals ───────────────────────
+# (docs/API.md "Retry-after-failure replay" / "Replay gate")
+
+class SpotifyLive(LiveHub):
+    """LiveHub with the fake Spotify wired in: the approval channel
+    (FakeDesktop) and playback live on the same real uvicorn server, so a
+    hub `ask` tool can gate through a real client while spotify_* still
+    hits tests/fake_spotify.py."""
+
+    def __init__(self, llm, tmp_path, tools_defaults=None):
+        self.fake = FakeSpotify()
+        self.sched = FakeScheduler()
+        app = create_app(
+            tmp_path / "hubdata",
+            llm_defaults={"base_url": llm.base_url, "model": "auto"},
+            tools_defaults=tools_defaults or {},
+            spotify_defaults={"enabled": True, "client_id": CID,
+                              "device_name": "Riko",
+                              "accounts_url": self.fake.base,
+                              "api_url": self.fake.base + "/v1",
+                              "scheduler": self.sched})
+        seed_tokens(app.state.store)
+        cfg = uvicorn.Config(app, host="127.0.0.1", port=0,
+                             log_level="warning")
+        self.server = uvicorn.Server(cfg)
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self.thread.start()
+        for _ in range(200):
+            if self.server.started:
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("uvicorn did not start")
+        self.base = ("http://127.0.0.1:"
+                     f"{self.server.servers[0].sockets[0].getsockname()[1]}")
+
+    def stop(self):
+        LiveHub.stop(self)
+        self.fake.stop()
+
+
+@pytest.fixture
+def gate_env(tmp_path):
+    """Live hub + scripted LLM + optional fake client (FakeDesktop)."""
+    made = []
+
+    def build(steps, tools=None, answer=None, tools_defaults=None,
+              kind="desktop", spotify=False):
+        llm = ScriptedLLM(steps)
+        made.append(llm)
+        hub = (SpotifyLive(llm, tmp_path, tools_defaults) if spotify
+               else LiveHub(llm, tmp_path, tools_defaults))
+        made.append(hub)
+        desk = None
+        if tools is not None:
+            desk = FakeDesktop(hub, kind=kind, tools=tools, answer=answer)
+            made.append(desk)
+        return hub, llm, desk
+
+    yield build
+    for m in reversed(made):
+        if isinstance(m, FakeDesktop):
+            m.close()
+        else:
+            m.stop()
+
+
+def chat_live(hub, text):
+    return requests.post(f"{hub.base}/api/chat", json={"text": text},
+                         timeout=30).json()
+
+
+# (kind, bare name, risk, args) — client- and MCP-style action tools that
+# the owner's rules gate; NONE of them is on the replay allow-list.
+GATED_FAILED_TOOLS = [
+    ("desktop", "run_command", "danger", {"command": "echo hi"}),
+    ("desktop", "typing", "act", {"text": "hello there"}),
+    ("homeassistant", "call_action", "act",
+     {"domain": "light", "service": "turn_on"}),
+]
+
+
+@pytest.mark.parametrize("kind,name,risk,tool_args", GATED_FAILED_TOOLS)
+def test_failed_gated_tool_never_replayed(gate_env, kind, name, risk,
+                                          tool_args):
+    # A FAILED non-allow-listed call + 'go ahead.': the hub must NOT
+    # re-dispatch the client tool itself; the retry is left to the model
+    # path, where the tool's own permission/approval rules apply.
+    full = f"{kind}__{name}"
+    hub, llm, desk = gate_env(
+        [call_step(full, tool_args),
+         {"content": f"The {name} did not work, sorry."},
+         {"content": "I will leave that one with you, then."}],
+        tools=[{"name": name, "risk": risk,
+                "description": f"Test {name} tool"}],
+        tools_defaults={"permissions": {full: "always"}},
+        answer=lambda req: {"ok": False, "error": "the device refused"},
+        kind=kind)
+    r1 = chat_live(hub, "do the thing")
+    assert r1["tools_used"][0]["tool"] == full
+    assert "refused" in r1["tools_used"][0]["error"]
+    assert len(desk.seen) == 1                    # turn 1's dispatch only
+    r2 = chat_live(hub, "go ahead.")
+    assert r2["tools_used"] == []                 # no replay chip
+    assert len(desk.seen) == 1                    # client never re-dispatched
+    assert len(llm.chat_requests) == 3   # 2 for turn 1 + 1, no nudge
+
+
+def test_denied_spotify_approval_is_never_replayed(gate_env):
+    # spotify_play is allow-listed, but the failure WAS the owner's
+    # denial: 'go ahead' does not overrule a decision the hub already
+    # asked for. No second approval prompt, no play request.
+    hub, llm, desk = gate_env(
+        [call_step("spotify_play", {"query": "you oughta know"}),
+         {"content": "Denied, understood."},
+         {"content": "Then we stay without music for now."}],
+        tools=[{"name": "open_url", "risk": "read",
+                "description": "Open a URL in the browser"}],
+        answer=lambda req: ({"ok": True, "approved": False}
+                            if req["tool"] == "__approval__"
+                            else {"ok": True, "result": "ok"}),
+        tools_defaults={"permissions": {"spotify_play": "ask"}},
+        spotify=True)
+    r1 = chat_live(hub, TURN1)
+    err1 = str(r1["tools_used"][0].get("error") or "")
+    assert "approve" in err1.lower()              # the failure WAS the denial
+    assert len(desk.seen) == 1                    # the one approval prompt
+    assert not hub.fake.last("PUT", "/v1/me/player/play")
+    r2 = chat_live(hub, "go ahead.")
+    assert r2["tools_used"] == []                 # no replay chip
+    assert len(desk.seen) == 1                    # no second approval asked
+    assert not hub.fake.last("PUT", "/v1/me/player/play")
+    assert len(llm.chat_requests) == 3   # 2 for turn 1 + 1, no nudge
+
+
+def test_spotify_play_ask_permission_not_silently_replayed(gate_env):
+    # Environmental failure (player offline) on a tool whose effective
+    # permission is `ask`: the hub must not replay it with its own
+    # needs_approval=False shortcut — no chip, no approval prompt, no
+    # play on the retry turn; the model path would re-ask normally.
+    hub, llm, desk = gate_env(
+        [call_step("spotify_play", {"query": "you oughta know"}),
+         {"content": HONEST1},
+         {"content": "Still gated by your rules, so I waited."}],
+        tools=[{"name": "open_url", "risk": "read",
+                "description": "Open a URL in the browser"}],
+        tools_defaults={"permissions": {"spotify_play": "ask"}},
+        spotify=True)
+    hub.fake.devices = [d for d in hub.fake.devices
+                        if str(d.get("name")) != DEVICE_RIKO["name"]]
+    r1 = chat_live(hub, TURN1)
+    assert "online" in str(r1["tools_used"][0].get("error") or "")
+    assert len(desk.seen) == 1                    # turn 1's approval prompt
+    # the owner starts the player: Riko is online again
+    hub.fake.devices = [dict(DEVICE_RIKO), dict(DEVICE_ECHO)]
+    r2 = chat_live(hub, "I've started the player, do it here please.")
+    assert r2["tools_used"] == []                 # no replay chip
+    assert len(desk.seen) == 1                    # hub never touched the gate
+    assert not hub.fake.last("PUT", "/v1/me/player/play")
+    assert len(llm.chat_requests) == 3   # 2 for turn 1 + 1, no nudge
+
+
+def test_allowlisted_spotify_control_still_replays(gate_env):
+    # positive control for the gate: an allow-listed tool on permission
+    # `always` with an environmental failure DOES replay on 'go ahead'
+    # (here spotify_control pause), with the stored args.
+    hub, llm, desk = gate_env(
+        [call_step("spotify_control", {"action": "pause"}),
+         {"content": "Nothing was playing, so there was nothing to pause."},
+         {"content": "Paused now, right on the desktop player."}],
+        tools=[{"name": "open_url", "risk": "read",
+                "description": "Open a URL in the browser"}],
+        tools_defaults={"permissions": {"spotify_control": "always"}},
+        spotify=True)
+    hub.fake.one_shot("PUT", "/v1/me/player/pause", 404,
+                      {"error": {"message": "no active device"}})
+    r1 = chat_live(hub, "pause the music")
+    assert r1["tools_used"][0]["error"]
+    r2 = chat_live(hub, "go ahead.")
+    chip = r2["tools_used"][0]
+    assert chip["tool"] == "spotify_control" and chip["auto"] is True
+    assert chip["label"].startswith("retrying")
+    assert chip["args"] == {"action": "pause"}
+    assert "error" not in chip

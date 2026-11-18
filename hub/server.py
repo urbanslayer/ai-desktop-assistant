@@ -259,6 +259,32 @@ def refusal_tool_offered(kind: str | None, offered_names: list) -> bool:
     return any(n in hints or n.endswith("__" + h) for n in names for h in hints)
 
 
+# ── retry-after-failure replay gate (docs/API.md "Retry-after-failure
+# replay") ──────────────────────────────────────────────────────────────────
+# Only these hub tools may ever be replayed by the hub itself when the owner
+# answers a failed call with 'go ahead': Spotify playback/control — safe,
+# idempotent, and their failures are almost always environmental (player
+# offline, device asleep). EVERYTHING else (run_command, typing, file
+# edits, smart-home actions, MCP calls, client tools in general) retries
+# ONLY through the normal model path, where its own permission/approval
+# rules apply: 'go ahead' is exactly what people say to APPROVE something,
+# so the hub must never re-run a gated tool with it on its own.
+RETRY_REPLAY_SAFE_TOOLS = frozenset({
+    "spotify_play",         # queue/play a track, playlist or liked songs
+    "spotify_control",      # pause/resume/next/prev/seek/volume/shuffle
+    "spotify_transfer",     # move playback between known Connect devices
+    "spotify_like_current",  # like the current track (idempotent)
+})
+
+# A failure whose text says the call was REFUSED — approval denied or timed
+# out, or the permission rules blocked it — rather than the world being
+# broken. The "blocker" of such a call was a decision; 'go ahead' does not
+# overrule it, so it is never replayed.
+_RETRY_REFUSAL_ERROR = re.compile(
+    r"did not approve|denied this action|not approved|no approval within"
+    r"|permission: never|not allowed", re.IGNORECASE)
+
+
 def create_app(data_dir, api_key: str | None = None,
                llm_defaults: dict | None = None,
                tts_defaults: dict | None = None,
@@ -1878,17 +1904,49 @@ def create_app(data_dir, api_key: str | None = None,
         # replay"): re-run the previous turn's failed call with its stored
         # args (logged like the workspace repeat: auto / hub pre-act) and
         # inject the REAL result before the model speaks. A failed replay
-        # injects the real error. Location hints only override a tool that
-        # has a device argument: 'here'/'on the desktop' retargets the
-        # fixed desktop player (Settings device_name, default 'Riko');
-        # 'on the <word>' may retarget a KNOWN Spotify device. spotify_play
-        # runs through the same deferred-start path (speak_client ->
-        # music_after_speech on the reply).
+        # injects the real error. GATED (RETRY_REPLAY_SAFE_TOOLS): only an
+        # allow-listed hub spotify tool whose effective permission is
+        # `always` and whose failure was NOT an approval/permission refusal
+        # is replayed; everything else is left to the model path. Location
+        # hints only override a tool that has a device argument:
+        # 'here'/'on the desktop' retargets the fixed desktop player
+        # (Settings device_name, default 'Riko'); 'on the <word>' may
+        # retarget a KNOWN Spotify device. spotify_play runs through the
+        # same deferred-start path (speak_client -> music_after_speech on
+        # the reply).
         retry_used = None
         if retry_ask is not None:
             r_name = str((prev_failed or {}).get("tool") or "")
-            r_spec = next((s for s in specs if s.available
-                           and str(s.name).lower() == r_name.lower()), None)
+            r_prev_error = str((prev_failed or {}).get("error") or "")
+            r_spec = next(
+                (s for s in specs if s.available and s.source == "hub"
+                 and str(s.name).lower() == r_name.lower()
+                 and r_name.lower() in RETRY_REPLAY_SAFE_TOOLS), None)
+            if (r_spec is not None
+                    and _RETRY_REFUSAL_ERROR.search(r_prev_error)):
+                # the previous call was refused (approval denied/timed out
+                # or the rules blocked it), not broken by the world: the
+                # hub never second-guesses that decision with 'go ahead'.
+                log.info("[turn] retry-after-failure skipped persona=%s "
+                         "tool=%s: previous failure was an approval/"
+                         "permission refusal", pid, r_name)
+                r_spec = None
+            if r_spec is not None:
+                # the replay honours the tool's CURRENT effective
+                # permission: only `always` replays. `ask` needs an
+                # approval the hub must not assume ('go ahead' is what
+                # people say to approve) and `never` (e.g. flipped since
+                # the failure) never runs: both go through the normal
+                # model path, whose own gate fires.
+                r_perm = permission_for(
+                    r_spec.name, r_spec.source, r_spec.risk,
+                    tools_cfg.get("permissions") or {},
+                    getattr(r_spec, "permission_override", ""),
+                    getattr(r_spec, "permission_default", ""))
+                if r_perm != "always":
+                    log.info("[turn] retry-after-failure skipped persona=%s "
+                             "tool=%s: permission=%s", pid, r_name, r_perm)
+                    r_spec = None
             if r_spec is not None:
                 r_args = dict((prev_failed or {}).get("args") or {})
                 hint = retry_ask.get("device")
@@ -1923,20 +1981,10 @@ def create_app(data_dir, api_key: str | None = None,
                 t0 = time.monotonic()
                 r_line, r_error = "", ""
                 try:
-                    if r_spec.source == "client":
-                        out_r = clients_hub.dispatch(
-                            r_spec, r_args, needs_approval=False,
-                            summary=r_label,
-                            wait_seconds=max(
-                                5.0, ctx["deadline"] - time.monotonic()))
-                        if out_r.get("ok"):
-                            r_line = json.dumps(out_r.get("result"),
-                                                ensure_ascii=False,
-                                                default=str)
-                        else:
-                            r_error = str(out_r.get("error")
-                                          or "client tool failed")
-                    elif getattr(r_spec, "needs_ctx", False):
+                    # the allow-list is hub-source-only, so this path never
+                    # dispatches a client tool and `needs_approval` never
+                    # needs to be forced off here.
+                    if getattr(r_spec, "needs_ctx", False):
                         r_line = str(r_spec.run(r_args, ctx))
                     else:
                         r_line = str(r_spec.run(r_args))
