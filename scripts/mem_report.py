@@ -18,6 +18,9 @@ in a child process.
     uv run python scripts/mem_report.py --watch 10 --count 6   # growth over time
 
 Stdlib only; nothing here writes to or signals the target processes.
+Command lines are redacted before they are printed or serialised: the
+value of -k/--key/any *key*/*token*/*secret*/*password* flag never
+appears in the report (the Soloist API key lives in desktop.py's argv).
 The proc root is injectable (``--proc-root`` / the ``proc_root`` argument)
 so the tests can point it at a fixture tree instead of the live system.
 """
@@ -34,6 +37,41 @@ _SMAPS_HEADER = re.compile(
 MEASURE_KEYS = ("Rss", "Pss", "Pss_Anon", "Pss_File", "Swap")
 MIN_WATCH_INTERVAL_S = 5.0
 DEFAULT_TOP = 12
+REDACTED = "<redacted>"
+
+# desktop.py receives the Soloist API key on its command line (-k SECRET /
+# --key SECRET / --soloist-key=SECRET / --token ...). A memory report that
+# echoes argv verbatim leaks it into terminals, logs and JSON exports, so
+# every consumer of cmdline goes through redact_cmdline(). A flag's value
+# is hidden when the flag is -k / --key or any long flag whose final name
+# segment is key/token/apikey/apitoken/secret/password (hyphen- or
+# underscore-separated), or when it is glued on (--key=VALUE, -kVALUE).
+_SECRET_FLAG = re.compile(
+    r"^-{1,2}(?:[A-Za-z0-9]+[-_])*(?:k|key|token|apikey|apitoken|secret|password)$",
+    re.IGNORECASE)
+_SECRET_SHORT_GLUED = re.compile(r"^-k.+$")
+
+
+def redact_cmdline(argv):
+    out, redact_next = [], False
+    for arg in argv:
+        if redact_next:
+            out.append(REDACTED)
+            redact_next = False
+            continue
+        flag, eq, _value = arg.partition("=")
+        if eq and _SECRET_FLAG.match(flag):
+            out.append(flag + "=" + REDACTED)
+            continue
+        if _SECRET_FLAG.match(arg):
+            out.append(arg)
+            redact_next = True
+            continue
+        if _SECRET_SHORT_GLUED.match(arg):
+            out.append("-k" + REDACTED)
+            continue
+        out.append(arg)
+    return out
 
 
 def _read_bytes(path):
@@ -58,7 +96,7 @@ def read_cmdline(proc_root, pid):
         # ONE argv string (space-separated, one trailing NUL), so a plain
         # NUL-split hides --type= inside argv[0]. Split spaces back out.
         argv.extend(s.split() if " " in s else [s])
-    return argv
+    return redact_cmdline(argv)
 
 
 def read_ppid(proc_root, pid):

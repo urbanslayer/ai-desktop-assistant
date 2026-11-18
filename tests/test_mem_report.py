@@ -324,3 +324,45 @@ def test_json_carries_gpu_threads_histogram(proc_tree, capsys):
     assert browser["anon_histogram"]["buckets"]
     assert data["total_threads"] == 10
     assert data["gpu_totals_kb"]["vram_kb"] == 1_823_496 + 1024
+
+
+# ---- cmdline secret redaction (the Soloist API key leaked via -k) ---------
+def test_redact_cmdline_rules():
+    r = mem_report.redact_cmdline
+    assert r(["python", "desktop.py", "-k", "SECRET"]) == \
+        ["python", "desktop.py", "-k", "<redacted>"]
+    assert r(["python", "desktop.py", "--soloist-key", "SECRET"]) == \
+        ["python", "desktop.py", "--soloist-key", "<redacted>"]
+    assert r(["x", "--api-key=SECRET", "--type=renderer"]) == \
+        ["x", "--api-key=<redacted>", "--type=renderer"]
+    assert r(["x", "--token", "T0K", "--api_token=T0K2"]) == \
+        ["x", "--token", "<redacted>", "--api_token=<redacted>"]
+    assert r(["x", "-kSECRET"]) == ["x", "-k<redacted>"]
+    # near-miss flag names keep their values
+    assert r(["x", "--monkey", "banana", "--keyboard", "us", "-l", "x"]) == \
+        ["x", "--monkey", "banana", "--keyboard", "us", "-l", "x"]
+    # trailing flag with no value: nothing invented
+    assert r(["x", "--key"]) == ["x", "--key"]
+
+
+def test_cmdline_secrets_never_reach_text_or_json_output(tmp_path, capsys):
+    root = tmp_path / "proc"
+    root.mkdir()
+    mkproc(root, 100, [PY, "desktop.py", "-k", "SEKRIT-1", "--soloist-key", "SEKRIT-2",
+                       "--token=SEKRIT-3"], ppid=1,
+           rollup=rollup(1000, 900))
+    mkproc(root, 101, ["QtWebEngineProcess --type=renderer --api-key SEKRIT-4"],
+           ppid=100, rollup=rollup(500, 400))
+    assert mem_report.find_app_pids(str(root), exclude_pid=99) == [100]  # detection intact
+    red = mem_report.read_cmdline(str(root), 100)
+    assert "SEKRIT-1" not in red and "SEKRIT-2" not in red and "SEKRIT-3" not in red
+    assert " ".join(red).count("<redacted>") == 3
+    report = mem_report.build_report(str(root), 100)
+    text = mem_report.format_report(report)
+    json_text = json.dumps(report)
+    for secret in ("SEKRIT-1", "SEKRIT-2", "SEKRIT-3", "SEKRIT-4"):
+        assert secret not in text
+        assert secret not in json_text
+    assert "<redacted>" in text and "<redacted>" in json_text
+    assert mem_report.main(["--pid", "100", "--proc-root", str(root)]) == 0
+    assert "SEKRIT" not in capsys.readouterr().out
