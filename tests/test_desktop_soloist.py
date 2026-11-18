@@ -801,6 +801,32 @@ def test_restore_resends_once_when_still_ducked():
     assert ws.reported == 80
 
 
+def test_restore_confirms_through_slow_echo():
+    """2026-11-18 incident: one 50 ms confirmation lost the race under
+    memory pressure and the Soloist sink sat at the ducked level for hours.
+    The restore now keeps re-sending while the player state still reports
+    the DUCKED level, bounded by a deadline."""
+    class LaggyWs(EchoWs):
+        lag = 0                            # polls that still echo the old level
+
+        def playback_state(self):
+            st = super().playback_state()
+            if self.lag > 0:
+                self.lag -= 1
+                st["volume"] = 20
+            return st
+
+    ws = LaggyWs()
+    duck = SoloistDuck(0.25, ws=ws)
+    duck.on_speak(True)                    # 80 -> 20, echo in sync
+    ws.lag = 3                             # restore's first 3 polls echo 20
+    t0 = time.monotonic()
+    duck.on_speak(False)
+    assert time.monotonic() - t0 < 2.6     # bounded confirmation
+    assert ws.volumes.count(80) >= 2       # kept re-sending while it lagged
+    assert ws.reported == 80
+
+
 def test_restore_now_fires_with_live_duck():
     # desktop shutdown while she was mid-line: the aboutToQuit hook calls
     # restore_now(); without it the dip is baked into the session
