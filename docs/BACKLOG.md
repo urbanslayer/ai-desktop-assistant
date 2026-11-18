@@ -40,6 +40,7 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
      the primary signal.
    - Needs from the owner, when this starts: the tailnet (Headscale or tailscale.com?), whether eve or
      another box advertises the `192.0.2.0/24` route, and target Android version / device.
+   - **Working with the desktop app:** Planned item 10 (phone ↔ PC hand-off) is part of this app.
 2. **Music: Spotify and Tidal** (owner request). She can play music on request ("play some lo-fi on
    Spotify"), with a small "now playing" popup by her showing the track, artist, cover art and
    source (Spotify/Tidal, which device), plus play/pause/skip. Later, the Android app streams too.
@@ -259,6 +260,91 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
      - **No size limit:** extraction and hashing must stream (chapter by chapter, never the whole
        book in memory or in one hub request), and only the bookmark plus the chunks being spoken go
        to the hub.
+10. **Android ↔ desktop: one Riko on both, phone hands PC work to the desktop app** (owner request
+    2026-11-18; part of item 1). The phone and every running desktop app already share memory, history
+    and personas through the hub. They must also *talk to each other*: when he asks the phone for
+    something only a PC can do ("open that on my PC", "run the backup script", "type this into
+    Obsidian", "what's on my screen?"), the phone gets it done through a desktop app that is running
+    on any PC on the LAN **or the tailnet**, and reports back. Plan only, no contract yet. A future
+    `docs/HANDOFF.md` will define it.
+    - **What exists already:** the hub's client tool channel (docs/API.md "Client tool channel"). A
+      desktop registers its tools (`desktop__open_url`, `run_command`, typing, desktop sense, music),
+      and the model can call them from ANY chat turn, including one that started on the phone. So the
+      basic "phone asks, PC does" path is the hub routing a desktop tool call while the phone is the
+      speaker. The new work is in the gaps below.
+    - **Several PCs:** today two desktops with the same `kind` would both register `desktop__*` tools
+      and collide. Each desktop registers a stable, owner-named device ("desk-pc", "laptop"), and
+      device-targeted calls carry a `device` argument. The model sees a short online-device list
+      (name, host, last seen, what it can do), and "on my laptop" resolves by name. With no device
+      named: the most recently active PC (input idle time from desktop sense), else ask.
+    - **Approvals when he's away from the PC:** an `ask`-gated desktop tool currently waits for a
+      prompt on the PC, which he can't see from the sofa. The phone shows the approval (the
+      `approval_needed` event already carries `client_id`, `tool`, `summary`) and answers it; whichever
+      device answers first wins, and the other's prompt closes. `danger` tools and the hard refusals in
+      `riko/commands/policy.py` stay refused: approving remotely must never widen what runs.
+    - **Who speaks, who moves:** one reply plays on ONE device: the one he addressed (the phone, if the
+      turn came from the phone). The desktop runs the tool silently, or with a small visible cue (a
+      glance/gesture, a toast) so anyone at the PC sees why something opened. "Come over to the PC" /
+      "carry on on the phone" moves the conversation (voice + avatar) between devices.
+    - **Phone → PC data:** share-sheet "send to PC" (link, text, photo, file) lands as a desktop tool call
+      (open link, put on clipboard, save to ~/Downloads, with the existing approval rules). PC → phone:
+      "send this to my phone" puts it in the phone's chat as an attachment or link.
+    - **No PC online:** say so plainly, never pretend. Offer (owner decision) to queue it ("do it when my PC
+      is next on", with an expiry, shown in the web page) and/or Wake-on-LAN through the hub to a named
+      PC, then wait for it to register.
+    - **Finding the desktop: the hub first, a direct path later.** Both apps reach the hub (LAN directly,
+      tailnet via the embedded node, item 1), so the hub is the rendezvous: no new inbound port on the
+      PC, one auth model, all logs in one place. A **direct phone ↔ PC path** for when the hub is down
+      (eve off) is a later phase: discovery by mDNS/DNS-SD (`_riko._tcp`) on the LAN and the tailnet
+      peer list (MagicDNS names) off it, a pairing step (QR on the desktop tray, per-device key in
+      Android Keystore), and only read/act tools, never `danger`.
+    - **Acceptance (when it's built):** a phone turn calls a desktop tool on the named PC; two desktops
+      online at once don't collide; an `ask` tool is approved from the phone and the PC prompt closes;
+      a refused command stays refused when "approved" from the phone; the reply is spoken once; with
+      the PC off she says so (and queues/wakes only if the owner chose that). Test with two fake desktop
+      clients against a scratch hub, not the owner's live apps.
+    - **Needs from the owner, when this starts:** may the phone approve `ask` tools (recommended: yes,
+      `danger` never); queue vs Wake-on-LAN vs neither when no PC is on; the device names; whether the
+      direct no-hub path is wanted at all.
+11. **Homelab control: Linux servers, Proxmox, OPNsense via MCP** (owner request 2026-11-18). She can
+    check on and (later) manage the home servers: "is the NAS up?", "why is eve slow?", "restart the
+    Jellyfin container", "which device is hammering the firewall?". Plan only. Research done
+    2026-11-18 (below); a future `docs/HOMELAB.md` will hold the contract.
+    - **Shape: a separate "riko-ops" service, not more servers inside the hub container.** One small
+      compose project (on eve or a Proxmox LXC) runs the chosen MCP servers with **streamable HTTP**
+      transport behind a bearer key; the hub's existing MCP client (R2-M, `hub/mcpmanager.py`, which
+      already supports `transport: "http"`) connects to it like the Home Assistant server. Why: the
+      Proxmox token, OPNsense key and SSH keys live only in that service's `.env`, not in the hub; it can
+      be restarted, updated or switched off on its own; and a broken third-party server can't take the
+      hub down. Tools show up as `mcp_<server>__<tool>`; anything without a `readOnlyHint` is `act`
+      (asks) by default.
+    - **Read-only first, enforced by the target, not by trusting the MCP server:** a PVEAuditor-role
+      Proxmox API token, an OPNsense API user in a read-only privilege group, a dedicated non-root SSH
+      user (no sudo) on each Linux host. Write access is a later, per-target owner decision, with `ask`
+      on every mutating tool.
+    - **Candidates, launched and listed 2026-11-18** (initialize + `list_tools`, one real call where
+      possible; repo health from `gh api`):
+
+      | Target | Server | Health | What the probe showed |
+      |---|---|---|---|
+      | Linux (diagnostics) | `rhel-lightspeed/linux-mcp-server` 1.8.0 (PyPI, `uvx linux-mcp-server`) | Red Hat, Apache-2.0, 323★, released 2026-10-28 | 23 tools, **all `readOnly`** (journal, logs, services, processes, ports, disks, CPU/mem, files); remote hosts over SSH keys, `host` argument per call; a real `get_system_information(host=localhost)` worked. RHEL-focused, but plain systemd/procfs on Debian/Arch too. **Recommended** for Linux status. |
+      | Linux (actions) | `tufantunc/ssh-mcp` 2.26.0 (npm) | MIT, 889★, released 2026-11-12 | 15 tools (`read-command` allow-listed, `run-command`, `privileged-command`, SFTP); refuses every call until a config file exists; claims command classification + role×host-group policy + approval + audit. **Code not yet reviewed:** its classifier must be read before use (READMEs of command MCPs often over-claim). Alternative: run actions through Riko's own adversarially tested `riko/commands/policy.py` with a `host=` target, so one policy covers PC and servers. |
+      | Proxmox VE | `RekklesNA/ProxmoxMCP-Plus` 0.7.2 (PyPI, `uvx proxmox-mcp-plus`) | MIT, 662★, released 2026-11-18, active | 65 tools with read/write annotations (nodes, VMs, LXCs, snapshots, backups, storage, logs, jobs). Command execution is `deny_all` by default, but the high-risk gate (`delete_vm`, `rollback_snapshot`, …) defaults to `audit_only` (logs, doesn't block) — set `high_risk_mode: enforce` and use `MCP_TOOL_ALLOWLIST`. Needs a real host to start. **Recommended**, with a PVEAuditor token first. |
+      | Proxmox (alt.) | `GethosTheWalrus/proxmox-mcp` 1.4.4 | 237★, active, **licence unclear (NOASSERTION)** | Larger tool list incl. node services/apt; not probed because of the licence. |
+      | OPNsense | `vespo92/OPNSenseMCP` 0.11.0 (npm `opnsense-mcp-server`) | MIT, 98★, last release 2026-04 | 144 tools (rules, NAT over SSH, VLANs, DHCP, DNS blocklist, HAProxy, ACME, `cli_execute`), **none annotated read-only**. The README's `OPNSENSE_READ_ONLY` safety mode is **not in the published 0.11.0** (it is under "Unreleased" in the changelog; with it set the server still listed all 144 tools, and the package has no such code). Only usable with a read-only OPNsense API user, no SSH credentials, or from source once that ships. |
+      | OPNsense (alt.) | `coreyhines/opnsense-mcp` 1.3.2 (git only) | MIT, 12★, active | 15 grouped tools (ARP, DHCP, logs, rules, routing, WireGuard, diagnostics), includes write tools, no read-only switch; `mcp_start.sh` sources `~/.env`. Smaller and readable; same rule: read-only API user. |
+
+    - **Recommendation:** riko-ops with linux-mcp-server + ProxmoxMCP-Plus (auditor token, enforce,
+      allowlist) + one OPNsense server against a read-only API user; pinned versions; Home Assistant stays
+      on its own MCP. Later: a few named actions (restart a service/container, start/stop a VM) as `ask`
+      tools, rather than a general remote shell. Before wiring any of them, read the code path of every
+      tool that executes commands.
+    - **Hooks into the rest:** results are spoken through the speech cleaner (no raw JSON/IPs aloud; "eve
+      is at 92% memory" not a table); a status question from the phone works the same (it's hub-side);
+      optional later: a slow health watch that tells him when a host goes down.
+    - **Needs from the owner, when this starts:** where riko-ops runs (eve or an LXC), the list of hosts
+      and which may ever get write access, OPNsense/Proxmox versions, and whether remote actions go
+      through ssh-mcp or Riko's own command policy.
 
 ## Quick wins
 
