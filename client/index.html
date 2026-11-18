@@ -164,7 +164,8 @@
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
-             planContextRestore, avatarUrlFor, capTextureImages } from './js/release.js';
+             planContextRestore, avatarUrlFor, capTextureImages,
+             armFetchBodyGuard } from './js/release.js';
     import { pruneMorphs, packedMorphBytes } from './js/morphprune.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
@@ -177,6 +178,12 @@
              GESTURE_HEADROOM, FOOT_MARGIN_PX, SCALE_MAX,
              pixelsPerMetre } from './js/scale.js';
     import { createAudioClockWatch, audioPlaybackReady } from './js/voice_gate.js';
+
+    // Arm BEFORE any fetch: every POST response body the page never reads
+    // is cancelled right after, so Chromium doesn't pin one in-flight
+    // request stack (RawResource + loader + stream, ~5 kB + socket state)
+    // per fire-and-forget control post forever under keep-alive.
+    armFetchBodyGuard();
 
     // desktop.py opens this page with ?desktop=1: see-through background, no click-to-start,
     // and the whole body in frame. In a normal browser it looks like it always did.
