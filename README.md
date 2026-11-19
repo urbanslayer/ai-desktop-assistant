@@ -75,7 +75,9 @@ Summary — details and per-feature docs: **[docs/CHANGES.md](docs/CHANGES.md)**
   always-listen with VAD, an opt-in name gate, echo handling, speech-text rules that
   never read URLs aloud. ([docs/VOICE.md](docs/VOICE.md))
 - **Embodiment** — gestures, emotions, gaze, walking, touch & posing (grab limbs,
-  pats/pokes/tickles, sit on the screen edge), and animations she authors herself with
+  pats/pokes/tickles, sit on the screen edge — and on Hyprland, on the top edge of
+  any window under her hips: splits, floating terminals, with drag-through to the
+  next surface below), and animations she authors herself with
   preview/keep semantics, hold-aware keyframes and a pose cookbook.
   ([docs/BODY.md](docs/BODY.md), [docs/TOUCH.md](docs/TOUCH.md), [docs/SELF_ANIMATION.md](docs/SELF_ANIMATION.md))
 - **Tools** — hub tool loop with per-tool permissions and a client-tool channel; MCP

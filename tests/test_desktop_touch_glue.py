@@ -105,6 +105,159 @@ def test_touch_kinds_match_contract():
         "sit", "stand"}
 
 
+# ── sit-on-window glue (docs/TOUCH.md round T2, offscreen + fake reader) ───
+#
+# Split fixture numbers (owner's recorded monitor 1: usable logical rect
+# (5120, 44, 2048, 1108); her window at [6675, 227]): bottom window top 600
+# -> sit line 373, monitor bottom -> 925. HIPS_BBOX centres parts.hips at
+# CSS x 210 -> screen x 6885, inside every split window.
+
+HIPS_BBOX = {"hips_y": 380.0, "parts": {"hips": [195, 370, 30, 20]}}
+
+
+class FakeReader:
+    """Fake hyprctl reader: returns mutable rows, counts reads, and records
+    nothing else — reaching a real subprocess is guarded by conftest."""
+
+    def __init__(self, clients, monitors):
+        self.clients = clients
+        self.monitors = monitors
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return list(self.clients), list(self.monitors)
+
+
+def _sit_rows(name):
+    return (json.loads((FX / name).read_text()),
+            json.loads((FX / "hypr_real_monitors.json").read_text()))
+
+
+def _win_monitor(qapp, monkeypatch, cfg=None, rows="hypr_real_clients_window_sit.json",
+                 bbox=None):
+    """SitEdgeMonitor on the hyprctl path with a fake reader, drag window
+    open; returns (monitor, reader, cmds)."""
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "fixture-only")
+    clients, monitors = _sit_rows(rows)
+    reader = FakeReader(clients, monitors)
+    win = FakeWin()
+    win.last_bbox = dict(bbox or HIPS_BBOX)
+    se = desktop.SitEdgeMonitor(win, cfg or {}, runner=reader)
+    cmds = []
+    se.on_cmd = cmds.append
+    se._until = time.monotonic() + 30
+    return se, reader, cmds
+
+
+def test_window_sit_sits_on_window_top_offscreen(qapp, monkeypatch):
+    se, reader, cmds = _win_monitor(qapp, monkeypatch)
+    se._tick()
+    assert cmds == ["sit:373"]                    # split's lower window top,
+    assert se.sitter.support is not None
+    assert se.sitter.support["kind"] == "window"  # not the monitor's 925
+    assert reader.calls == 1                      # ONE hyprctl read per tick
+    se._tick()
+    assert cmds == ["sit:373"]                    # stable: no re-emit
+    assert reader.calls == 2
+    # the slow poll runs ONLY while seated on a window
+    assert se._poll_timer.isActive()
+    se.win.last_bbox = {"hips_y": 300.0, "parts": HIPS_BBOX["parts"]}
+    se._tick()                                    # lifted > stand_gap
+    assert cmds == ["sit:373", "stand"]
+    assert not se._poll_timer.isActive()
+
+
+def test_window_sit_slow_poll_watches_support(qapp, monkeypatch):
+    se, reader, cmds = _win_monitor(qapp, monkeypatch,
+                                    rows="hypr_real_clients_sit_over.json",
+                                    bbox={"hips_y": 475.0,
+                                          "parts": HIPS_BBOX["parts"]})
+    se._tick()
+    assert cmds == ["sit:473"]                    # floating terminal's top
+    assert se._poll_timer.interval() == 2000      # sit_window_poll_s default
+    term = next(c for c in reader.clients if c["address"] == "0x667700bb1111")
+    term["fullscreen"] = 1                        # owner fullscreens it
+    se._poll_tick()                               # slow poll, not a drag
+    assert cmds == ["sit:473", "stand"]
+    assert not se._poll_timer.isActive()
+    assert reader.calls == 2                      # the poll costs ONE read
+
+
+def test_window_sit_poll_interval_from_config(qapp, monkeypatch):
+    se, _, _ = _win_monitor(qapp, monkeypatch, cfg={"sit_window_poll_s": 3})
+    assert se._poll_timer.interval() == 3000
+
+
+def test_window_sit_no_reads_outside_drag_windows(qapp, monkeypatch):
+    se, reader, cmds = _win_monitor(qapp, monkeypatch)
+    se._until = time.monotonic() - 1              # no drag in flight
+    se._tick()
+    se._tick()
+    assert reader.calls == 0                      # never continuous
+    assert not se._timer.isActive()
+    assert not se._poll_timer.isActive()
+
+
+def test_window_sit_never_dispatches_hyprctl(qapp, monkeypatch):
+    """Every path here READS through the injected runner; a real
+    subprocess.run (reads OR dispatches) must never fire, and the shipped
+    reader only ever issues the two read-only -j calls."""
+    calls = []
+
+    def spy_run(argv, *a, **kw):
+        calls.append(list(argv))
+        raise AssertionError(f"desktop.py ran a real subprocess: {argv}")
+
+    monkeypatch.setattr(desktop.subprocess, "run", spy_run)
+    se, reader, cmds = _win_monitor(qapp, monkeypatch)
+    se._tick()
+    assert cmds == ["sit:373"]
+    se._poll_tick()
+    se.win.last_bbox = {"hips_y": 440.0, "parts": HIPS_BBOX["parts"]}
+    se._tick()                                    # slip path too
+    assert cmds[-1] == "stand"
+
+    def fake_run(argv, *a, **kw):
+        calls.append(list(argv))
+        import types as _t
+        return _t.SimpleNamespace(stdout="[]")
+    monkeypatch.setattr(desktop.subprocess, "run", fake_run)
+    calls.clear()
+    assert desktop._hypr_json_rows() == ([], [])
+    assert calls == [["hyprctl", "clients", "-j"], ["hyprctl", "monitors", "-j"]]
+    assert not any("dispatch" in argv for argv in calls)
+
+
+def test_window_sit_logs_geometry_only(qapp, monkeypatch, capsys):
+    se, reader, cmds = _win_monitor(qapp, monkeypatch,
+                                    rows="hypr_real_clients_sit_over.json",
+                                    bbox={"hips_y": 475.0,
+                                          "parts": HIPS_BBOX["parts"]})
+    se._tick()                                    # sits on the terminal top
+    se._poll_tick()
+    se.win.last_bbox = {"hips_y": 300.0, "parts": HIPS_BBOX["parts"]}
+    se._poll_tick()
+    out = capsys.readouterr().out
+    assert "[sit]" in out
+    for secret in ("firefox", "Firefox", "Alacritty", "thunderbird",
+                   "Thunderbird", "Steam", "pinnedwin", "hiddenwin",
+                   "unmappedwin", "Pinned", "Hidden"):
+        assert secret not in out                 # titles/classes never logged
+
+
+def test_sit_on_windows_false_keeps_monitor_edge_only(qapp, monkeypatch):
+    se, reader, cmds = _win_monitor(
+        qapp, monkeypatch, cfg={"sit_on_windows": False})
+    se._tick()                                    # hips at the window top...
+    assert cmds == []                             # ...but only the monitor
+    assert not se._poll_timer.isActive()          # edge is watched (today)
+    se.win.last_bbox = {"hips_y": 925.0, "parts": HIPS_BBOX["parts"]}
+    se._tick()
+    assert cmds == ["sit:925"]
+    assert se.sitter.support is None              # sitter never engaged
+
+
 # ── /control/bbox seam in NON-roam desktop mode (review blocker) ─────────
 
 class XcbSpy:
