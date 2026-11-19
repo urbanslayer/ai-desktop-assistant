@@ -1906,6 +1906,15 @@ def create_app(data_dir, api_key: str | None = None,
         rd_ctl = rd_start = None
         if timer is None and not ws_ask and wx_ask is None:
             rd_ctl = _intents.detect_reading_control(text, vocative)
+            if rd_ctl is not None and not _intents.reading_control_has_noun(
+                    text, vocative):
+                # review R1 finding 1: 'Pause.' is music-shaped — a bare
+                # control verb only pre-acts over a LIVE reading session
+                # (newest bookmark reading, or paused for resume, within
+                # 12 h); otherwise fall through to the other intents.
+                latest = (store.list_bookmarks(None) or [None])[0]
+                if not _reading.control_gate_ok(latest, rd_ctl["action"]):
+                    rd_ctl = None
             if rd_ctl is None:
                 rd_start = _intents.detect_reading_start(text, vocative)
         if rd_ctl is not None or rd_start is not None:

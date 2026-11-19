@@ -12,6 +12,7 @@ pitch (formants and fundamental) survives while the duration scales by
 """
 from __future__ import annotations
 
+import datetime
 import io
 import re
 
@@ -28,6 +29,32 @@ STATUSES = ("reading", "paused", "stopped", "finished")
 ANNOUNCE_OPS = ("start", "resume")
 
 READING_SETTINGS_DEFAULTS = {"max_upload_mb": 512}
+
+# Review R1 finding 1: a bare control verb ('Pause.', 'resume it',
+# 'skip ahead') is ambiguous with music/other domains, so the server
+# pre-acts it only over a LIVE reading session: the newest bookmark
+# (last_read_at first) must be 'reading' for pause/stop/skip/next/back/
+# where, or 'paused' for resume/continue/carry on, read within 12 hours.
+CONTROL_GATE_WINDOW_SECONDS = 12 * 3600
+
+
+def control_gate_ok(bookmark: "dict | None", action: str,
+                    now: "datetime.datetime | None" = None) -> bool:
+    if not isinstance(bookmark, dict):
+        return False
+    last = str(bookmark.get("last_read_at") or "")
+    try:
+        then = datetime.datetime.strptime(
+            last, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return False
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    age = (now - then).total_seconds()
+    if age > CONTROL_GATE_WINDOW_SECONDS or age < -60:  # clock skew margin
+        return False
+    need = ("paused",) if action == "resume" else ("reading",)
+    return bookmark.get("status") in need
 
 
 def validate_bookmark(raw: dict) -> tuple[dict, str]:
