@@ -362,3 +362,45 @@ def test_vrma_hips_translation_absolute_loader_semantics():
     # horizontal travel stays relative to the origin (clip starts at 0,0)
     assert abs(chan["hips"]["translation"][0, 0]) < 0.05
     assert abs(chan["hips"]["translation"][0, 2]) < 0.05
+
+
+def _q_x(ang: float) -> np.ndarray:
+    """Rotation about +X as [x, y, z, w]."""
+    return np.array([math.sin(ang / 2.0), 0.0, 0.0, math.cos(ang / 2.0)])
+
+
+def test_regressions_standard_vrma_rest_is_t_pose():
+    """REGRESSION (Round M2): motion/ must emit STANDARD VRMA — the
+    canonical rest is the T-pose (arms along +/-X, hips above the feet) and
+    every written hierarchy node carries an IDENTITY rest rotation. The
+    M1 A-pose hack (c20b6b0) prediagnosed what was really the page's
+    PropertyMixer write-skip bug; the Blender reference clip proves
+    standard VRMA plays correctly (scratch/m2/cap5_*)."""
+    up = R.REST_WORLD["leftHand"] - R.REST_WORLD["leftShoulder"]
+    assert up[0] > 0.5 and abs(up[1]) < 0.15, f"arm rest not T-pose: {up}"
+    tr = R.joints_to_tracks(np.stack([R.fk_pose({})] * 4))
+    doc, _ = _glb_channels(V.write_vrma(tr))
+    for n in doc["nodes"]:
+        rot = n.get("rotation", [0.0, 0.0, 0.0, 1.0])
+        assert max(abs(c) for c in rot[:3]) < 1e-6, \
+            f"non-identity rest rotation on {n['name']}: {rot}"
+
+
+def test_regressions_toe_sole_floor_clamp():
+    """REGRESSION (Round M2 gate: spin toes >= -3 cm): the joint-y floor
+    clamp cannot see a pitched foot — the FK toe-sole clamp must lift the
+    hips on exactly the frames whose sole dips below -3 cm and never touch
+    grounded frames."""
+    T = 5
+    hips = np.zeros((T, 3))  # hips_translation is relative to canonical rest
+    assert np.allclose(R._sole_lift({}, hips, T), 0.0), \
+        "standing pose must not be lifted"
+    qid = R.q_id()
+    rot = {"rightFoot": np.stack([qid, qid, _q_x(1.4), qid, qid])}
+    lift = R._sole_lift(rot, hips, T)
+    assert lift[2] > 0.02, f"pointed toe not lifted: {lift}"
+    assert lift[[0, 1, 3, 4]].max() == 0.0, f"innocent frames lifted: {lift}"
+    # with the lift applied, the FK sole clears the floor bound
+    lifted = hips.copy()
+    lifted[:, 1] += lift
+    assert np.all(R._sole_lift(rot, lifted, T) == 0.0), "clamp not converged"

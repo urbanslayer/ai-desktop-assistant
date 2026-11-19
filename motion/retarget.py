@@ -595,8 +595,52 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
             nrm = np.maximum(np.linalg.norm(sm, axis=1, keepdims=True), 1e-9)
             out_rot[bone] = sm / nrm
 
+    # toe-sole floor clamp (Round M2): the joint-y clamp above cannot see a
+    # pitched foot — a pointed toe puts the SOLE several cm under the toe
+    # joint (MoMask spin load frames sank ~7 cm). FK the toe tips through
+    # the emitted tracks exactly as the loader's hierarchy will and keep the
+    # sole (toe node − 6 cm) never below −3 cm. Grounded clips are untouched.
+    hips_trans[:, 1] += _sole_lift(out_rot, hips_trans, T)
+
     return {"times": times, "fps": fps, "duration": (T - 1) / fps,
             "rotations": out_rot, "hips_translation": hips_trans}
+
+
+SOLE_BELOW_TOE = 0.06   # canonical: the toe node sits 6 cm above the sole
+SOLE_FLOOR = -0.03      # contract (Round M2): sole must stay >= -3 cm
+
+
+def _sole_lift(out_rot: dict, hips_trans: np.ndarray, T: int) -> np.ndarray:
+    """Per-frame hip lift so the FK'd toe sole never drops below SOLE_FLOOR.
+    Same hierarchy/offsets motion.vrma writes, so it predicts playback."""
+    chains = {}
+    for side in ("left", "right"):
+        chain, n = [], f"{side}Toe"
+        while n is not None:
+            chain.append(n)
+            n = REST_TREE[n][0]
+        chains[side] = list(reversed(chain))
+    lift = np.zeros(T)
+    for t in range(T):
+        g = {}
+        for side in chains:
+            for b in chains[side]:
+                p = REST_TREE[b][0]
+                local = out_rot[b][t] if b in out_rot else q_id()
+                g[b] = local if p is None else q_mul(g[p], local)
+        sole = np.inf
+        for side, chain in chains.items():
+            # hips_translation is relative to the canonical rest hips
+            # (motion.vrma adds REST_HIPS back for the absolute track)
+            pos = hips_trans[t].astype(float) + REST_HIPS.astype(float)
+            for i, b in enumerate(chain):
+                if i:  # child offsets live in the PARENT's frame (identity
+                    pos = pos + q_mat(g[chain[i - 1]]) @ np.asarray(
+                        REST_TREE[b][1], float)  # rest rotations, like vrma.py
+            sole = min(sole, pos[1] - SOLE_BELOW_TOE)
+        if sole < SOLE_FLOOR:
+            lift[t] = SOLE_FLOOR - sole
+    return lift
 
 
 def _worst_global_jump(rotations: dict[str, np.ndarray], T: int) -> float:
