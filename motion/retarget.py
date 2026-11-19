@@ -26,7 +26,13 @@ rig does at playback.
 
 Root handling: the clip is normalised to start at the origin facing +Z
 (VRM 1.0), the feet are grounded from the lowest foot contact, and a light
-1-2-1 filter removes generation jitter.
+1-2-1 filter removes generation jitter. The hips root is then soft-capped
+(Round M4, docs/SELF_ANIMATION.md): vertical rise above the standing height
+is squeezed into MAX_RISE_M and horizontal wander into MAX_DRIFT_M with a
+smooth exponential soft knee, so a generated leap can never carry her out
+of the owner's floating window. The cap is monotonic and 1-Lipschitz (slope
+<= 1 everywhere): no flat clipping, velocities never increase, per-frame
+steps only shrink. Heading yaw (bone rotations) is untouched.
 """
 from __future__ import annotations
 
@@ -392,6 +398,56 @@ def normalise_motion(joints: np.ndarray) -> tuple[np.ndarray, float, float]:
     return j, yaw0, floor
 
 
+# ── root airtime / drift caps (Round M4) ───────────────────────────────────
+# MoMask spin/leap clips put the hips up to ~1.6 m over standing height and
+# wander metres sideways; in the owner's floating window she flies out of
+# the canvas (live spin, sheet m3_spin_sheet.png, t=4.0..4.6 s: legs only).
+# The caps are SOFT: f(x) = cap − knee·ln(1+e^((cap−x)/knee)) (a C-infinity
+# soft minimum with x). Monotonic, slope = sigmoid <= 1 everywhere =>
+# 1-Lipschitz: no flat clipping, per-frame steps/velocities never grow, and
+# sub-knee motion (a 15 cm hop) passes through to well under a millimetre.
+MAX_RISE_M = 0.25     # max hips rise above the clip's own standing height
+MAX_DRIFT_M = 0.30    # max horizontal distance from the clip's start
+_CAP_KNEE_M = 0.03    # soft-knee width
+_CONTACT_FOOT_Y = 0.05  # lowest foot this close to the floor = grounded
+
+
+def _soft_cap(x: np.ndarray, cap: float,
+              knee: float = _CAP_KNEE_M) -> np.ndarray:
+    return cap - knee * np.logaddexp(0.0, (cap - np.asarray(x, float)) / knee)
+
+
+def cap_root_motion(hips_trans: np.ndarray, feet_low_y: np.ndarray,
+                    max_rise: float = MAX_RISE_M,
+                    max_drift: float = MAX_DRIFT_M) -> np.ndarray:
+    """Soft-cap the hips root track in place-safe fashion and return it.
+
+    hips_trans: (T, 3) offsets from the canonical rest hips; feet_low_y:
+    (T,) lowest foot joint height in the grounded joint space (floor = 0).
+    Vertical: rise above the clip's standing height (median hips height over
+    foot-contact frames; 25th percentile fallback for never-grounded clips)
+    is squeezed into max_rise. Horizontal: distance from the start frame is
+    squeezed into max_drift along its own direction. Rotations untouched."""
+    h = np.array(hips_trans, dtype=np.float64, copy=True)
+    fy = np.asarray(feet_low_y, dtype=np.float64)
+    contact = fy < _CONTACT_FOOT_Y
+    if int(contact.sum()) >= 2:
+        # 10th percentile, not the median: leap clips have airborne frames
+        # whose feet still graze the contact band (leg sweep), which would
+        # drag a median up and re-inflate the capped peak
+        base = float(np.percentile(h[contact, 1], 10))
+    else:  # swim/sit: no contact frames — the low quartile is the stance
+        base = float(np.percentile(h[:, 1], 25))
+    h[:, 1] = base + _soft_cap(h[:, 1] - base, max_rise)
+    drift = h[:, [0, 2]] - h[0, [0, 2]]
+    dist = np.linalg.norm(drift, axis=1)
+    capped = _soft_cap(dist, max_drift)
+    scale = np.divide(capped, dist, out=np.zeros_like(dist),
+                      where=dist > 1e-9)
+    h[:, [0, 2]] = h[0, [0, 2]] + drift * scale[:, None]
+    return h
+
+
 # ── the IK itself ──────────────────────────────────────────────────────────
 
 def _hips_global(j: np.ndarray) -> np.ndarray:
@@ -410,7 +466,8 @@ def _hips_global(j: np.ndarray) -> np.ndarray:
 
 
 def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
-                     loop: bool = False) -> dict:
+                     loop: bool = False, max_rise: float = MAX_RISE_M,
+                     max_drift: float = MAX_DRIFT_M) -> dict:
     """(T, 22, 3) joint positions -> VRMA-ready tracks.
 
     {"times": (T,) seconds, "fps", "duration",
@@ -557,10 +614,15 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
                 arr[T - 1 - i] = q_slerp(arr[T - 1 - i], arr[0], w)
 
     hips_trans = j[:, 0] - REST_HIPS.copy()
+    sole_y = j[:, [7, 8, 10, 11], 1].min(axis=1)
+    # Round M4 airtime/drift cap: BEFORE the floor/toe clamps, squeeze the
+    # root rise and lateral wander into the window-sized envelope (soft
+    # knee, continuous velocity). Grounded in-place clips are untouched.
+    hips_trans = cap_root_motion(hips_trans, sole_y, max_rise=max_rise,
+                                 max_drift=max_drift)
     # per-frame floor clamp: the global percentile anchor still leaves brief
     # sub-floor frames (spin load, landing crouch) — lift hips so the lowest
     # foot never goes under the floor. Grounded clips see a zero offset.
-    sole_y = j[:, [7, 8, 10, 11], 1].min(axis=1)
     hips_trans[:, 1] += np.maximum(0.0, -sole_y)
     if loop and T >= 5:
         k = max(2, T // 8)

@@ -404,3 +404,91 @@ def test_regressions_toe_sole_floor_clamp():
     lifted = hips.copy()
     lifted[:, 1] += lift
     assert np.all(R._sole_lift(rot, lifted, T) == 0.0), "clamp not converged"
+
+
+# ── Round M4: root airtime / drift caps ────────────────────────────────────
+
+def _rise_track(T: int, peak: float, air_lo: float, air_hi: float,
+                fps: int = 20) -> np.ndarray:
+    """Standing->leap->standing hips-rise profile (sin^2 window)."""
+    t = np.arange(T) / fps
+    w = (t >= air_lo) & (t <= air_hi)
+    rise = np.zeros(T)
+    rise[w] = peak * np.sin(np.pi * (t[w] - air_lo) / (air_hi - air_lo)) ** 2
+    return rise
+
+
+def test_cap_leap_peak_and_continuity():
+    """Synthetic 1.2 m leap: peak rise must land under max_rise (0.25 m)
+    with the soft knee, and the cap must never INCREASE any per-frame hips
+    step (1-Lipschitz: no velocity kick, no flat clipping)."""
+    T = 81
+    rise = _rise_track(T, 1.2, 0.5, 3.5)
+    hips = np.zeros((T, 3))
+    hips[:, 1] = rise
+    # feet tuck under the leap but never leave the floor region downward
+    feet = np.maximum(0.0, rise - 0.5)
+    out = R.cap_root_motion(hips, feet)
+    assert out[:, 1].max() <= 0.25 + 1e-6, out[:, 1].max()
+    assert out[:, 1].max() > 0.20, "soft cap must approach, not flatten low"
+    assert np.all(np.abs(np.diff(out[:, 1]))
+                  <= np.abs(np.diff(rise)) + 1e-12)
+    assert abs(out[0, 1]) < 1e-3 and abs(out[-1, 1]) < 1e-3  # stance kept
+
+
+def test_cap_hop_untouched():
+    """A 15 cm hop is far below the knee: it must pass through unchanged
+    within 1 cm (owner: only leaps get squeezed)."""
+    T = 61
+    rise = _rise_track(T, 0.15, 0.5, 2.0)
+    hips = np.zeros((T, 3))
+    hips[:, 1] = rise
+    feet = np.maximum(0.0, rise - 0.02)
+    out = R.cap_root_motion(hips, feet)
+    assert np.abs(out[:, 1] - rise).max() < 0.01
+    assert out[:, 1].max() > 0.14
+
+
+def test_cap_drift_horizon():
+    """1.5 m of straight-line wander compresses inside 0.30 m of the start,
+    per-frame steps never grow, and the first 20 cm stay put."""
+    T = 101
+    hips = np.zeros((T, 3))
+    hips[:, 0] = np.linspace(0.0, 1.5, T)
+    feet = np.zeros(T)
+    out = R.cap_root_motion(hips, feet)
+    dist = np.linalg.norm(out[:, [0, 2]] - out[0, [0, 2]], axis=1)
+    assert dist.max() <= 0.30 + 1e-6, dist.max()
+    assert np.all(np.abs(np.diff(out[:, 0]))
+                  <= np.abs(np.diff(hips[:, 0])) + 1e-12)
+    keep = hips[:, 0] < 0.2
+    assert np.abs(out[keep, 0] - hips[keep, 0]).max() < 0.001
+
+
+def test_cap_preserves_turn_and_rest_of_track():
+    """The cap is translation-only: a hips-yaw turn through
+    joints_to_tracks keeps its rotations identical to an uncapped run,
+    while its 1.0 m leap compresses and its 0.8 m wander lands inside."""
+    T = 80
+    t = np.arange(T) / 20.0
+    sweep = np.radians(400.0) * (0.5 - 0.5 * np.cos(2 * np.pi * t / t[-1]))
+    lift = _rise_track(T, 1.0, 0.5, 3.0)
+    joints = np.zeros((T, 22, 3))
+    for i in range(T):
+        joints[i] = R.fk_pose({"hips": q_rot((0, 1, 0), math.degrees(sweep[i]))},
+                              hips_offset=np.array([0.4 * t[i] / t[-1],
+                                                    lift[i], 0.0]))
+    cap = R.joints_to_tracks(joints)
+    ref = R.joints_to_tracks(joints, max_rise=10.0, max_drift=10.0)
+    for bone, qs in ref["rotations"].items():
+        assert np.abs(qs - cap["rotations"][bone]).max() < 1e-12, bone
+    # heading sweep survives the cap untouched (>= 300 deg gate)
+    hq = cap["rotations"]["hips"]
+    yaw = np.unwrap([2 * math.atan2(q[1], q[3]) for q in hq])
+    assert math.degrees(yaw.max() - yaw.min()) >= 300.0
+    ht_cap, ht_ref = cap["hips_translation"], ref["hips_translation"]
+    stance = np.median(np.concatenate([ht_cap[:3, 1], ht_cap[-3:, 1]]))
+    assert (ht_cap[:, 1] - stance).max() <= 0.26, (ht_cap[:, 1] - stance).max()
+    assert (ht_ref[:, 1] - stance).max() > 0.8  # uncapped really leapt
+    drift_cap = np.linalg.norm(ht_cap[:, [0, 2]] - ht_cap[0, [0, 2]], axis=1)
+    assert drift_cap.max() <= 0.31
