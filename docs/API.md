@@ -1643,6 +1643,23 @@ stripped); the motion service itself (MoMask → VRMA, repo `motion/`) speaks
 ms, vrma_b64}` with bearer auth, and refuses with `503 gpu busy` — which
 she reports as "try again shortly".
 
+**Whole-body turn moves (docs/SELF_ANIMATION.md Round M3):** requests for
+spin/twirl/turn-around/dance/walk-style moves are matched deterministically
+(including a short "yes please!" that confirms a move ask from the previous
+user turn) and pre-select `generate_animation` via a system hint carrying
+the owner's words. Keyframes **cannot** turn the whole body (no root-yaw
+channel; hips Y clamps to ±60°), so `create_animation` with a turn-shaped
+name/description is *redirected* to `generate_animation` while the service
+is healthy (result says `redirected_from` + `kind:"vrma"`) and fails with a
+plain tool error naming `generate_animation` while it is down; keyframe
+lint adds the same hint. Turn descriptions are generated from a **screened
+prompt+seed** pinned in `hub/animations.py` (`TURN_MOVE_PROMPT/SEED/
+SECONDS`, screened over a live prompt×seed sweep; MoMask is deterministic
+per seed) because the raw rewrite only half-turns on most seeds. A reply
+that narrates a spin/twirl (`*does the little spin…*`, "I just spun
+around") while no turning clip ran this turn is re-run once by the claim
+guard — even when a keyframe tool was called.
+
 ## Voice & audio (docs/VOICE.md)
 
 The **hub is the only component that talks to Breeze-TTS-2** (the GPU-side
@@ -1910,7 +1927,7 @@ Built-in hub tools:
 | `fetch_page` | GET a URL, extract readable text (title + paragraphs/heads/lists, ≤ 20 000 chars, ≤ 10 MB, ≤ 20 s). Refuses loopback/private IPs unless `allow_private_fetch` |
 | `get_time` | hub clock as ISO-8601 with UTC offset |
 | `create_animation` / `keep_animation` / `delete_animation` / `list_animations` / `adapt_animation` | custom animation craft (see *Custom animations* below); `delete_animation` defaults to `ask` |
-| `generate_animation` | text-to-motion generation (Round M2, docs/SELF_ANIMATION.md): saves a model-independent VRMA draft via the motion service and carries its preview. Offered ONLY while `RIKO_MOTION_URL`+`RIKO_MOTION_KEY` are set and the service's cached `/health` is ok (re-checked at most every 60 s); PREFERRED over `create_animation` for "make up / invent / generate a move" asks |
+| `generate_animation` | text-to-motion generation (Round M2, docs/SELF_ANIMATION.md): saves a model-independent VRMA draft via the motion service and carries its preview. Offered ONLY while `RIKO_MOTION_URL`+`RIKO_MOTION_KEY` are set and the service's cached `/health` is ok (re-checked at most every 60 s); PREFERRED over `create_animation` for "make up / invent / generate a move" asks AND for whole-body turn/travel moves (spin, twirl, turn around, dance, walk — Round M3; a turn-shaped `create_animation` doc is redirected here) |
 | `spotify_play` / `spotify_control` / `spotify_now_playing` / `spotify_devices` / `spotify_transfer` / `spotify_like_current` / `spotify_playlists` | music over the Spotify Web API (see *Spotify* above); **not offered** until Spotify is configured, always listed for permissions |
 | `reading_list` | in-progress read-aloud bookmarks → `{message, items:[…]}` (see *Read aloud* above); reads the hub store only, never wakes a desktop |
 

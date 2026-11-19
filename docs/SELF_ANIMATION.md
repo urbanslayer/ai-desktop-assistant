@@ -565,7 +565,7 @@ VRMA clips (`motion.playGesture` with a clip), not at VRMA itself, so it is fixe
 `desktop.py`, `client/**`, `motion/**` (+ the eve riko-motion redeploy), `tests/test_motion_*`,
 `tests/test_custom_anim*`/new desktop tests, README; M2-client owns the capture slot.
 
-### Live issue: "do a spin" → a jump with arms up, no spin (owner report 2026-11-19) — round M3 (queued)
+### Live issue: "do a spin" → a jump with arms up, no spin (owner report 2026-11-19) — round M3 (implemented, see below)
 
 Evidence (hub tools log #170, history #784–#787, persona jahoda): the motion service was healthy (the hub polled its
 `/health` in that window) so `generate_animation` should have been offered, but the model called the Tier-1
@@ -584,3 +584,40 @@ do. Required (M3):
    once (existing guard chain), and the speech cleaner already drops `*…*` stage directions from TTS (check).
 4. Prove with the live service: "can you do a spin for me?" → `generate_animation` → VRMA whose hips yaw covers
    ≥ 300° → page capture on Jahoda shows her facing away mid-clip and back at the end.
+
+### Round M3 implemented (2026-11-19, `m3-spin`)
+
+- **Matcher (`hub/intents.py`)**: `detect_full_body_move_request` (order-based `_TURN_MOVE_CASES` behind a
+  politeness prefix + a negative list: mentions/past-tense/noun-objects/music-"spin me a track" never fire;
+  returns `turn`/`travel`) and `detect_move_confirm` for the real two-turn flow (#784 ask → #785 offer → #786
+  "yes please!"): `hub/server.py` carries a matched ask across one prose-offer assistant turn (only when that
+  turn ran NO animation tool) and injects `turn_move_hint` with the owner's verbatim words, pre-selecting
+  `generate_animation`. The invent-guard twin also nets turn asks answered in prose.
+- **Redirect / refusal (`hub/tools/animation_tools.py`)**: a `create_animation` doc whose name/description
+  promises a turn (or whose clean tracks actually sweep hips Y ≥ 300°) never stores keyframes — with a healthy
+  service it runs `generate_animation` instead (result carries `redirected_from` + a note; stored as a `vrma`
+  row), with the service DOWN it fails with `turn_keyframe_refusal` — a plain error naming `generate_animation`
+  — instead of shipping the `little_spin` twist (tools log #170). Keyframe lint adds the same hint for
+  turn-authored docs (`hub/animations.py`).
+- **Screened prompt**: MoMask output varies WILDLY per seed — the 30-run live prompt×seed sweep
+  (`hips` heading-yaw on the final `.vrma`, service deterministic per seed) left only 5/30 combos turning a
+  full circle. Pinned winner `TURN_MOVE_PROMPT = "a person does a spin"` + `TURN_MOVE_SEED = 1` (+4 s):
+  one continuous sweep, heading-yaw path 503.6° / sweep 432.5°, peak 427.8° away at 2.25 s, ends 11.6° off
+  front — `turn_move_override` swaps it in for turn descriptions in `generate_animation`, and the tool's
+  result carries `motion_prompt` so the swap is visible in the tools log.
+- **Claim guard (`hub/server.py`)**: `claims_turn_move` catches `*does the little spin … full hip-driven
+  twirl*` narration and "I just spun around" claims; a reply that narrates a turn when nothing that can turn
+  ran this turn (no vrma preview, no successful `generate_animation`, no vrma tag) is re-run ONCE with the
+  claim nudge — including the live shape where a `create_animation` call did run but only produced keyframes.
+  `*…*` stage directions were already dropped from TTS (`hub/speech.py` untouched; shared table case added:
+  "spin stage direction not spoken").
+- **Tests**: `tests/test_hub_spin.py` (18 tests: transcript positives incl. #784 verbatim + negatives;
+  two-turn carry; redirect healthy / honest error down; screened prompt+seed passthrough; claim-guard fire/
+  silence paths) and one `tests/data/speech_cases.json` case.
+- **Live proof (item 4)**: scratch hub (`python -m hub.server`, fake LLM, live eve service):
+  "can you do a spin for me?" → hint in system prompt ✓ → `generate_animation` → `little_spin` stored as
+  `vrma`, preview action carried → measured on the hub-served bytes: path **503.6°**, sweep **432.5°**, away
+  **427.8°** at 2.25 s, end offset **−11.6°** (≥ 300° gate) ✓; a direct repeat of prompt+seed returned a
+  byte-identical clip (determinism) ✓. One muted headless capture on Jahoda (scratch `m3/cap_spin`, sheet
+  `m3_spin_sheet.png`): `t004.02s` back-view (~180°,
+  no face), `t004.62s` back-side (~135°), `t005.22s` profile, `t005.82s` onward front-facing ✓.
