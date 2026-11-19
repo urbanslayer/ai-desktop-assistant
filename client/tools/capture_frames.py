@@ -1341,6 +1341,13 @@ class Handler(SimpleHTTPRequestHandler):
     audio_clips = []
     clip_wav = b""
 
+    # the vrma scenario releases its queued event only once the page has
+    # POSTed /control/body-capabilities — that fires at the END of attach,
+    # after rebuildClips + director.library teach the .vrma names, so a say
+    # action can never arrive before its gesture exists (unknown-action drop)
+    woken = False
+    gate_attach = False
+
     @classmethod
     def active_pid(cls):
         now = time.monotonic() - cls.t0
@@ -1427,6 +1434,8 @@ class Handler(SimpleHTTPRequestHandler):
             # record control-plane POSTs (/control/touch, /control/sit-state,
             # /control/bbox …) so the harness run doubles as seam evidence
             if self.path.startswith("/control/"):
+                if self.path.startswith("/control/body-capabilities"):
+                    Handler.woken = True
                 with open(os.path.join(self.outdir, "touch-log.jsonl"), "a") as f:
                     f.write(json.dumps({"t": round(time.monotonic() - self.t0, 2),
                                         "path": self.path, "body": body[:2000]}) + "\n")
@@ -1463,6 +1472,8 @@ class Handler(SimpleHTTPRequestHandler):
         return self._json({"ok": True})
 
     def _due(self):
+        if Handler.gate_attach and not Handler.woken:
+            return []
         now = time.monotonic() - self.t0
         due = [ev for (at, ev) in self.queue if at <= now]
         # Handler.queue is a CLASS attr and ThreadingHTTPServer makes a fresh
@@ -1763,10 +1774,11 @@ def main():
         if not Handler.vrmas:
             ap.error("the vrma scenario needs --vrma NAME=PATH")
         Handler.serve_custom = False   # the name must resolve to the VRMA clip
-        # late enough that the rig has definitely woken on swiftshader;
-        # capture secs are anchored to wake, budget ~25 s load headroom
+        # delivered the instant the page reports its body (attach done => the
+        # .vrma name is in the director library on ANY rig, at ANY load time)
+        Handler.gate_attach = True
         Handler.queue = [
-            (6.5, {"type": "say", "text": "Look what I practised!",
+            (0.0, {"type": "say", "text": "Look what I practised!",
                     "emotion": "happy", "seconds": 3,
                     "actions": [{"name": n, "at": 0.2}
                                 for n in Handler.vrmas]}),
