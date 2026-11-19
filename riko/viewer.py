@@ -25,6 +25,7 @@ import threading
 import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 from riko import appstate, hub_client, roam, shortcuts
 from riko.config import ROOT
@@ -158,13 +159,22 @@ class _Handler(SimpleHTTPRequestHandler):
             )
             return self._send(json.dumps({"animations": anims}).encode(), "application/json")
         if path == "/custom-animations.json":
-            # Custom keyframe animations (docs/SELF_ANIMATION.md): the
-            # desktop's cache of the ACTIVE persona's hub list — refreshed at
-            # startup, on persona switches and on `animations_changed`. The
-            # page re-requests it when the bridge sends custom-animations:reload.
+            # Custom animations (docs/SELF_ANIMATION.md): the desktop's cache
+            # of the ACTIVE persona's hub list — refreshed at startup, on
+            # persona switches and on `animations_changed`. The page
+            # re-requests it when the bridge sends custom-animations:reload.
+            # Round M2: entries carry kind 'keyframes'|'vrma'; vrma entries
+            # point at /custom-vrma/<name>.vrma served from the same cache.
             return self._send(json.dumps(
-                {"animations": hub_client.custom_animations()}).encode(),
+                {"animations": hub_client.custom_animation_entries()}).encode(),
                 "application/json")
+        if path.startswith("/custom-vrma/"):
+            # generated animation files (Round M2): desktop-cached hub bytes
+            data = hub_client.custom_vrma_bytes(
+                unquote(path[len("/custom-vrma/"):]).removesuffix(".vrma"))
+            if data is None:
+                return self._send(b"{}", "application/json", status=404)
+            return self._send(data, "model/gltf-binary")
         if path != "/next":
             return super().do_GET()  # the page and the voice clip, from client/
         _page_last_seen = time.monotonic()

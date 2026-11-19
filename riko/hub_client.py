@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
@@ -112,14 +113,30 @@ class HubClient:
         return self._json("POST", "/api/active", json={"persona": name_or_id})
 
     def persona_animations(self, persona_id):
-        """Custom keyframe animations (docs/SELF_ANIMATION.md) the owner made
-        for this persona: current model, every upload status the hub serves.
-        Returns the list (possibly empty); the hub owns validation."""
+        """Custom animations (docs/SELF_ANIMATION.md) the owner made for this
+        persona: current model, every upload status the hub serves. Round M2
+        rows carry `kind` ("keyframes" | "vrma"; old hubs have none = keyframes)
+        and vrma rows additionally have duration_s/loop and a file at
+        `animations/{name}/vrma`. Returns the list (possibly empty)."""
         data = self._json("GET",
                           f"/api/personas/{persona_id}/animations"
                           f"?model=current&status=all")
         anims = data.get("animations") if isinstance(data, dict) else data
         return [a for a in (anims or []) if isinstance(a, dict)]
+
+    def animation_vrma(self, persona_id, name):
+        """The .vrma bytes of one generated (kind=vrma) animation row, or
+        None when the hub has no file for it (404 = keyframe row / old hub)."""
+        path = (f"/api/personas/{quote(str(persona_id), safe='')}"
+                f"/animations/{quote(str(name), safe='')}/vrma")
+        try:
+            r = self._call("GET", path, timeout=30)
+        except HubError as e:
+            if getattr(e, "status", None) in (404, 405):
+                return None
+            raise
+        data = r.content
+        return data if data[:4] == b"glTF" else None
 
     def chat(self, text, source="desktop", persona=None, voice=False,
              speak_client=False):
@@ -499,6 +516,14 @@ def set_on_persona_change(fn):
 # viewer (GET /custom-animations.json) and reloads on `custom-animations:reload`.
 _custom_animations: list = []
 _on_custom_animations = None  # desktop.py sets fn(count); fires after a refresh
+# Round M2: generated (kind=vrma) rows carry a real .vrma file. The desktop
+# downloads it into the avatar cache dir (name + created_at = the cache key)
+# and the viewer serves it at /custom-vrma/<name>.vrma. The page POSTs
+# /control/animation-ready once it has fetched + parsed a name, which is what
+# the preview/reply hold in session.py waits on before saying (docs contract:
+# "held until that file is cached and the page has registered it").
+_ready_events: dict = {}
+_ready_lock = threading.Lock()
 
 
 def set_on_custom_animations(fn):
@@ -508,6 +533,87 @@ def set_on_custom_animations(fn):
 
 def custom_animations():
     return list(_custom_animations)
+
+
+def _vrma_filename(name, created_at=""):
+    safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(name))
+    stamp = "".join(c if c.isdigit() else "" for c in str(created_at))[:20]
+    return f"custom-vrma__{safe}__{stamp}.vrma"
+
+
+def custom_animation_entries():
+    """What GET /custom-animations.json serves: keyframe rows as-is, vrma
+    rows as {name, kind: 'vrma', url, duration_s, loop} (docs/SELF_ANIMATION.md
+    Round M2 seam). Only rows whose file is actually cached get a url."""
+    out = []
+    cache = get().cache_dir
+    for a in _custom_animations:
+        kind = a.get("kind") or "keyframes"
+        if kind != "vrma":
+            out.append(a)
+            continue
+        f = cache / _vrma_filename(a.get("name"), a.get("created_at", ""))
+        if not f.exists():
+            continue  # never downloaded (hub down / old hub): don't advertise
+        out.append({"name": a.get("name"), "kind": "vrma",
+                    "url": f"/custom-vrma/{quote(str(a.get('name')), safe='')}.vrma",
+                    "duration_s": float(a.get("duration_s") or 0),
+                    "loop": bool(a.get("loop"))})
+    return out
+
+
+def custom_vrma_bytes(name):
+    """Cached .vrma bytes for a viewer request, or None (→ 404)."""
+    for a in _custom_animations:
+        if (a.get("kind") == "vrma" and a.get("name") == name
+                and str(a.get("status") or "kept") in ("draft", "kept")):
+            f = get().cache_dir / _vrma_filename(name, a.get("created_at", ""))
+            try:
+                return f.read_bytes()
+            except OSError:
+                return None
+    return None
+
+
+def ensure_vrma_cached(persona_id, name):
+    """Download one vrma row's file unless it is already cached for its
+    current created_at. True when the file is on disk afterwards."""
+    row = next((a for a in _custom_animations
+                if a.get("kind") == "vrma" and a.get("name") == name), None)
+    if row is None:
+        return False
+    f = get().cache_dir / _vrma_filename(name, row.get("created_at", ""))
+    if f.exists() and f.stat().st_size > 12:
+        return True
+    data = get().animation_vrma(persona_id, name)
+    if not data:
+        return False
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".part")
+        tmp.write_bytes(data)
+        tmp.replace(f)
+    except OSError:
+        return False
+    print(f"[animations] cached {len(data)} B vrma for '{name}'")
+    return True
+
+
+def mark_animation_ready(name):
+    """The page POSTs /control/animation-ready after it fetched + parsed a
+    name (vrma clips especially: parsing + clip building is async)."""
+    with _ready_lock:
+        ev = _ready_events.setdefault(str(name), threading.Event())
+        ev.set()
+
+
+def wait_animation_ready(name, timeout=4.0):
+    """Session-thread hold: True once the page registered `name` (or it was
+    already registered), False on timeout (the caller plays anyway — a slow
+    parse must not silence the reply)."""
+    with _ready_lock:
+        ev = _ready_events.setdefault(str(name), threading.Event())
+    return ev.wait(timeout)
 
 
 def refresh_custom_animations():
@@ -527,6 +633,21 @@ def refresh_custom_animations():
               f"(keeping {len(_custom_animations)} cached)")
         return False
     _custom_animations = anims
+    # Round M2: pull every vrma row's file so /custom-vrma/ can serve it the
+    # moment the page reloads its list (failures keep the old file on disk).
+    stale = set()
+    for a in anims:
+        if a.get("kind") == "vrma" and a.get("name"):
+            stale.add("custom-vrma__" + _vrma_filename(a["name"], "")
+                      [len("custom-vrma__"):].replace(".vrma", ""))
+            if not ensure_vrma_cached(pid, a["name"]):
+                print(f"[animations] vrma '{a['name']}' not cached yet")
+    for f in list(get().cache_dir.glob("custom-vrma__*.vrma")):  # deleted rows
+        if not any(f.name.startswith(p + "_") for p in stale):
+            try:
+                f.unlink()
+            except OSError:
+                pass
     print(f"[animations] {len(anims)} custom animation(s) for persona {pid}")
     if _on_custom_animations:
         try:

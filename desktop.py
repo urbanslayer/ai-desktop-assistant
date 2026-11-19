@@ -2026,6 +2026,12 @@ def main():
             session.talk_start()
         elif cmd == "talk-stop":
             session.talk_stop()
+        elif cmd == "animation-ready":
+            # page fetched + parsed a generated (vrma) animation and put it
+            # in the director library (Round M2 preview hold handshake)
+            name = str(args.get("name", "")).strip()
+            if name:
+                hub_client.mark_animation_ready(name)
         elif cmd == "forget":
             session.forget()
         elif cmd == "persona":

@@ -1671,16 +1671,41 @@
       });
     }
     let lastExpression = null;
-    // ── custom keyframe animations (docs/SELF_ANIMATION.md) ───────────
-    // The desktop owns the list (hub cache -> /custom-animations.json); the
-    // page only validates what it gets and plays them through the pose
-    // layer — never through the gesture library / motion clips.
+    // ── custom animations (docs/SELF_ANIMATION.md) ─────────────────────
+    // The desktop owns the list (hub cache -> /custom-animations.json).
+    // kind 'keyframes' plays through the pose layer; kind 'vrma' (Round M2,
+    // generated clips) is fetched + parsed EXACTLY like a client/animations/
+    // drop-in above — one shared vrmas/clips set, so persona switches rebuild
+    // them too — and registered in the director library with its REAL
+    // duration (the WHOLE clip plays; motion.js holds/loops it until the
+    // next action, no fixed gesture budget).
     const customAnims = new Map();
+    const customVrmas = new Map();   // name -> {url, loop, duration_s}
     function setCustomAnimations(list) {
       customAnims.clear();
+      const keep = new Set();
       for (const a of Array.isArray(list) ? list : []) {
-        if (a && typeof a.name === 'string'
-            && validateAnimation(a).length === 0) customAnims.set(a.name, a);
+        if (!a || typeof a.name !== 'string') continue;
+        if (a.kind === 'vrma' && typeof a.url === 'string') {
+          keep.add(a.name);
+          const prev = customVrmas.get(a.name);
+          customVrmas.set(a.name, a);
+          const dur = Number(a.duration_s);
+          if (Number.isFinite(dur) && dur > 0) {
+            // register NOW so a same-turn say() passes name validation;
+            // loadCustomVrma replaces the timing with the clip's own below
+            director.library({ [a.name]: { loop: !!a.loop, duration: dur } });
+          }
+          if (!prev || prev.url !== a.url) loadCustomVrma(a);
+          continue;
+        }
+        if (validateAnimation(a).length === 0) customAnims.set(a.name, a);
+      }
+      for (const name of [...customVrmas.keys()]) {   // deleted on the hub
+        if (keep.has(name)) continue;
+        customVrmas.delete(name);
+        delete vrmas[name];
+        delete clips[name];
       }
       // Reply actions from the hub name these by name (docs/SELF_ANIMATION.md,
       // live bug: "[director] unknown action 'cheeky_swayer' — ignored"): the
@@ -1690,6 +1715,34 @@
       // timing; the applyAction custom branch below still plays the keyframes.
       director.library(Object.fromEntries([...customAnims.values()]
         .map((a) => [a.name, { loop: !!a.loop, duration: a.duration_s }])));
+    }
+    async function loadCustomVrma(a) {
+      try {
+        const res = await fetch(a.url, { cache: 'no-store' });
+        if (!res.ok) return;
+        const gltf = await new Promise((ok, bad) =>
+          loader.parse(await res.arrayBuffer(), '', ok, bad));
+        const vrma = gltf.userData.vrmAnimations?.[0];
+        if (!vrma) return;
+        vrmas[a.name] = vrma;
+        if (vrm) {
+          clips[a.name] = { clip: createVRMAnimationClip(vrma, vrm),
+                            loop: vrma.meta ? !!vrma.meta.loop : !!a.loop,
+                            tracker: vrma.lookAtTracker || null };
+          // the real duration from the parsed clip (contract: play it whole)
+          director.library({ [a.name]: { loop: clips[a.name].loop,
+                                         duration: clips[a.name].clip.duration } });
+          reportBody();
+        }
+      } catch (e) {
+        console.warn('[custom] vrma load failed', a.name, e);
+      } finally {
+        // desktop hold handshake (Round M2): the say/preview waits on this
+        fetch('/control/animation-ready', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: a.name }),
+        }).catch(() => {});
+      }
     }
     async function loadCustomAnimations() {
       try {

@@ -472,6 +472,7 @@ class Session:
             if key in self._action_played:  # ring replay / double delivery
                 return
             self._action_played.append(key)
+        self._hold_for_vrma(actions)  # vrma previews wait for file + page (M2)
         viewer.emit("actions", actions=actions)
 
     def _on_hub_event(self, kind, ev):
@@ -767,6 +768,23 @@ class Session:
         else:
             self._gate_window.restart()
 
+    def _hold_for_vrma(self, actions):
+        """Round M2 (docs/SELF_ANIMATION.md): a reply/preview action that
+        carries `vrma_url` is held until that file is desktop-cached AND the
+        page has fetched, parsed and registered it — so the same-turn preview
+        gesture plays the clip instead of losing the race. The page confirms
+        registration through POST /control/animation-ready (desktop.py →
+        hub_client.mark_animation_ready). Bounded: a page that never confirms
+        still gets the reply after the timeout."""
+        names = [str(a.get("name")) for a in actions
+                 if isinstance(a, dict) and a.get("vrma_url") and a.get("name")]
+        if not names:
+            return
+        hub_client.refresh_custom_animations()  # the fetch: list + vrma files
+        for name in names:
+            if not hub_client.wait_animation_ready(name, timeout=4.0):
+                print(f"[animations] page did not confirm '{name}' in time")
+
     def _speak(self, answer, audio_url=None, emotion="neutral", actions=None,
                speech=None, after_speech=None):
         """Bubble + voice for one reply. The bubble always shows the full
@@ -775,6 +793,8 @@ class Session:
         `after_speech` (if not None) is a once-callable that runs when this
         speech run is OVER — clip ended, speech skipped, TTS failed, viewer
         error or page timeout (docs/SOLOIST.md deferred music start)."""
+        if actions:
+            self._hold_for_vrma(actions)
         persona = hub_client.active_persona() or {}
         print(f"{persona.get('name', 'Riko')}: {answer}")
         try:
