@@ -54,12 +54,14 @@ class EpubExtractor(Extractor):
         opf_dir, opf_path = self._opf_dir_and_root(zf)
         root = ET.fromstring(zf.read(opf_path))
         manifest, spine, metadata = {}, [], root.find(_OPF + "metadata")
-        for item in root.find(_OPF + "manifest") or ():
+        manifest_el = root.find(_OPF + "manifest")
+        for item in () if manifest_el is None else manifest_el:
             href = item.get("href") or ""
             manifest[item.get("id")] = (posixpath.normpath(
                 posixpath.join(opf_dir, href)),
                 item.get("media-type", ""), item.get("properties", ""))
-        for item in root.find(_OPF + "spine") or ():
+        spine_el = root.find(_OPF + "spine")
+        for item in () if spine_el is None else spine_el:
             idref = item.get("idref")
             if idref and idref in manifest:
                 spine.append(idref)

@@ -17,15 +17,30 @@ from dataclasses import dataclass, field
 
 # Conservative sentence split: after . ! ? … (plus CJK 。！？) possibly closed
 # by a quote/bracket, when the next character starts a new clause. Decimal
-# points, initials ("T."), and file names never split (the lookbehind needs
-# whitespace or a closer before the mark).
-_SENT_SPLIT = re.compile(
-    r"""(?<=[.!?\u3002\uff01\uff1f\u2026])   # ends on a sentence terminator
-        [\"'\u201d\u2019)\]\u300d\u300f]*     # trailing closers belong to the sentence
-        (?=\s|$)                              # then a space or the end
-    """,
-    re.VERBOSE,
-)
+# points, initials ("T."), and file names never split (a terminator only
+# cuts when what follows — past any closing marks — is whitespace or the end).
+_TERMINATORS = ".!?\u3002\uff01\uff1f\u2026"
+_TRAILING = '"\u201d\u2019\')]}'.replace("x", "x")  # chars: " ' ” ’ ) ] }
+
+
+def _scan_sentences(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] in _TERMINATORS:
+            j = i + 1
+            while j < n and text[j] in _TRAILING:
+                j += 1
+            if j == n or text[j] in " \t\n":
+                parts.append(text[start:j])
+                start = j
+                i = j
+                continue
+        i += 1
+    if start < n:
+        parts.append(text[start:])
+    return parts
 
 # "St." "Dr." "U.S." "e.g." never end a sentence when they are the LAST token
 # before the candidate boundary (whole-token check, case-insensitive, dotted
@@ -38,6 +53,8 @@ _ABBREV = {
     "e.g", "i.e", "cf", "inc", "ltd", "co", "corp", "l.l.c", "jr", "sr",
     "dept", "univ", "govt", "est", "sec", "sgt", "capt", "hon", "jr.",
 }
+# dotted spellings normalise: "U.S." == "US", "e.g." == "eg"
+_ABBREV_NODOT = {t.replace(".", "") for t in _ABBREV}
 _TRAILING = '"\u201d\u2019\')]}'.replace("x", "x")  # chars: " ' ” ’ ) ] }
 
 
@@ -46,9 +63,8 @@ def _looks_abbreviated(prev_sentence: str) -> bool:
     words = re.split(r"\s+", prev_sentence.strip().rstrip(_TRAILING))
     if not words:
         return False
-    token = words[-1].strip(_TRAILING).rstrip(".").lower()
-    token = token.replace(".", "")
-    return token in _ABBREV
+    token = words[-1].strip(_TRAILING).lower().replace(".", "")
+    return token in _ABBREV_NODOT
 
 
 def split_sentences(text: str) -> list[str]:
@@ -57,10 +73,9 @@ def split_sentences(text: str) -> list[str]:
     text = text.strip()
     if not text:
         return []
-    parts = _SENT_SPLIT.split(text)
-    # The closers were eaten from the NEXT fragment's start only when the
-    # split happened after them; re-join fragments that ended on an
-    # abbreviation ("... U.S" + " The flag ...").
+    parts = _scan_sentences(text)
+    # Re-join fragments that ended on an abbreviation ("... U.S." + "The flag
+    # ..." came apart at a boundary the scanner could not see the context of).
     out: list[str] = []
     for part in parts:
         if part is None:

@@ -70,27 +70,24 @@ def _chapter_list(path):
 
 
 def _range_iter(path, start, end):
+    """Paragraphs for lines [start, end): wrapped lines flow together."""
+    buf: list[str] = []
     for i, line in enumerate(stream_lines(path)):
         if i >= end:
             break
         if i < start:
             continue
         s = line.strip()
-        if is_heading_line(s):
-            yield para(s, "heading")
-        elif s and not _is_page_line(s):
-            yield from _flow([s])
-
-
-def _flow(lines):
-    # merge consecutive non-blank lines into flowed paragraphs
-    buf: list[str] = []
-    for ln in lines:
-        if not ln.strip():
+        if not s:
             yield from _emit(buf)
             buf = []
-        else:
-            buf.append(ln.strip())
+            continue
+        if is_heading_line(s):
+            yield from _emit(buf)
+            buf = []
+            yield para(s, "heading")
+        elif not _is_page_line(s):
+            buf.append(s)
     yield from _emit(buf)
 
 
