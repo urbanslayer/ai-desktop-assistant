@@ -38,8 +38,11 @@ READING_SETTINGS_DEFAULTS = {"max_upload_mb": 512}
 CONTROL_GATE_WINDOW_SECONDS = 12 * 3600
 
 
-def control_gate_ok(bookmark: "dict | None", action: str,
-                    now: "datetime.datetime | None" = None) -> bool:
+def within_control_window(bookmark: "dict | None",
+                          now: "datetime.datetime | None" = None) -> bool:
+    """Age half of control_gate_ok: the bookmark's last_read_at is inside
+    the live-session window. A reading-state question with no desktop to
+    ask falls back to the hub's own bookmark — only while it is fresh."""
     if not isinstance(bookmark, dict):
         return False
     last = str(bookmark.get("last_read_at") or "")
@@ -51,7 +54,14 @@ def control_gate_ok(bookmark: "dict | None", action: str,
         return False
     now = now or datetime.datetime.now(datetime.timezone.utc)
     age = (now - then).total_seconds()
-    if age > CONTROL_GATE_WINDOW_SECONDS or age < -60:  # clock skew margin
+    return age <= CONTROL_GATE_WINDOW_SECONDS and age >= -60
+
+
+def control_gate_ok(bookmark: "dict | None", action: str,
+                    now: "datetime.datetime | None" = None) -> bool:
+    if not isinstance(bookmark, dict):
+        return False
+    if not within_control_window(bookmark, now=now):
         return False
     need = ("paused",) if action == "resume" else ("reading",)
     return bookmark.get("status") in need

@@ -600,6 +600,123 @@ def test_resume_signal_delivered_with_online_client(hub_ws):
     assert r2.status_code == 404
 
 
+# ── reading-STATE honesty (live bug 2026-11-19: false 'it's reading now') ──
+
+STATUS_TOOLS = READ_TOOLS + [
+    {"name": "reading_status", "risk": "read",
+     "description": "Report the desktop read-aloud state (read-only)",
+     "parameters": {"type": "object", "properties": {}}},
+]
+
+
+def answer_state(state="idle"):
+    def answer(req):
+        if req["tool"] == "reading_status":
+            if state == "idle":
+                return {"ok": True, "result": {
+                    "state": "idle", "title": None, "progress": None,
+                    "message": "Nothing is reading right now."}}
+            return {"ok": True, "result": {
+                "state": state, "title": "Dune", "progress": 0.137,
+                "message": "Reading Dune (chapter 3 of 24, 14% read)."}}
+        return answer_ok(req)
+    return answer
+
+
+def test_status_question_reads_state_and_injects(hub_ws):
+    hub, llm, desk = hub_ws([{"content": "Nothing is reading right now."}],
+                            tools=STATUS_TOOLS, answer=answer_state("idle"))
+    res = chat(hub, "have you read it out?")
+    assert res["reply"] == "Nothing is reading right now."
+    calls = [r for r in desk.seen if r["tool"] == "reading_status"]
+    assert len(calls) == 1 and calls[0]["arguments"] == {}
+    assert res["tools_used"] and res["tools_used"][0]["auto"] is True
+    assert res["tools_used"][0]["tool"].endswith("__reading_status")
+    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    assert "reading_status" in sysmsg and '"idle"' in sysmsg
+    assert "ONE short honest line" in sysmsg
+    # the state read is auditable in the tool log, logged auto
+    log = requests.get(f"{api(hub)}/api/tools/log", timeout=10).json()["entries"]
+    entry = [e for e in log if e["tool"].endswith("__reading_status")][0]
+    assert entry["approval"].startswith("auto") and entry["ok"] is True
+
+
+def test_status_claim_guard_retries_once(hub_ws):
+    # the live #777/#779 shape: she claims 'It's reading right now.' while
+    # the desktop says idle -> one retry with the state nudge
+    hub, llm, desk = hub_ws(
+        [{"content": "It's reading right now."},
+         {"content": "Sorry — nothing is reading; it finished."}],
+        tools=STATUS_TOOLS, answer=answer_state("idle"))
+    res = chat(hub, "are you reading?")
+    assert res["reply"] == "Sorry — nothing is reading; it finished."
+    assert len(llm.chat_requests) == 2
+    nudge = llm.chat_requests[1]["messages"][-1]["content"]
+    assert "'idle'" in nudge
+    # the state is read once: the retry re-uses the injected truth
+    assert len([r for r in desk.seen if r["tool"] == "reading_status"]) == 1
+
+
+def test_status_claim_allowed_while_reading(hub_ws):
+    hub, llm, desk = hub_ws(
+        [{"content": "It's reading right now — Dune, chapter three."}],
+        tools=STATUS_TOOLS, answer=answer_state("reading"))
+    res = chat(hub, "is it still reading?")
+    assert res["reply"] == "It's reading right now — Dune, chapter three."
+    assert len(llm.chat_requests) == 1
+
+
+def test_status_read_failure_stays_honest(hub_ws):
+    def boom(req):
+        if req["tool"] == "reading_status":
+            return {"ok": False, "error": "desktop offline"}
+        return answer_ok(req)
+    hub, llm, desk = hub_ws(
+        [{"content": "I can't see the reading state right now."}],
+        tools=STATUS_TOOLS, answer=boom)
+    chat(hub, "did you finish?")
+    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    assert "desktop offline" in sysmsg
+    assert "cannot see the reading state" in sysmsg
+
+
+def test_offline_status_falls_back_to_fresh_bookmark(hub_ws):
+    # no reading_status offered: the hub's own fresh bookmark is the truth
+    hub, llm, desk = hub_ws([{"content": "It's reading right now."},
+                             {"content": "It finished a bit ago, actually."}],
+                            tools=READ_TOOLS)
+    for status, prog in (("reading", 0.5), ("finished", 1.0)):
+        r = requests.put(f"{api(hub)}/api/reading/{DOC}",
+                         json=bm(status=status, progress=prog), timeout=10)
+        assert r.status_code == 200, r.text
+    res = chat(hub, "are you reading?")
+    assert res["reply"] == "It finished a bit ago, actually."
+    assert [r for r in desk.seen
+            if r["tool"] == "reading_status"] == []
+
+
+def test_status_vocab():
+    d = intents.detect_reading_status_question
+    for line in ("have you read it out?", "are you reading?",
+                 "are you still reading it", "is it reading?",
+                 "is the book still playing", "did you finish?",
+                 "have you started reading?", "what are you reading?",
+                 "did you read speaking_test out loud?",
+                 "are you reading right now?", "did you read it aloud?"):
+        assert d(line) is not None, line
+    for line in ("I read a book yesterday", "read me Dune",
+                 "are you reading my mind?", "did you finish the dishes?",
+                 "what are we doing tomorrow", "pause the book",
+                 "carry on with my book", "read the file open in kate",
+                 "what did you read yesterday"):
+        assert d(line) is None, line
+    assert intents.claims_reading_active("It's reading right now.")
+    assert intents.claims_reading_active("Reading it now.")
+    assert intents.claims_reading_active("I'm still reading it.")
+    assert not intents.claims_reading_active("It finished two minutes ago.")
+    assert not intents.claims_reading_active("I read it yesterday.")
+
+
 # ── TTS speed (pitch-preserving stretch) ────────────────────────────────────
 
 RATE = 24000

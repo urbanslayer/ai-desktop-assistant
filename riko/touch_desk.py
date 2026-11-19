@@ -479,21 +479,55 @@ def sit_edge_candidates(clients, monitors, match, hips_x_css=None,
     return out
 
 
-def pick_sit_edge(candidates, hips_y, sit_delta: float = SIT_DELTA):
-    """The highest candidate edge AT OR BELOW her hips minus sit_delta — the
-    nearest surface under her (candidates come sorted from
-    sit_edge_candidates). Hips below every edge -> the last candidate (the
-    monitor bottom), matching today's 'dragged off the bottom still sits'.
-    None only with no candidates at all."""
+def pick_sit_edge(candidates, hips_y, sit_delta: float = SIT_DELTA,
+                  prev_hips_y=None, drop_through: float = DROP_THROUGH_PX):
+    """The surface to sit on, among candidates sorted by sit_edge_candidates.
+
+    Revised 2026-11-19 (docs/TOUCH.md 'Live fix'): a window edge is a sit
+    candidate while her hips are inside its landing band
+    [edge - sit_delta, edge + drop_through) while NOT moving up, or when
+    the hips CROSSED the edge downward since the previous tick (previous
+    hips above edge - sit_delta, current hips at/below the edge) — a 4 Hz
+    tick can't be relied on to catch the hips inside an 8 px band, a drag
+    moves 40-200 px between samples. An upward pass through the band never
+    sits. Among candidates the edge NEAREST her hips wins (ties: the window
+    over the monitor, then the higher edge). The monitor bottom keeps
+    today's rule exactly: candidate whenever hips >= edge - sit_delta.
+
+    prev_hips_y None (no previous sample yet — first tick ever): today's
+    rule unchanged (first edge at/below hips - sit_delta, fallback last).
+    Hips below every edge -> the last candidate (monitor bottom), matching
+    'dragged off the bottom still sits'. None only when nothing qualifies
+    while there is history."""
     hips = _num(hips_y)
     if hips is None or not candidates:
         return None
     delta = _num(sit_delta)
     delta = float(delta) if delta is not None else float(SIT_DELTA)
+    prev = _num(prev_hips_y)
+    if prev is None:
+        for c in candidates:                       # legacy no-history path
+            if c["edge"] >= hips - delta:
+                return c
+        return candidates[-1]
+    drop = _num(drop_through)
+    drop = float(drop) if drop is not None else float(DROP_THROUGH_PX)
+    best = None                                    # (key, candidate)
     for c in candidates:
-        if c["edge"] >= hips - delta:
-            return c
-    return candidates[-1]
+        edge = c["edge"]
+        if c["kind"] != "window":
+            ok = hips >= edge - delta              # monitor bottom, as today
+        else:
+            in_band = (edge - delta <= hips < edge + drop
+                       and hips >= prev)           # landed / drifting down
+            crossed = prev < edge - delta and hips >= edge
+            ok = in_band or crossed
+        if not ok:
+            continue
+        key = (abs(hips - edge), 1 if c["kind"] == "monitor" else 0, edge)
+        if best is None or key < best[0]:
+            best = (key, c)
+    return best[1] if best else None
 
 
 class WindowSitWatcher:
@@ -524,6 +558,7 @@ class WindowSitWatcher:
         self.drop_through = float(drop_through)
         self.support = None      # candidate dict she is sitting on
         self._dropped = set()    # window edges slipped through this drag
+        self._prev_hips = None   # previous hips sample (crossing detection)
 
     @property
     def sitting(self) -> bool:
@@ -544,6 +579,8 @@ class WindowSitWatcher:
         hips = _num(hips_y)
         if hips is None or not candidates:
             return []
+        prev = self._prev_hips
+        self._prev_hips = hips
         cmds = []
         if self.w.sitting and self.support is not None:
             if self.support["kind"] != "window":
@@ -574,7 +611,8 @@ class WindowSitWatcher:
                 return [cmd] if cmd else []
         pool = [c for c in candidates
                 if not (c["kind"] == "window" and c["address"] in self._dropped)]
-        pick = pick_sit_edge(pool, hips, self.w.sit_delta)
+        pick = pick_sit_edge(pool, hips, self.w.sit_delta,
+                             prev_hips_y=prev, drop_through=self.drop_through)
         if pick is None:
             return cmds
         cmd = self.w.update(hips, pick["edge"])

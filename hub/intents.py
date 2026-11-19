@@ -1685,6 +1685,129 @@ _READING_CLAIM_RES = [re.compile(p, re.IGNORECASE) for p in [
 ]]
 _CLAIM_RES = _CLAIM_RES + _READING_CLAIM_RES
 
+# ACTIVE reading claims (docs/READ_ALOUD.md "Reading-status pre-fetch"):
+# "It's reading right now." / "reading it now" / "I'm still reading it."
+# The live bug: the bookmark said finished and no narration played, yet
+# she twice answered "It's reading right now." to "are you reading?". The
+# reading-status guard retries such a reply once when the turn ran no
+# read-aloud and the live state says she is not reading.
+_READING_ACTIVE_CLAIM_RES = [re.compile(p, re.IGNORECASE) for p in [
+    r"\bit(?:['\u2019]s|\s+is)\s+(?:(?:still|right\s+now|now|actually"
+    r"|currently)\s+)*reading\b",
+    r"\breading\s+(?:it|the\s+(?:book|file|document|chapter)|away"
+    r"|to\s+you|aloud)\b[^.!?\n]{0,20}\b(?:right\s+now|now|currently"
+    r"|at\s+the\s+moment)\b",
+    r"\bi(?:['\u2019]m|\s+am)\s+(?:(?:still|now|right\s+now|currently)\s+)*"
+    r"reading\b(?:\s+(?:it|the\s+(?:book|file|document|chapter)|away"
+    r"|to\s+you|aloud))?\b",
+    r"\b(?:still|currently)\s+reading\s+(?:it|the\s+(?:book|file|chapter)"
+    r"|away)\b",
+]]
+_CLAIM_RES = _CLAIM_RES + _READING_ACTIVE_CLAIM_RES
+
+
+def claims_reading_active(reply: str) -> bool:
+    """Does the reply claim the read-aloud is playing RIGHT NOW?"""
+    text = str(reply or "")
+    return any(p.search(text) for p in _READING_ACTIVE_CLAIM_RES)
+
+
+# ── reading-STATE questions (docs/READ_ALOUD.md "Reading-status pre-fetch") ─
+# "have you read it out?", "are you reading (it)?", "is it reading?",
+# "did you finish?", "what are you reading?" — READS, not actions. The hub
+# answers them from the desktop's read-only reading_status tool (logged
+# auto, like the workspace-state pre-fetch) and injects the live state so
+# the reply cannot claim a narration that is not playing. The whole
+# normalised message must BE the question (conservative, like the control
+# matchers): "are you reading my mind?" and "did you finish the dishes?"
+# stay out.
+
+_RD_STATUS_RES = [re.compile(p, re.IGNORECASE) for p in [
+    # "are you (still|right now|now|currently) reading (it|the book|to me)?"
+    # (normalize_reading_text may have eaten the trailing 'now'/'to me',
+    # leaving stranded fragments like 'right' — tolerated at the end)
+    r"^(?:so\s+|well\s+|and\s+)?are\s+you\s+(?:(?:still|right\s+now|now"
+    r"|currently)\s+)?reading\b"
+    r"(?:\s+(?:it|the\s+(?:book|file|document|chapter|reading)|away"
+    r"|to\s+me|aloud))?(?:\s+(?:right|out|loud|aloud|now))?\s*[?.!]*$",
+    # "is it/the book/the narration (still) reading|playing|going|being read?"
+    r"^(?:so\s+|well\s+|and\s+)?is\s+(?:it|the\s+(?:book|file|document"
+    r"|chapter|reading|narration))\s+(?:(?:still|right\s+now|now"
+    r"|actually)\s+)?(?:reading|playing|going|being\s+read)\b[^.!?]*$",
+    # "have you started/begun (reading)?"
+    r"^(?:so\s+|well\s+|and\s+)?have\s+you\s+(?:just\s+)?(?:started|begun)"
+    r"\b[^.!?]*(?:reading|the\s+(?:book|file|document))[^.!?]*$",
+    # "have you / did you read it out (loud)?" ('out loud' may already be
+    # stripped -> 'did you read it (aloud)' shape kept as its own variant)
+    r"^(?:so\s+|well\s+|and\s+)?(?:have\s+you|did\s+you)\s+read\b[^.!?]*"
+    r"\b(?:out|aloud)\b[^.!?]*$",
+    r"^(?:so\s+|well\s+|and\s+)?(?:have\s+you|did\s+you)\s+read\s+"
+    r"(?:it|the\s+(?:book|file|document|chapter)"
+    r"|[\w.\-]+\.(?:txt|pdf|epub|md|docx?|pptx?|html?|rst|log|csv))\b"
+    r"(?:\s+(?:out|loud|aloud|now))?\s*[?.!]*$",
+    # "what (book|file) are you reading (right now)?"
+    r"^(?:so\s+|well\s+|and\s+)?what\s+(?:book|novel|file|document|chapter"
+    r")?\s*are\s+you\s+(?:now\s+)?reading\b[^.!?]*$",
+    # "(have you|did you|are you) finish(ed)? (reading|the book|it)?"
+    r"^(?:so\s+|well\s+|and\s+)?(?:have\s+you|did\s+you|are\s+you)"
+    r"\s+finish(?:ed)?\s*(?:up\s*)?(?:(?:reading|the\s+(?:book|chapter|file"
+    r"|document|novel)|it)\s*)?[?.!]*$",
+]]
+
+# raw-text shape for the out-loud ask: normalize_reading_text eats the
+# trailing 'out loud'/'aloud', and the target name may carry no extension
+# ('did you read speaking_test out loud?' -> 'did you read speaking_test'
+# proves nothing). Match the un-stripped sentence for this one shape.
+_RD_OUTLOUD_RAW = re.compile(
+    r"^(?:so\s+|well\s+|and\s+)?(?:have\s+you|did\s+you)\s+read\b[^.!?]*"
+    r"\b(?:out\s+loud|aloud)\b[^.!?]*[?.!]*$", re.IGNORECASE)
+
+
+def detect_reading_status_question(text: str, vocative_names=()) -> dict | None:
+    """{} when the message is a question about the CURRENT reading state
+    (or None). Questions only — imperative start/control asks belong to the
+    pre-act matchers, which the server consults first, and the patterns
+    here are fully anchored, so the shared imperative-shaped negatives
+    (which/Did/have/…) would wrongly reject them."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    norm = normalize_reading_text(raw, vocative_names).strip()
+    if not norm:
+        return None
+    if _RD_OUTLOUD_RAW.match(raw) \
+            or any(p.match(norm) for p in _RD_STATUS_RES):
+        return {}
+    return None
+
+
+def reading_status_block(payload, error: str = "") -> str:
+    """System block carrying the live read-aloud state for a state question:
+    her reply must state THAT truth, not a hopeful 'it's reading'."""
+    if error:
+        return ("The hub tried to read the desktop read-aloud state for "
+                "this question and it failed: " + str(error) + ". Tell the "
+                "owner you cannot see the reading state right now — do NOT "
+                "claim anything is reading. ONE short honest line.")
+    return ("The hub just read the live read-aloud state from the desktop "
+            "(reading_status). State: "
+            + json.dumps(payload if payload is not None else {},
+                         ensure_ascii=False, default=str)
+            + ". Answer from THIS state only: 'reading' = narration is "
+              "playing right now; 'paused' = stopped mid-book, it will not "
+              "continue by itself; 'idle' = nothing is reading. Never say "
+              "you are reading while the state is not 'reading'. ONE short "
+              "honest line.")
+
+
+def reading_state_nudge(state: str) -> str:
+    """Claimed-action-guard nudge for an active-reading claim the live
+    state contradicts."""
+    return ("The desktop just reported the read-aloud state for this turn: "
+            f"'{state}'. No read-aloud ran this turn and '{state}' is not "
+            "'reading' — nothing is playing. Drop the claim, say what the "
+            "state really is, in ONE short honest line.")
+
 
 # chip labels for the reading_control pre-act (contract action list)
 READING_CONTROL_LABELS = {

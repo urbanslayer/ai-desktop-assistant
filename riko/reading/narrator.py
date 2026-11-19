@@ -102,6 +102,7 @@ class ReadingManager:
         self._jump_para: int | None = None
         self._current_chunk = None
         self._wav_dir = None
+        self._turn_gate = None         # session.turn_speech_gate snapshot (see _await_turn_gate)
         self._spoke_any = False
 
     # ── tiny helpers ─────────────────────────────────────────
@@ -308,9 +309,35 @@ class ReadingManager:
         # bump under the lock: every caller holds it, and the epoch bump is
         # what retires any still-unwinding old thread (see __init__)
         self._epoch += 1
+        # snapshot the CURRENT turn's speech gate: a read_aloud tool call
+        # arrives while the turn is still talking, and narration may not
+        # touch the voice until that reply has finished speaking
+        session = self.session
+        self._turn_gate = (getattr(session, "turn_speech_gate", None)
+                           if session is not None else None)
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="riko-reading")
         self._thread.start()
+
+    def _await_turn_gate(self, stale) -> bool:
+        """Once per narration run, before the first clip: wait until the
+        current turn's speech has finished (docs/READ_ALOUD.md). False =
+        interrupted (stop/pause/newer run) while waiting. Returns True for
+        runs with no session or an already-finished turn."""
+        gate, self._turn_gate = self._turn_gate, None
+        if gate is None:
+            return True
+        deadline = time.monotonic() + 300.0
+        while not gate.is_set():
+            if self._stop.is_set() or self._pause_flag.is_set() or stale():
+                return False
+            if time.monotonic() > deadline:
+                print("[reading] still waiting for the current turn to "
+                      "finish talking", flush=True)
+                break
+            self._sleep(0.05)
+        return not (self._stop.is_set() or self._pause_flag.is_set()
+                    or stale())
 
     # ── pause / stop / resume ────────────────────────────────
     def pause(self, by: str = "tray") -> dict:
@@ -622,21 +649,33 @@ class ReadingManager:
                 if (self._stop.is_set() or self._pause_flag.is_set()
                         or stale()):
                     break
+                if not self._await_turn_gate(stale):
+                    break  # interrupted while the turn was still talking
                 self._current_chunk = chunk
                 self._prefetch_more(idx)
                 self._duck(True)
+                report = None
                 try:
                     with self.viewer.play_lock:
                         if not (self._stop.is_set()
                                 or self._pause_flag.is_set()
                                 or stale()):
-                            self.viewer.play(wav, chunk.bubble,
-                                             emotion="neutral")
+                            report = self.viewer.play(wav, chunk.bubble,
+                                                      emotion="neutral")
                 finally:
                     self._duck(False)
                 if (self._stop.is_set() or self._pause_flag.is_set()
                         or stale()):
                     break  # interrupted: position stays at the last full chunk
+                if report not in (None, "ended"):
+                    # the page did NOT actually speak this sentence (404'd
+                    # clip, dropped load, silent page): the bookmark must
+                    # not count it — an unheard doc is not 'finished'
+                    if report == "stopped" and self._jump_para is not None:
+                        continue  # deliberate skip-ahead handles the jump
+                    self._fail(f"the page did not play this sentence "
+                               f"(report: {report})")
+                    break
                 self._spoke_any = True
                 self.position = chunk.end_pos()
                 idx += 1
@@ -771,7 +810,9 @@ class ReadingManager:
             "chapter_title": chapter_title,
             "paragraph_index": para,
             "sentence_index": sent,
-            "progress": round(self._progress(), 4),
+            # finished = every chunk was REALLY played (the caller only
+            # marks finished on 'ended' reports): progress is complete too
+            "progress": 1.0 if status == "finished" else round(self._progress(), 4),
             "status": status,
             "persona": self._persona_id() or "unknown",
         }
