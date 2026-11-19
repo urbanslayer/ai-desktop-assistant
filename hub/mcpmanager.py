@@ -115,27 +115,11 @@ def load_sdk() -> dict | None:
     if _SDK is not None or _SDK_FAILED is not None:
         return _SDK
     try:
-        # tests/conftest.py guards compositor launches by replacing
-        # subprocess.Popen with a plain wrapper function; the mcp package
-        # evaluates `subprocess.Popen[bytes]` at import time (win32
-        # fallback class), and a function is not subscriptable. Import with
-        # the real class visible, then hand the guard back.
-        import subprocess as _sp
-        _guard = _sp.Popen
-        _real = _guard
-        while not isinstance(_real, type) and getattr(_real, "__wrapped__", None) is not None:
-            _real = _real.__wrapped__
-        if _real is not _guard:
-            _sp.Popen = _real
-        try:
-            import mcp  # noqa: F401
-            from mcp import Client, StdioServerParameters
-            from mcp.client.streamable_http import streamable_http_client
-            from mcp.shared._httpx_utils import create_mcp_http_client
-            from mcp.types import ToolAnnotations  # noqa: F401  (shape check)
-        finally:
-            if _real is not _guard:
-                _sp.Popen = _guard
+        import mcp  # noqa: F401
+        from mcp import Client, StdioServerParameters
+        from mcp.client.streamable_http import streamable_http_client
+        from mcp.shared._httpx_utils import create_mcp_http_client
+        from mcp.types import ToolAnnotations  # noqa: F401  (shape check)
         _SDK = {"Client": Client, "StdioServerParameters": StdioServerParameters,
                 "streamable_http_client": streamable_http_client,
                 "create_mcp_http_client": create_mcp_http_client}
