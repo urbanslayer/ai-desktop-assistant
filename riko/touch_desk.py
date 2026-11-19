@@ -556,7 +556,7 @@ class WindowSitWatcher:
         self.w = SitWatcher(sit_delta=sit_delta, stand_gap=stand_gap,
                             republish=republish)
         self.drop_through = float(drop_through)
-        self.support = None      # candidate she is sitting on
+        self.support = None      # candidate dict she is sitting on
         self._dropped = set()    # window edges slipped through this drag
         self._prev_hips = None   # previous hips sample (crossing detection)
 

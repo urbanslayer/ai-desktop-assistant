@@ -293,6 +293,7 @@ class AvatarWindow(QWebEngineView):
         self.band_dirty = False
         self.sit_state: dict = {"sitting": None}
         self.sit_watch: Optional[Callable[[], None]] = None
+        self.sit_release: Optional[Callable[[], None]] = None  # drag release -> SitEdgeMonitor.released
         self.on_focus: Optional[Callable[[], None]] = None  # chat.read report on focus (docs/TIMERS.md D)
 
         self.setWindowTitle("Riko")
@@ -376,8 +377,12 @@ class AvatarWindow(QWebEngineView):
                 and event.button() == Qt.MouseButton.LeftButton):
             was_drag = self._arb.state == touch_desk.PressArbiter.MOVING
             self._arb.release(touch_desk.now_ms())   # never consume it
-            if was_drag and self.sit_watch:
-                self.sit_watch()   # 3 more s: the drop settles
+            if was_drag:
+                rel = getattr(self, "sit_release", None)
+                if rel:
+                    rel()       # release = a NEW drag window (live fix)
+                elif self.sit_watch:
+                    self.sit_watch()   # 3 more s: the drop settles
         return super().eventFilter(obj, event)
 
     def rebuild_band_mask(self):
@@ -489,6 +494,11 @@ class SitEdgeMonitor(QObject):
             drop_through=float(cfg.get("drop_through", touch_desk.DROP_THROUGH_PX)))
         self.on_cmd: Optional[Callable[[str], None]] = None
         self._until = 0.0
+        # live fix 2026-11-19: any release ends the drag that may have
+        # slipped an edge off; the NEXT drag (press/re-arm through arm())
+        # clears the slipped-edge memory then, so a slip detected during
+        # the 3 s settle window cannot outlive the release either.
+        self._new_drag = False
         self._timer = QTimer(self)
         self._timer.setInterval(int(touch_desk.POLL_INTERVAL_S * 1000))
         self._timer.timeout.connect(self._tick)
@@ -506,15 +516,31 @@ class SitEdgeMonitor(QObject):
         return bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
 
     def arm(self, seconds: float = touch_desk.POLL_WINDOW_S):
-        """Poll for `seconds` from NOW (each drag event re-arms the window)."""
+        """Poll for `seconds` from NOW (each drag start re-arms the window)."""
         if not self.enabled:
             return
-        if time.monotonic() >= self._until:
+        if self._new_drag or time.monotonic() >= self._until:
             # a NEW drag window: edges she slipped through in the last one
             # are sit-able again (a continuous drag keeps re-arming and is
             # never "new", so a slipped edge stays gone until she lets go)
+            self._new_drag = False
             self.sitter.reset_drag()
         self._until = time.monotonic() + float(seconds)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def released(self):
+        """MouseButtonRelease on a window drag (eventFilter): the drag is
+        over, so any edge slipped through during it is back on the table
+        (docs/TOUCH.md 'Live fix': any release = a new drag window) — and
+        arm the 3 s settle window the plain release hook always opened.
+        The reset is NOT consumed here: a slip detected during the settle
+        re-drops the edge, and the next drag's arm() clears it again."""
+        if not self.enabled:
+            return
+        self.sitter.reset_drag()
+        self._new_drag = True
+        self._until = time.monotonic() + touch_desk.POLL_WINDOW_S
         if not self._timer.isActive():
             self._timer.start()
 
@@ -550,6 +576,13 @@ class SitEdgeMonitor(QObject):
             clients, monitors, self._match_own,
             hips_x_css=touch_desk.hips_center_x_css(bbox),
             min_overlap=self.min_overlap)
+        # geometry-only verdict line (docs/TOUCH.md round T2): numbers,
+        # never window titles/classes
+        import logging
+        log = logging.getLogger("riko.sit")
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("[sit] hips=%s edges=%s", bbox.get("hips_y"),
+                      [(c["kind"], round(c["edge"])) for c in cands])
         for cmd in self.sitter.update(bbox.get("hips_y"), cands):
             self._emit(cmd)
         self._sync_window_poll()
@@ -1789,6 +1822,7 @@ def main():
         forward_touch("sit" if cmd.startswith("sit:") else "stand")
     sit_edge.on_cmd = _sit_cmd
     win.sit_watch = sit_edge.arm
+    win.sit_release = sit_edge.released   # any release = a new drag window
     sit_edge.arm()                    # where is she sitting right now?
     QTimer.singleShot(2500, sit_edge.arm)   # ... and once the page posts hips
 
