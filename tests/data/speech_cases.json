@@ -705,5 +705,10 @@
     "name": "multi word italic mid sentence treated as stage direction",
     "input": "She did the *victory pose* for me.",
     "expect": "She did the for me."
+  },
+  {
+    "name": "spin stage direction not spoken (round M3 live line)",
+    "input": "*does the little spin — full hip-driven twirl* There we go, all turned around!",
+    "expect": "There we go, all turned around!"
   }
 ]

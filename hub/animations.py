@@ -248,6 +248,15 @@ def lint_animation(doc: dict, clean: dict) -> list[str]:
     text = f"{clean.get('name', '')} {clean.get('description', '')}"
     kfs = clean.get("keyframes") or []
 
+    # round M3: a turn promise keyframes physically cannot deliver (the
+    # live 'little_spin' bug) — say so before the numbers-based hints
+    if detect_turn_claim(text) and not doc_has_whole_body_turn(clean):
+        notes.append(
+            "hint: the description promises a spin/twirl/turn-around, but "
+            "a keyframe doc cannot rotate the whole body (no root-yaw "
+            "channel; hips Y clamps to ±60°) — use generate_animation for "
+            "turns instead of keyframes")
+
     def _zmax(bones):
         vals = [abs((k.get("bones") or {}).get(b, [0, 0, 0])[2])
                 for k in kfs for b in bones]
@@ -546,6 +555,93 @@ def motion_prompt(description: str) -> str:
     if not re.match(r"^(?:a person|someone|somebody|people|humans?)\b", s):
         s = f"a person {s}"
     return " ".join(s.split()[:PROMPT_MAX_WORDS])
+
+
+# ── whole-body / turning moves (docs/SELF_ANIMATION.md, round M3) ──────────
+#
+# Live bug (owner report 2026-11-19): "can you do a spin for me?" → she
+# hand-wrote the keyframe doc 'little_spin' (spine/head ±14–18° Y + a hips_y
+# lift) and narrated a "full hip-driven twirl" — she jumped and twisted,
+# never turned. The keyframe format CANNOT turn the whole body: tracks are
+# LOCAL bone rotations, hips Y clamps to ±60° and hips_y only lifts the
+# body — there is no root-yaw channel at all. Spin/twirl/turn requests must
+# go through generate_animation (text-to-motion), which is what 'I can
+# choreograph a new move with my whole body' actually means.
+
+_TURN_CLAIM_RE = re.compile(
+    r"\b(?:spin(?:s|ning)?|spun|twirl(?:s|ing)?|pirouette(?:s|d)?|"
+    r"cartwheel(?:s|ing)?|somersault(?:s|ing)?|backflip(?:s|ing)?|"
+    r"moonwalk(?:s|ing)?|360|"
+    r"turn(?:s|ing)?\s+(?:it\s+)?(?:all\s+)?(?:around|a\s+full\s+circle|"
+    r"in\s+a(?:\s+full)?\s+circle)|"
+    r"(?:full|whole[-\s]body|complete)\s+(?:body\s+)?(?:turn|rotation|spin|twirl)|"
+    r"rotat(?:es|ed|ing)\s+(?:around|my\s+body))\b", re.IGNORECASE)
+
+
+def detect_turn_claim(text) -> bool:
+    """Whether move text promises a whole-body turn the keyframe format
+    cannot deliver (spin/twirl/turn-around/cartwheel/somersault/...). Loose
+    on purpose: a false alarm costs a redirect note, a miss with the
+    service down costs an honest tool error."""
+    return bool(_TURN_CLAIM_RE.search(str(text or "")))
+
+
+def doc_has_whole_body_turn(clean: dict) -> bool:
+    """True when a validated keyframe doc ACTUALLY rotates the whole body:
+    only the hips track's local Y sweep could carry a full turn, and the
+    limit table caps hips Y at ±60° — so under today's limits no keyframe
+    doc ever qualifies (the check keeps the rule honest if the limits ever
+    grow; the spin bug then cannot silently return)."""
+    ys = []
+    for kf in (clean or {}).get("keyframes") or []:
+        bone = (kf.get("bones") or {}).get("hips")
+        if isinstance(bone, list) and len(bone) >= 2:
+            try:
+                ys.append(float(bone[1]))
+            except (TypeError, ValueError):
+                pass
+    if len(ys) < 2:
+        return False
+    return (max(ys) - min(ys)) >= 300.0
+
+
+# The motion service IS deterministic per seed (measured live 2026-11-19:
+# 30 prompt×seed generations through the hub's own rewrite+retarget path,
+# hips-yaw sweep measured on the FINAL .vrma bytes; identical clips for
+# identical prompt+seed across runs). The literal prompt 'a person spins
+# around once' covers only 46–130° on most seeds — coverage varies wildly
+# per seed, so a spin needs a screened prompt AND a pinned seed, or half
+# the requests only half-turn. Winner: 'a person does a spin' seed 1 —
+# one continuous sweep, hips yaw path 432° / peak 428° at 2.25 s (facing
+# away mid-clip), ends at −372°: front again, 12° off.
+TURN_MOVE_PROMPT = "a person does a spin"
+TURN_MOVE_SEED = 1
+TURN_MOVE_SECONDS = 4.0
+
+
+def turn_move_override(name, description) -> tuple | None:
+    """(prompt, seed, seconds) when the requested move promises a turn the
+    clip must actually deliver — generate_animation then generates THAT
+    prompt instead of the raw rewrite (the raw one half-turns)."""
+    if detect_turn_claim(f"{name} {description}"):
+        return TURN_MOVE_PROMPT, TURN_MOVE_SEED, TURN_MOVE_SECONDS
+    return None
+
+
+def turn_keyframe_error(name: str, down: bool) -> str:
+    """The create_animation refusal for turn-authored docs: names the
+    format limit plainly and points at generate_animation (docs/API.md
+    documents this behaviour)."""
+    return (
+        f"'{name}' promises a full turn, but keyframes cannot turn your "
+        "whole body: the format has no root yaw — bone tracks are local "
+        "rotations (hips Y clamps to ±60°) and hips_y only lifts the body. "
+        + ("The motion service is unavailable right now, so a real spin "
+           "cannot be generated either (generate_animation): tell the owner "
+           "honestly instead of faking the turn with keyframes."
+           if down else
+           "Use generate_animation for this move — generated motion "
+           "rotates the whole body."))
 
 
 def validate_generated(name, description, duration_s, loop) -> dict:

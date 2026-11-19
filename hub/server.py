@@ -1640,6 +1640,38 @@ def create_app(data_dir, api_key: str | None = None,
                               if r["status"] == "kept")
         custom_drafts = sorted(r["name"] for r in custom_rows
                                if r["status"] != "kept")
+        # history loads early (round M3): the full-body-move pre-select
+        # below needs the PREVIOUS user message + the last assistant turn's
+        # tools to carry a move request across a bare 'yes please!'
+        max_history = int(settings.get("max_history") or 40)
+        history = store.recent_messages(pid, max_history)
+        last_assistant = next((m for m in reversed(history)
+                               if m.get("role") == "assistant"), None)
+        # full-body / turning move request (docs/SELF_ANIMATION.md M3):
+        # 'can you do a spin for me?' on THIS message, or a short yes that
+        # confirms a move request the previous user message made and no
+        # animation tool has answered yet (the real flow is two turns).
+        turn_ask: str | None = None
+        turn_ask_text = ""
+        if timer is None:
+            turn_ask = _intents.detect_full_body_move_request(text)
+            turn_ask_text = text
+            if turn_ask is None and _intents.detect_move_confirm(text):
+                prev_user = next((str(m.get("content") or "")
+                                  for m in reversed(history)
+                                  if m.get("role") == "user"), "")
+                if any(isinstance(t, dict)
+                       and str(t.get("tool") or "").lower()
+                       in ("create_animation", "generate_animation",
+                           "keep_animation", "delete_animation")
+                       for t in ((last_assistant or {}).get(
+                           "tools_used") or [])):
+                    prev_user = ""  # she already answered the ask with a tool
+                prev_cand = _intents.detect_full_body_move_request(prev_user)
+                if prev_cand:
+                    turn_ask, turn_ask_text = prev_cand, prev_user
+        turn_preselect = bool(turn_ask and "generate_animation"
+                              in offered_names)
         if persona.get("embodied", True) and body_actions:
             system += "\n\n" + _body.body_prompt(
                 body_actions, custom_actions=custom_moves,
@@ -1651,11 +1683,20 @@ def create_app(data_dir, api_key: str | None = None,
             asked_for = _body.detect_action_request(text, body_actions)
             if asked_for:
                 system += "\n\n" + _body.request_hint(asked_for)
-            else:
+            elif not turn_preselect:
                 asked_custom = _body.detect_custom_request(
                     text, custom_playable)
                 if asked_custom:
                     system += "\n\n" + _body.custom_request_hint(asked_custom)
+        # pre-select generate_animation for a matched full-body/turning
+        # move request (docs/SELF_ANIMATION.md round M3): the hint carries
+        # the owner's words and names the keyframe trap; the model still
+        # calls the tool itself (the hub does not act for her). Without a
+        # healthy motion service the tool is not offered and normal
+        # conversation continues — the create_animation tool error catches
+        # keyframe fakes anyway.
+        if turn_preselect:
+            system += "\n\n" + _intents.turn_move_hint(turn_ask_text)
         appearance = str(persona.get("appearance") or "").strip()
         if appearance:
             system += "\n\n" + _body.appearance_prompt(appearance)
@@ -1779,9 +1820,6 @@ def create_app(data_dir, api_key: str | None = None,
                 log.info("[turn] weather pre-fetch skipped persona=%s: %s",
                          pid, wx_error or "no location")
 
-        max_history = int(settings.get("max_history") or 40)
-        history = store.recent_messages(pid, max_history)
-
         # workspace pre-act (docs/API.md "Workspace pre-act"): the message
         # imperatively asks to switch workspace/desktop N and an online
         # client offers switch_workspace (permission != never), so the hub
@@ -1796,8 +1834,6 @@ def create_app(data_dir, api_key: str | None = None,
         # args stored in that turn's tools_used entry. Skipped on
         # timer-fired turns (their "user" message is the timer prompt,
         # never an owner imperative).
-        last_assistant = next((m for m in reversed(history)
-                               if m.get("role") == "assistant"), None)
         switch_entries = [
             t for t in ((last_assistant or {}).get("tools_used") or [])
             if isinstance(t, dict)
@@ -2254,17 +2290,27 @@ def create_app(data_dir, api_key: str | None = None,
             # answered in words while the animation tools sat offered.
             # Round M2: 'generate me a dance' joins the detector, and the
             # nudge prefers generate_animation while the motion service is
-            # healthy (the tool itself is only offered then).
+            # healthy (the tool itself is only offered then). Round M3: a
+            # matched full-body/turning move request (incl. the carried
+            # 'yes please!' confirm) belongs to the same net — answering
+            # it in prose is exactly the live spin bug.
             elif (timer is None
                   and ("create_animation" in offered_names
                        or "generate_animation" in offered_names)
                   and (_animations.detect_invent_request(text)
-                       or _intents.detect_generate_request(text))):
-                guard_nudge, guard_why = (
-                    _intents.MOTION_INVENT_NUDGE
-                    if "generate_animation" in offered_names
-                    else _intents.INVENT_NUDGE,
-                    "invent request without an animation tool")
+                       or _intents.detect_generate_request(text)
+                       or turn_ask is not None)):
+                if turn_ask is not None and "generate_animation" \
+                        in offered_names:
+                    guard_nudge, guard_why = (
+                        _intents.TURN_MOVE_NUDGE,
+                        "full-body move request without an animation tool")
+                else:
+                    guard_nudge, guard_why = (
+                        _intents.MOTION_INVENT_NUDGE
+                        if "generate_animation" in offered_names
+                        else _intents.INVENT_NUDGE,
+                        "invent request without an animation tool")
             # generated-move claim twin (Round M2): the reply CLAIMS a new
             # move or dance ('I made up a little spin') while no animation
             # tool ran this turn — call the tool or take the claim back.
@@ -2277,6 +2323,32 @@ def create_app(data_dir, api_key: str | None = None,
                     if "generate_animation" in offered_names
                     else _intents.INVENT_NUDGE,
                     "claimed a new move without an animation tool")
+        # turn-claim twin (docs/SELF_ANIMATION.md round M3): the reply
+        # NARRATES the body turning — '*does the little spin — full
+        # hip-driven twirl*', 'I just spun around' — while nothing that can
+        # turn ran this turn: keyframe docs have no root yaw, only a
+        # generated VRMA clip (or its preview/playback) really turns. Runs
+        # even when tools were used this turn — the live bug WAS a
+        # create_animation call plus a twirl narration.
+        if (not guard_nudge and timer is None and offered_names
+                and persona.get("embodied", True) and body_actions
+                and (custom_playable or "create_animation" in offered_names
+                     or "generate_animation" in offered_names)
+                and _intents.claims_turn_move(out["text"])):
+            pv_now = anim_capture.get("preview_action") or {}
+            vrma_names = {r["name"] for r in custom_rows
+                          if r.get("kind") == _animations.KIND_VRMA}
+            turn_played = (
+                bool(pv_now.get("vrma_url"))
+                or any(str(t.get("tool") or "").lower() == "generate_animation"
+                       and not t.get("error") for t in out["tools_used"])
+                or any(f"[{n}]" in out["text"] or f"[act:{n}]" in out["text"]
+                       or f"[action:{n}]" in out["text"] for n in vrma_names))
+            if not turn_played:
+                guard_nudge = (_intents.TURN_CLAIM_NUDGE
+                               if "generate_animation" in offered_names
+                               else _intents.TURN_CLAIM_NUDGE_NO_MOTION)
+                guard_why = "claimed a spin/twirl with no turning animation"
         # honesty twin (docs/READ_ALOUD.md "Reading-status pre-fetch"):
         # the reply CLAIMS the narration is playing while the turn ran no
         # successful read_aloud/reading_control and the live reading state

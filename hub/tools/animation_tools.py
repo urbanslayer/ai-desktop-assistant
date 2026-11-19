@@ -101,11 +101,14 @@ def _animation_doc_description() -> str:
 TOOL_DESCRIPTIONS = {
     "create_animation": "Invent a new move: write keyframes, the hub "
                         "validates+clamps them, save a draft, preview it, "
-                        "ask the owner to keep it.",
+                        "ask the owner to keep it. Keyframes cannot turn "
+                        "or travel the whole body: spins/twirls/turns/"
+                        "cartwheels go through generate_animation.",
     "generate_animation": "Generate a real full-body move with the motion "
                           "model from a text description (prefer it over "
-                          "create_animation when offered); saves a draft "
-                          "and previews it.",
+                          "create_animation when offered — it is the only "
+                          "tool that can spin, turn around or walk); "
+                          "saves a draft and previews it.",
     "keep_animation": "Keep a drafted animation as a permanent move of this "
                       "model.",
     "delete_animation": "Delete an animation of this model.",
@@ -174,6 +177,39 @@ def build_animation_specs(store: Any, persona_id: str,
             clean, notes = _animations.validate_animation(args.get("animation"))
         except ValueError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        # ── whole-body turn docs are physically impossible as keyframes
+        # (docs/SELF_ANIMATION.md round M3, live 'little_spin' bug): with
+        # the motion service healthy, redirect the intent to
+        # generate_animation — generated clips carry real root yaw —
+        # instead of saving a spine-twist the model will narrate as a
+        # twirl. Without a clip the tool result must never look like a
+        # success: the claim guard has nothing to re-check on a draft turn,
+        # so the honest refusal here is the last line of defence.
+        if (_animations.detect_turn_claim(
+                f"{clean['name']} {clean['description']}")
+                and not _animations.doc_has_whole_body_turn(clean)):
+            motion_ok = motion is not None and motion.health()
+            if motion_ok:
+                try:
+                    redirect = run_generate({
+                        "name": clean["name"],
+                        "description": clean["description"],
+                        "seconds": _animations.TURN_MOVE_SECONDS,
+                        "loop": False})
+                except Exception:  # never swallow into a silent success
+                    redirect = None
+                if redirect and '"ok"' in redirect:
+                    out = json.loads(redirect)
+                    out["redirected_from"] = "create_animation"
+                    out["note"] = (
+                        "Keyframes cannot turn your whole body, so this "
+                        "was generated as real motion instead — it is "
+                        "playing now. " + str(out.get("note") or ""))
+                    return json.dumps(out, ensure_ascii=False)
+            return json.dumps(
+                {"error": _animations.turn_keyframe_error(
+                    clean["name"], down=not motion_ok)},
+                ensure_ascii=False)
         status = "kept" if auto_keep() else "draft"
         row = store.add_animation(persona_id, sha(), clean, status=status)
         if row is None:
@@ -272,8 +308,18 @@ def build_animation_specs(store: Any, persona_id: str,
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
         # MoMask-style prompt: deterministic rewrite, no LLM call
         prompt = _animations.motion_prompt(desc)
+        seed = None
+        turn = _animations.turn_move_override(clean["name"], desc)
+        if turn is not None:
+            # a promised turn renders the SCREENED prompt + pinned seed:
+            # the literal rewrite covers 46–130° on most seeds (measured
+            # live — docs/SELF_ANIMATION.md round M3), the screened pair
+            # sweeps a full 360°+. Seconds come with the screen too.
+            prompt, seed, turn_seconds = turn
+            seconds = turn_seconds
         try:
-            payload = motion.generate(prompt, seconds=seconds, loop=loop)
+            payload = motion.generate(prompt, seconds=seconds, loop=loop,
+                                      seed=seed)
         except _motion.MotionError as exc:
             return json.dumps({"error": exc.message}, ensure_ascii=False)
         try:
@@ -313,9 +359,10 @@ def build_animation_specs(store: Any, persona_id: str,
                          f"{row['name']}/vrma"),
             "duration_s": row["duration_s"], "loop": row["loop"]}
         publish_changed(sha())
-        return json.dumps({
+        out = {
             "ok": True, "name": row["name"], "status": row["status"],
             "duration_s": row["duration_s"], "kind": "vrma",
+            "motion_prompt": prompt,
             "message": (
                 f"Generated {row['name']} ({row['duration_s']:g}s of real "
                 "generated motion) and you are performing it now as a "
@@ -325,7 +372,12 @@ def build_animation_specs(store: Any, persona_id: str,
                     "it is saved as a draft: describe it and ask the owner "
                     "whether to keep it (keep_animation) or delete it "
                     "(delete_animation).")),
-        }, ensure_ascii=False)
+        }
+        if turn is not None:
+            out["note"] = ("this is a turn move: the hub rendered its "
+                           "screened full-turn prompt — what you saw IS a "
+                           "real full-body spin, describe it truthfully")
+        return json.dumps(out, ensure_ascii=False)
 
     def run_list(args: dict) -> str:
         current = sha()

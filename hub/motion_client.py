@@ -87,17 +87,26 @@ class MotionService:
         return {"configured": self.configured, "healthy": self.health()}
 
     def generate(self, text: str, seconds: float = 4.0,
-                 loop: bool = False) -> dict:
+                 loop: bool = False, seed: int | None = None) -> dict:
         """POST /generate. Returns the service payload
         {fps, frames, seconds, ms, vrma_b64}; raises MotionError.
-        The caller (tool) decodes and stores the clip."""
+        The caller (tool) decodes and stores the clip.
+
+        ``seed`` picks MoMask's latent draw — the service is deterministic
+        per seed (docs/SELF_ANIMATION.md round M3: turn moves pin a seed,
+        because hips-yaw coverage varies wildly between seeds). None lets
+        the service choose.
+        """
         if not self.configured:
             raise MotionError("not_configured",
                               "the motion service is not configured")
+        payload = {"text": text, "seconds": seconds, "loop": bool(loop)}
+        if seed is not None:
+            payload["seed"] = int(seed)
         try:
             r = requests.post(
                 self.url + "/generate",
-                json={"text": text, "seconds": seconds, "loop": bool(loop)},
+                json=payload,
                 headers={"Authorization": f"Bearer {self.key}"},
                 timeout=GENERATE_TIMEOUT_S)
         except requests.RequestException as e:

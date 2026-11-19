@@ -448,6 +448,197 @@ def promises_action(reply: str) -> bool:
     return any(p.search(text) for p in _PROMISE_RES)
 
 
+# ── full-body / turning move requests (docs/SELF_ANIMATION.md Round M3) ─────
+#
+# Live bug (owner report 2026-11-19, tools log #170): "can you do a spin
+# for me?" → she offered to choreograph one, the owner said "yes please!",
+# and she hand-wrote the keyframe doc 'little_spin' — spine/head ±14–18° Y
+# plus a hips_y lift — then narrated a "full hip-driven twirl". Keyframes
+# have NO root yaw (hips Y clamps to ±60°, hips_y only lifts), so she
+# physically cannot fake a turn; only generate_animation really turns.
+# While the motion service is healthy the hub pre-selects it deterministically
+# (a system hint carries the owner's words; the model still calls the tool
+# itself) and create_animation redirects a turn-authored doc anyway.
+#
+# Conservative like the music/workspace matchers: mentions never fire —
+# 'I saw a spin class', 'spin the wheel on the website', 'what does spin
+# mean', 'she spun around yesterday' — and 'spin' as music ('spin me a
+# track') stays the music matcher's job (its object anchor wins; ours never
+# matches a transitive spin+track). A missed match costs one ordinary LLM
+# turn that may still pick the tool; a false alarm costs one prompt hint.
+
+_TURN_MOVE_NOUNS = (r"spin(?:s)?|twirl(?:s)?|pirouette(?:s)?|"
+                    r"cartwheel(?:s)?|somersault(?:s)?|backflip(?:s)?|"
+                    r"front\s+flip[s]?|moonwalk(?:s)?|dance(?:s)?|jig(?:s)?|"
+                    r"waltz(?:es)?|tango(?:s)?|jump[-\s]turn(?:s)?|360")
+_TURN_MOVE_VERBS = (r"spin|twirl|pirouette|cartwheel|somersault|moonwalk|"
+                    r"dance|waltz|tango|turn|walk")
+_TURN_MOVE_VERBS_INTRANS = (r"spins?|twirls?|pirouettes?|cartwheels?|"
+                            r"moonwalks?|dances?|waltzes?|tangos?")
+
+# every request case anchors at the sentence start, after the softeners and
+# modals an owner actually types ('so can you please…', 'now just…',
+# 'I want you to…') — this prefix IS the context gate for the cases.
+_TURN_POLITE = (
+    r"^(?:(?:so|then|now|please|pls|just|quickly|hey|ok|okay)[,.!\s]+)*"
+    r"(?:(?:can|could|will|would|shall)\s+you\s+(?:please\s+|just\s+|also\s+)?"
+    r"|i\s+(?:really\s+|kinda\s+)?(?:want|wish|need|hope|would\s+love)\s+"
+    r"(?:you\s+)?(?:to\s+)?|(?:you\s+)?(?:please\s+|just\s+)?)?")
+
+_TURN_MOVE_CASES = [re.compile(p, re.IGNORECASE) for p in [
+    # 'do a spin', 'do a little spin for me', 'show me your dance',
+    # 'give us a waltz', 'break into a twirl', 'can you do a cartwheel'
+    _TURN_POLITE +
+    rf"(?:do|perform|show(?:s)?(?:\s+me)?|give[s]?\s+(?:me|us)|"
+    rf"break\s+into|attempt)\b[^.!?\n]{{0,24}}\b(?:{_TURN_MOVE_NOUNS})\b",
+    # intransitive imperative: 'spin (around)!', 'dance for me', 'twirl!',
+    # 'can you spin for me?'
+    _TURN_POLITE +
+    rf"(?:{_TURN_MOVE_VERBS_INTRANS})\b"
+    r"(?!\s+(?:the|a|an|this|that|these|those|your|my|his|her|its)\b)"
+    r"(?:\s+(?:around|about|once|for|with|please|me\b|us\b|a\s+bit|"
+    r"a\s+little|now\b)|\s*[,.!?…\s]*$)",
+    # 'turn (all the way) around', 'turn in a (full) circle'
+    _TURN_POLITE +
+    r"turn(?:s|ing)?\b[^.!?\n]{0,16}"
+    r"\b(?:all\s+the\s+way\s+)?(?:around|in\s+a\s+(?:full\s+)?circle)\b",
+    # 'walk over here', 'walk around', 'walk back'
+    _TURN_POLITE +
+    r"walk(?:s|ing)?\b[^.!?\n]{0,12}"
+    r"\b(?:over\s+here|over\b|here\b|around|back|to\s+me)\b",
+]]
+
+# questions, mentions and past/perceptive talk about spins — never requests
+# (track/song/…: 'spin me a track' belongs to the music matcher)
+_TURN_MOVE_NEGATIVES = re.compile(
+    r"\b(?:what|which|when|why|wh(?:o|om|ere)|whether|how|does|did|mean|"
+    r"means|meant|meaning|called|class(?:es)?|wheel|roulette|washing|"
+    r"dryer|doctor|laundry|category|saw|seen|watched|tried|doing|done|"
+    r"going|liked|loves?|hates?|remind(?:s)?|forget(?:s)?|"
+    r"track|tracks|song|songs|tunes?|music|record|vinyl|album|playlist)\b",
+    re.IGNORECASE)
+
+
+def detect_full_body_move_request(text: str) -> str | None:
+    """'turn' for a turning request (spin/twirl/turn around/...), 'travel'
+    for a whole-body travel request (walk over here), None for anything
+    else. See the block comment above for the safety posture."""
+    s = str(text or "").strip()
+    if not s or len(s) > 200:
+        return None
+    if _TURN_MOVE_NEGATIVES.search(s):
+        return None
+    if _TURN_MOVE_CASES[2].search(s) or _TURN_MOVE_CASES[0].search(s) \
+            or _TURN_MOVE_CASES[1].search(s):
+        return "turn"
+    if _TURN_MOVE_CASES[3].search(s):
+        return "travel"
+    return None
+
+
+# The real flow is TWO turns: 'can you do a spin for me?' → she offers to
+# choreograph one (history #785) → 'yes please!' (#786). The confirmation
+# alone is not a request, so the server carries the pending move across it:
+# previous USER message matched detect_full_body_move_request, no animation
+# tool ran since, and THIS message is a short yes.
+_MOVE_CONFIRM_RES = [re.compile(p, re.IGNORECASE) for p in [
+    r"^\s*(?:yes|yep|yeah|yup|ya|sure|ok|okay|kk|alright|right|please)\b"
+    r"(?:\s+(?:please|do\s+it|do\s+one|go\s+ahead|go\s+for\s+it|"
+    r"let'?s\s+(?:see|do\s+it)|much\s+appreciated))?\s*[,.!?…\s]*$",
+    r"^\s*(?:do\s+it|go\s+ahead(?:\s+and\s+do\s+it)?|go\s+for\s+it|"
+    r"let'?s\s+see|let'?s\s+do\s+it|please\s+do|i'?d\s+love\s+(?:that|it"
+    r"|you\s+to)|that\s+would\s+be\s+(?:great|nice|fun|cool|amazing|"
+    r"perfect)|that\s+sounds?\s+(?:good|great|nice|fun|perfect)|"
+    r"sounds?\s+(?:good|great|nice|fun|perfect)|good|great|perfect|"
+    r"amazing|wonderful|lovely)\s*[,.!?…\s]*$",
+]]
+
+
+def detect_move_confirm(text: str) -> bool:
+    """A short bare confirmation ('yes please!', 'go ahead', 'sounds
+    great') — only meaningful to the server together with a pending move
+    request (see the comment above)."""
+    s = str(text or "").strip()
+    return bool(s) and len(s) <= 40 and any(p.match(s) for p in
+                                            _MOVE_CONFIRM_RES)
+
+
+# Reply-side twin: 'does the little spin — full hip-driven twirl', 'I just
+# spun around', 'a full hip-driven twirl' — a claim that the body turned.
+# Negated claims ('I can't spin', 'I didn't actually turn') never fire; a
+# stage direction counts even next to a denial (acting IS the claim).
+_TURN_CLAIM_STAR = re.compile(
+    r"\*\s*(?:she\s+)?(?:does|doing|do|spins?|spinning|twirls?|twirling|"
+    r"pirouettes?|waltz(?:es)?|dances|turns?|rotat(?:es|ing))\b[^*]*"
+    r"\b(?:spin|twirl|pirouette|turn(?:ing)?|circle|waltz|dance|"
+    r"rotation|360|around|once|twice)\b[^*]*\*", re.IGNORECASE)
+_TURN_CLAIM_REPLY_RES = [re.compile(p, re.IGNORECASE) for p in [
+    r"\bi\s+(?:just\s+|now\s+|really\s+|actually\s+|kinda\s+|half\s+)?"
+    r"(?:did|do|performed|gave|showed|finished|managed)\b[^.!?\n]{0,24}"
+    r"\b(?:spin|twirl|pirouette|cartwheel|waltz|dance|full\s+turn|"
+    r"whole[-\s]body\s+turn|360)\b",
+    r"\bi\s+(?:just\s+|now\s+|right\s+)?(?:spun|twirled|pirouetted|"
+    r"waltzed|danced|rotated)\b[^.!?\n]{0,24}"
+    r"\b(?:around|once|twice|circle|full|360)\b",
+    r"\b(?:full|whole[-\s]body|complete|proper|real|hip[-\s]driven)\s+"
+    r"(?:body\s+|hip[-\s]driven\s+)?(?:spin|twirl|turn|rotation|"
+    r"pirouette)\b",
+    r"\bshe\s+(?:spins?|spun|twirls?|pirouettes?|dances)\b[^.!?\n]{0,24}"
+    r"\b(?:around|once|twice|circle|full|360)\b",
+]]
+_TURN_CLAIM_NEG = re.compile(
+    r"\b(?:can(?:'?t|\u2019t|not)|cannot|don'?t|don\u2019t|didn'?t|"
+    r"never|unable|couldn'?t|won'?t|won\u2019t|no|not)\b[^.!?\n]{0,24}"
+    r"\b(?:spin|spinning|twirl|pirouette|turn(?:ing)?|rotation|dance|"
+    r"cartwheel)\b", re.IGNORECASE)
+
+
+def claims_turn_move(reply: str) -> bool:
+    """True when the reply narrates the body turning (stage direction or
+    prose), with nothing yet checked against what actually played."""
+    text = str(reply or "")
+    if _TURN_CLAIM_STAR.search(text):
+        return True
+    if _TURN_CLAIM_NEG.search(text):
+        return False
+    return any(p.search(text) for p in _TURN_CLAIM_REPLY_RES)
+
+
+def turn_move_hint(ask_text: str) -> str:
+    """System hint pre-selecting generate_animation for a matched move
+    request: the hub does NOT call tools on the model's behalf — the hint
+    only removes the guessing (and names the keyframe trap explicitly)."""
+    return ("(system) The owner asked you to DO a full-body move: \""
+            + str(ask_text or "").strip()[:160] + "\". Call "
+            "generate_animation NOW with name= (snake_case) and "
+            "description = their words — generated motion is the only "
+            "thing that turns or travels the whole body; hand-writing "
+            "keyframes for a turn is the old mistake (they cannot spin). "
+            "After the tool result tell them what you did and ask whether "
+            "to keep it.")
+
+
+TURN_MOVE_NUDGE = ("The owner asked you to perform a full-body move "
+                   "(spin/twirl/dance/walk over…). Call generate_animation "
+                   "now — the only tool that can turn or travel the whole "
+                   "body; keyframes cannot. Then say what you did and ask "
+                   "whether to keep it.")
+
+TURN_CLAIM_NUDGE = ("Your reply narrates a spin/turn, but nothing that can "
+                    "turn the whole body ran this turn (keyframes have no "
+                    "root yaw). Call generate_animation now with the "
+                    "owner's words as the description so a REAL full turn "
+                    "plays, then describe what actually played. If the "
+                    "motion service fails, say honestly that you cannot "
+                    "spin right now — do not claim the turn happened.")
+
+TURN_CLAIM_NUDGE_NO_MOTION = ("Your reply narrates a spin/turn but no "
+                              "turning animation played this turn. Keyframes "
+                              "cannot rotate the whole body — do not claim "
+                              "a turn: say honestly what you can do "
+                              "instead.")
+
+
 # ── claimed-action guard ────────────────────────────────────────────────────
 #
 # The promised-action guard above catches FUTURE-tense announcements. This
