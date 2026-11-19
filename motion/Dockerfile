@@ -14,7 +14,8 @@ RUN git clone https://github.com/EricGuo5513/momask-codes.git /opt/momask \
 
 WORKDIR /app
 COPY requirements.txt /app/motion/requirements.txt
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu128 \
+RUN pip install --no-cache-dir torch torchvision \
+      --index-url https://download.pytorch.org/whl/cu128 \
     && pip install --no-cache-dir -r /app/motion/requirements.txt
 
 COPY __init__.py app.py model.py retarget.py vrma.py /app/motion/
