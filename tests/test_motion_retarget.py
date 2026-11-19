@@ -1,0 +1,270 @@
+"""Synthetic round-trip gate for motion.retarget + motion.vrma (numpy-only,
+runs in the root pytest suite — no torch). The FK helper is the exact
+inverse of the retarget frame construction, so a pose built by FK must be
+recovered by joints_to_tracks within 3 degrees per bone."""
+import math
+import struct
+
+import numpy as np
+import pytest
+
+from motion import retarget as R
+from motion import vrma as V
+
+
+def q_rot(axis: tuple[float, float, float], deg: float) -> np.ndarray:
+    a = math.radians(deg) / 2
+    ax = np.asarray(axis, dtype=float)
+    ax = ax / np.linalg.norm(ax)
+    return np.concatenate([ax * math.sin(a), [math.cos(a)]])  # xyzw
+
+
+def test_rest_pose_is_identity():
+    j0 = R.fk_pose({})
+    tr = R.joints_to_tracks(np.stack([j0] * 8))
+    for bone, qs in tr["rotations"].items():
+        for q in qs:
+            assert R.q_angle_deg(q, R.q_id()) < 1.0, bone
+    assert np.abs(tr["hips_translation"]).max() < 0.05  # feet grounded to 0
+
+
+def test_quat_matrix_roundtrip():
+    rng = np.random.default_rng(7)
+    for _ in range(200):
+        v = rng.normal(size=3)
+        q = q_rot(v, rng.uniform(-180, 180))
+        q = q / np.linalg.norm(q)
+        q2 = R.q_from_matrix(R.q_mat(q))
+        assert R.q_angle_deg(q, q2) < 1e-3
+
+
+def test_quat_mul_matches_matrix():
+    rng = np.random.default_rng(11)
+    for _ in range(200):
+        a = q_rot(rng.normal(size=3), rng.uniform(-170, 170))
+        b = q_rot(rng.normal(size=3), rng.uniform(-170, 170))
+        assert np.allclose(R.q_mat(R.q_mul(a, b)), R.q_mat(a) @ R.q_mat(b),
+                           atol=1e-9)
+
+
+def _random_pose(rng: np.random.default_rng, max_deg: float) -> dict:
+    """Random plausible local rotation per tracked bone, restricted to the
+    degrees of freedom the 22-joint data can actually observe (see the mode
+    table in motion/retarget.py): spine bones twist-free (minimal),
+    clavicles twist-only around their axis, head rests, elbows/knees bend
+    about their hinge axes."""
+    pose: dict[str, np.ndarray] = {}
+    for bone in R.TRACK_BONES:
+        if bone == "hips":
+            pose[bone] = q_rot(rng.normal(size=3), rng.uniform(-25, 25))
+            continue
+        if bone == "head":
+            pose[bone] = R.q_id()
+            continue
+        if bone in ("spine", "chest", "neck"):  # swing only, axis horizontal
+            a = rng.normal(size=3)
+            a[1] = 0.0
+            pose[bone] = q_rot(a, rng.uniform(-max_deg, max_deg))
+            continue
+        if bone.endswith("Shoulder"):  # twist only (the invisible DOF)
+            side = 1 if bone.startswith("left") else -1
+            pose[bone] = q_rot((side, 0, 0), rng.uniform(-25, 25))
+            continue
+        if bone.endswith("LowerArm") or bone.endswith("LowerLeg"):
+            # bend about the exact anatomical hinge axis used by the IK
+            upper = bone.replace("LowerArm", "UpperArm").replace("LowerLeg", "UpperLeg")
+            h = R._HINGES[upper][2]
+            pose[bone] = q_rot(h, rng.uniform(40, 100))
+            continue
+        pose[bone] = q_rot(rng.normal(size=3), rng.uniform(-max_deg, max_deg))
+    return pose
+
+
+# bones whose GLOBAL rotation is fully observable -> compare quaternions;
+# minimal/swivel bones -> only the bone direction is observable, compare
+# the direction the recovered rotation produces against FK's true one.
+_FULL_BONES = [
+    "hips", "upperChest",
+    "leftUpperArm", "rightUpperArm", "leftLowerArm", "rightLowerArm",
+    "leftUpperLeg", "rightUpperLeg", "leftLowerLeg", "rightLowerLeg",
+]
+# direction-only bones: world direction to compare = FK world_rot @ axis
+_DIR_AXIS = {
+    "spine": (0, 1, 0), "chest": (0, 1, 0), "neck": (0, 1, 0),
+    "leftHand": (1, 0, 0), "rightHand": (-1, 0, 0),
+}
+# direction computed directly from FK joint differences (bone -> (child, frm))
+_DIR_JOINTS = {
+    "leftShoulder": (16, 13), "rightShoulder": (17, 14),
+    "leftFoot": (10, 7), "rightFoot": (11, 8),
+}
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+def test_roundtrip_fk_to_tracks_within_3_degrees(seed):
+    """FK pose -> joint positions -> joints_to_tracks must reproduce every
+    observable bone GLOBAL rotation within 3 degrees (contract gate)."""
+    rng = np.random.default_rng(seed)
+    pose = _random_pose(rng, max_deg=35)
+    joints, fk_world = R.fk_pose(pose, hips_offset=np.array([0.0, 0.05, 0.1]),
+                                 return_world=True)
+    jn, yaw0, _f = R.normalise_motion(joints.copy())
+    c, s = math.cos(-yaw0), math.sin(-yaw0)
+    ry = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+    tr = R.joints_to_tracks(np.stack([joints] * 6))  # static: smoothing is a no-op
+    # recompose GLOBAL rotations from the emitted local tracks
+    gq: dict[str, np.ndarray] = {}
+    for bone, (parent, _local) in R.REST_TREE.items():
+        if bone not in tr["rotations"]:
+            continue
+        q = tr["rotations"][bone][3]
+        gq[bone] = q if parent is None else R.q_mul(gq[parent], q)
+
+    for bone in R.TRACK_BONES:
+        got_g = gq[bone]
+        if bone == "head":
+            err = R.q_angle_deg(got_g, gq["neck"])  # head has no observation
+        elif bone in _FULL_BONES:
+            err = R.q_angle_deg(got_g, R.q_from_matrix(ry @ fk_world[bone]))
+        elif bone in _DIR_AXIS:
+            a = R.q_mat(got_g) @ np.array(_DIR_AXIS[bone], dtype=float)
+            b = ry @ fk_world[bone] @ np.array(_DIR_AXIS[bone], dtype=float)
+            err = math.degrees(math.acos(min(1.0, max(-1.0, float(a @ b)))))
+        else:  # shoulder / foot: compare the FK joint-line direction
+            ch, fr = _DIR_JOINTS[bone]
+            a = R.q_mat(got_g) @ np.array(R._BONES[bone][2], dtype=float)
+            b = joints[ch] - joints[fr]   # un-normalised FK joints, rotate now
+            b = ry @ b
+            b = b / np.linalg.norm(b)
+            err = math.degrees(math.acos(min(1.0, max(-1.0, float(a @ b)))))
+        assert err < 3.0, f"{bone} off by {err:.2f} deg (seed {seed})"
+
+
+def test_hips_translation_roundtrip():
+    off = np.array([0.12, -0.03, 0.4])
+    joints = R.fk_pose({}, hips_offset=off)
+    tr = R.joints_to_tracks(np.stack([joints] * 6))
+    # normalise_motion grounds feet: rest pose feet are at y=0.04 already
+    # near the floor, so the offset survives up to the floor shift (x/z exact)
+    got = tr["hips_translation"][3]
+    assert abs(got[0] - off[0]) < 0.01
+    assert abs(got[2] - off[2]) < 0.01
+
+
+def test_yaw_alignment_and_facing():
+    """A walk along +X turned 90 deg must come back facing +Z."""
+    rng = np.random.default_rng(9)
+    t = np.linspace(0, 1, 40)
+    j0 = R.fk_pose({})
+    joints = np.stack([j0] * 40).copy()
+    # root moves +X, body yawed to face +X (hips local yaw = -90 about Y
+    # maps canonical +Z forward onto +X)
+    yaw = q_rot((0, 1, 0), -90)
+    joints[:, 0] += np.outer(t, [1.0, 0, 0])
+    # rotate every joint about the pelvis by the hips yaw:
+    c, s = math.cos(math.radians(-90)), math.sin(math.radians(-90))
+    rot = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
+    centre = joints[:, 0:1, :].copy()
+    joints = centre + (joints - centre) @ rot.T
+    jn, yaw0, _floor = R.normalise_motion(joints)
+    ex = jn[0, 1] - jn[0, 2]
+    ex = ex / np.linalg.norm(ex)
+    up = jn[0, 0] - 0.5 * (jn[0, 7] + jn[0, 8])
+    up = up - ex * float(up @ ex)
+    fwd = np.cross(ex, up)
+    fwd = fwd / np.linalg.norm(fwd)
+    assert fwd[2] > 0.99  # facing +Z after normalisation
+    # root travelled mostly along +Z now
+    disp = jn[-1, 0] - jn[0, 0]
+    assert disp[2] > 0.5 and abs(disp[0]) < 0.2
+    assert abs(math.degrees(yaw0) - 90) < 5  # the body faced +X before
+
+
+def test_floor_grounding():
+    j0 = R.fk_pose({})
+    joints = np.stack([j0] * 10).copy()
+    joints[..., 1] += 0.25  # floating 25 cm
+    jn, _, floor = R.normalise_motion(joints)
+    assert jn[:, [7, 8, 10, 11], 1].min() == pytest.approx(0.0, abs=0.05)
+
+
+def test_swim_clip_not_sunk():
+    """A horizontal clip whose feet never approach y=0 keeps its height."""
+    rng = np.random.default_rng(3)
+    j0 = R.fk_pose({})
+    joints = np.stack([j0] * 12).copy()
+    joints[..., 1] += 1.2  # swimmer at 1.2 m: feet min ~1.24 > 0.5 guard
+    jn, _, floor = R.normalise_motion(joints)
+    assert floor == 0.0
+    assert jn[:, [7, 8], 1].min() > 1.0
+
+
+def test_frame_jump_gate_on_shaky_input():
+    """Even with strong per-frame jitter the continuity+filter path must
+    keep per-frame bone rotation deltas under the 40 deg capture gate."""
+    rng = np.random.default_rng(5)
+    base = R.fk_pose({})
+    noisy = base + rng.normal(scale=0.02, size=(60, 22, 3))
+    tr = R.joints_to_tracks(noisy)
+    for bone, qs in tr["rotations"].items():
+        d = [R.q_angle_deg(qs[i], qs[i + 1]) for i in range(len(qs) - 1)]
+        assert max(d) < 40.0, f"{bone} jump {max(d):.1f} deg"
+
+
+# ── VRMA writer ─────────────────────────────────────────────────────────────
+
+def _sample_tracks():
+    rng = np.random.default_rng(21)
+    poses = [_random_pose(rng, 25) for _ in range(12)]
+    joints = np.stack([R.fk_pose(p) for p in poses])
+    return R.joints_to_tracks(joints)
+
+
+def test_write_vrma_glb_structure():
+    tr = _sample_tracks()
+    data = V.write_vrma(tr, name="test_clip")
+    magic, ver, total = struct.unpack_from("<III", data, 0)
+    assert magic == 0x46546C67 and ver == 2 and total == len(data)
+    clen, ctype = struct.unpack_from("<II", data, 12)
+    assert ctype == 0x4E4F534A  # JSON
+    import json
+    doc = json.loads(data[20:20 + clen].rstrip(b" "))
+    assert doc["extensionsUsed"] == ["VRMC_vrm_animation"]
+    ext = doc["extensions"]["VRMC_vrm_animation"]
+    assert ext["specVersion"] == "1.0"
+    hb = ext["humanoid"]["humanBones"]
+    assert set(hb) == set(R.REST_TREE)
+    for bone, e in hb.items():
+        assert doc["nodes"][e["node"]]["name"] == bone
+    anim = doc["animations"][0]
+    assert anim["name"] == "test_clip"
+    paths = {(doc["nodes"][c["target"]["node"]]["name"], c["target"]["path"])
+             for c in anim["channels"]}
+    assert ("hips", "translation") in paths
+    assert ("leftUpperArm", "rotation") in paths
+    assert ("head", "rotation") in paths
+    # every rotation accessor count equals the time accessor count
+    n = len(tr["times"])
+    for ch in anim["channels"]:
+        out = doc["accessors"][anim["samplers"][ch["sampler"]]["output"]]
+        assert out["count"] == n
+    # node translations encode the rest skeleton
+    hips = doc["nodes"][hb["hips"]["node"]]
+    assert hips["translation"] == [0.0, 0.94, 0.0]
+    # children hierarchy
+    assert hb["leftUpperArm"]["node"] in doc["nodes"][hb["leftShoulder"]["node"]]["children"]
+    # quaternions are unit length in the binary buffer
+    binoff = 20 + clen
+    bclen, btype = struct.unpack_from("<II", data, binoff)
+    assert btype == 0x004E4942
+    bindata = data[binoff + 8: binoff + 8 + bclen]
+    for ch in anim["channels"]:
+        if ch["target"]["path"] != "rotation":
+            continue
+        acc = doc["accessors"][anim["samplers"][ch["sampler"]]["output"]]
+        view = doc["bufferViews"][acc["bufferView"]]
+        q = np.frombuffer(bindata, dtype=np.float32,
+                          count=acc["count"] * 4, offset=view["byteOffset"])
+        q = q.reshape(-1, 4)
+        assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-3)
