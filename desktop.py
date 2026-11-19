@@ -445,7 +445,7 @@ def _hypr_json_rows():
 
 
 class SitEdgeMonitor(QObject):
-    """Sit-on-screen-edge glue (docs/TOUCH.md) over touch_desk.SitWatcher.
+    """Sit-on-edge glue (docs/TOUCH.md) over touch_desk's state machines.
 
     Polls at 4 Hz ONLY for 3 s after a drag starts / a drop / at startup —
     never continuously. The monitor's usable bottom edge comes from read-
@@ -454,6 +454,19 @@ class SitEdgeMonitor(QObject):
     Qt's logical screen geometry everywhere else (X11/KDE). Verdicts leave
     as `sit:<edge_y_css>` / `stand` through on_cmd (bridge.command), and
     the Qt-thread rule is honoured exactly like every other tray worker.
+
+    Sit-on-window (docs/TOUCH.md round T2, Hyprland + desktop.touch
+    .sit_on_windows only): the SAME single `self._runner()` read per tick
+    feeds touch_desk.sit_edge_candidates — her monitor's usable bottom plus
+    every eligible other window's top edge — so the drag window costs no
+    extra hyprctl calls, and touch_desk.WindowSitWatcher picks the nearest
+    surface under her hips. While she sits on a WINDOW, one extra slow
+    read-only poll (`sit_window_poll_s`, default 2 s) watches for the
+    support closing/moving/fullscreening; it runs ONLY while seated on a
+    window — never continuously. sit_on_windows=false (or a non-Hyprland
+    session) keeps the exact monitor-edge path of touch_desk.SitWatcher.
+    Reads only: this class never dispatches (HyprlandSizer owns dispatches,
+    for her own window only).
     """
 
     def __init__(self, win, cfg: dict | None = None, runner=None, parent=None):
@@ -461,21 +474,46 @@ class SitEdgeMonitor(QObject):
         cfg = cfg or {}
         self.win = win
         self.enabled = bool(cfg.get("sit_detection", True))
+        self.sit_on_windows = bool(cfg.get("sit_on_windows", True))
+        self.min_overlap = float(cfg.get("sit_window_min_overlap",
+                                         touch_desk.SIT_WINDOW_MIN_OVERLAP))
         self._runner = runner or _hypr_json_rows
         self.watcher = touch_desk.SitWatcher(
             sit_delta=float(cfg.get("sit_delta", touch_desk.SIT_DELTA)),
             stand_gap=float(cfg.get("stand_gap", touch_desk.STAND_GAP)),
             republish=float(cfg.get("republish_px", touch_desk.REPUBLISH_PX)))
+        self.sitter = touch_desk.WindowSitWatcher(
+            sit_delta=float(cfg.get("sit_delta", touch_desk.SIT_DELTA)),
+            stand_gap=float(cfg.get("stand_gap", touch_desk.STAND_GAP)),
+            republish=float(cfg.get("republish_px", touch_desk.REPUBLISH_PX)),
+            drop_through=float(cfg.get("drop_through", touch_desk.DROP_THROUGH_PX)))
         self.on_cmd: Optional[Callable[[str], None]] = None
         self._until = 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(int(touch_desk.POLL_INTERVAL_S * 1000))
         self._timer.timeout.connect(self._tick)
+        poll_s = float(cfg.get("sit_window_poll_s", touch_desk.SIT_WINDOW_POLL_S))
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(max(200, int(poll_s * 1000)))
+        self._poll_timer.timeout.connect(self._poll_tick)
+
+    @staticmethod
+    def _match_own(c) -> bool:
+        return str(c.get("initialClass") or c.get("class") or "") == APP_ID
+
+    @staticmethod
+    def _in_hyprland() -> bool:
+        return bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
 
     def arm(self, seconds: float = touch_desk.POLL_WINDOW_S):
         """Poll for `seconds` from NOW (each drag event re-arms the window)."""
         if not self.enabled:
             return
+        if time.monotonic() >= self._until:
+            # a NEW drag window: edges she slipped through in the last one
+            # are sit-able again (a continuous drag keeps re-arming and is
+            # never "new", so a slipped edge stays gone until she lets go)
+            self.sitter.reset_drag()
         self._until = time.monotonic() + float(seconds)
         if not self._timer.isActive():
             self._timer.start()
@@ -483,10 +521,55 @@ class SitEdgeMonitor(QObject):
     def _tick(self):
         if time.monotonic() >= self._until:
             self._timer.stop()
+            self._sync_window_poll()   # drag window over: the slow poll
+            return                     # keeps running while seated on one
+        if self.sit_on_windows and self._in_hyprland():
+            self._sitter_step()        # one read: candidates + monitor edge
             return
         cmd = self.watcher.update(
             (self.win.last_bbox or {}).get("hips_y"), self.edge_y_css())
-        if cmd and self.on_cmd:
+        if cmd:
+            self._emit(cmd)
+
+    def _poll_tick(self):
+        """Slow `sit_window_poll_s` read while seated on a WINDOW: supports
+        that closed / moved workspace / became fullscreen / moved their top
+        >= republish leave her standing (touch_desk.WindowSitWatcher rules)."""
+        if not (self.sitter.sitting and self.sitter.support is not None):
+            self._poll_timer.stop()
+            return
+        self._sitter_step()
+
+    def _sitter_step(self):
+        bbox = self.win.last_bbox or {}
+        try:
+            clients, monitors = self._runner()   # THE single read per tick
+        except Exception:
+            return                              # rows unknown: no verdict
+        cands = touch_desk.sit_edge_candidates(
+            clients, monitors, self._match_own,
+            hips_x_css=touch_desk.hips_center_x_css(bbox),
+            min_overlap=self.min_overlap)
+        for cmd in self.sitter.update(bbox.get("hips_y"), cands):
+            self._emit(cmd)
+        self._sync_window_poll()
+
+    def _sync_window_poll(self):
+        """The slow poll runs ONLY while she sits on a window (docs/TOUCH.md
+        round T2) — every other state stops it, so hyprctl reads happen only
+        inside drag windows plus that one seated case."""
+        want = bool(self.sitter.sitting and self.sitter.support is not None
+                    and self.sitter.support.get("kind") == "window")
+        if want and not self._poll_timer.isActive():
+            self._poll_timer.start()
+        elif not want and self._poll_timer.isActive():
+            self._poll_timer.stop()
+
+    def _emit(self, cmd: str):
+        # geometry-only log: a command is 'sit:<int>' / 'stand' — numbers,
+        # never window titles or classes (docs/TOUCH.md round T2 rule).
+        print(f"[sit] {cmd}", flush=True)
+        if self.on_cmd:
             self.on_cmd(cmd)
 
     def edge_y_css(self):
@@ -497,10 +580,9 @@ class SitEdgeMonitor(QObject):
                 clients, monitors = self._runner()
             except Exception:
                 clients = monitors = None
-            if clients is not None:
+            if clients is not None and monitors is not None:
                 return touch_desk.edge_y_from_hypr(
-                    clients, monitors,
-                    lambda c: str(c.get("initialClass") or c.get("class") or "") == APP_ID)
+                    clients, monitors, self._match_own)
         handle = self.win.windowHandle()
         screen = handle.screen() if handle is not None else None
         if screen is None:
