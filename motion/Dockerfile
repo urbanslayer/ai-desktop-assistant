@@ -11,6 +11,10 @@ ARG MOMASK_COMMIT=94a6636c9c463b7a9414c3401a6f1b67e6c51824
 RUN git clone https://github.com/EricGuo5513/momask-codes.git /opt/momask \
     && git -C /opt/momask checkout "${MOMASK_COMMIT}" \
     && rm -rf /opt/momask/.git
+# authors' code predates numpy 2: restore removed scalar aliases (np.float
+# etc.) — pure alias renames, no behaviour change, needed to import
+RUN grep -rlE "np\\.(float|int|bool|object|str)\\b" /opt/momask --include='*.py' \
+    | xargs sed -i -E 's/np\.float\b/np.float64/g; s/np\.int\b/np.int64/g; s/np\.bool\b/np.bool_/g; s/np\.object\b/np.object_/g; s/np\.str\b/np.str_/g'
 
 WORKDIR /app
 COPY requirements.txt /app/motion/requirements.txt
