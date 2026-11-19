@@ -218,6 +218,29 @@ def _guarded_commands(fn):
 _subprocess.run = _guarded_commands(_subprocess.run)
 _subprocess.Popen = _guarded_commands(_subprocess.Popen)
 
+
+# ── Keep the guarded names importable-as-class for third-party libs ───────
+# mcp 2.x does `subprocess.Popen[bytes]` inside a function signature AT
+# IMPORT TIME; a bare wrapper function makes that a TypeError and the whole
+# hub MCP test module dies on collection. A thin callable proxy keeps every
+# guard above active and lets subscription fall through to the real object.
+class _GuardedCall:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+    def __getitem__(self, item):          # subprocess.Popen[bytes] -> real Popen
+        return self._fn
+
+    def __getattr__(self, name):
+        return getattr(self._fn, name)
+
+
+_subprocess.run = _GuardedCall(_subprocess.run)
+_subprocess.Popen = _GuardedCall(_subprocess.Popen)
+
 # ...and no Obsidian Local REST API either: any TCP connect to the plugin's
 # ports (127.0.0.1:27123/27124) raises; tests use a fake HTTP server on an
 # ephemeral port. The bare socket.connect guard leaks past the dial paths
