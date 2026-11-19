@@ -1988,6 +1988,70 @@ def create_app(data_dir, api_key: str | None = None,
                          json.dumps(rd_args, ensure_ascii=False),
                          rd_ok, ms)
 
+        # ── read-aloud STATUS pre-fetch (docs/READ_ALOUD.md honesty) ───
+        # "have you read it out?" / "are you reading?" / "is it reading?" /
+        # "did you finish?" / "what are you reading?" are READS, not
+        # actions: ask the desktop's read-only reading_status tool (logged
+        # auto, like the workspace-state pre-fetch) and inject the live
+        # state, so she cannot answer "It's reading right now." while the
+        # bookmark says finished and no narration plays (live bug 2026-11-19,
+        # messages #776–#779). Offline desktop: fall back to the hub's own
+        # fresh bookmark; neither known -> no truth, no injection.
+        rd_status_ask = None
+        reading_status_used: dict | None = None
+        reading_truth: str | None = None
+        if (reading_used is None and rd_ctl is None and rd_start is None
+                and timer is None and not ws_ask and wx_ask is None):
+            rd_status_ask = _intents.detect_reading_status_question(
+                text, vocative)
+            if rd_status_ask is not None:
+                st_spec = next((s for s in specs if s.source == "client"
+                                and s.available
+                                and str(s.name).lower().endswith(
+                                    "__reading_status")),
+                               None)
+                if st_spec is not None:
+                    st_label = "checking the reading state"
+                    call_id = f"hub-prefetch-{int(time.time() * 1000) % 1000000}"
+                    events.publish("tool_started", call_id=call_id,
+                                   tool=st_spec.name, label=st_label)
+                    t0 = time.monotonic()
+                    out_st = clients_hub.dispatch(
+                        st_spec, {}, needs_approval=False, summary=st_label,
+                        wait_seconds=max(5.0, float(
+                            tools_cfg.get("max_seconds") or 120)))
+                    ms = int((time.monotonic() - t0) * 1000)
+                    st_ok = bool(out_st.get("ok"))
+                    st_error = "" if st_ok else str(
+                        out_st.get("error") or "client tool failed")
+                    events.publish("tool_finished", call_id=call_id,
+                                   tool=st_spec.name, ok=st_ok, ms=ms)
+                    store.log_tool(persona=pid, tool=st_spec.name,
+                                   source="client", arguments="{}",
+                                   ok=st_ok, error=st_error, ms=ms,
+                                   approval="auto (hub pre-act)")
+                    reading_status_used = {"tool": st_spec.name,
+                                           "label": st_label,
+                                           "source": "client", "auto": True,
+                                           "args": {}}
+                    st_result = out_st.get("result")
+                    if st_ok and isinstance(st_result, dict):
+                        reading_truth = (str(st_result.get("state") or "")
+                                         .strip().lower() or None)
+                    system += "\n\n" + _intents.reading_status_block(
+                        st_result, error=st_error)
+                    log.info("[turn] reading state read persona=%s ok=%s "
+                             "state=%s ms=%d", pid, st_ok, reading_truth, ms)
+                if reading_truth is None:
+                    # the desktop could not answer (offline / tool not
+                    # offered): the hub's own bookmark still tells what the
+                    # LAST session was — only inside the live window.
+                    latest = (store.list_bookmarks(None) or [None])[0]
+                    if (isinstance(latest, dict)
+                            and _reading.within_control_window(latest)):
+                        reading_truth = (str(latest.get("status") or "")
+                                         .strip().lower() or None)
+
         messages = ([{"role": "system", "content": system}]
                     + [{"role": m["role"], "content": m["content"]} for m in history]
                     + [{"role": "user", "content": text}])
@@ -2213,6 +2277,23 @@ def create_app(data_dir, api_key: str | None = None,
                     if "generate_animation" in offered_names
                     else _intents.INVENT_NUDGE,
                     "claimed a new move without an animation tool")
+        # honesty twin (docs/READ_ALOUD.md "Reading-status pre-fetch"):
+        # the reply CLAIMS the narration is playing while the turn ran no
+        # successful read_aloud/reading_control and the live reading state
+        # (desktop tool, or the hub's fresh bookmark) says otherwise — the
+        # live "It's reading right now." over a finished bookmark. Same
+        # retry machinery, runs even though the status read rode the turn.
+        if (not guard_nudge and timer is None and rd_status_ask is not None
+                and reading_truth not in (None, "reading")
+                and not any(
+                    str(t.get("tool") or "").lower().endswith(
+                        ("__read_aloud", "__reading_control"))
+                    and not t.get("error")
+                    for t in out["tools_used"])
+                and _intents.claims_reading_active(out["text"])):
+            guard_nudge = _intents.reading_state_nudge(reading_truth)
+            guard_why = (f"claimed reading while the reading state is "
+                         f"{reading_truth}")
         if guard_nudge:
             log.info("[turn] nudged: %s persona=%s", guard_why, pid)
             retry_msgs = messages + [
@@ -2275,6 +2356,10 @@ def create_app(data_dir, api_key: str | None = None,
             # the hub's own pre-acted reading command rides the same
             # auto-labelled chip/trace as the workspace pre-act
             tools_used.insert(0, reading_used)
+        if reading_status_used:
+            # the read-only state read for a state question rides the same
+            # auto chip/trace (it is why her honest answer can be audited)
+            tools_used.insert(0, reading_status_used)
         if retry_used:
             # the hub's own replay of the previous turn's failed call: same
             # auto-labelled chip/trace as the workspace repeat path
