@@ -114,6 +114,7 @@ def make_clip_wav(seconds=0.8, rate=22050):
 # scenario -> (force spec for the page, queued /next events)
 SCENARIOS = {
     "idle": (None, []),  # calm by default
+    "vrma_custom": (None, []),  # Round M2: kind=vrma custom-animations seam
     "thinking": (None, [(6.0, {"type": "status", "state": "thinking"})]),
     "say": (None, [
         (6.0, {"type": "status", "state": "speaking"}),
@@ -1324,6 +1325,12 @@ class Handler(SimpleHTTPRequestHandler):
     # client/animations/ drop-in folder. Empty dict keeps the old behaviour
     # (/animations.json = []).
     vrmas = {}
+    # --custom-vrma NAME=PATH: the Round M2 DESKTOP seam (not the
+    # client/animations/ drop-in): entries appear in /custom-animations.json
+    # as {name, kind: 'vrma', url, duration_s, loop} and the bytes are served
+    # at /custom-vrma/<name>.vrma, byte-identical to what riko/viewer.py
+    # serves from the hub download cache.
+    custom_vrmas = {}
     # /settings payload (--scale: the owner's saved avatar zoom, live-config
     # grabs happen at e.g. 1.335; scale.js reads settings.avatar_scale)
     settings = {}
@@ -1410,6 +1417,12 @@ class Handler(SimpleHTTPRequestHandler):
             with open(p, "rb") as f:
                 return self._send(f.read(), "model/gltf-binary")
         if path == "/custom-animations.json":
+            if Handler.custom_vrmas:
+                return self._json({"animations": [
+                    {"name": n, "kind": "vrma", "url": f"/custom-vrma/{n}.vrma",
+                     "duration_s": Handler.custom_vrmas[n][1], "loop": False,
+                     "created_at": "2026-11-19T00:00:00Z", "status": "kept"}
+                    for n, _ in Handler.custom_vrmas.items()]})
             if not self.serve_custom:
                 # custom_say_inline: the desktop cache never saw the dance —
                 # the reply action's inline copy is the only source
@@ -1417,6 +1430,15 @@ class Handler(SimpleHTTPRequestHandler):
             with open(self.anim_path) as f:
                 anim = json.load(f)
             return self._json(anim if "animations" in anim else {"animations": [anim]})
+        if path.startswith("/custom-vrma/"):
+            stem = urllib.parse.unquote(path[len("/custom-vrma/"):])
+            if stem.endswith(".vrma"):
+                stem = stem[: -len(".vrma")]
+            hit = Handler.custom_vrmas.get(stem)
+            if hit is None:
+                return self.send_error(404)
+            with open(hit[0], "rb") as f:
+                return self._send(f.read(), "model/gltf-binary")
         if path == "/avatar.vrm":
             # persona_switch: the page fetches avatar.vrm?v=<pid>-<version>;
             # serve THAT persona's file (query-less load = default VRM)
@@ -1643,6 +1665,10 @@ def main():
     ap.add_argument("--animations", default=None,
                     help="json file (one animation or {animations:[...]}) served "
                          "as /custom-animations.json (default: the victory fixture)")
+    ap.add_argument("--custom-vrma", action="append", default=[],
+                    metavar="NAME=PATH",
+                    help="serve NAME as a hub-shaped kind=vrma custom animation "
+                         "(desktop seam; see the vrma_custom scenario)")
     ap.add_argument("--vrma", action="append", default=[], metavar="NAME=PATH",
                     help="extra .vrma gesture clip (repeatable): NAME=PATH, served "
                          "through /animations.json like a client/animations/ drop-in")
@@ -1796,6 +1822,34 @@ def main():
         if not path or not os.path.isfile(path):
             ap.error(f"--vrma needs NAME=EXISTING_PATH, got {item!r}")
         Handler.vrmas[name.strip()] = path
+    def _vrma_duration(path):
+        """Seconds from the VRMA's own keyframe range (GLB JSON chunk)."""
+        import struct
+        with open(path, "rb") as f:
+            blob = f.read()
+        ln = struct.unpack_from("<I", blob, 12)[0]
+        doc = json.loads(blob[20:20 + ln])
+        times = [doc["accessors"][ch["sampler"]["input"]]["input"][-1]
+                 for anim in doc.get("animations", [])
+                 for ch in anim.get("channels", [])]
+        return round(max(times), 3)
+
+    for item in args.custom_vrma:
+        name, _, path = item.partition("=")
+        if not path or not os.path.isfile(path):
+            ap.error(f"--custom-vrma needs NAME=EXISTING_PATH, got {item!r}")
+        Handler.custom_vrmas[name.strip()] = (path, _vrma_duration(path))
+    if args.scenario == "vrma_custom":
+        if not Handler.custom_vrmas:
+            ap.error("the vrma_custom scenario needs --custom-vrma NAME=PATH")
+        Handler.gate_attach = True
+        Handler.queue = [
+            (0.0, {"type": "say", "text": "Look what I practised!",
+                    "emotion": "happy", "seconds": 3,
+                    "actions": [{"name": n, "at": 0.2, "duration_s": d,
+                                 "vrma_url": f"/custom-vrma/{n}.vrma"}
+                                for n, (p, d) in Handler.custom_vrmas.items()]}),
+        ]
     if args.scenario == "vrma":
         if not Handler.vrmas:
             ap.error("the vrma scenario needs --vrma NAME=PATH")

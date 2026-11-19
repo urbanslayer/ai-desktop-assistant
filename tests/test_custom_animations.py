@@ -259,3 +259,107 @@ def test_desktop_glue_present():
     assert 'elif cmd == "custom-animations:reload"' in DESKTOP
     # startup kick runs off the Qt thread
     assert 'name="riko-anims"' in DESKTOP
+
+
+# --------------------------------------------------------------------------
+# Round M2: generated (kind=vrma) animations — download cache, viewer seam,
+# and the reply/preview hold until the page registers the clip
+# --------------------------------------------------------------------------
+
+VRMA_BYTES = b"glTF" + (2).to_bytes(4, "little") + b"\x00" * 64  # magic checked
+
+
+def vrma_row(name="generated_wave"):
+    return {"name": name, "kind": "vrma", "status": "kept", "source": "motion",
+            "model": "momask", "duration_s": 2.95, "loop": False,
+            "created_at": "2026-11-19T00:00:00Z",
+            "prompt": "waves hello with the right hand"}
+
+
+def vrma_env(anim_env):
+    cfg, url, fake_hub, notified = anim_env
+    fake_hub.animations["riko"] = [victory(), vrma_row()]
+    fake_hub.animation_files[("riko", "generated_wave")] = VRMA_BYTES
+    return cfg, url, fake_hub, notified
+
+
+def test_vrma_row_cached_and_served_as_seam_entry(anim_env):
+    _, url, fake_hub, _ = vrma_env(anim_env)
+    assert hub_client.refresh_custom_animations() is True
+    assert fake_hub.vrma_requests == [("riko", "generated_wave")]
+    served = requests.get(f"{url}/custom-animations.json", timeout=5).json()
+    kinds = {a["name"]: a for a in served["animations"]}
+    assert kinds["victory_dance"].get("kind") != "vrma"  # keyframe row untouched
+    g = kinds["generated_wave"]
+    assert g == {"name": "generated_wave", "kind": "vrma",
+                 "url": "/custom-vrma/generated_wave.vrma",
+                 "duration_s": 2.95, "loop": False,
+                 "created_at": "2026-11-19T00:00:00Z", "status": "kept"}
+    got = requests.get(f"{url}/custom-vrma/generated_wave.vrma", timeout=5)
+    assert got.status_code == 200
+    assert got.content == VRMA_BYTES
+    assert got.headers["Content-Type"] == "model/gltf-binary"
+
+
+def test_vrma_row_without_file_is_not_advertised(anim_env):
+    _, url, fake_hub, _ = anim_env
+    fake_hub.animations["riko"] = [vrma_row()]          # no animation_files
+    assert hub_client.refresh_custom_animations() is True
+    served = requests.get(f"{url}/custom-animations.json", timeout=5).json()
+    assert [a["name"] for a in served["animations"]] == []
+    assert requests.get(f"{url}/custom-vrma/generated_wave.vrma",
+                        timeout=5).status_code == 404
+
+
+def test_vrma_cache_reuses_file_until_created_at_changes(anim_env):
+    _, _, fake_hub, _ = vrma_env(anim_env)
+    assert hub_client.refresh_custom_animations() is True
+    assert hub_client.refresh_custom_animations() is True
+    assert fake_hub.vrma_requests == [("riko", "generated_wave")]  # not 2x
+    fake_hub.animation_files[("riko", "generated_wave")] = VRMA_BYTES + b"x"
+    fake_hub.animations["riko"][1]["created_at"] = "2026-11-19T09:00:00Z"
+    assert hub_client.refresh_custom_animations() is True
+    assert len(fake_hub.vrma_requests) == 2
+
+
+def test_say_with_vrma_url_waits_for_page_registration(anim_env):
+    """A reply action naming a generated clip must not reach the page before
+    the file is cached AND the page confirmed it registered the name
+    (session._hold_for_vrma runs before viewer.emit("actions", ...))."""
+    cfg, url, fake_hub, _ = vrma_env(anim_env)
+    hub_client.refresh_custom_animations()
+    import threading
+    sess = session.Session(cfg, source="desktop")
+    actions = [{"name": "generated_wave", "at": 0.2,
+                "vrma_url": "/custom-vrma/generated_wave.vrma"}]
+    t = threading.Thread(target=lambda: sess._hold_for_vrma(actions),
+                         daemon=True)
+    t.start()
+    time.sleep(0.5)
+    assert t.is_alive(), "actions released before the page said ready"
+    # the page registers, then POSTs /control/animation-ready; desktop.py
+    # forwards it to mark_animation_ready (glue asserted in the next test)
+    hub_client.mark_animation_ready("generated_wave")
+    t.join(timeout=6)
+    assert not t.is_alive(), "never released after ready"
+    # an unconfirmed clip releases on the timeout, never hangs the reply
+    hub_client.mark_animation_ready("__reset__")   # keep the set tidy
+    t2 = threading.Thread(target=lambda: sess._hold_for_vrma(
+        [{"name": "never_registered", "vrma_url": "/custom-vrma/x.vrma"}]),
+        daemon=True)
+    t2.start()
+    t2.join(timeout=10)
+    assert not t2.is_alive(), "hold must expire on its own"
+
+
+def test_desktop_glue_wires_animation_ready():
+    """desktop.py: /control animation-ready -> mark_animation_ready; the
+    page: POSTs it after registering kind=vrma entries (regex-level checks
+    keep this Qt-free)."""
+    root = pathlib.Path(__file__).parent.parent
+    d = (root / "desktop.py").read_text()
+    assert "animation-ready" in d and "mark_animation_ready" in d
+    page = (root / "client" / "index.html").read_text()
+    assert "/control/animation-ready" in page
+    assert "custom-animations.json" in page
+    assert 'kind' in page and "vrma" in page

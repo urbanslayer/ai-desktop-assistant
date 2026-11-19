@@ -492,7 +492,11 @@ class FakeHub:
         # Custom keyframe animations (docs/SELF_ANIMATION.md):
         self.animations = {}            # persona_id -> [animation dict, ...]
         self.animation_requests = []    # (id, model, status) of every list GET
+        self.vrma_requests = []         # (persona_id, name) GETs observed
         self.has_animations = True      # False -> an OLD hub: list GET is 404
+        # Round M2: generated (kind=vrma) rows -> file bytes at
+        # GET /api/personas/{id}/animations/{name}/vrma
+        self.animation_files = {}       # (persona_id, name) -> bytes
         self.audio_mode = "ok"        # "ok" | "error" (503) | "missing" (404)
         self.personas = {
             "riko": persona("riko", "Riko", "riko", "Riko here. Miss me, senpai?"),
@@ -564,6 +568,13 @@ class FakeHub:
                     outer.animation_requests.append(
                         (m[1], qp.get("model", [""])[0], qp.get("status", [""])[0]))
                     return self._send({"animations": list(outer.animations.get(m[1], []))})
+                if m := re.fullmatch(r"/api/personas/([\w-]+)/animations/([\w-]+)/vrma",
+                                     path):
+                    data = outer.animation_files.get((m[1], m[2]))
+                    if data is None:
+                        return self._send({"detail": "Not Found"}, 404)
+                    outer.vrma_requests.append((m[1], m[2]))
+                    return self._send(data, content_type="model/gltf-binary")
                 if path == "/api/history":
                     return self._send({"persona": outer.active, "messages": list(outer.messages)})
                 if path == "/api/tts/status":
