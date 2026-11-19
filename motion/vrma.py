@@ -6,10 +6,15 @@ Authored exactly like VRoid Hub's VRMAs: a canonical VRM T-pose node
 hierarchy (all node rotations identity, translations = the human skeleton
 proportions from motion.retarget.REST_TREE) plus one glTF animation whose
 rotation channels carry the per-bone rest-relative LOCAL quaternions
-(xyzw) and whose hips translation channel carries offsets from the rest
-hips node. The loader maps them with
+(xyzw) and whose hips translation channel carries the ABSOLUTE hips
+position in that rest space (REST_HIPS + offset). The rotation mapping is
 `parentWorldRest * q * boneWorldRest^-1` — on this all-identity hierarchy
-that is the identity, so playback on VRM0 and VRM1 rigs both work.
+that is the identity, so playback on VRM0 and VRM1 rigs both work. The
+loader, however, maps hips translation straight onto the rig bone:
+`track.values = sample * (rigRestHipsY / vrmaRestHipsY)` then drives the
+rig's normalized hips `.position` with it — an offset-from-rest convention
+leaves the avatar crouched ~rest-hips below the floor (M1 capture proof,
+2026-11-19: headWorld y 0.82 vs 1.386 rest), so absolute it is.
 
 Pure numpy + stdlib (no torch), unit-tested from the root pytest suite.
 """
@@ -39,6 +44,10 @@ def write_vrma(tracks: dict, name: str = "motion", loop: bool = False) -> bytes:
     rots = {b: np.asarray(q, dtype=np.float32)
             for b, q in tracks["rotations"].items()}
     hips_t = np.asarray(tracks["hips_translation"], dtype=np.float32)
+    # retarget hands out OFFSETS from the canonical rest hips; the glTF
+    # channel must be the ABSOLUTE rest-space position (loader maps it 1:1
+    # onto the rig hips, scaled — see module docstring).
+    hips_t = hips_t + retarget.REST_HIPS.astype(np.float32)
     if len(times) < 2:
         raise ValueError("need at least two keyframes")
     for bone, q in rots.items():

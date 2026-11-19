@@ -268,3 +268,53 @@ def test_write_vrma_glb_structure():
                           count=acc["count"] * 4, offset=view["byteOffset"])
         q = q.reshape(-1, 4)
         assert np.allclose(np.linalg.norm(q, axis=1), 1.0, atol=1e-3)
+
+
+def _glb_channels(data: bytes):
+    """(gltf doc, {bone: {path: (T, comp) samples}, 'times': (T,)})"""
+    import json
+    clen, _ = struct.unpack_from("<II", data, 12)
+    doc = json.loads(data[20:20 + clen].rstrip(b" "))
+    binoff = 20 + clen
+    bclen, _ = struct.unpack_from("<II", data, binoff)
+    bind = data[binoff + 8: binoff + 8 + bclen]
+
+    def samples(acc_i):
+        a = doc["accessors"][acc_i]
+        comp = {"SCALAR": 1, "VEC3": 3, "VEC4": 4}[a["type"]]
+        v = doc["bufferViews"][a["bufferView"]]
+        arr = np.frombuffer(bind, dtype=np.float32, count=a["count"] * comp,
+                            offset=v.get("byteOffset", 0))
+        return arr.reshape(-1, comp)
+
+    names = {c["target"]["node"]: doc["nodes"][c["target"]["node"]]["name"]
+             for c in doc["animations"][0]["channels"]}
+    chan: dict = {}
+    for c in doc["animations"][0]["channels"]:
+        s = doc["animations"][0]["samplers"][c["sampler"]]
+        chan.setdefault(names[c["target"]["node"]], {})[c["target"]["path"]] = \
+            samples(s["output"])
+        chan["times"] = samples(s["input"])[:, 0]
+    return doc, chan
+
+
+def test_vrma_hips_translation_absolute_loader_semantics():
+    """REGRESSION (M1 capture 2026-11-19): the page's VRMA loader maps the
+    hips translation sample straight onto the rig bone —
+    `rigHips.position = sample * (rigRestHipsY / vrmaRestHipsY)` (see
+    createVRMAnimationHumanoidTracks). Writing offsets-from-rest made the
+    avatar sink ~0.9 m through the floor mid-clip. Standing poses must map
+    back to the rig's own rest hips height."""
+    tr = R.joints_to_tracks(np.stack([R.fk_pose({})] * 8))  # standing
+    doc, chan = _glb_channels(V.write_vrma(tr))
+    vrma_rest_y = doc["nodes"][0]["translation"][1]  # hips root node
+    samples_y = chan["hips"]["translation"][:, 1]
+    assert samples_y.min() > vrma_rest_y - 0.2, \
+        f"absolute convention broken: min y {samples_y.min():.3f}"
+    for rig_rest_y in (0.9081, 1.116):  # sample avatar / taller persona
+        mapped = samples_y * (rig_rest_y / vrma_rest_y)
+        assert mapped.min() > 0.7 * rig_rest_y, \
+            f"rig hips would drop to {mapped.min():.2f} (rest {rig_rest_y})"
+    # horizontal travel stays relative to the origin (clip starts at 0,0)
+    assert abs(chan["hips"]["translation"][0, 0]) < 0.05
+    assert abs(chan["hips"]["translation"][0, 2]) < 0.05
