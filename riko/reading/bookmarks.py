@@ -14,7 +14,7 @@ import time
 
 from riko import appstate
 
-PENDING_FILE = "reading-pending.json"
+PENDING_FILE = "reading-pending"   # appstate.state_path appends .json
 
 
 def match_bookmark(bookmarks, doc_key: str, source: dict | None,
@@ -118,9 +118,11 @@ class BookmarkStore:
 
     def _store_pending(self, data: dict):
         try:
-            tmp = self._pending_path().with_suffix(".tmp")
+            path = self._pending_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.tmp")
             tmp.write_text(json.dumps(data), encoding="utf-8")
-            tmp.replace(self._pending_path())
+            tmp.replace(path)
         except OSError:
             pass
 

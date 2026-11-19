@@ -570,8 +570,8 @@ class ReadingManager:
 
     def _cache_dir(self) -> Path:
         if self._wav_dir is None:
-            import tempfile
-            self._wav_dir = Path(tempfile.mkdtemp(prefix="riko-reading-"))
+            from .sources import cache_dir
+            self._wav_dir = cache_dir() / "wav"
         return self._wav_dir
 
     # ── the narrator thread ──────────────────────────────────
@@ -780,20 +780,32 @@ class ReadingManager:
             key = str((ev or {}).get("doc_key") or "")
             if not key or self.hub is None:
                 return True
+            bookmark = None
+            try:
+                bookmark = self.hub.reading_get(key)
+            except HubError:
+                bookmark = None
             with self._lock:
-                same = (self.doc is not None
-                        and self.doc.prepared.doc_key == key
-                        and self.state == "paused")
+                cur_source = (self.doc.prepared.source or {} if self.doc
+                              else {})
+                ev_source = (bookmark or {}).get("source") or {}
+                same = (self.doc is not None and self.state == "paused"
+                        and (self.doc.prepared.doc_key == key
+                             or (ev_source.get("path")
+                                 and ev_source.get("path")
+                                 == cur_source.get("path"))))
             if same:
                 self.resume()
                 return True
+            if bookmark is None:
+                viewer.emit("error", text=f"reading: no bookmark {key}")
+                return True
             from . import sources as sources_mod
             try:
-                bookmark = self.hub.reading_get(key)
                 prepared = sources_mod._resolve_bookmark(
                     bookmark, self.hub,
                     doc_converter=self.cfg.get("doc_converter", "auto"))
-            except (HubError, ToolError) as exc:
+            except ToolError as exc:
                 viewer.emit("error", text=f"reading: {exc}")
                 return True
             try:
