@@ -7,7 +7,7 @@ as booleans, so every switch round normalises both spellings).
 from __future__ import annotations
 
 DEFAULTS = {
-    "enabled": False,
+    "enabled": True,          # contract default (docs/READ_ALOUD.md)
     "speed": 1.0,           # 0.5 - 2.0
     "prefetch": 1,          # chunks synthesised ahead (0-2)
     "max_chunk_chars": 900,
@@ -54,7 +54,8 @@ def load(cfg: dict) -> dict:
         "max_chunk_chars": int(_as_num(raw.get("max_chunk_chars"),
                                        DEFAULTS["max_chunk_chars"], 120, 4000, round)),
         "listen_gap_ms": int(_as_num(raw.get("listen_gap_ms"),
-                                     DEFAULTS["listen_gap_ms"], 100, 5000, round)),
+                                     DEFAULTS["listen_gap_ms"], 0, 5000,
+                                     round)),
         "resume_back_sentences": int(_as_num(raw.get("resume_back_sentences"),
                                              DEFAULTS["resume_back_sentences"], 0, 20, round)),
         "save_every_chunks": int(_as_num(raw.get("save_every_chunks"),
