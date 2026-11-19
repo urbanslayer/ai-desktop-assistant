@@ -200,6 +200,19 @@ def test_swim_clip_not_sunk():
     assert jn[:, [7, 8], 1].min() > 1.0
 
 
+def test_per_frame_floor_clamp_lifts_sinking_frames():
+    """Frames whose feet dip below the anchored floor (spin load, landing
+    crouch) must not reach the rig: hips get lifted so no foot is sub-floor,
+    while grounded frames stay untouched."""
+    j0 = R.fk_pose({})
+    joints = np.stack([j0] * 20).copy()
+    joints[8:12, [7, 8, 10, 11], 1] -= 0.10  # 4-frame both-feet sink
+    tr = R.joints_to_tracks(joints)
+    ht = tr["hips_translation"][:, 1]
+    assert ht.max(initial=ht[0]) - ht[0] > 0.03, "sink frames not lifted"
+    assert abs(ht[0] - ht[19]) < 1e-9  # grounded frames uniform
+
+
 def test_frame_jump_gate_on_shaky_input():
     """Even with strong per-frame jitter the continuity+filter path must
     keep per-frame bone rotation deltas under the 40 deg capture gate."""

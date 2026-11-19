@@ -556,7 +556,12 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
                 w = (i + 1) / (k + 1)
                 arr[T - 1 - i] = q_slerp(arr[T - 1 - i], arr[0], w)
 
-    hips_trans = j[:, 0] - REST_HIPS
+    hips_trans = j[:, 0] - REST_HIPS.copy()
+    # per-frame floor clamp: the global percentile anchor still leaves brief
+    # sub-floor frames (spin load, landing crouch) — lift hips so the lowest
+    # foot never goes under the floor. Grounded clips see a zero offset.
+    sole_y = j[:, [7, 8, 10, 11], 1].min(axis=1)
+    hips_trans[:, 1] += np.maximum(0.0, -sole_y)
     if loop and T >= 5:
         k = max(2, T // 8)
         for i in range(k):
