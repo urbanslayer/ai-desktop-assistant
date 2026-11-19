@@ -327,7 +327,7 @@ def test_api_tools_lists_builtins(tmp_path):
                        "spotify_like_current", "spotify_playlists",
                        "create_animation", "keep_animation",
                        "delete_animation", "list_animations",
-                       "adapt_animation"}  # memory round M, timers round H, weather round, music phase 1
+                       "adapt_animation", "reading_list"}  # memory round M, timers round H, weather round, music phase 1, reading round R1
     assert by["web_search"]["available"] is False   # no SearXNG configured
     assert by["get_time"]["available"] is True
     assert by["weather"]["risk"] == "read"          # keyless Open-Meteo, always offered

@@ -225,6 +225,23 @@
         edited version of it) as a long-term memory fact.</p>
       <div class="err" id="herr"></div>
     </div>
+    <!-- Read-aloud round (docs/READ_ALOUD.md): owner-wide bookmarks the
+         desktop narrator keeps on the hub + hub uploads. Resume/read send
+         a signal to an online desktop; the grey system rows for announced
+         starts show in the transcript above like the touch note. -->
+    <div class="card">
+      <h2>Reading <span class="chip" id="rcount"></span></h2>
+      <div id="rlist"><p class="hint">no reading bookmarks yet</p></div>
+      <div class="row" style="align-items:end;margin-top:10px">
+        <div style="flex:1"><label>Upload a document</label>
+          <input type="file" id="rfile" accept=".txt,.md,.markdown,.epub,.docx,.odt,.rtf,.html,.htm,.pdf,.doc">
+        </div>
+        <div><label>&nbsp;</label><button class="btn" id="rup">Upload</button></div>
+      </div>
+      <p class="hint" id="rupstat"></p>
+      <div id="rulist"><p class="hint">no uploads</p></div>
+      <div class="err" id="rerr"></div>
+    </div>
   </section>
 
   <!-- ──────────────────────────── memory ── -->
@@ -608,7 +625,7 @@ function showKeyBar(msg) {
 function show(tab) {
   document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
   document.querySelectorAll("main section").forEach((s) => { s.hidden = s.id !== "tab-" + tab; });
-  if (tab === "history") loadHistory();
+  if (tab === "history") { loadHistory(); loadReading(); }
   if (tab === "memory") loadMemory();
   if (tab === "timers") loadTimers();
   if (tab === "animations") loadAnimations();
@@ -934,6 +951,7 @@ function renderHistory() {
       return `<div class="msg note" id="hm-${m.id}"><span class="htext">` +
         esc(m.content) + `</span>` +
         (m.meta && m.meta.touch ? ` <span class="act">✋ ${esc(m.meta.touch.kind || "")}</span>` : "") +
+        (m.meta && m.meta.reading ? ` <span class="act">📖 ${esc(m.meta.reading.op || "")}</span>` : "") +
         `<div class="meta">#${m.id} · ${esc(m.created_at)} · via ${esc(m.source || "?")}</div></div>`;
     const long = m.content.length > 300;
     const text = `<span class="htext" data-id="${m.id}">` +
@@ -971,6 +989,116 @@ function renderHistory() {
   syncDelSel();
 }
 function hPid() { return $("hpick").value || (state && state.active.id) || ""; }
+
+/* ── reading (docs/READ_ALOUD.md "Reading" section, History tab) ─────
+   Owner-wide bookmarks + hub uploads. Resume/read POST the hub routes;
+   a delivered:false answer means no desktop registered read_aloud. */
+let rBms = [], rUps = [];
+async function loadReading() {
+  try {
+    const [a, u] = await Promise.all([api("/api/reading"),
+                                      api("/api/reading/uploads")]);
+    rBms = (a && a.bookmarks) || [];
+    rUps = (u && u.uploads) || [];
+    renderReading();
+  } catch (e) { const el = $("rerr"); if (el) el.textContent = e.message; }
+}
+function rPhrase(iso) {
+  if (!iso) return "never";
+  const t = Date.parse(iso);
+  if (isNaN(t)) return String(iso).replace("T", " ").replace("Z", "");
+  const days = Math.floor((Date.now() - t) / 86400000);
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  if (days < 30) return days + " days ago";
+  return String(iso).slice(0, 10);
+}
+function renderReading() {
+  $("rcount").textContent = rBms.length ? rBms.length + " bookmark" +
+    (rBms.length > 1 ? "s" : "") : "";
+  $("rlist").innerHTML = rBms.length ? rBms.map((b) => {
+    const pct = Math.round((b.progress || 0) * 100);
+    return `<div class="msg note" style="font-size:12px">📖 <b>` +
+      esc(b.title || "untitled") + `</b>` +
+      ` <span class="act">${esc((b.source && b.source.kind) || "?")}` +
+      ` · ${esc(b.format || "?")}</span>` +
+      ` <span class="act">chapter ${(b.chapter_index || 0) + 1}` +
+      (b.chapters_total ? `/${b.chapters_total}` : "") +
+      (b.chapter_title ? ` · ${esc(b.chapter_title)}` : "") + `</span>` +
+      ` <span class="act">${pct}%</span>` +
+      ` <span class="act">${esc(b.status || "")}</span>` +
+      ` <span class="meta">last read ${esc(rPhrase(b.last_read_at))}</span>` +
+      ` <button class="btn small ract" data-ract="resume" data-key="${esc(b.doc_key)}">Resume</button>` +
+      ` <button class="btn small danger ract" data-ract="del" data-key="${esc(b.doc_key)}">Delete</button>` +
+      `</div>`;
+  }).join("") : `<p class="hint">no reading bookmarks yet</p>`;
+  $("rulist").innerHTML = rUps.length ? `<div class="tbl"><table>` +
+    `<tr><th>file</th><th>size</th><th>uploaded</th><th></th></tr>` +
+    rUps.map((u) => `<tr><td>${esc(u.filename)}</td>` +
+      `<td>${esc(fmtBytes(u.size_bytes))}</td>` +
+      `<td>${esc(String(u.created_at || "").replace("T", " ").replace("Z", ""))}</td>` +
+      `<td style="text-align:right">` +
+      `<button class="btn small ract" data-ract="read" data-key="${esc(u.id)}">Read aloud</button> ` +
+      `<button class="btn small danger ract" data-ract="udel" data-key="${esc(u.id)}">Delete</button>` +
+      `</td></tr>`).join("") + `</table></div>`
+    : `<p class="hint">no uploads</p>`;
+}
+async function readingAction(act, keyId) {
+  try {
+    if (act === "resume") {
+      const r = await api(`/api/reading/${encodeURIComponent(keyId)}/resume`,
+                          { method: "POST" });
+      $("rupstat").textContent = r && r.delivered
+        ? "resume sent to the desktop." : (r && r.reason) || "not delivered.";
+    } else if (act === "del") {
+      if (!confirm("Delete this reading bookmark?")) return;
+      await api(`/api/reading/${encodeURIComponent(keyId)}`,
+                { method: "DELETE" });
+      await loadReading();
+    } else if (act === "read") {
+      const r = await api(`/api/reading/uploads/${encodeURIComponent(keyId)}/read`,
+                          { method: "POST", json: {} });
+      $("rupstat").textContent = r && r.delivered
+        ? "reading signal sent to the desktop."
+        : (r && r.reason) || "not delivered.";
+    } else if (act === "udel") {
+      if (!confirm("Delete this uploaded file?")) return;
+      await api(`/api/reading/uploads/${encodeURIComponent(keyId)}`,
+                { method: "DELETE" });
+      await loadReading();
+    }
+  } catch (e) { $("rerr").textContent = e.message; }
+}
+function rUpload() {
+  const f = $("rfile").files[0];
+  if (!f) { $("rupstat").textContent = "pick a file first."; return; }
+  const fd = new FormData();
+  fd.append("file", f);
+  // XHR (not fetch) so the byte progress can show while a book uploads
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/reading/uploads");
+  const k = key();
+  if (k) xhr.setRequestHeader("Authorization", "Bearer " + k);
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable)
+      $("rupstat").textContent = `uploading ${f.name}: ` +
+        `${Math.round((e.loaded * 100) / e.total)}%`;
+  };
+  xhr.onload = () => {
+    if (xhr.status === 201) {
+      $("rupstat").textContent = `${f.name} uploaded (${fmtBytes(f.size)}).`;
+      $("rfile").value = "";
+      loadReading();
+    } else {
+      let d = xhr.responseText;
+      try { d = JSON.parse(d).detail || d; } catch (e) { /* raw */ }
+      $("rupstat").textContent = `upload failed: ${d}`;
+    }
+  };
+  xhr.onerror = () => { $("rupstat").textContent = "upload failed (network)."; };
+  $("rupstat").textContent = `uploading ${f.name}…`;
+  xhr.send(fd);
+}
 function hSelected() {
   return Array.from($("htx").querySelectorAll(".hsel:checked")).map((c) => +c.dataset.id);
 }
@@ -1721,6 +1849,9 @@ function applyEvent(e) {
   if (e.type === "history_changed" && !$("tab-history").hidden) {
     loadHistory();                       // someone deleted rows: refetch
   }
+  if ((e.type === "reading_changed" || e.type === "reading_start" ||
+       e.type === "reading_resume") && !$("tab-history").hidden)
+    loadReading();                       // docs/READ_ALOUD.md live list
   if (e.type === "timer_set" || e.type === "timer_cancelled" ||
       e.type === "timer_fired" || e.type === "timer_retry" || e.type === "timer_failed") {
     if (!$("tab-timers").hidden) loadTimers();   // docs/TIMERS.md H live list
@@ -1865,6 +1996,15 @@ $("psave").onclick = savePersona;
 $("pcancel").onclick = startCreate;
 $("hpick").onchange = loadHistory;
 $("hreload").onclick = loadHistory;
+$("rup").onclick = rUpload;                    // docs/READ_ALOUD.md uploads
+$("rlist").addEventListener("click", (e) => {  // bookmark resume / delete
+  const b = e.target.closest("button.ract");
+  if (b) readingAction(b.dataset.ract, b.dataset.key);
+});
+$("rulist").addEventListener("click", (e) => { // upload read / delete
+  const b = e.target.closest("button.ract");
+  if (b) readingAction(b.dataset.ract, b.dataset.key);
+});
 $("csend").onclick = sendChat;
 $("cinput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
 

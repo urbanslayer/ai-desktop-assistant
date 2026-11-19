@@ -368,6 +368,11 @@ _PROMISE_RES = [re.compile(p, re.IGNORECASE) for p in [
     # subject-less music promises ('Queuing it up on the speakers.')
     r"^(?:queuing|cueing|putting|dropping|spinning|firing)\b[^.!?\n]{0,30}"
     r"\b(?:it|that|this|some|my|the|up)\b",
+    # reading promises (docs/READ_ALOUD.md): "I'll read it to you",
+    # "I'll start reading chapter three" with zero tool calls
+    r"\bi(?:'|\u2019)l[lI]\s+(?:just\s+|right\s+|now\s+)?read\b",
+    r"\bi(?:'|\u2019)l[lI]\s+(?:start|begin|carry\s+on|continue|resume)\b"
+    r"[^.!?\n]{0,24}\b(?:read|reading|with\s+(?:the|my)\s+book)\b",
 ]]
 
 PROMISE_NUDGE = ("You said you would check but didn't call a tool. Call "
@@ -502,6 +507,8 @@ def detect_action_request_kind(text: str, vocative_names=()) -> str | None:
         return None
     if _music_request(raw, norm):
         return "music"
+    if _reading_action_request(raw, norm):
+        return "reading"
     gated = any(g.search(s) for g in (_GATE_A, _GATE_B, _GATE_C)
                 for s in (raw, norm))
     if not gated:
@@ -1180,3 +1187,387 @@ def workspace_state_block(payload, error: str = "") -> str:
             + ". Report this honestly; if it differs from what you claimed, "
               "apologise and offer to retry. Never claim a tool result you "
               "didn't receive.")
+
+# ── read-aloud matchers (docs/READ_ALOUD.md) ────────────────────────────────
+#
+# Two conservative matchers feed the hub reading pre-act, the action-request
+# kind for the claim/refusal guards, and the claimed/promised-action vocab:
+#
+#   detect_reading_control — imperative READING CONTROL commands over an
+#     already-running session: pause / resume / stop, skip / back a
+#     paragraph, next / previous chapter, "go to chapter N", "where are we
+#     (in the book)". The message must BE the command (after normalising
+#     fillers/vocatives/softeners) — "pause the movie", "stop talking",
+#     "did you pause it" and "I read a book yesterday" never match. The
+#     question-shaped "where are we in the book" is the one accepted
+#     question (it asks for a read, not an action), and it must name the
+#     book/chapter/reading so "where are we going with this" stays out.
+#
+#   detect_reading_start — imperative START asks: "read me X", "read out
+#     X", "read aloud X", "read X to me", "read ~/Books/dune.epub",
+#     "read the file open in Kate", "carry on with my book", "continue
+#     reading Dune", each optionally with "chapter three" / "from the
+#     start". Questions and past mentions never match ("what are you
+#     reading?", "I read a book yesterday").
+#
+# Whisper normalisation rides on normalize_workspace_text (fillers,
+# vocatives like "Okay Furina,", polite openers, trailing "please/now"),
+# plus chapter number words ("chapter three" -> "chapter 3",
+# "twenty-second" -> 22). Timer-fired turns are skipped by the server.
+
+_RD_NUM_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+                "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+_RD_NUM_ONES = dict(_WS_WORDS)
+_RD_NUM_ONES.update(_WS_ORDS)
+
+
+def _reading_number_word(text: str) -> int | None:
+    """Parse an English number (<= 99) from words: 'three' -> 3,
+    'twenty-second' / 'twenty two' -> 22, 'fifteenth' -> 15."""
+    t = re.sub(r"[-\s]+and[-\s]+", " ", str(text or "").strip().lower())
+    t = re.sub(r"[-\s]+", " ", t)
+    if not t:
+        return None
+    if t.isdigit():
+        n = int(t)
+        return n if 1 <= n <= 999 else None
+    tens = 0
+    if " " in t:
+        first, second = t.split(" ", 1)
+        if first in _RD_NUM_TENS:
+            tens = _RD_NUM_TENS[first]
+            t = second
+    n = _RD_NUM_ONES.get(t)
+    if n is None:
+        return None
+    total = tens + n
+    return total if 1 <= total <= 999 else None
+
+
+_RD_CHAP_WORD = re.compile(
+    r"\b(?P<kw>chapter|chap|part)(?P<sep>\s*(?:number\s+|#|no\.)?\s+)"
+    r"(?P<w>[a-z]+(?:[-\s]+(?:one|two|three|four|five|six|seven|eight|nine"
+    r"|second|third|fourth|fifth|sixth|seventh|eighth|ninth))?)\b",
+    re.IGNORECASE)
+_RD_CHAP_ORD = re.compile(
+    r"\b(?P<pre>to|onto|the)\s+(?:the\s+)?(?P<w>first|second|third|fourth"
+    r"|fifth|sixth|seventh|eighth|ninth|tenth)\s+(?P<kw>chapter)\b",
+    re.IGNORECASE)
+
+
+def normalize_reading_text(text: str, vocative_names=()) -> str:
+    """Whisper-style normalisation for the reading matchers: trailing
+    softeners come off FIRST (normalize_workspace_text swallows a leading
+    command word in 'pause, please' — it reads everything before the last
+    comma as filler), then the shared filler/vocative/polite strip, then
+    chapter number words rewritten to digits ('chapter three' ->
+    'chapter 3', 'the third chapter' -> 'chapter 3')."""
+    raw = str(text or "")
+    soft = raw
+    prev = None
+    while prev != soft:
+        prev = soft
+        soft = re.sub(r"[,;.!?\s]+$", "", soft)
+        soft = re.sub(r"\b(?:please|kindly|now|aloud|out\s+loud|to\s+me"
+                      r"|for\s+me)$", "", soft, flags=re.IGNORECASE).strip()
+    t = normalize_workspace_text(soft, vocative_names)
+    if not t.strip():
+        t = normalize_workspace_text(raw, vocative_names)
+
+    def chap_sub(m):
+        n = _reading_number_word(m.group("w"))
+        return f"{m.group('kw')} {n}" if n else m.group(0)
+
+    t = _RD_CHAP_WORD.sub(chap_sub, t)
+    t = _RD_CHAP_ORD.sub(
+        lambda m: f"{m.group('pre')} {_WS_ORDS[m.group('w').lower()]} "
+                  f"{m.group('kw')}", t)
+    return t
+
+
+_RD_CHAP_NUM = re.compile(
+    r"\b(?:chapter|chap|part)\b\s*(?:no\.?\s*|#)?\s*(\d{1,3})\b",
+    re.IGNORECASE)
+
+# exact-message controls (checked on the normalised text, end-anchored)
+_RD_CONTROLS = [
+    ("pause", re.compile(
+        r"^(?:pause(?:\s+it|\s+(?:the|my|our)\s+(?:book|reading|chapter"
+        r"|story|audiobook|narration))?|hold\s+(?:the|my)\s+book)$",
+        re.IGNORECASE)),
+    ("stop", re.compile(
+        r"^(?:stop\s+(?:the|my|our)\s+(?:book|reading|story|audiobook"
+        r"|narration|reading\s+aloud)|stop\s+reading|end\s+(?:the|my)\s+"
+        r"(?:book|reading))$", re.IGNORECASE)),
+    ("resume", re.compile(
+        r"^(?:resume(?:\s+it|\s+(?:the|my)\s+(?:book|reading))?"
+        r"|\s*resume\s+reading|continue\s+reading(?:\s+it)?"
+        r"|carry\s+on\s+reading|carry\s+on\s+with\s+(?:the|my)\s+(?:book|reading)"
+        r"|keep\s+reading|go\s+on\s+reading|pick\s+it\s+back\s+up"
+        r"|resume\s+where\s+we\s+left\s+off)$", re.IGNORECASE)),
+    ("next_paragraph", re.compile(
+        r"^(?:next\s+paragraph|skip\s+(?:the|this|a)?\s*paragraph"
+        r"|skip\s+(?:ahead|forward)|paragraph)\s*$", re.IGNORECASE)),
+    ("previous_paragraph", re.compile(
+        r"^(?:previous\s+paragraph|last\s+paragraph"
+        r"|back\s+(?:up\s+)?(?:a|one)\s+paragraph"
+        r"|go\s+back\s+a\s+paragraph)$", re.IGNORECASE)),
+    ("next_chapter", re.compile(
+        r"^(?:next\s+chapter|skip\s+to\s+(?:the\s+)?next\s+chapter"
+        r"|advance\s+(?:the\s+)?chapter|chapter\s+forward)$",
+        re.IGNORECASE)),
+    ("previous_chapter", re.compile(
+        r"^(?:previous\s+chapter|last\s+chapter|back\s+(?:a|one)\s+chapter"
+        r"|go\s+back\s+a\s+chapter)$", re.IGNORECASE)),
+]
+_RD_GOTO = re.compile(
+    r"^(?:(?:go|jump|skip|head|move|advance|open|start|play)\b"
+    r"[^.!?]{0,14}?\bchapter\b\s*(?:no\.?\s*|#)?\s*(?P<n>\d{1,3})"
+    r"|chapter\s*(?:no\.?\s*|#)?\s*(?P<bare>\d{1,3}))[^.!?]*$",
+    re.IGNORECASE)
+# "where are we (in the book)" — the one question-shaped control: cue +
+# first-person subject + a reading noun, in any order
+_RD_WHERE_CUE = re.compile(
+    r"\b(?:where|how\s+far|how\s+much|what\s+(?:chapter|page|position"
+    r"|percentage))\b", re.IGNORECASE)
+_RD_WHERE_SUBJ = re.compile(r"\b(?:we|i|we're|we\s+are|am\s+i)\b",
+                            re.IGNORECASE)
+_RD_BOOK_NOUN = re.compile(
+    r"\b(?:book|chapter|reading|read|story|audiobook|narration|document"
+    r"|novel|paper|article|note)\b", re.IGNORECASE)
+
+
+def detect_reading_control(text: str, vocative_names=()) -> dict | None:
+    """The reading CONTROL the message imperatively asks for (or None):
+    {action: pause|resume|stop|next_paragraph|previous_paragraph|
+    next_chapter|previous_chapter|goto_chapter|where, chapter: int|None}.
+    Conservative: the WHOLE normalised message must be the command;
+    questions and past mentions never match (the 'where are we' form is
+    the exception and must name the book)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    norm = normalize_reading_text(raw, vocative_names).strip()
+    if not norm:
+        return None
+    if (_RD_WHERE_CUE.search(norm) and _RD_WHERE_SUBJ.search(norm)
+            and _RD_BOOK_NOUN.search(norm)
+            and not re.search(r"\b(?:read|reading)\s+(?:me|it|the|you)\b",
+                              norm, re.IGNORECASE)):
+        return {"action": "where", "chapter": None}
+    if _REQUEST_NEGATIVES.search(raw) or _REQUEST_NEGATIVES.search(norm):
+        return None
+    for action, res in _RD_CONTROLS:
+        if res.match(norm):
+            return {"action": action, "chapter": None}
+    m = _RD_GOTO.match(norm)
+    if m:
+        n = m.group("n") or m.group("bare")
+        try:
+            return {"action": "goto_chapter", "chapter": max(1, int(n))}
+        except ValueError:
+            return None
+    return None
+
+
+# start gate: the verb leads the normalised message
+_RD_START_GATE = re.compile(
+    r"^(?:read|narrate|recite|carry\s+on\s+with|continue\s+reading"
+    r"|keep\s+reading|resume\s+(?:my|the)\s+(?:book|reading)"
+    r"|pick\s+up\s+(?:my|the)\s+(?:book|reading))\b", re.IGNORECASE)
+_RD_PATH = re.compile(
+    r"(?:^|(?<=\s))((?:~|/)[^\s'\"`]+?\.(?:txt|md|markdown|epub|docx|odt"
+    r"|rtf|html?|pdf|doc))\b", re.IGNORECASE)
+_RD_KATE = re.compile(
+    r"\bkate\b[^.!?]{0,20}\b(?:open|opened|file|document|tab|editor|current"
+    r"|active)\b|\b(?:file|document|tab)\b[^.!?]{0,16}\bin\s+kate\b",
+    re.IGNORECASE)
+_RD_FROM_START = re.compile(
+    r"\bfrom\s+(?:the\s+)?(?:start|beginning)|from\s+scratch"
+    r"|\bagain\s+from\b", re.IGNORECASE)
+# the read verb needs an object word after it ('read me Dune', 'read it
+# to me'); bare 'read!' or 'stop and read' noise stays out
+_RD_HAS_OBJECT = re.compile(
+    r"^(?:read|narrate|recite)\b\s+(?:me\b|out\b|aloud\b|it\b|the\b|my\b"
+    r"|this\b|that\b|that\s+one\b|~/|/|[\w'\u2018\u201c\"(])",
+    re.IGNORECASE)
+# objects that are plainly not reading asks
+_RD_NOT_OBJECT = re.compile(
+    r"\bread\b\s+(?:me\s+)?(?:the\s+)?(?:room|the\s+riot|the\s+rules?\b"
+    r"|the\s+rest\s+of\s+(?:my\s+life|the\s+riot)|him|her|them|my\s+mind"
+    r"|my\s+lips|between\s+the\s+lines|the\s+news\s+aloud\s+later"
+    r"|the\s+weather)\b", re.IGNORECASE)
+
+
+# future/conditional asks belong to timers or chat, not a pre-act now
+_RD_FUTURE = re.compile(
+    r"\b(?:tomorrow|tonight|later|afterwards?\b|after\b|before\b|when\b"
+    r"|if\b|next\s+(?:week|month|time|year)|in\s+\d+\s*(?:min|hour|day"
+    r"|week))\b", re.IGNORECASE)
+
+
+def detect_reading_start(text: str, vocative_names=()) -> dict | None:
+    """The read-aloud START the message imperatively asks for (or None):
+    {query, path, source, chapter, from_start} with only the fields the
+    message actually carries (query/path/source may be None, chapter None,
+    from_start False). 'carry on with my book' / bare 'continue reading'
+    return source='bookmark' with no query; the client tool resolves the
+    rest."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    if _REQUEST_NEGATIVES.search(raw):
+        return None
+    norm = normalize_reading_text(raw, vocative_names).strip()
+    if not norm or _REQUEST_NEGATIVES.search(norm):
+        return None
+    if not _RD_START_GATE.match(norm):
+        return None
+    if _RD_FUTURE.search(norm):
+        return None
+    resume_book = re.match(
+        r"^(?:carry\s+on\s+with|continue\s+reading|keep\s+reading"
+        r"|resume\s+(?:my|the)\s+(?:book|reading)"
+        r"|pick\s+up\s+(?:my|the)\s+(?:book|reading))\b", norm,
+        re.IGNORECASE)
+    if _RD_START_GATE.match(norm) and not resume_book \
+            and not _RD_HAS_OBJECT.match(norm):
+        return None
+    if _RD_NOT_OBJECT.search(norm):
+        return None
+    # a relative document token ('Trips/Lisbon.md', 'dune.epub') IS the
+    # object: the client fuzzy-resolves it (vault note or file); keep it
+    # intact instead of letting the word cleanup eat the extension
+    rel = re.search(r"(?:(?<=\s)|^)"
+                    r"([^\s./][^\s]*?/[^\s]+\.(?:txt|md|markdown|epub|docx"
+                    r"|odt|rtf|html?|pdf|doc)|[^\s./]+\.(?:txt|md|markdown"
+                    r"|epub|docx|odt|rtf|html?|pdf|doc))\b", norm,
+                    re.IGNORECASE)
+    rel_token = rel.group(1).strip() if rel else None
+    if rel_token and rel_token.startswith(("~", "/")):
+        rel_token = None
+    out: dict = {"query": None, "path": None, "source": None,
+                 "chapter": None, "from_start": bool(_RD_FROM_START.search(norm))}
+    m = _RD_PATH.search(norm)
+    if m:
+        out["path"] = m.group(1)
+    m = _RD_CHAP_NUM.search(norm)
+    if m:
+        try:
+            out["chapter"] = max(1, int(m.group(1)))
+        except ValueError:
+            pass
+    if _RD_KATE.search(norm):
+        out["source"] = "kate"
+    # the title/object: strip the verb phrase, pronoun shells, path and
+    # chapter clause; what reads as a name is the query
+    obj = norm
+    if resume_book:
+        obj = obj[resume_book.end():]
+    obj = re.sub(r"^(?:read|narrate|recite)\b", " ", obj, flags=re.IGNORECASE)
+    obj = re.sub(r"\b(?:to\s+me|for\s+me|out\s+loud|aloud)\b", " ", obj,
+                 flags=re.IGNORECASE)
+    if out["path"]:
+        obj = obj.replace(out["path"], " ")
+    obj = re.sub(r"\b(?:the\s+)?(?:file|document|book|novel|note|paper"
+                 r"|article)\b", " ", obj, flags=re.IGNORECASE)
+    obj = re.sub(r"\b(?:chapter|chap|part)\s*(?:no\.?\s*|#)?\s*\d{1,3}\b",
+                 " ", obj, flags=re.IGNORECASE)
+    obj = re.sub(r"\b(?:from\s+(?:the\s+)?(?:start|beginning)|from\s+scratch"
+                 r"|again\s+from|open(?:ed)?|currently|actively?\b|tab"
+                 r"|in\s+kate|kate|please|now|aloud|the\s+uploaded"
+                 r"|uploaded|read|reading|rest|on)\b", " ", obj,
+                 flags=re.IGNORECASE)
+    obj = re.sub(r"[,.!?\"`'~]+", " ", obj)
+    obj = re.sub(r"\s+", " ", obj).strip(" .,!?\"'`")
+    prev = None
+    while prev != obj:  # peel leftover pronoun/stopword shells off the head
+        prev = obj
+        obj = re.sub(r"^(?:me|my|it|the|this|that|some|of|and|to|out)\b\s*",
+                     "", obj, flags=re.IGNORECASE).strip()
+    if rel_token and not out["path"]:
+        obj = rel_token  # keep the document token exactly
+    if resume_book and not obj:
+        out["source"] = "bookmark"
+    if obj and not out["path"]:
+        stop = re.match(r"^(?:it|this|that|one|again|something|anything"
+                        r"|more|everything)$", obj, re.IGNORECASE)
+        if not stop:
+            out["query"] = obj[:200]
+    if resume_book:
+        out["source"] = out["source"] or ("bookmark" if not out["query"] else None)
+    if not any((out["path"], out["source"], out["query"])):
+        # nothing concrete: bare 'read it to me' could be a note she just
+        # wrote, so only a real reading noun (not the word 'read') may
+        # fall back to the bookmark/auto order
+        if re.search(r"\b(?:book|novel|chapter|story|audiobook|narration"
+                     r"|document|article|paper|md|epub|pdf|txt)\b", norm,
+                     re.IGNORECASE):
+            out["source"] = "bookmark"
+        else:
+            return None
+    return out
+
+
+def reading_block(kind: str, args: dict, payload=None, error: str = "") -> str:
+    """The system-prompt block carrying the hub's own pre-acted reading
+    command: her reply must be ONE honest short line about the result —
+    the narration itself happens on the desktop, never in the transcript."""
+    what = "started the read-aloud" if kind == "start" else \
+        f"sent the reading control '{args.get('action', '')}'"
+    if error:
+        return (f"The hub tried to {what} via the desktop tool and it "
+                "failed: " + str(error) + ". Tell the owner what failed in "
+                "ONE short honest line. Do not call the reading tools "
+                "again for this request.")
+    return (f"You just made the hub {what} via the desktop tool. Result: "
+            + json.dumps(payload, ensure_ascii=False, default=str)
+            + ". Reply with ONE short honest line about that result (the "
+              "book itself is read on the desktop, never in your reply); "
+              "if the result is an error, say what failed. Do not call "
+              "the reading tools again for this request.")
+
+
+def _reading_action_request(raw: str, norm: str) -> bool:
+    """Reading half of detect_action_request_kind: the message is a
+    reading control or start ask (both already conservative)."""
+    if detect_reading_control(norm) is not None:
+        return True
+    return detect_reading_start(raw) is not None
+
+
+# reading completion claims (docs/READ_ALOUD.md "claim vocabulary"):
+# "starting chapter three", "picking up where we left off", "pausing the
+# book", "resumed reading". Paired by the claimed-action guard with a
+# reading control/start ask, so honest answers to other questions are
+# untouched.
+_READING_CLAIM_RES = [re.compile(p, re.IGNORECASE) for p in [
+    r"\bstarting\s+(?:chapter|reading|the\s+book|the\s+reading)\b",
+    r"\bpick(?:s|ed|ing)?\b[^.!?\n]{0,6}\bup\b[^.!?\n]{0,24}"
+    r"\b(?:where\s+we\s+left\s+off"
+    r"|it\b|the\s+book|my\s+book|the\s+chapter)\b",
+    r"\b(?:paus\w+|resum\w+|stopp\w+|skip\w+|continu\w+)\b[^.!?\n]{0,14}"
+    r"\b(?:the|my|our)\s+(?:book|chapter|reading|paragraph)\b",
+    r"\b(?:pausing|paused|resuming|resumed|stopping|stopped|skipping)\b"
+    r"[^.!?\n]{0,10}\b(?:reading|it\b)",
+    r"\bnow\s+reading\b",
+    r"\b(?:on|in)\s+chapter\s+\d\b",
+    r"\bi(?:'|\u2019)?(?:ve|\b(?:have|had|just))?\s+(?:just\s+|now\s+)?"
+    r"(?:read|started|resumed|continued|carried)\s+(?:it|the\s+(?:book"
+    r"|chapter|reading)|reading|on)\b",
+]]
+_CLAIM_RES = _CLAIM_RES + _READING_CLAIM_RES
+
+
+# chip labels for the reading_control pre-act (contract action list)
+READING_CONTROL_LABELS = {
+    "pause": "pausing the reading",
+    "resume": "resuming the reading",
+    "stop": "stopping the reading",
+    "next_paragraph": "skipping to the next paragraph",
+    "previous_paragraph": "going back a paragraph",
+    "next_chapter": "skipping to the next chapter",
+    "previous_chapter": "going back a chapter",
+    "goto_chapter": "jumping to a chapter",
+    "where": "checking the reading position",
+}

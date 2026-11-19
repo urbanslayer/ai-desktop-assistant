@@ -17,7 +17,7 @@ try:  # package import (repo root) vs standalone (`python server.py` in hub/)
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path
     import memory as _memory  # type: ignore[no-redef]
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Voice migration for personas written before the voice round (docs/VOICE.md):
 # a bland design-mode voice with a random seed, so they keep talking after the
@@ -162,6 +162,42 @@ CREATE INDEX IF NOT EXISTS idx_animations_persona
   ON animations(persona_id, model_sha256);
 """
 
+# Read-aloud round (docs/READ_ALOUD.md): owner-wide reading bookmarks (one
+# store for all personas and clients; doc_key is the first 32 hex of the
+# raw-file sha256) and the web-page document uploads streamed to disk.
+# create-if-missing: safe on an existing hub.db at any older version.
+_SCHEMA_V11 = """
+CREATE TABLE IF NOT EXISTS reading_bookmarks(
+  doc_key         TEXT PRIMARY KEY,
+  title           TEXT NOT NULL DEFAULT '',
+  source_kind     TEXT NOT NULL DEFAULT 'file',
+  source_json     TEXT NOT NULL DEFAULT '{}',   -- the source object minus kind
+  format          TEXT NOT NULL DEFAULT '',
+  size_bytes      INTEGER NOT NULL DEFAULT 0,
+  chapters_total  INTEGER NOT NULL DEFAULT 0,
+  chapter_index   INTEGER NOT NULL DEFAULT 0,
+  chapter_title   TEXT NOT NULL DEFAULT '',
+  paragraph_index INTEGER NOT NULL DEFAULT 0,
+  sentence_index  INTEGER NOT NULL DEFAULT 0,
+  progress        REAL NOT NULL DEFAULT 0,
+  status          TEXT NOT NULL DEFAULT 'paused',
+  persona         TEXT NOT NULL DEFAULT '',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  last_read_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reading_last_read
+  ON reading_bookmarks(last_read_at);
+CREATE TABLE IF NOT EXISTS reading_uploads(
+  id          TEXT PRIMARY KEY,
+  filename    TEXT NOT NULL,
+  format      TEXT NOT NULL,
+  size_bytes  INTEGER NOT NULL DEFAULT 0,
+  sha256      TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL
+);
+"""
+
 
 def now_iso() -> str:
     """ISO-8601 UTC, second precision, e.g. 2026-11-03T18:00:00Z."""
@@ -284,6 +320,9 @@ class Store:
                 self.db.execute("ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'")
         if version < 10:  # custom animations round (docs/SELF_ANIMATION.md)
             self.db.executescript(_SCHEMA_V10)
+        if version < 11:  # read-aloud round (docs/READ_ALOUD.md): bookmarks
+            # + uploads; create-if-missing so an existing hub.db is untouched
+            self.db.executescript(_SCHEMA_V11)
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
 
@@ -1134,3 +1173,145 @@ class Store:
                  "tool": r["tool"], "source": r["source"], "arguments": r["arguments"],
                  "ok": bool(r["ok"]), "error": r["error"], "ms": r["ms"],
                  "approval": r["approval"]} for r in rows]
+
+    # ── read-aloud bookmarks + uploads (docs/READ_ALOUD.md) ─────────────
+    # Owner-wide: bookmarks live outside any persona (one place per
+    # document, all personas and clients share it); timestamps are set by
+    # the hub, never by the client (PUT body carries the fields minus
+    # timestamps, validated server-side before these calls).
+    @staticmethod
+    def _bookmark_dict(row) -> dict:
+        source = json.loads(row["source_json"] or "{}")
+        source["kind"] = row["source_kind"]
+        return {"doc_key": row["doc_key"], "title": row["title"],
+                "source": source, "format": row["format"],
+                "size_bytes": row["size_bytes"],
+                "chapters_total": row["chapters_total"],
+                "chapter_index": row["chapter_index"],
+                "chapter_title": row["chapter_title"],
+                "paragraph_index": row["paragraph_index"],
+                "sentence_index": row["sentence_index"],
+                "progress": row["progress"], "status": row["status"],
+                "persona": row["persona"], "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "last_read_at": row["last_read_at"]}
+
+    def upsert_bookmark(self, doc_key: str, fields: dict) -> dict:
+        """Insert or update a bookmark; returns the stored row. created_at
+        survives an update; last_read_at moves to now when the new status
+        is 'reading' (the client PUTs position while the book plays)."""
+        source = dict(fields.get("source") or {})
+        kind = source.pop("kind", "file")
+        now = now_iso()
+        with self._lock:
+            old = self.db.execute(
+                "SELECT created_at, last_read_at FROM reading_bookmarks "
+                "WHERE doc_key=?", (doc_key,)).fetchone()
+            created = old["created_at"] if old else now
+            last_read = now if fields.get("status") == "reading" else (
+                old["last_read_at"] if old else None)
+            self.db.execute(
+                "INSERT INTO reading_bookmarks(doc_key,title,source_kind,"
+                "source_json,format,size_bytes,chapters_total,chapter_index,"
+                "chapter_title,paragraph_index,sentence_index,progress,status,"
+                "persona,created_at,updated_at,last_read_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(doc_key) DO UPDATE SET title=excluded.title,"
+                "source_kind=excluded.source_kind,"
+                "source_json=excluded.source_json,format=excluded.format,"
+                "size_bytes=excluded.size_bytes,"
+                "chapters_total=excluded.chapters_total,"
+                "chapter_index=excluded.chapter_index,"
+                "chapter_title=excluded.chapter_title,"
+                "paragraph_index=excluded.paragraph_index,"
+                "sentence_index=excluded.sentence_index,"
+                "progress=excluded.progress,status=excluded.status,"
+                "persona=excluded.persona,updated_at=excluded.updated_at,"
+                "last_read_at=excluded.last_read_at",
+                (doc_key, fields.get("title", ""), kind,
+                 json.dumps(source), fields.get("format", ""),
+                 int(fields.get("size_bytes") or 0),
+                 int(fields.get("chapters_total") or 0),
+                 int(fields.get("chapter_index") or 0),
+                 fields.get("chapter_title", ""),
+                 int(fields.get("paragraph_index") or 0),
+                 int(fields.get("sentence_index") or 0),
+                 float(fields.get("progress") or 0.0),
+                 fields.get("status", "paused"), fields.get("persona", ""),
+                 created, now, last_read))
+            self.db.commit()
+        return self.get_bookmark(doc_key)
+
+    def get_bookmark(self, doc_key: str) -> dict | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM reading_bookmarks WHERE doc_key=?",
+                (doc_key,)).fetchone()
+        return self._bookmark_dict(row) if row else None
+
+    def list_bookmarks(self, status: str | None = None) -> list[dict]:
+        """Newest last_read_at first (never-read rows last); optional
+        exact-status filter."""
+        with self._lock:
+            if status:
+                rows = self.db.execute(
+                    "SELECT * FROM reading_bookmarks WHERE status=? "
+                    "ORDER BY last_read_at IS NULL, last_read_at DESC, "
+                    "created_at DESC", (status,)).fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT * FROM reading_bookmarks "
+                    "ORDER BY last_read_at IS NULL, last_read_at DESC, "
+                    "created_at DESC").fetchall()
+        return [self._bookmark_dict(r) for r in rows]
+
+    def delete_bookmark(self, doc_key: str) -> bool:
+        with self._lock:
+            cur = self.db.execute(
+                "DELETE FROM reading_bookmarks WHERE doc_key=?", (doc_key,))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def mark_bookmark_read(self, doc_key: str) -> None:
+        """last_read_at/updated_at -> now (the hub's own resume signal)."""
+        now = now_iso()
+        with self._lock:
+            self.db.execute(
+                "UPDATE reading_bookmarks SET last_read_at=?, updated_at=? "
+                "WHERE doc_key=?", (now, now, doc_key))
+            self.db.commit()
+
+    def add_upload(self, upload_id: str, filename: str, format_: str,
+                   size_bytes: int, sha256: str) -> dict:
+        created = now_iso()
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO reading_uploads(id,filename,format,size_bytes,"
+                "sha256,created_at) VALUES(?,?,?,?,?,?)",
+                (upload_id, filename, format_, int(size_bytes), sha256,
+                 created))
+            self.db.commit()
+        return {"id": upload_id, "filename": filename, "format": format_,
+                "size_bytes": int(size_bytes), "sha256": sha256,
+                "created_at": created}
+
+    def get_upload(self, upload_id: str) -> dict | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM reading_uploads WHERE id=?",
+                (upload_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_uploads(self) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM reading_uploads ORDER BY created_at DESC, "
+                "id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_upload(self, upload_id: str) -> bool:
+        with self._lock:
+            cur = self.db.execute("DELETE FROM reading_uploads WHERE id=?",
+                                  (upload_id,))
+            self.db.commit()
+            return cur.rowcount > 0

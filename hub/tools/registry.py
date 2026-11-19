@@ -108,6 +108,12 @@ HUB_TOOL_DESCRIPTIONS = {
               "user's local timezone (the result carries due_at_local)."),
     "list_timers": ("List this persona's open timers "
                     "[{id, label, status, due_at, due_at_local, cancel_on}]."),
+    "reading_list": ("List the owner's in-progress read-aloud documents "
+                     "(bookmarks the desktop narrator keeps on the hub): "
+                     "title, chapter, progress and when it was last read. "
+                     "Use for 'what am I reading', 'what were we reading', "
+                     "'where did we stop'. Reading itself runs on the "
+                     "desktop (read_aloud / reading_control client tools)."),
     "cancel_timer": ("Cancel one pending timer by id or label "
                      "(check list_timers first if unsure which it means)."),
 }
@@ -365,6 +371,7 @@ def hub_tool_info(tools_cfg: dict, permissions: dict) -> list[dict]:
     for name, risk, pdef in (("remember", "act", ""), ("recall", "read", ""),
                              ("forget_fact", "act", ""),
                              ("timer", "act", ""), ("list_timers", "read", ""),
+                             ("reading_list", "read", ""),
                              ("cancel_timer", "act", ""),
                              ("create_animation", "act", ""),
                              ("keep_animation", "act", ""),

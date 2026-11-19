@@ -7,12 +7,14 @@ Two ways to run it, same code path:
 API contract: docs/DESIGN.md at the repo root; full reference in docs/API.md.
 """
 import hmac
+import hashlib
 import json
 import logging
 import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -34,6 +36,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import emotion as _emotion
     from . import intents as _intents
     from . import memory as _memory
+    from . import reading as _reading
     from . import speech as _speech
     from . import touch as _touch
     from . import voice as _voice
@@ -50,6 +53,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from .tools.spotify_tools import build_spotify_specs
     from .tools import timers as _timers
     from .tools import animation_tools as _anim_tools
+    from .tools import reading_tools as _reading_tools
     from .scheduler import TimerScheduler, TimerPermanent
     from .store import Store, default_voice, now_iso
 except ImportError:  # standalone: modules sit next to this file (Docker: /app)
@@ -60,6 +64,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import emotion as _emotion  # type: ignore[no-redef]
     import intents as _intents  # type: ignore[no-redef]
     import memory as _memory  # type: ignore[no-redef]
+    import reading as _reading  # type: ignore[no-redef]
     import speech as _speech  # type: ignore[no-redef]
     import touch as _touch  # type: ignore[no-redef]
     import voice as _voice  # type: ignore[no-redef]
@@ -78,6 +83,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     from tools.spotify_tools import build_spotify_specs  # type: ignore[no-redef]
     from tools import timers as _timers  # type: ignore[no-redef]
     from tools import animation_tools as _anim_tools  # type: ignore[no-redef]
+    from tools import reading_tools as _reading_tools  # type: ignore[no-redef]
     from scheduler import TimerScheduler, TimerPermanent  # type: ignore[no-redef]
     from store import Store, default_voice, now_iso  # type: ignore[no-redef]
 
@@ -237,6 +243,7 @@ _REFUSAL_TOOL_HINTS = {
     "window": ("focus_window", "open_app"),
     "timer": ("timer",),
     "music": ("spotify_play",),
+    "reading": ("read_aloud", "reading_control", "reading_status"),
 }
 
 
@@ -504,6 +511,20 @@ def create_app(data_dir, api_key: str | None = None,
     def stored_touch() -> dict:
         saved = store.get_json("touch", {})
         return dict(saved) if isinstance(saved, dict) else {}
+
+    def stored_reading() -> dict:
+        saved = store.get_json("reading", {})
+        return dict(saved) if isinstance(saved, dict) else {}
+
+    def default_reading() -> dict:
+        return dict(_reading.READING_SETTINGS_DEFAULTS)
+
+    def reading_settings() -> dict:
+        merged = default_reading()
+        for key, value in stored_reading().items():
+            if key in merged:
+                merged[key] = value
+        return merged
 
     def default_touch(mode: str = "quiet") -> dict:
         return _touch.defaults_for(mode)
@@ -786,6 +807,9 @@ def create_app(data_dir, api_key: str | None = None,
         saved_touch = stored_touch()
         touch_source = {k: ("saved" if k in saved_touch else "default")
                         for k in TOUCH_SETTINGS_DEFAULTS}
+        saved_reading = stored_reading()
+        reading_source = {k: ("saved" if k in saved_reading else "default")
+                          for k in _reading.READING_SETTINGS_DEFAULTS}
         saved_anim = stored_animations()
         animations_source = {k: ("saved" if k in saved_anim else "default")
                              for k in ANIMATION_SETTINGS_DEFAULTS}
@@ -796,6 +820,7 @@ def create_app(data_dir, api_key: str | None = None,
             "memory": memory_settings(),
             "timers": timers_settings(),
             "touch": touch_settings(),
+            "reading": reading_settings(),
             "animations": animations_settings(),
             "mcp": {"servers": public_mcp_servers(mcp_servers())},
             "switch_phrases": switch_phrases(),
@@ -817,6 +842,7 @@ def create_app(data_dir, api_key: str | None = None,
                          "touch": default_touch(str(
                              (store.get_json("touch", {}) or {}).get("mode")
                              or "quiet")),
+                         "reading": default_reading(),
                          "animations": default_animations(),
                          "mcp": {"servers": public_mcp_servers([preset])
                                  if preset else []},
@@ -830,6 +856,7 @@ def create_app(data_dir, api_key: str | None = None,
             "memory_source": memory_source,
             "timers_source": timers_source,
             "touch_source": touch_source,
+            "reading_source": reading_source,
             "animations_source": animations_source,
             "mcp_source": {"servers": "saved" if has_mcp
                            else ("env" if preset else "default")},
@@ -1552,6 +1579,10 @@ def create_app(data_dir, api_key: str | None = None,
             # tools are on but only OFFERED once Spotify is configured
             # (ToolSpec.available -> toolloop/tool_prompt filtering).
             hub_specs += build_spotify_specs(spotify_hub, tools_cfg)
+            # read-aloud round (docs/READ_ALOUD.md): reading_list reads the
+            # hub's own owner-wide bookmark store; the read/session tools
+            # live on the desktop client
+            hub_specs += _reading_tools.build_reading_specs(store)
             for s in hub_specs:
                 if permission_for(s.name, "hub", s.risk, permissions) != "never":
                     specs.append(s)
@@ -1861,6 +1892,81 @@ def create_app(data_dir, api_key: str | None = None,
                 log.info("[turn] workspace state read persona=%s tool=%s "
                          "ok=%s ms=%d", pid, state_spec.name, st_ok, ms)
 
+        # ── read-aloud pre-act (docs/READ_ALOUD.md) ───────────────────
+        # A message that imperatively commands or starts a read-aloud
+        # session pre-acts through the client-tool channel when an online
+        # client registered the matching desktop tools (registered only
+        # when reading is enabled on that client) — logged auto, like the
+        # workspace / weather pre-acts — and the tool's message is
+        # injected so her reply is one honest short line. Never on
+        # timer-fired turns (the chain guard docs/TIMERS.md demands of
+        # pre-acts: the 'user' message there is the timer prompt, not the
+        # owner's ask).
+        reading_used: dict | None = None
+        rd_ctl = rd_start = None
+        if timer is None and not ws_ask and wx_ask is None:
+            rd_ctl = _intents.detect_reading_control(text, vocative)
+            if rd_ctl is None:
+                rd_start = _intents.detect_reading_start(text, vocative)
+        if rd_ctl is not None or rd_start is not None:
+            rd_suffix = ("__reading_control" if rd_ctl is not None
+                         else "__read_aloud")
+            rd_spec = next((s for s in specs if s.source == "client"
+                            and s.available
+                            and str(s.name).lower().endswith(rd_suffix)),
+                           None)
+            if rd_spec is not None:
+                if rd_ctl is not None:
+                    rd_kind = "control"
+                    rd_args = {"action": rd_ctl["action"]}
+                    if rd_ctl.get("chapter"):
+                        rd_args["chapter"] = rd_ctl["chapter"]
+                    rd_label = _intents.READING_CONTROL_LABELS.get(
+                        rd_ctl["action"], rd_ctl["action"])
+                else:
+                    rd_kind = "start"
+                    rd_args = {k: v for k, v in (rd_start or {}).items()
+                               if v not in (None, False, "")}
+                    rd_label = "starting read-aloud"
+                    if rd_args.get("query"):
+                        rd_label += f" of {rd_args['query']}"
+                    elif rd_args.get("path"):
+                        rd_label += f" of {rd_args['path']}"
+                call_id = f"hub-prefetch-{int(time.time() * 1000) % 1000000}"
+                events.publish("tool_started", call_id=call_id,
+                               tool=rd_spec.name, label=rd_label)
+                t0 = time.monotonic()
+                # same wait semantics as the tool loop's client dispatch;
+                # the desktop tool answers fast: it signals, it does not
+                # read the chapter on the request's clock
+                rd_deadline = (time.monotonic()
+                               + float(tools_cfg.get("max_seconds") or 120))
+                out_rd = clients_hub.dispatch(
+                    rd_spec, rd_args, needs_approval=False,
+                    summary=rd_label,
+                    wait_seconds=max(5.0, rd_deadline - time.monotonic()))
+                ms = int((time.monotonic() - t0) * 1000)
+                rd_ok = bool(out_rd.get("ok"))
+                rd_error = "" if rd_ok else str(
+                    out_rd.get("error") or "client tool failed")
+                events.publish("tool_finished", call_id=call_id,
+                               tool=rd_spec.name, ok=rd_ok, ms=ms)
+                store.log_tool(persona=pid, tool=rd_spec.name,
+                               source="client",
+                               arguments=json.dumps(rd_args,
+                                                    ensure_ascii=False),
+                               ok=rd_ok, error=rd_error, ms=ms,
+                               approval="auto (hub pre-act)")
+                reading_used = {"tool": rd_spec.name, "label": rd_label,
+                                "source": "client", "auto": True,
+                                "args": dict(rd_args)}
+                system += "\n\n" + _intents.reading_block(
+                    rd_kind, rd_args, out_rd.get("result"), error=rd_error)
+                log.info("reading pre-act (%s): %s args=%s ok=%s %sms",
+                         rd_kind, rd_spec.name,
+                         json.dumps(rd_args, ensure_ascii=False),
+                         rd_ok, ms)
+
         messages = ([{"role": "system", "content": system}]
                     + [{"role": m["role"], "content": m["content"]} for m in history]
                     + [{"role": "user", "content": text}])
@@ -2028,7 +2134,7 @@ def create_app(data_dir, api_key: str | None = None,
         guard_nudge = ""
         guard_why = ""
         if (not out["tools_used"] and not ws_used and not state_used
-                and not retry_used and offered_names
+                and not reading_used and not retry_used and offered_names
                 and not out.get("tools_rejected")):
             if _intents.promises_action(out["text"]):
                 guard_nudge, guard_why = (
@@ -2124,6 +2230,10 @@ def create_app(data_dir, api_key: str | None = None,
             tools_used.insert(0, ws_used)
         if state_used:
             tools_used.insert(0, state_used)
+        if reading_used:
+            # the hub's own pre-acted reading command rides the same
+            # auto-labelled chip/trace as the workspace pre-act
+            tools_used.insert(0, reading_used)
         if retry_used:
             # the hub's own replay of the previous turn's failed call: same
             # auto-labelled chip/trace as the workspace repeat path
@@ -2823,6 +2933,26 @@ def create_app(data_dir, api_key: str | None = None,
                                     "between 0 and 100")
                 saved_tch["max_per_10min"] = int(raw)
             store.set_json("touch", saved_tch)
+        if "reading" in body:
+            rdg = body["reading"]
+            if not isinstance(rdg, dict):
+                return err(422, "reading must be an object")
+            saved_rdg = stored_reading()
+            if "max_upload_mb" in rdg:
+                # blank = unset the override, back to the default (512 MB)
+                raw = rdg["max_upload_mb"]
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
+                    saved_rdg.pop("max_upload_mb", None)
+                else:
+                    try:
+                        num = float(raw)
+                    except (TypeError, ValueError):
+                        return err(422, "reading.max_upload_mb must be a number")
+                    if not 1 <= num <= 8192:
+                        return err(422, "reading.max_upload_mb must be "
+                                        "between 1 and 8192")
+                    saved_rdg["max_upload_mb"] = int(num)
+            store.set_json("reading", saved_rdg)
         if "animations" in body:
             an = body["animations"]
             if not isinstance(an, dict):
@@ -2977,6 +3107,8 @@ def create_app(data_dir, api_key: str | None = None,
             changed |= store.del_json("timers_settings")
         if body.get("touch"):
             changed |= store.del_json("touch")
+        if body.get("reading"):
+            changed |= store.del_json("reading")
         if body.get("animations"):
             changed |= store.del_json("animations_settings")
         if body.get("mcp"):
@@ -2994,9 +3126,10 @@ def create_app(data_dir, api_key: str | None = None,
                 or body.get("memory") or body.get("mcp") or body.get("timers")
                 or body.get("switch_phrases") or body.get("timezone")
                 or body.get("location") or body.get("spotify")
-                or body.get("touch") or body.get("animations")):
+                or body.get("touch") or body.get("reading")
+                or body.get("animations")):
             return err(422, 'set "llm", "tts", "tools", "memory", "mcp", '
-                            '"timers", "touch", "animations", '
+                            '"timers", "touch", "reading", "animations", '
                             '"switch_phrases", "timezone", '
                             '"location" and/or "spotify" to true')
         if changed:
@@ -3080,6 +3213,210 @@ def create_app(data_dir, api_key: str | None = None,
             f"-r{_speech.SPEECH_RULES_VERSION}.wav",
             persona, _speech.speech_text(default_speech_text(persona)))
 
+    # ── read aloud (docs/READ_ALOUD.md) ─────────────────────────────────
+    # Bookmarks are owner-wide (no persona scoping); uploads stream to
+    # <data>/reading_uploads/ chunk-by-chunk — a 512 MB document never
+    # lands fully in memory, and `await file.read()` of the whole thing
+    # is forbidden by the contract.
+    def reading_uploads_dir() -> Path:
+        d = data_dir / "reading_uploads"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def reading_upload_path(row: dict) -> Path:
+        # the stored extension is always the canonical one for row['format']
+        return reading_uploads_dir() / f"{row['id']}.{row['format']}"
+
+    def reading_client_online(tool: str) -> bool:
+        """True when a registered, online client offers `tool` (display
+        name, e.g. read_aloud) — the delivered:false gate for resume/read
+        signals (docs/READ_ALOUD.md route table)."""
+        return any(s.available and s.source == "client"
+                   and (s.display == tool
+                        or str(s.name).lower().endswith("__" + tool))
+                   for s in clients_hub.online_tool_specs())
+
+    @app.get("/api/reading")
+    def get_reading(status: str = ""):
+        if status and status not in _reading.STATUSES:
+            return err(422, "status must be one of "
+                            + ", ".join(_reading.STATUSES))
+        return {"bookmarks": store.list_bookmarks(status or None)}
+
+    @app.get("/api/reading/uploads")
+    def get_reading_uploads():
+        return {"uploads": store.list_uploads()}
+
+    @app.post("/api/reading/uploads", status_code=201)
+    async def post_reading_upload(file: UploadFile = File(...)):
+        name = Path(str(file.filename or "")).name.strip() or "upload.txt"
+        fmt = _reading.EXTENSIONS.get(Path(name).suffix.lower())
+        if fmt is None:
+            return err(415, "unsupported file type '"
+                            + (Path(name).suffix.lower() or "?")
+                            + "' — allowed: " + ", ".join(
+                                "." + f for f in _reading.FORMATS) + ", .htm")
+        cap_mb = int(reading_settings().get("max_upload_mb")
+                     or _reading.READING_SETTINGS_DEFAULTS["max_upload_mb"])
+        limit = cap_mb * 1024 * 1024
+        upload_id = "u_" + uuid.uuid4().hex[:12]
+        # streamed write: 1 MiB at a time, hashing as we go; the cap is
+        # enforced DURING the copy so an oversized POST cannot fill the
+        # disk behind it
+        tmp = reading_uploads_dir() / (upload_id + ".part")
+        digest = hashlib.sha256()
+        size = 0
+        ok = False
+        try:
+            with open(tmp, "wb") as fh:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        return err(413, f"file is over the {cap_mb} MB "
+                                        "upload cap (reading.max_upload_mb)")
+                    digest.update(chunk)
+                    fh.write(chunk)
+            ok = size > 0
+        finally:
+            await file.close()
+            if not ok:
+                tmp.unlink(missing_ok=True)
+        if not ok:
+            return err(422, "empty upload")
+        tmp.replace(reading_uploads_dir() / f"{upload_id}.{fmt}")
+        row = store.add_upload(upload_id, name, fmt, size, digest.hexdigest())
+        bump_state()
+        return JSONResponse(row, status_code=201)
+
+    def upload_or_404(upload_id: str):
+        row = store.get_upload(upload_id)
+        if not row:
+            return None, err(404, f"no upload '{upload_id}'")
+        path = reading_upload_path(row)
+        if not path.exists():
+            store.delete_upload(upload_id)
+            return None, err(404, f"upload '{upload_id}' file is gone")
+        return (row, path), None
+
+    @app.get("/api/reading/uploads/{upload_id}")
+    def get_reading_upload_file(upload_id: str):
+        found, bad = upload_or_404(upload_id)
+        if bad is not None:
+            return bad
+        row, path = found
+        return FileResponse(path, filename=row["filename"],
+                            media_type="application/octet-stream")
+
+    @app.delete("/api/reading/uploads/{upload_id}", status_code=204)
+    def delete_reading_upload(upload_id: str):
+        found, bad = upload_or_404(upload_id)
+        if bad is not None:
+            return bad
+        row, path = found
+        path.unlink(missing_ok=True)
+        store.delete_upload(upload_id)
+        bump_state()
+        return Response(status_code=204)
+
+    @app.post("/api/reading/uploads/{upload_id}/read")
+    async def post_reading_upload_read(upload_id: str, request: Request):
+        found, bad = upload_or_404(upload_id)
+        if bad is not None:
+            return bad
+        row, _path = found
+        chapter = None
+        if (await request.body()).strip():
+            try:
+                body = await request.json()
+            except Exception:
+                return err(400, "invalid JSON body")
+            if not isinstance(body, dict):
+                return err(400, "body must be a JSON object")
+            if "chapter" in body and body["chapter"] is not None:
+                raw = body["chapter"]
+                if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+                    return err(422, "chapter must be a non-negative integer")
+                chapter = raw
+        if not reading_client_online("read_aloud"):
+            return {"delivered": False, "reason": "no desktop online"}
+        payload = {"upload_id": row["id"], "filename": row["filename"],
+                   "format": row["format"]}
+        if chapter is not None:
+            payload["chapter"] = chapter
+        events.publish("reading_start", **payload)
+        return {"delivered": True}
+
+    @app.get("/api/reading/{doc_key}")
+    def get_reading_bookmark(doc_key: str):
+        if not _reading.DOC_KEY_RE.match(doc_key):
+            return err(422, "doc_key must be 32 lowercase hex characters")
+        bm = store.get_bookmark(doc_key)
+        if not bm:
+            return err(404, f"no bookmark '{doc_key}'")
+        return bm
+
+    @app.put("/api/reading/{doc_key}")
+    async def put_reading_bookmark(doc_key: str, request: Request):
+        if not _reading.DOC_KEY_RE.match(doc_key):
+            return err(422, "doc_key must be 32 lowercase hex characters")
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        fields, bad = _reading.validate_bookmark(body)
+        if bad:
+            return err(422, bad)
+        announce = fields.pop("announce")
+        if announce and not store.get_persona(fields["persona"]):
+            return err(422, "announce needs an existing persona: "
+                            f"no persona '{fields['persona']}'")
+        bm = store.upsert_bookmark(doc_key, fields)
+        if announce:
+            # ONE grey history line is the only reading trace in the
+            # transcript (docs/READ_ALOUD.md); never a memory fact, never
+            # the book's text. role=system rides into the LLM context like
+            # the touch note, so 'what were we reading?' works.
+            store.add_message(
+                fields["persona"], "system",
+                _reading.note_text(announce, bm["title"],
+                                   bm["chapter_index"], bm["chapter_title"]),
+                "reading",
+                meta={"reading": {"doc_key": doc_key, "title": bm["title"],
+                                  "chapter_index": bm["chapter_index"],
+                                  "chapter_title": bm["chapter_title"],
+                                  "op": announce}})
+        events.publish("reading_changed", doc_key=doc_key, op="saved")
+        bump_state()
+        return bm
+
+    @app.delete("/api/reading/{doc_key}", status_code=204)
+    def delete_reading_bookmark(doc_key: str):
+        if not _reading.DOC_KEY_RE.match(doc_key):
+            return err(422, "doc_key must be 32 lowercase hex characters")
+        if not store.delete_bookmark(doc_key):
+            return err(404, f"no bookmark '{doc_key}'")
+        events.publish("reading_changed", doc_key=doc_key, op="deleted")
+        bump_state()
+        return Response(status_code=204)
+
+    @app.post("/api/reading/{doc_key}/resume")
+    def post_reading_resume(doc_key: str):
+        if not _reading.DOC_KEY_RE.match(doc_key):
+            return err(422, "doc_key must be 32 lowercase hex characters")
+        bm = store.get_bookmark(doc_key)
+        if not bm:
+            return err(404, f"no bookmark '{doc_key}'")
+        if not reading_client_online("read_aloud"):
+            return {"delivered": False, "reason": "no desktop online"}
+        store.mark_bookmark_read(doc_key)
+        events.publish("reading_resume", doc_key=doc_key,
+                       title=bm["title"], source=bm["source"])
+        bump_state()
+        return {"delivered": True}
+
     @app.post("/api/tts")
     async def post_tts(request: Request):
         """One-shot WAV for previews and client lines; never cached."""
@@ -3106,6 +3443,14 @@ def create_app(data_dir, api_key: str | None = None,
         emotion = str(body.get("emotion") or "") or None
         if emotion is not None and emotion not in _emotion.EMOTIONS:
             return err(422, "emotion must be one of " + ", ".join(_emotion.EMOTIONS))
+        # read-aloud speed (docs/READ_ALOUD.md): pitch-preserving
+        # time-stretch of the finished WAV; 1.0 (default) = unchanged bytes
+        speed = body.get("speed", 1.0)
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+            return err(422, "speed must be a number between 0.5 and 2.0")
+        speed = float(speed)
+        if not 0.5 <= speed <= 2.0:
+            return err(422, "speed must be between 0.5 and 2.0")
         blocked = tts_gate(persona)
         if blocked is not None:
             return blocked
@@ -3113,6 +3458,13 @@ def create_app(data_dir, api_key: str | None = None,
             wav = await run_in_threadpool(synth, persona, text, emotion)
         except Exception as e:
             return tts_error_response(e)
+        if speed != 1.0:
+            try:
+                wav = await run_in_threadpool(_reading.time_stretch, wav, speed)
+            except _reading.StretchError as e:
+                # the synth answer is fine, only the stretch failed (odd
+                # encoding): speak it at normal speed rather than 500
+                log.warning("tts speed stretch failed (%s); serving at 1.0", e)
         return wav_response(wav)
 
     @app.get("/api/tts/status")

@@ -122,7 +122,10 @@ curl -s -H "Authorization: Bearer$KEY" $HUB/api/state
 physical touch that never became speech (docs/TOUCH.md; render it grey, it
 is not something anyone said). `meta.touch` on touch rows carries
 `{kind, mode, part, held_ms}` plus `silent: true` on the placeholder line or
-`note_id` on the spoken reaction. `source` is the client name
+`note_id` on the spoken reaction. A **reading note** is the same grey idea
+(`role: "system"`, `source: "reading"`, `meta.reading = {doc_key, title,
+chapter_index, chapter_title, op}` — docs/READ_ALOUD.md); it is the ONLY
+transcript trace an announced read-aloud start/resume ever leaves. `source` is the client name
 you passed to `/api/chat` (`desktop`, `android`, `web`, `terminal`,
 `import`, …). `emotion` is one of the fixed emotion ids (see *Emotion tags*)
 and `content` **never contains the raw tag**; `actions` is the parsed
@@ -203,6 +206,12 @@ history (your cursor may then jump *backwards*; if
 | `POST /api/history/import` | bulk-import old logs |
 | `POST /api/chat` | the only writing route in daily use |
 | `POST /api/touch` | physical-touch reaction (docs/TOUCH.md); instant no-LLM answer whenever she stays silent |
+| `GET /api/reading` | read-aloud bookmarks, newest `last_read_at` first (`?status=` filter, docs/READ_ALOUD.md) |
+| `GET/PUT/DELETE /api/reading/{doc_key}` | one bookmark (PUT upserts + optional `announce`; DELETE `204`) |
+| `POST /api/reading/{doc_key}/resume` | signal the desktop to resume it → `{delivered, reason?}` |
+| `POST /api/reading/uploads` · `GET /api/reading/uploads` | upload a document (multipart, streamed to disk) / list uploads |
+| `GET/DELETE /api/reading/uploads/{id}` | stream the file down / delete it |
+| `POST /api/reading/uploads/{id}/read` | signal the desktop to read an upload → `{delivered, reason?}` |
 | `GET /api/memory` | list/search long-term facts (scope filter) |
 | `POST /api/memory` | add a fact by hand (dedups) |
 | `PUT /api/memory/{id}` | edit a fact's text / pin |
@@ -232,7 +241,7 @@ history (your cursor may then jump *backwards*; if
 | `POST /api/personas/{id}/voice/lock` | freeze designed voice: its take becomes the clone |
 | `GET /api/settings` | LLM + TTS + tools settings + defaults + per-field source (key never returned) |
 | `PUT /api/settings` | change settings (blank field = unset → default; `clear_api_key`) |
-| `POST /api/settings/reset` | drop saved LLM/TTS/tools/memory/MCP/timers/touch/animations/timezone/location/switch-phrase overrides → defaults |
+| `POST /api/settings/reset` | drop saved LLM/TTS/tools/memory/MCP/timers/touch/reading/animations/timezone/location/switch-phrase overrides → defaults |
 | `GET /api/geocode?q=<place>` | Open-Meteo geocoder for the Settings Location picker (up to 5 matches) |
 | `POST /api/settings/test` | model probe + breeze health → `{ok, model, tts}` |
 | `GET /api/timers` | one-shot timers (docs/TIMERS.md; `?status=` filter) |
@@ -825,6 +834,7 @@ is what the page PUTs as `settings.location`.
              "auto_remember": true},
   "timers": {"allow_chaining": false},              // docs/TIMERS.md reviewer additions
   "touch": {"mode": "quiet", "cooldown_s": 45, "max_per_10min": 4},   // docs/TOUCH.md
+  "reading": {"max_upload_mb": 512},                   // docs/READ_ALOUD.md
   "animations": {"auto_keep": false},                                 // docs/SELF_ANIMATION.md
   "switch_phrases": ["switch to", "change to", "become", "persona",
                      "talk to", "i want to talk to"],
@@ -866,7 +876,8 @@ is what the page PUTs as `settings.location`.
   "timers_source": {"allow_chaining": "saved"},
   "animations_source": {"auto_keep": "default"},
   "touch_source": {"mode": "default", "cooldown_s": "default",
-                   "max_per_10min": "default"}      // docs/TOUCH.md
+                   "max_per_10min": "default"},       // docs/TOUCH.md
+  "reading_source": {"max_upload_mb": "default"}      // docs/READ_ALOUD.md
 }
 ```
 
@@ -960,6 +971,9 @@ Semantics (made so a careless form save cannot break the hub):
   mode. Values are plain (no secrets). The desktop tray's *Touch reactions*
   writes `mode` through this same route, so the web card and the tray can
   never drift apart.
+- **The `reading` block** (docs/READ_ALOUD.md): `max_upload_mb` — the cap
+  for `POST /api/reading/uploads`, 1–8192 (int), default **512**. Blank =
+  unset the override → default. Non-numeric or out of range → `422`.
 - **The `animations` block** (docs/SELF_ANIMATION.md): `auto_keep` (bool,
   default **false**). When true, `create_animation` / `adapt_animation`
   results save straight as **kept**, skipping her "keep it?" question.
@@ -970,7 +984,7 @@ Semantics (made so a careless form save cannot break the hub):
   Default-overridable with `RIKO_TIMER_ALLOW_CHAINING=1`.
 
 `POST /api/settings/reset` with `{"llm": true, "tts": true, "tools": true,
-"memory": true, "mcp": true, "timers": true, "touch": true, "animations": true, "timezone": true, "location": true, "switch_phrases": true}` (each side optional,
+"memory": true, "mcp": true, "timers": true, "touch": true, "reading": true, "animations": true, "timezone": true, "location": true, "switch_phrases": true}` (each side optional,
 `422` if none)
 drops the saved overrides so the defaults apply again. Returns the same body
 as `GET`.
@@ -1396,6 +1410,116 @@ reconcile its optimistic play/pause flip. Desktop → page bridge commands:
 forwarded from the events long-poll + seeded once at start,
 docs/SPOTIFY_NOTES.md), `music:ticker:{0,1}` (tray Music ▸ Show song ticker).
 
+## Read aloud (docs/READ_ALOUD.md)
+
+Reading a document aloud is a **desktop** feature (the files live on the
+PC); the hub keeps the **bookmarks**, the **uploads**, the web *Reading*
+section, the `reading_list` tool, the intent pre-acts, and synthesizes each
+spoken chunk (`POST /api/tts` with `speed`). The hub never holds a book in
+memory and never sees the book's text in the transcript.
+
+### The bookmark object (owner-wide, not per-persona)
+
+```json
+{
+  "doc_key": "9f2c…(32 lowercase hex)",  // first 32 hex of sha256 over the raw file bytes
+  "title": "Dune",
+  "source": {"kind": "file", "path": "/home/user/Books/dune.epub"},
+  "format": "epub",                     // txt md epub docx odt rtf html pdf doc
+  "size_bytes": 812345,
+  "chapters_total": 24,
+  "chapter_index": 2,                   // 0-based
+  "chapter_title": "The Spice",
+  "paragraph_index": 14,                // 0-based within the chapter
+  "sentence_index": 1,                  // 0-based within the paragraph
+  "progress": 0.137,                    // 0..1, client-computed
+  "status": "paused",                   // reading | paused | stopped | finished
+  "persona": "riko",                    // last persona that read it (informational)
+  "created_at": "2026-11-18T10:00:00Z", "updated_at": "…", "last_read_at": "…"
+}
+```
+
+`source.kind` is `file` (`path`), `obsidian` (vault-relative `path`),
+`kate` (`path` of the file open in the editor) or `upload`
+(`{kind, upload_id, filename}`). Timestamps are hub-set: `PUT` bodies carry
+the fields above **minus timestamps**, optionally plus
+`"announce": "start" | "resume"`. All types/ranges validate → `422`
+(unknown keys included, so a client typo cannot hide a real field).
+
+### Routes
+
+| route | behaviour |
+|---|---|
+| `GET /api/reading` | `{bookmarks: [...]}` newest `last_read_at` first; `?status=reading\|paused\|stopped\|finished` (anything else → `422`) |
+| `GET /api/reading/{doc_key}` | the bookmark or `404`; malformed doc_key → `422` |
+| `PUT /api/reading/{doc_key}` | upsert, returns the stored bookmark; `created_at` survives updates, `last_read_at` bumps when the new `status` is `reading`. With `announce` (needs an existing `persona`, else `422`) appends ONE grey history row (below). Publishes `reading_changed {doc_key, op:"saved"}` |
+| `DELETE /api/reading/{doc_key}` | `204` (`404` if unknown); publishes `reading_changed {doc_key, op:"deleted"}` |
+| `POST /api/reading/{doc_key}/resume` | `{delivered: bool, reason?}` — when a registered **online** client offers `read_aloud`: publishes `reading_resume {doc_key, title, source}`, marks `last_read_at`, `{delivered: true}`; otherwise `{"delivered": false, "reason": "no desktop online"}` |
+| `POST /api/reading/uploads` | multipart field `file`; **streamed to disk** under `<data>/reading_uploads/` in 1 MiB chunks (never `await file.read()` of the whole thing), hashed sha256 on the way; extension must be a supported format else `415`; above settings `reading.max_upload_mb` (default 512) → `413` (the partial `.part` file is removed). → `201 {id, filename, format, size_bytes, sha256, created_at}` with `id` like `u_1a2b3c4d5e6f` |
+| `GET /api/reading/uploads` | `{uploads: [...]}` newest first |
+| `GET /api/reading/uploads/{id}` | streams the file (`404` if the row or file is gone) |
+| `DELETE /api/reading/uploads/{id}` | `204`, removes row + file |
+| `POST /api/reading/uploads/{id}/read` | optional body `{chapter?: int ≥ 0}` (bad → `422`); online `read_aloud` client → publishes `reading_start {upload_id, filename, format, chapter?}` → `{delivered: true}`; otherwise `delivered:false, reason:"no desktop online"` |
+
+### The announce history row
+
+`PUT` with `announce` appends exactly ONE message to `persona`'s chat,
+rendered grey like the touch note: `role: "system"`, `source: "reading"`,
+`content` = `Reading *Dune*, chapter 3 (The Spice).` (start) or
+`Carrying on with *Dune*, chapter 3.` (resume — chapter numbers 1-based in
+the text, the bookmark keeps 0-based indexes), `meta.reading = {doc_key,
+title, chapter_index, chapter_title, op}`. It is the only reading trace in
+the transcript: reading **never** writes long-term memory facts and the LLM
+never sees the book's text — only this one line rides into the context
+window (so "what were we reading?" works from history).
+
+### Hub tool + pre-acts
+
+- `reading_list()` (hub tool, `read` / permission ALWAYS): in-progress
+  bookmarks (`status ≠ finished`, newest first, ≤ 10) as
+  `{message, items: [{title, chapter, chapters_total, progress_pct, last_read}]}`
+  with a one-line `message` ("You're 14% into Dune (chapter 3 of 24), last
+  read yesterday."). It reads the hub store only — never wakes a desktop.
+- **Reading pre-act** (hub/server.py `run_chat_turn`, like the workspace
+  pre-act): `hub/intents.py` conservatively matches imperative reading
+  CONTROLS (pause / stop / resume·continue reading / skip·back a paragraph /
+  next·previous chapter / "go to chapter N" / "where are we in the book")
+  and STARTS ("read me X", "read out X", "read aloud X", "read <path>",
+  "read the file in Kate", "carry on with my book", "continue reading X",
+  with Whisper normalisation: fillers, vocatives, trailing "please/now",
+  number words "chapter three"). When an online client registered the
+  desktop tools, the hub runs the call itself through the client-tool
+  channel (logged `auto`, chip `desktop__read_aloud` /
+  `desktop__reading_control`; args per docs/READ_ALOUD.md: start =
+  `{query?, path?, source?, chapter?, from_start?}`, control =
+  `{action, chapter?}`) and injects the tool's `message` into the system
+  prompt so her reply is ONE honest short line. Mentions ("I read a book
+  yesterday") and questions ("what are you reading?") never pre-act — the
+  second is a `reading_list`/`reading_status` read. **Timer-fired turns
+  never pre-act** (docs/TIMERS.md chain guard). The claim vocabulary
+  ("starting chapter three", "picking up where we left off", "pausing the
+  book", "I'll read it to you") is wired into the claimed/promised-action
+  guards (docs/API.md *Claimed-action guard* machinery, same nudge/retry).
+
+### Events
+
+- `reading_changed {doc_key, op}` — `op` = `saved` / `deleted`; refresh any
+  cached bookmark list.
+- `reading_resume {doc_key, title, source}` — the desktop re-resolves the
+  source and resumes narration.
+- `reading_start {upload_id, filename, format, chapter?}` — the desktop
+  streams the upload down (`GET /api/reading/uploads/{id}`) and reads it.
+
+```bash
+DOC=9f2c0000000000000000000000000000     # 32 lowercase hex
+curl -s -H "$AUTH" -X PUT "$HUB/api/reading/$DOC" \
+  -H 'content-type: application/json' \
+  -d '{"title":"Dune","source":{"kind":"file","path":"/home/user/Books/dune.epub"},
+       "format":"epub","chapters_total":24,"chapter_index":2,
+       "chapter_title":"The Spice","progress":0.137,"status":"paused",
+       "persona":"riko","announce":"start"}'
+```
+
 ## Custom animations (docs/SELF_ANIMATION.md)
 
 Persona-owned, hub-validated keyframe animations, **scoped to one VRM
@@ -1487,12 +1611,17 @@ Same, for the greeting (`?v=` informational). This is what a switch's
 
 One-shot WAV for a line that is not in any transcript (client-side
 narration): body `{"text": "…", "persona": optional id, "emotion": optional
-one of the emotion ids}`, ≤ **5000 characters** of raw text (`422`), never
-cached, `Content-Type: audio/wav`. The text goes through the same
-spoken-text cleaner as chat audio (including the 2500-character spoken cap),
-so posting a raw reply (markdown and all) still speaks clean words; nothing
-speakable after cleaning → `422`. The `emotion`
+one of the emotion ids, "speed": optional 0.5–2.0}`, ≤ **5000 characters**
+of raw text (`422`), never cached, `Content-Type: audio/wav`. The text goes
+through the same spoken-text cleaner as chat audio (including the 2500-
+character spoken cap), so posting a raw reply (markdown and all) still
+speaks clean words; nothing speakable after cleaning → `422`. The `emotion`
 only steers delivery (same hint as below); unknown emotion → `422`.
+`speed` (docs/READ_ALOUD.md, the narrator's rate control) is a pitch-
+preserving time-stretch of the finished WAV — the hub image has no ffmpeg,
+so it runs a numpy WSOLA; the pitch survives, the duration scales by
+`1/speed`. `speed: 1.0` (or omitted) returns the bytes unchanged;
+out-of-range or non-numeric → `422`.
 
 ```bash
 curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
@@ -1714,6 +1843,7 @@ Built-in hub tools:
 | `get_time` | hub clock as ISO-8601 with UTC offset |
 | `create_animation` / `keep_animation` / `delete_animation` / `list_animations` / `adapt_animation` | custom animation craft (see *Custom animations* below); `delete_animation` defaults to `ask` |
 | `spotify_play` / `spotify_control` / `spotify_now_playing` / `spotify_devices` / `spotify_transfer` / `spotify_like_current` / `spotify_playlists` | music over the Spotify Web API (see *Spotify* above); **not offered** until Spotify is configured, always listed for permissions |
+| `reading_list` | in-progress read-aloud bookmarks → `{message, items:[…]}` (see *Read aloud* above); reads the hub store only, never wakes a desktop |
 
 Permissions per tool name, effective policy (`GET /api/tools` shows all of
 it): an explicit `settings.tools.permissions[name]` wins (`always` / `ask` /
@@ -1932,7 +2062,12 @@ playback state change — `{playing, uri, track, artists, album, duration_ms,
 position_ms, device, context_uri, art_url}` (fields as in
 `GET /api/spotify/now-playing`); while paused/idle the hub's slow idle watch
 (default 30 s, interest-gated) still notices external play, so a
-paused→playing change arrives within one idle period at worst.
+paused→playing change arrives within one idle period at worst. Read-aloud
+(docs/READ_ALOUD.md) publishes `reading_changed {doc_key, op: saved|deleted}`,
+`reading_resume {doc_key, title, source}` and
+`reading_start {upload_id, filename, format, chapter?}` — desktop clients
+act on the last two, everything else refreshes its bookmark list on the
+first.
 
 ## Client tool channel (desktop / Android tools the model can call)
 
