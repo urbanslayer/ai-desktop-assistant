@@ -570,7 +570,7 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
     # worst clears the gate (quiet clips never enter the loop). Edge frames
     # are smoothed with clipped windows too — a spike at frame 0 would
     # otherwise survive untouched.
-    for _ in range(8):
+    for _ in range(10):
         worst = _worst_global_jump(out_rot, T)
         if worst <= 39.5:
             break
@@ -581,7 +581,12 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
             idx = np.clip(np.arange(T)[:, None] + np.array([-2, -1, 0, 1, 2]),
                           0, T - 1)
             w = np.array([1.0, 4.0, 6.0, 4.0, 1.0]) / 16.0
+            # two 5-tap passes per round: a sustained fast rotation (MoMask
+            # spins burst at 60+ deg/frame) barely slows under a single
+            # narrow kernel; the double pass spreads it enough to converge
             sm = (arr[idx] * w[None, :, None]).sum(axis=1)
+            sm = sm / np.maximum(np.linalg.norm(sm, axis=1, keepdims=True), 1e-9)
+            sm = (sm[idx] * w[None, :, None]).sum(axis=1)
             nrm = np.maximum(np.linalg.norm(sm, axis=1, keepdims=True), 1e-9)
             out_rot[bone] = sm / nrm
 
