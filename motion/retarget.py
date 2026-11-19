@@ -50,16 +50,12 @@ REST_TREE: dict[str, tuple[str | None, list[float]]] = {
     # VRM bone nodes sit at the PROXIMAL joint: upperArm node = shoulder,
     # lowerArm node = elbow, hand node = wrist. Segment lengths are the
     # child's local offset.
-    # VRM rigs (0.x and 1.x humanoid) rest in an A-pose: the loader writes
-    # our local quats straight onto the rig bones, so the canonical rest must
-    # match — arms ~38 deg below horizontal (measured: rest hand sits 0.33 m
-    # under the shoulder on all three M1 rigs), NOT the SMPL T-pose.
     "leftUpperArm":  ("leftShoulder",  [0.0, 0.0, 0.0]),
-    "leftLowerArm":  ("leftUpperArm",  [0.2203, -0.1724, 0.0]),
-    "leftHand":      ("leftLowerArm",  [0.2046, -0.1602, 0.0]),
+    "leftLowerArm":  ("leftUpperArm",  [0.28, 0.0, 0.0]),
+    "leftHand":      ("leftLowerArm",  [0.26, 0.0, 0.0]),
     "rightUpperArm": ("rightShoulder", [0.0, 0.0, 0.0]),
-    "rightLowerArm": ("rightUpperArm", [-0.2203, -0.1724, 0.0]),
-    "rightHand":     ("rightLowerArm", [-0.2046, -0.1602, 0.0]),
+    "rightLowerArm": ("rightUpperArm", [-0.28, 0.0, 0.0]),
+    "rightHand":     ("rightLowerArm", [-0.26, 0.0, 0.0]),
     "leftUpperLeg":  ("hips",         [0.09, -0.02, 0.0]),
     "leftLowerLeg":  ("leftUpperLeg", [0.0, -0.42, 0.0]),
     "leftFoot":      ("leftLowerLeg", [0.0, -0.40, 0.0]),
@@ -213,14 +209,14 @@ _BONES: dict[str, tuple[int, int, list[float], list[float] | None, str]] = {
     "upperChest":  (12, 9,  [0.0, 1.0, 0.0],  [1.0, 0.0, 0.0], "shoulder"),
     "neck":        (15, 12, [0.0, 1.0, 0.0],  None, "minimal"),
     "head":        (15, 12, [0.0, 1.0, 0.0],  None, "identity"),
-    "leftShoulder":  (13, 9,  [0.788, -0.6157, 0.0],  [0.0, 1.0, 0.0], "clavicle"),
-    "rightShoulder": (14, 9,  [-0.788, -0.6157, 0.0], [0.0, 1.0, 0.0], "clavicle"),
-    "leftUpperArm":  (16, 13, [0.788, -0.6157, 0.0],  [0.0, 1.0, 0.0], "hinge"),
-    "rightUpperArm": (17, 14, [-0.788, -0.6157, 0.0], [0.0, -1.0, 0.0], "hinge"),
-    "leftLowerArm":  (18, 16, [0.788, -0.6157, 0.0],  [0.0, 1.0, 0.0], "hinge"),
-    "rightLowerArm": (19, 17, [-0.788, -0.6157, 0.0], [0.0, -1.0, 0.0], "hinge"),
-    "leftHand":      (20, 18, [0.788, -0.6157, 0.0],  None, "swivel"),
-    "rightHand":     (21, 19, [-0.788, -0.6157, 0.0], None, "swivel"),
+    "leftShoulder":  (13, 9,  [1.0, 0.0, 0.0],  [0.0, 1.0, 0.0], "clavicle"),
+    "rightShoulder": (14, 9,  [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], "clavicle"),
+    "leftUpperArm":  (16, 13, [1.0, 0.0, 0.0],  [0.0, 1.0, 0.0], "hinge"),
+    "rightUpperArm": (17, 14, [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], "hinge"),
+    "leftLowerArm":  (18, 16, [1.0, 0.0, 0.0],  [0.0, 1.0, 0.0], "hinge"),
+    "rightLowerArm": (19, 17, [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], "hinge"),
+    "leftHand":      (20, 18, [1.0, 0.0, 0.0],  None, "swivel"),
+    "rightHand":     (21, 19, [-1.0, 0.0, 0.0], None, "swivel"),
     "leftUpperLeg":  (4, 1,  [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], "hinge"),
     "rightUpperLeg": (5, 2,  [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], "hinge"),
     "leftLowerLeg":  (7, 4,  [0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], "hinge"),
@@ -295,15 +291,13 @@ def _hinge_refs(cst, theta: float) -> tuple[np.ndarray, np.ndarray]:
 
 WR = REST_WORLD
 _HINGES = {
-    # arms hinge forward (+Z) about an axis perpendicular to the A-pose arm
-    # (Y rotated 38 deg with the droop; hinge_theta math needs h ⟂ t at
-    # rest); knees hinge backward (-Z) about +X
+    # arms hinge forward (+Z) about +-Y; knees hinge backward (-Z) about +X
     "leftUpperArm": _hinge_constants(WR["leftLowerArm"] - WR["leftUpperArm"],
                                     WR["leftHand"] - WR["leftLowerArm"],
-                                    (0.6157, 0.788, 0), True),
+                                    (0, 1, 0), True),
     "rightUpperArm": _hinge_constants(WR["rightLowerArm"] - WR["rightUpperArm"],
                                       WR["rightHand"] - WR["rightLowerArm"],
-                                      (0.6157, -0.788, 0), True),
+                                      (0, 1, 0), True),
     "leftUpperLeg": _hinge_constants(WR["leftLowerLeg"] - WR["leftUpperLeg"],
                                      WR["leftFoot"] - WR["leftLowerLeg"],
                                      (1, 0, 0), False),
@@ -643,9 +637,9 @@ def fk_pose(bone_local_quats: dict[str, np.ndarray],
     j[0] = joint_world("hips", local_rot)
     # hand tips: just beyond the wrist along the (rotated) arm axis
     j[20] = joint_world("leftHand", local_rot) \
-        + world_rot["leftHand"] @ np.array([0.0788, -0.06157, 0.0])
+        + world_rot["leftHand"] @ np.array([0.10, 0.0, 0.0])
     j[21] = joint_world("rightHand", local_rot) \
-        + world_rot["rightHand"] @ np.array([-0.0788, -0.06157, 0.0])
+        + world_rot["rightHand"] @ np.array([-0.10, 0.0, 0.0])
     if hips_offset is not None:
         j += np.asarray(hips_offset, dtype=np.float64)
     return (j, world_rot) if return_world else j
