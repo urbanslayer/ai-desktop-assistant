@@ -104,6 +104,10 @@ class MoMaskEngine:
         res_transformer.load_state_dict(ckpt["res_transformer"], strict=False)
 
         from models.mask_transformer.transformer import MaskTransformer
+        # the authors' gen_t2m wires these from the VQ opts before building
+        model_opt.num_tokens = vq_opt.nb_code
+        model_opt.num_quantizers = vq_opt.num_quantizers
+        model_opt.code_dim = vq_opt.code_dim
         t2m_transformer = MaskTransformer(
             code_dim=model_opt.code_dim, cond_mode="text",
             latent_dim=model_opt.latent_dim, ff_size=model_opt.ff_size,
