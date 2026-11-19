@@ -390,6 +390,113 @@ def test_window_sit_slipped_edge_stays_gone_until_new_drag():
     assert s.update(375, c) == ["sit:373"]
 
 
+# ── sit-on-window: live fix 2026-11-19 (docs/TOUCH.md "Live fix") ─────────
+#
+# Root cause: an edge only counted while the 4 Hz tick caught the hips
+# within sit_delta (8 px) ABOVE it; a drag moves 40-200 px between two
+# 250 ms samples, so the hips were caught past the edge and the window was
+# never picked again. Fix: landing band [edge - sit_delta, edge +
+# drop_through) + downward-crossing detection (previous sample above
+# edge - sit_delta, current below the edge).
+
+def test_window_sit_sits_on_fast_downward_crossing():
+    # the owner's bug, watcher level: hips cross edge 373 between two ticks
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373), _m())
+    assert s.update(300, c) == []                  # above the edge: standing
+    assert s.update(450, c) == ["sit:373"]         # 150 px past it: still sits
+    assert s.sitting and s.support["address"] == "w1"
+    assert s.update(650, c) == ["stand"]           # next tick > drop_through: slip
+
+
+def test_pick_sit_edge_landing_band_below_edge():
+    # hips inside the band below the edge (slow drift past it) -> candidate
+    c = _cands(_w(373), _m())
+    p = td.pick_sit_edge(c, 430, prev_hips_y=390)
+    assert p is not None and p["edge"] == 373
+    # band ends at edge + drop_through (60): 434 is past it, no crossing
+    assert td.pick_sit_edge(c, 434, prev_hips_y=420) is None
+
+
+def test_pick_sit_edge_downward_crossing_far_below_edge():
+    # one tick carries the hips far past drop_through: still the edge she
+    # crossed, nearest-surface only applies among real candidates
+    c = _cands(_w(373), _m())
+    p = td.pick_sit_edge(c, 600, prev_hips_y=350)
+    assert p is not None and p["edge"] == 373
+    p = td.pick_sit_edge(c, 900, prev_hips_y=300)
+    assert p is not None and p["edge"] == 373
+    # hips that land near the monitor edge sit on the monitor (nearest wins)
+    p = td.pick_sit_edge(c, 920, prev_hips_y=300)
+    assert p is not None and p["kind"] == "monitor"
+
+
+def test_pick_sit_edge_never_on_upward_pass():
+    # rising THROUGH the band must not pick the edge (docs/TOUCH.md live fix:
+    # never sit on an upward pass)
+    c = _cands(_w(373), _m())
+    assert td.pick_sit_edge(c, 430, prev_hips_y=480) is None
+    assert td.pick_sit_edge(c, 380, prev_hips_y=430) is None
+    assert td.pick_sit_edge(c, 373, prev_hips_y=380) is None
+
+
+REPLAY_SPEEDS = (40, 80, 120, 160, 200)   # px per 250 ms tick (4 Hz poll)
+
+
+def _trace(start, end, step):
+    v = float(start)
+    while (v <= end) if step > 0 else (v >= end):
+        yield v
+        v += step
+
+
+@pytest.mark.parametrize("speed", REPLAY_SPEEDS)
+def test_drag_replay_downward_crossing_always_sits(speed):
+    # realistic hips trace, samples 250 ms apart, dragged from well above
+    # window edge 373 down past it: she MUST sit on the first tick at/below
+    # the edge, at every speed, then slip off once below drop_through.
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373), _m())
+    cmds = [cmd for hips in _trace(60, 700, speed)
+            for cmd in s.update(hips, c)]
+    assert cmds == ["sit:373", "stand"]
+
+
+@pytest.mark.parametrize("speed", REPLAY_SPEEDS)
+def test_drag_replay_upward_pass_never_sits(speed):
+    # same trace run backwards (dragged up from inside the window): she is
+    # standing and must stay standing through the edge at every speed
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373), _m())
+    cmds = [cmd for hips in _trace(700, 60, -speed)
+            for cmd in s.update(hips, c)]
+    assert cmds == []
+
+
+def test_window_sit_resits_same_window_after_stand():
+    # stand by lifting > stand_gap, drag down again: the crossing re-sits
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373), _m())
+    assert s.update(380, c) == ["sit:373"]
+    assert s.update(280, c) == ["stand"]
+    assert s.update(450, c) == ["sit:373"]
+    assert s.support["address"] == "w1"
+
+
+def test_window_sit_resits_same_window_after_slip_and_release():
+    # slip keeps the edge gone for the REST of that drag; a release (the
+    # glue's reset_drag) + re-drag must bring it back (live fix: the rule
+    # may not outlive the drag that slipped — any release = a new window)
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373), _m())
+    assert s.update(380, c) == ["sit:373"]
+    assert s.update(650, c) == ["stand"]           # slipped, w1 dropped
+    assert s.update(380, c) == []                  # still the same drag: gone
+    s.reset_drag()                                 # release + re-drag
+    assert s.update(300, c) == []                  # above the edge again
+    assert s.update(450, c) == ["sit:373"]         # same window, again
+
+
 def test_window_sit_monitor_support_keeps_today_rules():
     s = td.WindowSitWatcher()
     c = _cands(_m())

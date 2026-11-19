@@ -258,6 +258,65 @@ def test_sit_on_windows_false_keeps_monitor_edge_only(qapp, monkeypatch):
     assert se.sitter.support is None              # sitter never engaged
 
 
+# ── sit-on-window: live fix 2026-11-19 (docs/TOUCH.md "Live fix") ────────
+#
+# Owner: "she started sitting near the top edge of a window; I moved her,
+# and now she will not sit back down on that window." Two causes: the 4 Hz
+# tick must detect the edge CROSSING (drag-replay tests in test_touch_desk
+# cover the maths), and the slipped-edge memory must not outlive the drag
+# that slipped — any release starts a new drag window.
+
+def _bbox(y):
+    return {"hips_y": float(y), "parts": HIPS_BBOX["parts"]}
+
+
+def test_window_sit_release_reenables_slipped_edge(qapp, monkeypatch):
+    se, reader, cmds = _win_monitor(qapp, monkeypatch)
+    se.win.last_bbox = _bbox(300)                 # above edge 373: nothing
+    se._tick()
+    assert cmds == []
+    se.win.last_bbox = _bbox(450)                 # 150 px across the edge
+    se._tick()
+    assert cmds == ["sit:373"]
+    se.win.last_bbox = _bbox(650)                 # > drop_through: slipped
+    se._tick()
+    assert cmds == ["sit:373", "stand"]
+    se.released()                                 # MouseButtonRelease (filter)
+    se.win.last_bbox = _bbox(300)                 # new drag, from above
+    se._tick()
+    se.win.last_bbox = _bbox(450)                 # crossing the same edge
+    se._tick()
+    assert cmds == ["sit:373", "stand", "sit:373"]  # sits on it AGAIN
+    assert se.sitter.support["address"] is not None
+
+
+def test_window_sit_slip_stays_gone_during_continuous_drag(qapp, monkeypatch):
+    # the live-fix rule is "any release = a new window": WITHOUT a release
+    # the slipped edge must stay gone for the rest of the drag.
+    se, reader, cmds = _win_monitor(qapp, monkeypatch)
+    se.win.last_bbox = _bbox(300)
+    se._tick()
+    se.win.last_bbox = _bbox(450)
+    se._tick()
+    assert cmds == ["sit:373"]
+    se.win.last_bbox = _bbox(650)
+    se._tick()                                    # slipped, edge dropped
+    assert cmds == ["sit:373", "stand"]
+    for y in (500, 300):                          # dragged back up (no crossing)
+        se.win.last_bbox = _bbox(y)
+        se._tick()
+    se.arm()                                      # drag still in flight
+    se.win.last_bbox = _bbox(450)                 # crossing again, same drag
+    se._tick()
+    assert cmds == ["sit:373", "stand"]           # gone until she lets go
+    se.released()
+    se.win.last_bbox = _bbox(300)
+    se._tick()
+    se.win.last_bbox = _bbox(450)
+    se._tick()
+    assert cmds[-1] == "sit:373"                  # release = new window
+
+
 # ── /control/bbox seam in NON-roam desktop mode (review blocker) ─────────
 
 class XcbSpy:
