@@ -558,7 +558,9 @@ def custom_animation_entries():
         out.append({"name": a.get("name"), "kind": "vrma",
                     "url": f"/custom-vrma/{quote(str(a.get('name')), safe='')}.vrma",
                     "duration_s": float(a.get("duration_s") or 0),
-                    "loop": bool(a.get("loop"))})
+                    "loop": bool(a.get("loop")),
+                    "created_at": a.get("created_at", ""),
+                    "status": str(a.get("status") or "kept")})
     return out
 
 
@@ -635,15 +637,19 @@ def refresh_custom_animations():
     _custom_animations = anims
     # Round M2: pull every vrma row's file so /custom-vrma/ can serve it the
     # moment the page reloads its list (failures keep the old file on disk).
-    stale = set()
+    keep = set()
+    live_prefixes = set()
     for a in anims:
         if a.get("kind") == "vrma" and a.get("name"):
-            stale.add("custom-vrma__" + _vrma_filename(a["name"], "")
-                      [len("custom-vrma__"):].replace(".vrma", ""))
+            keep.add(_vrma_filename(a["name"], a.get("created_at", "")))
+            live_prefixes.add(_vrma_filename(a["name"], "")
+                              [: -len(".vrma")])  # up to the "__" before stamp
             if not ensure_vrma_cached(pid, a["name"]):
                 print(f"[animations] vrma '{a['name']}' not cached yet")
-    for f in list(get().cache_dir.glob("custom-vrma__*.vrma")):  # deleted rows
-        if not any(f.name.startswith(p + "_") for p in stale):
+    # deleted rows drop entirely; regenerated rows drop their old-stamp file
+    for f in list(get().cache_dir.glob("custom-vrma__*.vrma")):
+        if f.name not in keep and any(f.name.startswith(p)
+                                      for p in live_prefixes):
             try:
                 f.unlink()
             except OSError:
