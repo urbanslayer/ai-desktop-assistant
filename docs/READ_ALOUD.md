@@ -104,6 +104,15 @@ in context (so "what were we reading?" works); it never sees the text.
   reply is one honest short line. Plus the claim vocabulary ("I'll read", "starting chapter", "picking up where
   we left off", "pausing the book") for the claimed/promised-action guards. Mentions ("I read a book") must not
   match. Timer-fired turns never pre-act.
+- **Reading-status pre-fetch (honesty, live bug 2026-11-19):** state QUESTIONS — "have you read it out?",
+  "are you reading (it)?", "is it reading?", "did you finish?", "what are you reading?" — are READS, not
+  actions. When a desktop offering `reading_status` is online, the hub calls it (read-only, logged `auto`,
+  like the workspace-state pre-fetch) and injects the live state as the truth for the reply; a failed read
+  must be answered honestly ("I can't see the reading state"), never with a claimed narration. Offline
+  desktop: fall back to the hub's own bookmark, but only while it is fresh (the control-window age); unknown
+  state → say so. A reply that claims the narration is playing RIGHT NOW ("it's reading right now") on a
+  turn that ran no successful `read_aloud`/`reading_control`, while the live state is not `reading`, gets
+  one claimed-action-guard retry with the state nudge. Timer-fired turns never pre-fetch.
 
 ### Desktop client tools (client child; names are literal, registered whenever reading is enabled)
 
@@ -138,7 +147,15 @@ symlinks out of `$HOME`. Ambiguous matches → ToolError listing up to 5 candida
   documented exception to the "one Breeze request per reply" rule (docs/VOICE.md / spoken-text rules).
 - **One voice at a time:** narration and chat replies never overlap. A new turn (PTT press, a VAD segment that
   passes the noise filter, typed text, a fired timer) **pauses** reading at the current sentence first; the
-  page clip is stopped (add a page command if none exists). A reply never auto-resumes reading.
+  page clip is stopped (add a page command if none exists). A reply never auto-resumes reading. Starting a
+  session mid-turn is safe: the narrator waits for the CURRENT turn's reply speech to finish before its
+  first clip (the session's turn-speech gate), so narration never fights or replaces the reply audio.
+- **Play reports (honesty, live bug 2026-11-19):** a sentence counts as read ONLY when the page reports
+  that exact clip played to its end (`/done` with `{reason:"ended", clip}`; the page also reports
+  `{reason:"error"}` when the clip never played, and `voice:stop` actually cuts the running audio). A
+  failed, cut or refused play does NOT advance the "read so far" counter and never marks the document
+  finished: the bookmark stays at that sentence (`paused`, reason `viewer`) until a retry plays it.
+  `status: finished` implies every chunk was really played and `progress: 1.0`.
 - **Barge-in:** push-to-talk works any time. Always-listen keeps the VAD held while a clip plays (no self-
   hearing) and re-arms it for `reading.listen_gap_ms` (default 700) between chunks; a voiced start inside a gap
   pauses before the next chunk. Document this honestly in the README (no echo cancellation exists).

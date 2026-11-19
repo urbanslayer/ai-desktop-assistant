@@ -1503,6 +1503,26 @@ window (so "what were we reading?" works from history).
   ("starting chapter three", "picking up where we left off", "pausing the
   book", "I'll read it to you") is wired into the claimed/promised-action
   guards (docs/API.md *Claimed-action guard* machinery, same nudge/retry).
+- **Reading-status pre-fetch** (honesty, docs/READ_ALOUD.md): state
+  QUESTIONS — "have you read it out?", "are you reading (it)?", "is it
+  reading?", "did you finish?", "what are you reading?" — are READS. When
+  an online client registered `reading_status`, the hub calls it itself
+  (read-only, logged `auto (hub pre-act)`, chip `desktop__reading_status`,
+  rides `tools_used` with `auto: true`) and injects its payload as the
+  truth the reply must match; a failed read injects "say you cannot see
+  the reading state". Offline desktop: fall back to the hub's newest
+  bookmark, but only inside the control-window age
+  (`hub/reading.within_control_window`); no fresh state → no injection.
+  The claim vocabulary gained ACTIVE-reading claims ("it's reading right
+  now", "reading it now", "I'm still reading it"): such a reply on a turn
+  that ran no successful `read_aloud`/`reading_control` while the live
+  state is not `reading` gets one guard retry with the state nudge.
+  Timer-fired turns never pre-fetch.
+- The desktop's `read_aloud` only marks a document `finished` (and
+  `progress: 1.0`) after the page reported every chunk played to its end
+  (viewer `/done {reason:"ended", clip}` contract, docs/READ_ALOUD.md
+  *Play reports*); a failed play leaves the bookmark `paused` mid-sentence,
+  so a bookmark's status/progress is honest state for these answers.
 
 ### Events
 
