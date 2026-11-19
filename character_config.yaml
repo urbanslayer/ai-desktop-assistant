@@ -332,6 +332,12 @@ desktop:
     hide: "H"                       # hide her (the tray icon brings her back)
     listen_mode: "L"                # push-to-talk <-> always listen
     forget: "Ctrl+Shift+Backspace"  # forget the chat (press again within 3 s to confirm)
+    read_toggle: "R"                # read-aloud: pause <-> resume (docs/READ_ALOUD.md)
+    read_stop: "Ctrl+R"             # stop reading (the bookmark remembers the spot)
+    read_next: "PageDown"           # skip to the next paragraph
+    read_back: "PageUp"             # back one paragraph
+    read_next_chapter: "Ctrl+PageDown"
+    read_prev_chapter: "Ctrl+PageUp"
     quit: "Ctrl+Q"                  # quit (also in the tray menu)
 
 # Typing and dictation (docs/TYPING.md): the ydotool keystroke engine.
@@ -341,6 +347,24 @@ typing:
   # target and confirms the focus before injecting keys. Lower it only if
   # your desktop settles faster; 0 is not recommended.
   settle_ms: 350
+
+# Read-aloud (docs/READ_ALOUD.md): she narrates books, notes and documents in
+# her own voice — txt md epub docx odt rtf html pdf (text layer) and legacy
+# .doc. Start with "read me my trip note" or riko-ctl; a new chat turn pauses
+# her at the current sentence, bookmarks live on the hub.
+reading:
+  enabled: on                # off: the read_aloud / reading_control /
+                             # reading_status tools are not registered at all
+  speed: 1.0                 # 0.5 - 2.0, pitch-preserving (POST /api/tts speed)
+  prefetch: 1                # chunks synthesised ahead while one plays (0-2)
+  max_chunk_chars: 900       # paragraphs merge up to this, never mid-sentence
+  listen_gap_ms: 700         # she re-hears you between chunks (say "pause"
+                             # there; never over her own voice — README note)
+  resume_back_sentences: 2   # resume starts this many sentences back
+  save_every_chunks: 3       # bookmark save cadence while reading
+  doc_converter: auto        # legacy .doc: auto | antiword | catdoc | soffice | off
+                             # (antiword/catdoc/LibreOffice are owner-installed;
+                             #  none found -> she says how to install one)
 
 # Command running (docs/COMMANDS.md): run_command executes on THIS PC and
 # reads the output back. Allowlisted read-only commands (ls, cat, df, git

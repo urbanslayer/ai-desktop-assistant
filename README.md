@@ -87,6 +87,9 @@ Summary — details and per-feature docs: **[docs/CHANGES.md](docs/CHANGES.md)**
 - **Music** — Spotify Web API control, playing your own playlists and Liked Songs by
   name, a user-managed **Spotify Soloist** player with auto-update and ducking, and a
   now-playing ticker. ([docs/SPOTIFY_NOTES.md](docs/SPOTIFY_NOTES.md), [docs/SOLOIST.md](docs/SOLOIST.md))
+- **Read-aloud** — she reads books and notes to you in the active persona's voice
+  (txt/md/epub/docx/odt/rtf/html/pdf and legacy .doc), chapter by chapter with
+  bookmarks across devices. ([docs/READ_ALOUD.md](docs/READ_ALOUD.md), see "Read aloud" below)
 - **Web config page** — one page on the hub for personas, brain, memory, voices, tools,
   MCP, timers, animations and chat. ([docs/API.md](docs/API.md))
 - **Testing** — 2,300+ pytest tests, 170 node tests for the avatar page and the extension,
@@ -184,6 +187,44 @@ your LAN. Details: [docs/SOLOIST.md](docs/SOLOIST.md).
 risk-gated browser tools). Load it temporarily from `about:debugging` → *Load Temporary
 Add-on*, or package it with `web-ext build`; the desktop app shows a link tab to pair
 it. Behaviour and permissions: [docs/ROUNDS.md](docs/ROUNDS.md).
+
+## Read aloud
+
+Ask her to "read me my trip note", "read *Dune* chapter 3", or hand her a file from
+the web page — she reads it straight through in the active persona's voice, one
+paragraph in the speech bubble at a time, in her own VRM window like any other
+reply. The contract lives in [docs/READ_ALOUD.md](docs/READ_ALOUD.md).
+
+- **Formats**: txt, md, epub, docx, odt, html, rtf, pdf (text layer via `pypdf`) and
+  legacy `.doc`. Chapters come from the file itself (TOC/outline/headings); everything
+  is streamed — a 50 MB book hashes and lists its chapters in a few MB of RAM.
+- **Legacy `.doc`**: converted with `antiword` or `catdoc` when installed, else
+  LibreOffice (`soffice --headless --convert-to txt`). All three are optional and
+  owner-installed — with none of them she says so instead of guessing.
+- **Control**: say "pause", "carry on", "next paragraph", "next chapter" or "where are
+  we" while she reads (matched locally — instant, works with the hub down); the tray
+  gets a **Reading** submenu while a session is open; `riko-ctl read
+  pause|resume|stop|next|back|next-chapter|prev-chapter|status` from any shell;
+  app-local shortcuts (`R` pause/resume, `Ctrl+R` stop, `PageUp`/`PageDown` paragraphs,
+  `Ctrl+PageUp`/`Ctrl+PageDown` chapters — configurable, never Super).
+- **Bookmarks** live on the hub (per doc, per persona speed aside): every few chunks,
+  on pause/stop/finish/persona switch/exit. Reopen a moved or edited file and she
+  re-keys the bookmark by path/title. Hub offline? saves wait in a pending file and
+  flush themselves when it returns. Web-page uploads stream to
+  `~/.cache/riko/reading/`.
+- **One voice at a time**: talking to her (PTT, a recognized sentence, typed text, a
+  fired timer) pauses reading at once and stops the sentence she is on; she never
+  auto-resumes — say "carry on" (that rewinds two sentences so you never lose the
+  thread). Music ducks while she speaks, and the next chunk's audio is synthesised
+  while the current one plays, so playback stays gapless.
+- **Honest barge-in note**: her microphone is held while a clip plays (she must not
+  hear herself) and re-armed for `listen_gap_ms` between chunks. "pause" said *during*
+  a sentence lands at the next inter-chunk gap — controls act at sentence/chunk
+  boundaries, not mid-word, and a very short gap can miss a slow "pause". If the gap
+  feels too tight, raise `reading.listen_gap_ms`.
+- **Config** (`character_config.yaml`): `reading: {enabled: on, speed: 1.0, prefetch:
+  1, max_chunk_chars: 900, listen_gap_ms: 700, resume_back_sentences: 2,
+  save_every_chunks: 3, doc_converter: auto}`.
 
 ## Safety
 

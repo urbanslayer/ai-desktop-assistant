@@ -62,6 +62,27 @@ def emit(kind, **data):
     _events.put({"type": kind, **data})
 
 
+play_lock = threading.RLock()
+"""Serialises viewer.play across threads: chat replies (worker) and
+read-aloud chunks (narrator) share one mouth — never two clips at once
+(docs/READ_ALOUD.md "One voice at a time")."""
+
+
+def stop_page_clip():
+    """Stop the clip the page is playing RIGHT NOW (read-aloud barge-in /
+    pause). The waiting play() returns immediately; a late /done is
+    harmless (it only re-sets the event)."""
+    emit("command", cmd="voice:stop")
+    _finished.set()
+    if not page_open():
+        # the no-page fallback plays on the speakers: cut that too
+        try:
+            import sounddevice as sd
+            sd.stop()
+        except Exception:  # noqa: BLE001 — no audio backend: nothing to cut
+            pass
+
+
 def page_open():
     return time.monotonic() - _page_last_seen < 2
 
@@ -288,15 +309,16 @@ def play(wav_path, text=None, emotion="neutral", actions=None):
             emit("say", text=text, emotion=emotion, actions=actions)
         return
     duration = sf.info(wav_path).duration
-    if page_open():
-        if text:
-            emit("say", text=text, seconds=duration, emotion=emotion, actions=actions)
-        _finished.clear()
-        _clips.put(f"audio/{wav_path.name}?v={time.time()}")  # ?v= so the browser never replays the old clip
-        if not _finished.wait(timeout=duration + 10):
-            print("[viewer] the page never said the clip ended; carrying on")
-    else:
-        print("[viewer] no avatar page open, playing on speakers")
-        data, sample_rate = sf.read(wav_path)
-        sd.play(data, sample_rate)
-        sd.wait()
+    with play_lock:  # one mouth: a chat reply and a read-aloud chunk never overlap
+        if page_open():
+            if text:
+                emit("say", text=text, seconds=duration, emotion=emotion, actions=actions)
+            _finished.clear()
+            _clips.put(f"audio/{wav_path.name}?v={time.time()}")  # ?v= so the browser never replays the old clip
+            if not _finished.wait(timeout=duration + 10):
+                print("[viewer] the page never said the clip ended; carrying on")
+        else:
+            print("[viewer] no avatar page open, playing on speakers")
+            data, sample_rate = sf.read(wav_path)
+            sd.play(data, sample_rate)
+            sd.wait()

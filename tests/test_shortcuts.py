@@ -10,6 +10,13 @@ EXPECTED_DEFAULTS = {
     "wave": ["W"],
     "forget": ["Ctrl+Shift+Backspace"],
     "quit": ["Ctrl+Q"],
+    # read-aloud (app-local, never Super): docs/READ_ALOUD.md
+    "read_toggle": ["R"],
+    "read_stop": ["Ctrl+R"],
+    "read_next": ["PageDown"],
+    "read_back": ["PageUp"],
+    "read_next_chapter": ["Ctrl+PageDown"],
+    "read_prev_chapter": ["Ctrl+PageUp"],
 }
 
 

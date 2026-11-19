@@ -34,6 +34,14 @@ DEFAULTS = {
     "listen_mode": ("L",),                # push-to-talk <-> always listen
     "forget": ("Ctrl+Shift+Backspace",),  # forget the chat (press twice to confirm)
     "quit": ("Ctrl+Q",),
+    # Read-aloud (docs/READ_ALOUD.md): app-local, only ever affect the
+    # open reading session; never Super.
+    "read_toggle": ("R",),                # pause <-> resume
+    "read_stop": ("Ctrl+R",),
+    "read_next": ("PageDown",),           # next paragraph
+    "read_back": ("PageUp",),             # back a paragraph
+    "read_next_chapter": ("Ctrl+PageDown",),
+    "read_prev_chapter": ("Ctrl+PageUp",),
 }
 
 MODS = {"ctrl": "Ctrl", "control": "Ctrl", "ctl": "Ctrl",
