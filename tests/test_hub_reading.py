@@ -282,11 +282,20 @@ CTL_MATCH = [
     ("skip to chapter twenty-second", ("goto_chapter", 22)),
     ("where are we in the book", "where"),
     ("where did we stop reading", "where"),
+    # review R1 finding 3: chapter-skip phrasings are next_chapter
+    ("Skip this chapter", "next_chapter"),
+    ("skip the chapter", "next_chapter"),
+    ("skip to the next chapter", "next_chapter"),
+    ("skip a chapter", "next_chapter"),
 ]
 CTL_SPARE = ["pause the movie", "stop talking", "did you pause it",
              "resume the game", "what are you reading",
              "I read a book yesterday", "where are we going with this",
-             "tell me a story about a book", "read me a story"]
+             "tell me a story about a book", "read me a story",
+             # review R1 finding 1: music phrasing never matches reading
+             "pause the music", "stop the music", "next song",
+             "skip this track", "skip", "next", "resume the music",
+             "play", "pause spotify", "resume playback"]
 START_MATCH = [
     ("read me Dune", {"query": "Dune"}),
     ("Okay Furina, read aloud ~/Books/dune.epub",
@@ -300,12 +309,32 @@ START_MATCH = [
      {"query": "Trips/Lisbon.md", "from_start": True}),
     ("read /home/user/books/dune.epub chapter five",
      {"path": "/home/user/books/dune.epub", "chapter": 5}),
+    # review R1 finding 4: note -> obsidian hint, stripped connector;
+    # Kate object phrasings -> kate; file/document -> file only with a
+    # path-like or filename-like object
+    ("Okay Furina, read me my note about the trip.",
+     {"source": "obsidian", "query": "trip"}),
+    ("read my obsidian note about lisbon",
+     {"source": "obsidian", "query": "lisbon"}),
+    ("read the note on home insurance",
+     {"source": "obsidian", "query": "home insurance"}),
+    ("what's open in Kate", {"source": "kate"}),
+    ("read the file report.pdf", {"source": "file", "query": "report.pdf"}),
+    ("read the document dune.epub", {"source": "file",
+                                     "query": "dune.epub"}),
 ]
 START_SPARE = ["I read a book yesterday", "what are you reading?",
                "have you read Dune", "read the room", "stop and just chat",
                "did I read that", "reading is fun",
                "can you read the news tomorrow", "read the news later",
-               "what chapter are we on", "pause"]
+               "what chapter are we on", "pause",
+               # review R1 finding 2: generic creative asks — she makes
+               # those up herself, no read-aloud pre-act
+               "Read me a story.", "read me a poem", "read me a joke",
+               "read me something", "read me anything",
+               "read me something nice", "read me a funny story",
+               "read me a short story", "read me the story",
+               "read a joke to me", "read me some poetry"]
 
 
 @pytest.mark.parametrize("text,expect", CTL_MATCH)
@@ -463,6 +492,100 @@ def test_no_preact_without_reading_tools(hub_ws):
                                     "parameters": {}}])
     chat(hub, "read me Dune")
     assert desk.seen == []
+
+
+# ── review R1 finding 1: bare control verbs gate on a live session ────────
+
+def test_control_gate_ok_status_and_window():
+    import datetime
+    from hub.reading import control_gate_ok
+    now = datetime.datetime(2026, 11, 19, 12, 0, 0,
+                            tzinfo=datetime.timezone.utc)
+    reading = {"status": "reading", "last_read_at": "2026-11-19T11:00:00Z"}
+    assert control_gate_ok(reading, "pause", now=now)
+    assert control_gate_ok(reading, "next_chapter", now=now)
+    assert not control_gate_ok(reading, "resume", now=now)  # needs paused
+    paused = {"status": "paused", "last_read_at": "2026-11-19T11:59:00Z"}
+    assert control_gate_ok(paused, "resume", now=now)
+    assert not control_gate_ok(paused, "pause", now=now)
+    stale = {"status": "reading", "last_read_at": "2026-11-18T23:00:00Z"}
+    assert not control_gate_ok(stale, "pause", now=now)     # >12 h
+    assert not control_gate_ok(None, "pause", now=now)
+    assert not control_gate_ok({}, "pause", now=now)
+    done = {"status": "finished", "last_read_at": "2026-11-19T11:00:00Z"}
+    assert not control_gate_ok(done, "pause", now=now)
+    assert not control_gate_ok({"status": "reading"}, "pause", now=now)
+    assert not control_gate_ok({"status": "reading", "last_read_at": "x"},
+                               "pause", now=now)
+
+
+SPOTIFY_TOOL = {"name": "spotify_control", "risk": "act",
+                "description": "Command Spotify playback",
+                "parameters": {"type": "object",
+                               "properties": {"action": {"type": "string"}}}}
+
+
+def _music_answer(req):
+    if req["tool"].endswith("spotify_control"):
+        return {"ok": True, "approved": True,
+                "result": {"message": "Spotify paused."}}
+    return answer_ok(req)
+
+
+def test_bare_pause_without_live_reading_goes_to_music(hub_ws):
+    # 'Pause.' with no bookmark at all: no reading pre-act — the LLM is
+    # free to call spotify_control like any other turn.
+    hub, llm, desk = hub_ws(
+        [{"tool_calls": [{"id": "s1", "name": "desktop__spotify_control",
+                          "arguments": '{"action": "pause"}'}]},
+         {"content": "Pausing Spotify."}],
+        tools=READ_TOOLS + [SPOTIFY_TOOL], answer=_music_answer)
+    res = chat(hub, "Pause.")
+    assert [r for r in desk.seen if r["tool"] == "reading_control"] == []
+    assert res["tools_used"] and res["reply"] == "Pausing Spotify."
+    assert [r for r in desk.seen
+            if r["tool"].endswith("spotify_control")][0]["arguments"] == \
+        {"action": "pause"}
+
+
+def test_bare_pause_with_active_reading_pre_acts(hub_ws):
+    hub, llm, desk = hub_ws([{"content": "Pausing the book for you."}],
+                            tools=READ_TOOLS + [SPOTIFY_TOOL])
+    r = requests.put(f"{api(hub)}/api/reading/{DOC}",
+                     json=bm(status="reading"), timeout=10)
+    assert r.status_code == 200, r.text
+    res = chat(hub, "Pause.")
+    calls = [r for r in desk.seen if r["tool"] == "reading_control"]
+    assert len(calls) == 1 and calls[0]["arguments"] == {"action": "pause"}
+    assert [r for r in desk.seen
+            if r["tool"].endswith("spotify_control")] == []
+    assert res["reply"] == "Pausing the book for you."
+
+
+def test_bare_resume_needs_paused_bookmark(hub_ws):
+    hub, llm, desk = hub_ws([{"content": "Carrying on then."}],
+                            tools=READ_TOOLS + [SPOTIFY_TOOL])
+    # paused bookmark with a fresh last_read_at: pause (reading first),
+    # then pause it — the way a real session leaves the row
+    requests.put(f"{api(hub)}/api/reading/{DOC}", json=bm(status="reading"),
+                 timeout=10)
+    requests.put(f"{api(hub)}/api/reading/{DOC}", json=bm(status="paused"),
+                 timeout=10)
+    res = chat(hub, "Pause.")
+    assert [r for r in desk.seen if r["tool"] == "reading_control"] == []
+    res = chat(hub, "Resume.")
+    calls = [r for r in desk.seen if r["tool"] == "reading_control"]
+    assert len(calls) == 1 and calls[0]["arguments"] == {"action": "resume"}
+
+
+def test_nouned_control_always_pre_acts(hub_ws):
+    # 'next chapter' names the object — no bookmark needed
+    hub, llm, desk = hub_ws([{"content": "On to the next chapter."}],
+                            tools=READ_TOOLS + [SPOTIFY_TOOL])
+    chat(hub, "skip this chapter")
+    calls = [r for r in desk.seen if r["tool"] == "reading_control"]
+    assert len(calls) == 1
+    assert calls[0]["arguments"] == {"action": "next_chapter"}
 
 
 def test_resume_signal_delivered_with_online_client(hub_ws):

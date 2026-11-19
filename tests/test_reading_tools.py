@@ -157,6 +157,40 @@ def test_auto_prefers_bookmark_by_title(home):
     assert prep.path == f
 
 
+def test_file_source_hint_resolves_name_or_path(home):
+    # review R1 finding 4: the hub sends source='file' only with a path- or
+    # filename-like object; it must skip bookmark/obsidian/Kate guessing
+    f = home / "Documents" / "trip.txt"
+    f.write_text("Chapter One\n\nTrip words.\n")
+    prep = sources.resolve(hub=None, source="file", query="trip")
+    assert prep.path == f and prep.source["kind"] == "file"
+    prep2 = sources.resolve(hub=None, source="file", path=str(f))
+    assert prep2.path == f
+    with pytest.raises(ToolError):
+        sources.resolve(hub=None, source="file")   # nothing to go on
+
+
+def test_upload_id_and_file_type_are_validated(home):
+    # review R1 finding 5: a crafted upload id/filename must not steer the
+    # destination path outside the reading cache
+    class Hub:
+        def upload_stream(self, uid, dest):
+            Path(dest).write_text("Chapter One\n\nWords.\n")
+
+    prep = sources._from_upload("upl-1_x", "alice.txt", Hub())
+    assert prep.path == sources.cache_dir() / "upl-1_x.txt"
+    assert prep.format == "txt"
+    for bad in ("../evil", "a" * 65, "", "..", "up/1", "upl 1",
+                "upl;rm -rf"):
+        with pytest.raises(ToolError, match="upload id"):
+            sources._from_upload(bad, "a.txt", Hub())
+    for bad in ("a.exe", "notes", "a.txt/../../evil", "evil.sh", "a.txtx"):
+        with pytest.raises(ToolError, match="document type"):
+            sources._from_upload("upl-1_x", bad, Hub())
+    # an unknown-but-real suffix keeps its format (no more .bin fallback)
+    assert sources._from_upload("upl-2", "book.md", Hub()).format == "md"
+
+
 # ── config section ───────────────────────────────────────────
 def test_config_accepts_yaml_bools_and_strings():
     on = load_config({"reading": {"enabled": True, "speed": "1.3",

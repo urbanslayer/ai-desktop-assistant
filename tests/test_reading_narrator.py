@@ -239,6 +239,36 @@ def test_resume_rewinds_two_sentences(env):
     assert view.played[-1][1].startswith("Alpha 0-0")
 
 
+def test_resume_zombie_thread_cannot_play_on(env):
+    """R1 race: pause() releases the live clip, but the old narrator thread
+    can still be in its post-play window when resume() clears the flags.
+    The epoch guard must retire it — no extra clip, no position clobber."""
+    mgr, view, sess, hub, _ = env
+    gate, opened = threading.Event(), threading.Event()
+    orig = sess.on_speak
+
+    def on_speak(on):
+        orig(on)
+        if not on and mgr.state == "paused" and not opened.is_set():
+            opened.set()
+            gate.wait(5.0)            # park the old thread right there
+
+    sess.on_speak = on_speak
+    mgr.start(make_prepared())
+    assert wait_for(lambda: len(view.played) == 1)
+    view.release()
+    assert wait_for(lambda: len(view.played) == 2)
+    mgr.pause("tray")
+    assert opened.wait(5.0)           # old thread parked after the release
+    mgr.resume()
+    assert wait_for(lambda: len(view.played) == 3)
+    assert view.played[-1][1].startswith("Alpha 0-0")   # the rewind chunk
+    gate.set()                                          # zombie resumes now
+    time.sleep(0.3)
+    assert len(view.played) == 3      # it retired instead of playing on
+    assert mgr.position == (0, 1)     # not clobbered by the zombie either
+
+
 # ── ducking ──────────────────────────────────────────────────
 def test_music_ducks_are_paired_per_clip(env):
     mgr, view, sess, hub, _ = env
@@ -386,6 +416,25 @@ def test_reading_start_downloads_upload_to_cache(env):
     assert cached.is_file() and b"Alice" in cached.read_bytes()
     assert mgr.doc.prepared.source["kind"] == "upload"
     view.release()
+
+
+def test_reading_start_crafted_upload_id_rejected(env, monkeypatch):
+    # review R1 finding 5: a crafted event must not write outside the cache
+    mgr, view, sess, hub, tmp_path = env
+    from riko.reading import narrator as N
+    errs = []
+    monkeypatch.setattr(N.viewer, "emit",
+                        lambda kind, **kw: errs.append((kind, kw)))
+    assert mgr.on_hub_event("reading_start",
+                            {"upload_id": "../escape", "filename": "a.txt"})
+    assert mgr.state == "idle"
+    assert errs and errs[0][0] == "error" and "upload id" in errs[0][1]["text"]
+    assert not (tmp_path / "escape.txt").exists()
+    # unknown type is refused too (no .bin fallback write)
+    assert mgr.on_hub_event("reading_start",
+                            {"upload_id": "up1", "filename": "tool.exe"})
+    assert not (tmp_path / "cache" / "up1.exe").exists()
+    assert len(errs) == 2 and "document type" in errs[1][1]["text"]
 
 
 def test_reading_resume_same_doc_and_other_doc(env, tmp_path, monkeypatch):

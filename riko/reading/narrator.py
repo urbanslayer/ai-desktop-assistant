@@ -88,6 +88,11 @@ class ReadingManager:
         self._stop = threading.Event()
         self._pause_flag = threading.Event()
         self._thread = None
+        # run generation: every spawn bumps it, so an old thread that was
+        # released by pause() but not yet rescheduled when resume() clears
+        # the flags cannot slip past the interrupt checks and keep playing
+        # (R1 race: resume played the NEXT chunk instead of the rewind).
+        self._epoch = 0
         self._chunks = None            # generator for the current chapter
         self._lookahead: list = []     # chunks buffered ahead (this chapter)
         self._exhausted = False
@@ -300,6 +305,9 @@ class ReadingManager:
         self._current_chunk = None
 
     def _start_thread(self):
+        # bump under the lock: every caller holds it, and the epoch bump is
+        # what retires any still-unwinding old thread (see __init__)
+        self._epoch += 1
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="riko-reading")
         self._thread.start()
@@ -577,10 +585,15 @@ class ReadingManager:
     # ── the narrator thread ──────────────────────────────────
     def _run(self):
         finished = False
+        epoch = self._epoch  # this thread's generation (see _start_thread)
+
+        def stale() -> bool:
+            return self._epoch != epoch
         self._hold(True)  # she must not hear herself while clips play
         try:
             idx = 0
-            while not self._stop.is_set() and not self._pause_flag.is_set():
+            while (not self._stop.is_set() and not self._pause_flag.is_set()
+                   and not stale()):
                 jump = self._jump_para
                 if jump is not None:
                     # skip forward to the first chunk starting at/after the
@@ -606,7 +619,8 @@ class ReadingManager:
                 except HubError as exc:
                     self._fail(f"voice synthesis failed: {exc}")
                     break
-                if self._stop.is_set() or self._pause_flag.is_set():
+                if (self._stop.is_set() or self._pause_flag.is_set()
+                        or stale()):
                     break
                 self._current_chunk = chunk
                 self._prefetch_more(idx)
@@ -614,12 +628,14 @@ class ReadingManager:
                 try:
                     with self.viewer.play_lock:
                         if not (self._stop.is_set()
-                                or self._pause_flag.is_set()):
+                                or self._pause_flag.is_set()
+                                or stale()):
                             self.viewer.play(wav, chunk.bubble,
                                              emotion="neutral")
                 finally:
                     self._duck(False)
-                if self._stop.is_set() or self._pause_flag.is_set():
+                if (self._stop.is_set() or self._pause_flag.is_set()
+                        or stale()):
                     break  # interrupted: position stays at the last full chunk
                 self._spoke_any = True
                 self.position = chunk.end_pos()
@@ -651,8 +667,9 @@ class ReadingManager:
                 except Exception:  # noqa: BLE001
                     pass
         with self._lock:
-            if self._stop.is_set() or self._pause_flag.is_set():
-                return  # stop()/pause()/chapter-switch already saved
+            if (self._stop.is_set() or self._pause_flag.is_set()
+                    or self._epoch != epoch):
+                return  # stop()/pause()/chapter-switch/restart already saved
             if finished and self.doc is not None:
                 self.state = "idle"
                 self._save("finished")

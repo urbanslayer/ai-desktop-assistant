@@ -126,21 +126,32 @@ def _resolve_bookmark(bookmark, hub, doc_converter="auto", runner=None) -> Prepa
 
 # ── uploads ──────────────────────────────────────────────────
 
+# the hub hands out ids like 'upl-...'; the event/tool payload is outside
+# input, so it must never steer the destination path (review R1 finding 5)
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 def _from_upload(upload_id: str, filename: str, hub, doc_converter="auto",
                  runner=None, known_key: str | None = None) -> Prepared:
-    if not upload_id:
-        raise ToolError("read_aloud: no upload id given")
-    ext = Path(filename or "document").suffix.lower() or ".bin"
-    dest = cache_dir() / f"{upload_id}{ext}"
+    uid = str(upload_id or "")
+    if not _UPLOAD_ID_RE.fullmatch(uid):
+        raise ToolError("read_aloud: bad upload id (expected a short "
+                        "alphanumeric token)")
+    ext = Path(str(filename or "")).suffix.lower()
+    if ext not in FORMATS:
+        raise ToolError(f"read_aloud: upload {uid} is not a readable "
+                        f"document type ({ext or 'no extension'})")
+    dest = cache_dir() / f"{uid}{ext}"
+    if dest.parent != cache_dir():          # belt and braces
+        raise ToolError("read_aloud: upload id escaped the cache dir")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
     hub.upload_stream(upload_id, tmp)
     tmp.replace(dest)
-    prep = _prepare(dest, {"kind": "upload", "upload_id": upload_id,
-                           "filename": filename or dest.name,
-                           "format": ("" if ext == ".bin" else ext.lstrip("."))},
+    return _prepare(dest, {"kind": "upload", "upload_id": uid,
+                           "filename": str(filename or dest.name),
+                           "format": ext.lstrip(".")},
                     doc_converter, runner)
-    return prep
 
 
 # ── Obsidian ─────────────────────────────────────────────────
@@ -259,10 +270,16 @@ def resolve(*, hub, query=None, source=None, path=None, upload_id=None,
     source = (source or "auto").strip().lower()
     q = str(query or "").strip()
 
-    if source == "path" or (path and source in ("auto", "path")):
-        if not path:
-            raise ToolError("read_aloud: source=path needs a path")
-        return _from_path(path, doc_converter, runner)
+    if source == "path" or source == "file" or path \
+            and source in ("auto", "path", "file"):
+        if source in ("path", "file") and not (path or q):
+            raise ToolError("read_aloud: source=file needs a path or a "
+                            "file name")
+        if path:
+            return _from_path(path, doc_converter, runner)
+        # the hub sent source='file' with a filename-shaped query (review
+        # R1 finding 4): search the find_file roots, not bookmarks/notes
+        return (find_lookup or _find_document)(q, doc_converter, runner)
     if source == "upload" or (upload_id and source in ("auto", "upload")):
         if hub is None:
             raise ToolError("read_aloud: the hub is offline, uploads can't "

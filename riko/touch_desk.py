@@ -40,6 +40,14 @@ REPUBLISH_PX = 4     # edge moved by at least this much -> re-emit sit:<y>
 POLL_INTERVAL_S = 0.25   # 4 Hz while watching for a sit (never continuous)
 POLL_WINDOW_S = 3.0      # ... and only for this long after a drag starts
 
+# ── sit-on-window defaults (docs/TOUCH.md "Sit on top of a window", T2) ──
+DROP_THROUGH_PX = 60         # hips dragged this far below a window's top
+                             # edge while still dragging -> stand + slip off
+SIT_WINDOW_POLL_S = 2.0      # slow read-only poll, ONLY while seated on a
+                             # window (support closed/moved/etc -> stand)
+SIT_WINDOW_MIN_OVERLAP = 40  # hips centre must sit this far inside the
+                             # window's left/right edges to count
+
 # actions (verbs) the arbiter returns
 MOVE = "move"        # caller: startSystemMove() + consume the press
 DEFER = "defer"      # caller: pass the press through; watch for move vs hold
@@ -358,3 +366,219 @@ def edge_y_from_hypr(clients: list, monitors: list, match) -> float | None:
             return None
         return float(rect[1] + rect[3] - ay)     # usable bottom - window top
     return None
+
+
+# ── sit-on-window: candidates + state machine (docs/TOUCH.md round T2) ────
+def hips_center_x_css(bbox) -> float | None:
+    """Centre x (page CSS px) of the bbox post's `parts.hips` rect — the
+    point a window's top edge must catch for her to sit on it. Rect may be
+    [x,y,w,h] or {x,y,w,h}; junk -> None (window candidates are then simply
+    off, the monitor bottom keeps working exactly as before)."""
+    parts = (bbox or {}).get("parts")
+    if not isinstance(parts, dict):
+        return None
+    rect = parts.get("hips")
+    if isinstance(rect, dict):
+        raw = [rect.get(k) for k in ("x", "y", "w", "h")]
+    elif isinstance(rect, (list, tuple)) and len(rect) == 4:
+        raw = list(rect)
+    else:
+        return None
+    vals = [_num(v) for v in raw]
+    if (any(v is None for v in vals) or vals[2] is None or vals[3] is None
+            or vals[2] <= 0 or vals[3] <= 0):
+        return None
+    return vals[0] + vals[2] / 2.0
+
+
+def _own_client_and_monitor(clients, monitors, match):
+    """(own_row, usable_logical_rect, active_ws_id) for her client, or None.
+    The rect is avatar_scale.monitor_rect_for — the same usable logical space
+    client at/size live in (bars subtracted, monitor scale already divided
+    out). active_ws_id is her monitor's activeWorkspace id, None when the
+    monitor row itself is unknown (then only pinned windows can qualify)."""
+    own = next((c for c in clients or []
+                if isinstance(c, dict) and match(c)), None)
+    if own is None:
+        return None
+    rect = monitor_rect_for(own, monitors or [])
+    if rect is None:
+        return None
+    mid = own.get("monitor")
+    ws_id = None
+    if isinstance(mid, int) and not isinstance(mid, bool):
+        for m in monitors or []:
+            if isinstance(m, dict) and m.get("id") == mid:
+                ws = m.get("activeWorkspace")
+                ws_id = ws.get("id") if isinstance(ws, dict) else None
+                break
+    return own, rect, ws_id
+
+
+def sit_edge_candidates(clients, monitors, match, hips_x_css=None,
+                        min_overlap: float = SIT_WINDOW_MIN_OVERLAP) -> list:
+    """Every sit line (window CSS px, exactly like edge_y_from_hypr: hyprctl
+    LOGICAL px minus her window's top — the monitor scale is divided out by
+    monitor_rect_for) from ONE hyprctl clients+monitors read, sorted top-down:
+
+    * the top edge of every OTHER client that is mapped, not hidden, on her
+      monitor's ACTIVE workspace (or pinned), not fullscreen (client or
+      server-side), whose top lies inside her monitor's usable rect and
+      whose span holds the hips centre `min_overlap` px inside BOTH its left
+      and right edges (hips_x_css = `parts.hips` centre in page CSS px,
+      shifted to screen px by her window's at[0]); and
+    * the monitor's usable bottom (as today) — ALWAYS the last candidate,
+      the fallback surface, so a picker never returns "nothing" while a
+      monitor is known.
+
+    A window fully behind her (maximised/tiled layout) still counts. Her own
+    client is excluded by `match` itself, never by geometry. No candidates
+    at all ([]): she or her monitor is unknown (strip mode, early startup).
+    Geometry only — titles/classes are never read, only the match predicate
+    the caller already holds."""
+    picked = _own_client_and_monitor(clients, monitors, match)
+    if picked is None:
+        return []
+    own, rect, ws_id = picked
+    try:
+        own_x, own_top = float(own["at"][0]), float(own["at"][1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return []
+    rx, ry, rw, rh = (float(v) for v in rect)
+    hx = _num(hips_x_css)
+    screen_x = None if hx is None else own_x + hx
+    try:
+        ov = max(0.0, float(min_overlap))
+    except (TypeError, ValueError):
+        ov = SIT_WINDOW_MIN_OVERLAP
+    out = []
+    for c in clients or []:
+        if not isinstance(c, dict) or match(c):
+            continue
+        if not c.get("mapped") or c.get("hidden"):
+            continue
+        if c.get("fullscreen") or c.get("fullscreenClient"):
+            continue
+        if not c.get("pinned"):
+            ws = c.get("workspace")
+            wsid = ws.get("id") if isinstance(ws, dict) else None
+            if ws_id is None or wsid != ws_id:
+                continue
+        try:
+            cx, ctop, cw = float(c["at"][0]), float(c["at"][1]), float(c["size"][0])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if cw <= 0 or not (ry <= ctop < ry + rh):
+            continue
+        if screen_x is None or screen_x < cx + ov or screen_x > cx + cw - ov:
+            continue
+        out.append({"kind": "window", "address": c.get("address"),
+                    "edge": ctop - own_top})
+    out.sort(key=lambda d: d["edge"])
+    out.append({"kind": "monitor", "address": None, "edge": ry + rh - own_top})
+    return out
+
+
+def pick_sit_edge(candidates, hips_y, sit_delta: float = SIT_DELTA):
+    """The highest candidate edge AT OR BELOW her hips minus sit_delta — the
+    nearest surface under her (candidates come sorted from
+    sit_edge_candidates). Hips below every edge -> the last candidate (the
+    monitor bottom), matching today's 'dragged off the bottom still sits'.
+    None only with no candidates at all."""
+    hips = _num(hips_y)
+    if hips is None or not candidates:
+        return None
+    delta = _num(sit_delta)
+    delta = float(delta) if delta is not None else float(SIT_DELTA)
+    for c in candidates:
+        if c["edge"] >= hips - delta:
+            return c
+    return candidates[-1]
+
+
+class WindowSitWatcher:
+    """Sit state machine whose edge may now be ANY surface (docs/TOUCH.md
+    round T2). Wraps SitWatcher, whose semantics are unchanged: sit when the
+    picked edge comes within sit_delta of the hips, stand above stand_gap,
+    re-emit when a MONITOR edge moves >= republish. On top:
+
+    * window support + hips > edge + drop_through (only reachable while
+      dragging — the glue only samples inside the drag window) -> 'stand',
+      that window's edge is dropped for this drag (reset_drag() when a new
+      one starts) and the next surface below applies;
+    * window support that closed / hid / moved to another workspace / became
+      fullscreen / moved its top >= republish (i.e. vanished from the
+      candidates or shows a far edge) -> 'stand'; checked on EVERY update,
+      which is also what the glue's slow `sit_window_poll_s` poll feeds.
+
+    update() returns a LIST of page commands (0..2: a slip is 'stand' then
+    maybe 'sit:<next>' once the hips reach the next surface). `support` is
+    the candidate she sits on — the glue keeps its slow poll running only
+    while that is a window. hips None / no candidates: no verdict, no state
+    change (same rule as SitWatcher)."""
+
+    def __init__(self, sit_delta: float = SIT_DELTA, stand_gap: float = STAND_GAP,
+                 republish: float = REPUBLISH_PX, drop_through: float = DROP_THROUGH_PX):
+        self.w = SitWatcher(sit_delta=sit_delta, stand_gap=stand_gap,
+                            republish=republish)
+        self.drop_through = float(drop_through)
+        self.support = None      # candidate dict she is sitting on
+        self._dropped = set()    # window edges slipped through this drag
+
+    @property
+    def sitting(self) -> bool:
+        return self.w.sitting
+
+    def reset_drag(self):
+        """A NEW drag window: edges slipped through in the last one are back
+        on the table (a continuous drag keeps re-arming and must NOT reset —
+        the slipped edge stays gone until she lets go)."""
+        self._dropped.clear()
+
+    def _stand(self):
+        self.w.sitting = False
+        self.w.edge_y = None
+        self.support = None
+
+    def update(self, hips_y, candidates) -> list:
+        hips = _num(hips_y)
+        if hips is None or not candidates:
+            return []
+        cmds = []
+        if self.w.sitting and self.support is not None:
+            if self.support["kind"] != "window":
+                # monitor bottom: exactly today's behaviour (republish on
+                # >= republish moves, stand on lift, no drop-through)
+                mon = next((c for c in candidates if c["kind"] == "monitor"), None)
+                if mon is None:
+                    return []
+                self.support = mon
+                cmd = self.w.update(hips, mon["edge"])
+                if cmd == "stand":
+                    self.support = None
+                return [cmd] if cmd else []
+            sup = next((c for c in candidates if c["kind"] == "window"
+                        and c["address"] == self.support["address"]), None)
+            if (sup is None
+                    or abs(sup["edge"] - self.support["edge"]) >= self.w.republish):
+                self._stand()          # closed / hidden / other workspace /
+                return ["stand"]       # fullscreen / top moved >= republish
+            if hips > self.support["edge"] + self.drop_through:
+                self._dropped.add(self.support["address"])
+                self._stand()
+                cmds.append("stand")   # slipped: next surface below applies
+            else:
+                cmd = self.w.update(hips, self.support["edge"])
+                if cmd == "stand":
+                    self.support = None
+                return [cmd] if cmd else []
+        pool = [c for c in candidates
+                if not (c["kind"] == "window" and c["address"] in self._dropped)]
+        pick = pick_sit_edge(pool, hips, self.w.sit_delta)
+        if pick is None:
+            return cmds
+        cmd = self.w.update(hips, pick["edge"])
+        if cmd:
+            self.support = pick
+            cmds.append(cmd)
+        return cmds

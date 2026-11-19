@@ -4,6 +4,7 @@ no Qt, no compositor, no clock — exactly the contract's 'keep the Qt glue
 thin, unit-test the state machine'."""
 import json
 import os
+import pathlib
 
 import pytest
 
@@ -216,3 +217,235 @@ def test_edge_y_from_hypr_real_fixture():
     assert td.edge_y_from_hypr([low], monitors, match) == pytest.approx(-40.0)
     assert td.edge_y_from_hypr(clients, monitors, lambda c: False) is None
     assert td.edge_y_from_hypr([], monitors, match) is None
+
+
+# ── sit-on-window: edge candidates (docs/TOUCH.md round T2) ────────────────
+#
+# All numbers below are the owner's RECORDED layout (monitor HDMI-A-1 id 1:
+# x=5120 y=0 2560x1440 scale 1.25 reserved [0,44,0,0] → usable logical rect
+# (5120, 44, 2048, 1108), bottom 1152; her floating window at [6675, 227]).
+
+OWN_MATCH = lambda c: str(c.get("initialClass") or c.get("class") or "") == "riko"
+OWN_X, OWN_TOP = 6675, 227
+HIPS_CSS_X = 210.0          # hips centre mid-window → screen x 6885
+MON_EDGE = 925.0            # usable bottom 1152 - window top 227
+
+
+def _rows(name):
+    fx = pathlib.Path(__file__).parent / "fixtures"
+    return (json.loads((fx / name).read_text()),
+            json.loads((fx / "hypr_real_monitors.json").read_text()))
+
+
+def _wins(cands):
+    return [c for c in cands if c["kind"] == "window"]
+
+
+def test_sit_edge_candidates_split_fixture():
+    clients, monitors = _rows("hypr_real_clients_window_sit.json")
+    cands = td.sit_edge_candidates(clients, monitors, OWN_MATCH,
+                                   hips_x_css=HIPS_CSS_X)
+    # vertical split: top half (logical top 44) and bottom half (600) both
+    # span the hips column; edges are window CSS px = logical top - her top
+    assert [(c["kind"], c["edge"]) for c in cands] == [
+        ("window", -183.0), ("window", 373.0), ("monitor", MON_EDGE)]
+    assert cands[-1]["kind"] == "monitor"       # monitor bottom always last
+    # scale divided like edge_y_from_hypr (physical 1440 is NOT the bottom):
+    assert cands[-1]["edge"] == td.edge_y_from_hypr(clients, monitors, OWN_MATCH)
+    assert cands[1]["edge"] == 600 - OWN_TOP
+
+
+def test_sit_edge_candidates_needs_hips_overlap():
+    clients, monitors = _rows("hypr_real_clients_window_sit.json")
+    # no hips centre posted → window candidates simply off, monitor stays
+    assert td.sit_edge_candidates(clients, monitors, OWN_MATCH) == [
+        {"kind": "monitor", "address": None, "edge": MON_EDGE}]
+    # the bottom window spans x 5120..7168: the hips centre must sit >= 40 px
+    # inside BOTH edges (screen x = own_x + css)
+    for css, want_win in ((-1516.0, False), (-1515.0, True),
+                          (453.0, True), (454.0, False)):
+        c = td.sit_edge_candidates(clients, monitors, OWN_MATCH, hips_x_css=css)
+        assert bool(_wins(c)) is want_win, css
+
+
+def test_sit_edge_candidates_exclusion_rules():
+    clients, monitors = _rows("hypr_real_clients_sit_over.json")
+    cands = td.sit_edge_candidates(clients, monitors, OWN_MATCH,
+                                   hips_x_css=HIPS_CSS_X)
+    addrs = {c["address"] for c in _wins(cands)}
+    # counted: floating terminal under her, low tiled window, PINNED window
+    # (its workspace id 3 ≠ her monitor's active 9 — pinned wins)
+    assert addrs == {"0x667700bb1111", "0x667700bb2222", "0x667700bb7777"}
+    # excluded: fullscreen, other workspace, hidden, unmapped, HER OWN client
+    assert "0x667700bb3333" not in addrs and "0x667700bb4444" not in addrs
+    assert "0x667700bb5555" not in addrs and "0x667700bb6666" not in addrs
+    assert not any(c["address"] == "0x5642c7cbeba0" for c in cands)
+    assert cands[-1]["kind"] == "monitor"
+
+
+def test_sit_edge_candidates_top_must_be_inside_usable_rect():
+    clients, monitors = _rows("hypr_real_clients_window_sit.json")
+    base = td.sit_edge_candidates(clients, monitors, OWN_MATCH,
+                                  hips_x_css=HIPS_CSS_X)
+    bottom = next(c for c in clients if c["address"] == "0x667700aa2222")
+    for top, want in ((-10, False), (43, False), (44, True),
+                      (1151, True), (1152, False), (2000, False)):
+        c2 = [dict(c, at=[c["at"][0], top]) if c is bottom else c
+              for c in clients]
+        cands = td.sit_edge_candidates(c2, monitors, OWN_MATCH,
+                                       hips_x_css=HIPS_CSS_X)
+        assert any(c["address"] == bottom["address"] for c in cands) is want, top
+    assert base  # sanity: fixture itself has it
+
+
+def test_sit_edge_candidates_unknown_own_or_monitor():
+    clients, monitors = _rows("hypr_real_clients_window_sit.json")
+    assert td.sit_edge_candidates(clients, monitors, lambda c: False) == []
+    assert td.sit_edge_candidates([], monitors, OWN_MATCH) == []
+    assert td.sit_edge_candidates(clients, [], OWN_MATCH) == []
+    assert td.sit_edge_candidates(["junk", 7], monitors, OWN_MATCH) == []
+
+
+# ── sit-on-window: nearest-surface picker ─────────────────────────────────
+
+def _cands(*specs):
+    out = [{"kind": k, "address": a, "edge": float(e)} for k, e, a in specs]
+    out.sort(key=lambda d: d["edge"])
+    if not any(c["kind"] == "monitor" for c in out):
+        out.append({"kind": "monitor", "address": None, "edge": MON_EDGE})
+    return out
+
+
+def _w(edge, addr="w1"):
+    return ("window", edge, addr)
+
+
+def _m(edge=MON_EDGE):
+    return ("monitor", edge, None)
+
+
+def _pick_edge(c, hips):
+    p = td.pick_sit_edge(c, hips)
+    assert p is not None
+    return p["edge"]
+
+
+def test_pick_sit_edge_nearest_surface_below_hips():
+    c = _cands(_w(373), _w(723, "w2"), _m())
+    assert _pick_edge(c, 380) == 373                    # right on it
+    assert _pick_edge(c, 381) == 373                    # 1 px below: still it
+    assert _pick_edge(c, 382) == 723                    # > sit_delta past: next
+    assert _pick_edge(c, 40) == 373                     # nearest below, skip above
+    assert _pick_edge(c, 900) == MON_EDGE               # monitor bottom last
+    assert _pick_edge(c, 5000) == MON_EDGE              # below ALL -> last
+    assert td.pick_sit_edge([], 100) is None
+    assert td.pick_sit_edge(c, None) is None
+
+
+# ── sit-on-window: state machine ──────────────────────────────────────────
+
+def test_window_sit_sits_on_window_top_and_stands_on_lift():
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373), _m())
+    assert s.update(380, c) == ["sit:373"]
+    assert s.sitting and s.support is not None
+    assert s.support["kind"] == "window"
+    assert s.update(381, c) == []                        # no spam
+    assert s.update(334, c) == []                        # 373-40 boundary
+    assert s.update(332, c) == ["stand"]                 # > stand_gap up
+    assert not s.sitting and s.support is None
+
+
+def test_window_sit_support_moved_republish_stands():
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373), _m())
+    assert s.update(375, c) == ["sit:373"]
+    assert s.update(375, _cands(_w(376), _m())) == []    # < republish: hold
+    assert s.update(375, _cands(_w(377), _m())) == ["stand"]   # >= 4: stand
+    assert not s.sitting
+
+
+def test_window_sit_slip_off_then_next_edge_below():
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373, "a"), _w(723, "b"), _m())
+    assert s.update(375, c) == ["sit:373"]
+    assert s.update(433, c) == []                        # 60 px: still sat
+    assert s.update(434, c) == ["stand"]                 # > 60 below: slipped
+    assert s.support is None
+    assert s.update(434, c) == []                        # next edge not reached
+    assert s.update(716, c) == ["sit:723"]               # window b catches her
+    assert s.support is not None and s.support["address"] == "b"
+    assert s.update(784, c) == ["stand"]                 # slip off b too
+    assert s.update(920, c) == ["sit:925"]               # monitor bottom lands
+    assert s.support is not None and s.support["kind"] == "monitor"
+
+
+def test_window_sit_slipped_edge_stays_gone_until_new_drag():
+    s = td.WindowSitWatcher()
+    c = _cands(_w(373, "a"), _w(723, "b"), _m())
+    s.update(375, c)
+    s.update(434, c)                                     # stand, a dropped
+    assert s.update(375, c) == []                        # back over a: ignored
+    s.reset_drag()                                       # let go + new drag
+    assert s.update(375, c) == ["sit:373"]
+
+
+def test_window_sit_monitor_support_keeps_today_rules():
+    s = td.WindowSitWatcher()
+    c = _cands(_m())
+    assert s.update(920, c) == ["sit:925"]
+    assert s.support is not None and s.support["kind"] == "monitor"
+    assert s.update(920, _cands(_m(929))) == ["sit:929"]  # republish, as today
+    assert s.update(2000, _cands(_m(929))) == []          # dragged below: NO
+    assert s.update(2000, _cands(_m(929), _w(373, "a"))) == []  # drop-through
+    assert s.update(888, _cands(_m(929))) == ["stand"]    # > stand_gap up
+
+
+def test_window_sit_support_events_via_candidates():
+    # close / move to another workspace / become fullscreen all mean the
+    # support drops out of the candidate list — driven through the REAL
+    # candidate pipeline on the sit_over fixture.
+    clients, monitors = _rows("hypr_real_clients_sit_over.json")
+    term = next(c for c in clients if c["address"] == "0x667700bb1111")
+
+    def run(mutate):
+        s = td.WindowSitWatcher()
+        c0 = td.sit_edge_candidates(clients, monitors, OWN_MATCH,
+                                    hips_x_css=HIPS_CSS_X)
+        assert s.update(475, c0) == ["sit:473"]           # the terminal top
+        cl2 = [dict(term, **mutate(term)) if c is term else c for c in clients]
+        c1 = td.sit_edge_candidates(cl2, monitors, OWN_MATCH,
+                                    hips_x_css=HIPS_CSS_X)
+        assert s.update(475, c1) == ["stand"], mutate
+        assert not s.sitting
+
+    run(lambda t: {"mapped": False})                      # closed
+    run(lambda t: {"hidden": True})                       # minimised
+    run(lambda t: {"workspace": {"id": 4, "name": "4"}})  # another workspace
+    run(lambda t: {"fullscreen": 1})                      # went fullscreen
+
+
+def test_window_sit_hips_or_candidates_missing_is_no_verdict():
+    s = td.WindowSitWatcher()
+    assert s.update(None, _cands(_w(373), _m())) == []
+    assert s.update(375, []) == []
+    assert not s.sitting
+
+
+# ── hips centre seam ──────────────────────────────────────────────────────
+
+def test_hips_center_x_css_rect_forms_and_junk():
+    assert td.hips_center_x_css({"parts": {"hips": [100, 300, 40, 20]}}) == 120.0
+    assert td.hips_center_x_css(
+        {"parts": {"hips": {"x": 100, "y": 300, "w": 40, "h": 20}}}) == 120.0
+    for junk in (None, {}, {"parts": {}}, {"parts": {"hips": "nope"}},
+                 {"parts": {"hips": [1, 2]}}, {"parts": {"hips": [1, 2, 0, 5]}},
+                 {"parts": {"hips": [1, 2, 5, None]}}):
+        assert td.hips_center_x_css(junk) is None
+
+
+def test_hips_center_from_logged_bbox_seam():
+    fx = pathlib.Path(__file__).parent / "fixtures"
+    bbox = json.loads((fx / "touch_bbox_parts.json").read_text())
+    hx, hy, hw, hh = bbox["parts"]["hips"]
+    assert td.hips_center_x_css(bbox) == hx + hw / 2
