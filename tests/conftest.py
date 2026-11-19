@@ -498,6 +498,11 @@ class FakeHub:
         # GET /api/personas/{id}/animations/{name}/vrma
         self.animation_files = {}       # (persona_id, name) -> bytes
         self.audio_mode = "ok"        # "ok" | "error" (503) | "missing" (404)
+        # Read-aloud (docs/READ_ALOUD.md): the bookmark store routes the
+        # desktop narrator uses, plus a hook fired INSIDE POST /api/chat
+        # (a client tool the LLM calls mid-turn, like desktop__read_aloud).
+        self.bookmarks = {}           # doc_key -> stored bookmark dict
+        self.chat_hook = None         # fn() called inside chat() before the reply
         self.personas = {
             "riko": persona("riko", "Riko", "riko", "Riko here. Miss me, senpai?"),
             "asuka": persona("asuka", "Asuka", "asuka", "Asuka here, senpai.", "af_sleepy"),
@@ -611,6 +616,19 @@ class FakeHub:
                         out = [e for e in outer.events if e["seq"] > after]
                     return self._send({"events": out,
                                        "last": max([e["seq"] for e in out], default=after)})
+                if path == "/api/reading":
+                    items = sorted(outer.bookmarks.values(),
+                                   key=lambda b: str(b.get("last_read_at") or ""),
+                                   reverse=True)
+                    qp = self._query()
+                    status = (qp.get("status") or [""])[0]
+                    if status:
+                        items = [b for b in items if b.get("status") == status]
+                    return self._send({"bookmarks": items})
+                if m := re.fullmatch(r"/api/reading/([0-9a-f]{32})", path):
+                    b = outer.bookmarks.get(m[1])
+                    return (self._send(b) if b
+                            else self._send({"detail": "no bookmark"}, 404))
                 if path == "/api/clients":
                     return self._send({"clients": [
                         {"client_id": cid, "tools": body.get("tools", [])}
@@ -703,6 +721,30 @@ class FakeHub:
             def do_PUT(self):
                 if not self._authed():
                     return self._send({"detail": "invalid api key"}, 401)
+                m = re.fullmatch(r"/api/reading/([0-9a-f]{32})",
+                                 self.path.split("?")[0])
+                if m:
+                    body = self._json_body()
+                    key = m[1]
+                    prev = outer.bookmarks.get(key) or {}
+                    row = {k: v for k, v in body.items() if k != "announce"}
+                    row["doc_key"] = key
+                    row["created_at"] = prev.get("created_at") or "2026-11-19T00:00:00Z"
+                    row["updated_at"] = "2026-11-19T00:00:01Z"
+                    if row.get("status") in ("reading", "finished"):
+                        row["last_read_at"] = row["updated_at"]
+                    else:
+                        row["last_read_at"] = prev.get("last_read_at")
+                    outer.bookmarks[key] = row
+                    if body.get("announce") in ("start", "resume"):
+                        with outer.lock:
+                            outer.message_id += 1
+                            outer.messages.append(
+                                {"id": outer.message_id, "persona": outer.active,
+                                 "role": "system", "source": "reading",
+                                 "content": f"Reading *{row.get('title')}*.",
+                                 "created_at": "2026-11-19T00:00:01Z"})
+                    return self._send(row)
                 m = re.fullmatch(r"/api/personas/([\w-]+)", self.path)
                 p = outer.personas.get(m[1]) if m else None
                 if not p:
@@ -728,6 +770,11 @@ class FakeHub:
                         outer.registered.pop(m[1], None)
                         outer.unregistered.append(m[1])
                         outer._cond.notify_all()
+                    return self._send(b"", 204)
+                m = re.fullmatch(r"/api/reading/([0-9a-f]{32})",
+                                 self.path.split("?")[0])
+                if m:
+                    outer.bookmarks.pop(m[1], None)
                     return self._send(b"", 204)
                 self._send({"detail": "not found"}, 404)
 
@@ -757,6 +804,11 @@ class FakeHub:
     def chat(self, body):
         text = str(body.get("text", "")).strip().lower().rstrip(".!?,")
         self.chat_requests.append(body)
+        if self.chat_hook is not None:
+            # a client tool the LLM calls mid-turn (e.g. desktop__read_aloud):
+            # it runs while this request is still open, exactly like the real
+            # tool loop, so the desktop narrator races the reply speech here
+            self.chat_hook()
         target = None
         with self.lock:
             if text in self.personas or self.find(text):
