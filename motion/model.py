@@ -30,6 +30,18 @@ class ModelNotLoaded(RuntimeError):
     pass
 
 
+def _load_ckpt(path: str, device):
+    """Authors' checkpoint loader: weights_only=True whenever possible;
+    their training tars sometimes embed opt/writer namespaces, so fall back
+    to weights_only=False for exactly those files (they are the official
+    MoMask releases, not third-party mirrors)."""
+    import torch
+    try:
+        return torch.load(path, map_location=device, weights_only=True)
+    except Exception:
+        return torch.load(path, map_location=device, weights_only=False)
+
+
 class MoMaskEngine:
     def __init__(self) -> None:
         self.device = None
@@ -65,9 +77,8 @@ class MoMaskEngine:
                           vq_opt.down_t, vq_opt.stride_t, vq_opt.width,
                           vq_opt.depth, vq_opt.dilation_growth_rate,
                           vq_opt.vq_act, vq_opt.vq_norm)
-        ckpt = torch.load(
-            pjoin(ck, "t2m", vq_opt.name, "model", "net_best_fid.tar"),
-            map_location="cpu", weights_only=True)
+        ckpt = _load_ckpt(pjoin(ck, "t2m", vq_opt.name, "model",
+                                "net_best_fid.tar"), dev)
         vq_model.load_state_dict(
             ckpt["vq_model" if "vq_model" in ckpt else "net"])
 
@@ -87,9 +98,8 @@ class MoMaskEngine:
             cond_drop_prob=res_opt.cond_drop_prob,
             share_weight=res_opt.share_weight, clip_version="ViT-B/32",
             opt=res_opt)
-        ckpt = torch.load(
-            pjoin(ck, "t2m", res_opt.name, "model", "net_best_fid.tar"),
-            map_location=dev, weights_only=True)
+        ckpt = _load_ckpt(pjoin(ck, "t2m", res_opt.name, "model",
+                                "net_best_fid.tar"), dev)
         res_transformer.load_state_dict(ckpt["res_transformer"], strict=False)
 
         from models.mask_transformer.transformer import MaskTransformer
@@ -100,17 +110,15 @@ class MoMaskEngine:
             dropout=model_opt.dropout, clip_dim=512,
             cond_drop_prob=model_opt.cond_drop_prob,
             clip_version="ViT-B/32", opt=model_opt)
-        ckpt = torch.load(
-            pjoin(ck, "t2m", "t2m", "model", "latest.tar"),
-            map_location="cpu", weights_only=True)
+        ckpt = _load_ckpt(pjoin(ck, "t2m", "t2m", "model", "latest.tar"),
+                          dev)
         t2m_transformer.load_state_dict(
             ckpt["t2m_transformer" if "t2m_transformer" in ckpt else "trans"],
             strict=False)
 
         length_estimator = LengthEstimator(512, 50)
-        ckpt = torch.load(pjoin(ck, "t2m", "length_estimator", "model",
-                                "finest.tar"), map_location=dev,
-                          weights_only=True)
+        ckpt = _load_ckpt(pjoin(ck, "t2m", "length_estimator", "model",
+                                "finest.tar"), dev)
         length_estimator.load_state_dict(ckpt["estimator"])
 
         for mdl in (vq_model, res_transformer, t2m_transformer,

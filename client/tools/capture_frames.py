@@ -157,6 +157,13 @@ SCENARIOS = {
     # evaluate_custom_gates() re-samples the fixture IN PYTHON and compares
     # every captured frame's bone offsets AND world rotations (<= 3 deg).
     "custom": (None, []),
+    # M1 text-to-motion round (docs/SELF_ANIMATION.md Tier 2): play the
+    # --vrma NAME=PATH clip(s) through the DIRECTOR say-action seam — the
+    # same path the owner's .vrma drop-ins take (applyAction finds the
+    # parsed clip by name) — so the capture needs no index.html edits.
+    # The served /custom-animations.json stays an empty list: the name must
+    # resolve to the VRMA clip, never to a keyframe fixture.
+    "vrma": (None, []),
     # director path QA (live bug: reply action naming a custom animation was
     # dropped with "unknown action — ignored"): NO --touch here. A queued
     # 'say' event whose actions array NAMES the served animation must play
@@ -1312,6 +1319,11 @@ class Handler(SimpleHTTPRequestHandler):
     anim_path = str(REPO / "client" / "js" / "fixtures" / "animation_victory.json")
     anim_doc = {"animations": []}
     serve_custom = True   # False -> /custom-animations.json serves an empty list
+    # --vrma name=path: extra .vrma gesture clips (M1 motion round); served
+    # as /animations.json + /vrmas/<name>.vrma, exactly like the real
+    # client/animations/ drop-in folder. Empty dict keeps the old behaviour
+    # (/animations.json = []).
+    vrmas = {}
     # /settings payload (--scale: the owner's saved avatar zoom, live-config
     # grabs happen at e.g. 1.335; scale.js reads settings.avatar_scale)
     settings = {}
@@ -1353,7 +1365,17 @@ class Handler(SimpleHTTPRequestHandler):
                                    "persona_id": pid, "avatar_version": 1})
             return self._json(Handler.settings)
         if path == "/animations.json":
+            if Handler.vrmas:
+                return self._json({"animations": [
+                    {"name": n, "url": f"/vrmas/{n}.vrma"}
+                    for n in Handler.vrmas]})
             return self._json({"animations": []})
+        if path.startswith("/vrmas/"):
+            p = Handler.vrmas.get(path[len("/vrmas/"):])
+            if p is None:
+                return self._json({"animations": []})
+            with open(p, "rb") as f:
+                return self._send(f.read(), "model/gltf-binary")
         if path == "/custom-animations.json":
             if not self.serve_custom:
                 # custom_say_inline: the desktop cache never saw the dance —
@@ -1584,6 +1606,9 @@ def main():
     ap.add_argument("--animations", default=None,
                     help="json file (one animation or {animations:[...]}) served "
                          "as /custom-animations.json (default: the victory fixture)")
+    ap.add_argument("--vrma", action="append", default=[], metavar="NAME=PATH",
+                    help="extra .vrma gesture clip (repeatable): NAME=PATH, served "
+                         "through /animations.json like a client/animations/ drop-in")
     ap.add_argument("--size", default="420x680",
                     help="viewport WxH (default 420x680 = the desktop window)")
     ap.add_argument("--desktop", action="store_true",
@@ -1729,6 +1754,23 @@ def main():
                             "height": Handler.persona_base[1]}
     if args.animations:
         Handler.anim_path = args.animations
+    for item in args.vrma:
+        name, _, path = item.partition("=")
+        if not path or not os.path.isfile(path):
+            ap.error(f"--vrma needs NAME=EXISTING_PATH, got {item!r}")
+        Handler.vrmas[name.strip()] = path
+    if args.scenario == "vrma":
+        if not Handler.vrmas:
+            ap.error("the vrma scenario needs --vrma NAME=PATH")
+        Handler.serve_custom = False   # the name must resolve to the VRMA clip
+        # late enough that the rig has definitely woken on swiftshader;
+        # capture secs are anchored to wake, budget ~25 s load headroom
+        Handler.queue = [
+            (25.0, {"type": "say", "text": "Look what I practised!",
+                    "emotion": "happy", "seconds": 3,
+                    "actions": [{"name": n, "at": 0.2}
+                                for n in Handler.vrmas]}),
+        ]
     with open(Handler.anim_path) as f:
         _anim_raw = json.load(f)
     Handler.anim_doc = _anim_raw if "animations" in _anim_raw else {"animations": [_anim_raw]}
