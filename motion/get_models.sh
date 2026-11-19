@@ -11,7 +11,7 @@ if [ -f "$CK/t2m/t2m/opt.txt" ]; then
 fi
 echo "[get_models] downloading HumanML3D T2M models (official link)"
 mkdir -p "$CK/t2m"
-python -m gdown --fuzzy \
+python -m gdown \
   "https://drive.google.com/uc?id=1vXS7SHJBgWPt59wupQ5UUzhFObrnGkQ0" \
   -O /tmp/humanml3d_models.zip
 cd "$CK/t2m"
