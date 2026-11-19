@@ -75,6 +75,15 @@ class Session:
         # phrase): no hub turn, no reply. Otherwise `replacement` (when a
         # str) replaces the text for the normal chat turn (vocative strip).
         self.dictation_filter: Optional[Callable[[str], tuple]] = None
+        # Read-aloud router + hooks (docs/READ_ALOUD.md), wired by desktop.py:
+        # reading_filter(text) -> (handled, replacement) matches the local
+        # control phrases while a book is open; on_new_turn fires the moment
+        # any new turn starts (PTT press, accepted VAD segment, typed text,
+        # fired timer) so narration pauses before she speaks; reading_event
+        # receives reading_* hub events.
+        self.reading_filter: Optional[Callable[[str], tuple]] = None
+        self.on_new_turn: Optional[Callable[[], None]] = None
+        self.reading_event: Optional[Callable[[str, dict], None]] = None
         self._events_stop = None     # stop Event of the events follower thread
         # song ticker fast path (docs/SPOTIFY_NOTES.md): (uri, playing,
         # wall-clock) of the last snapshot forwarded from the desktop's
@@ -253,6 +262,17 @@ class Session:
             elif self._vad_holds == 0:
                 self._vad.resume()
 
+    def _new_turn(self):
+        """A new turn started (PTT press / accepted segment / typed / timer):
+        read-aloud pauses at the current sentence FIRST. Never fatal."""
+        fn = self.on_new_turn
+        if fn is None:
+            return
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            print(f"[reading] new-turn hook failed: {type(e).__name__}: {e}")
+
     def close(self):
         """Release the mic and the events follower on shutdown."""
         if self._vad is not None:
@@ -314,6 +334,7 @@ class Session:
         text = str(text).strip()
         if not text:
             return
+        self._new_turn()  # typed text pauses read-aloud too
         viewer.emit("heard", text=text)
         self._turns.put(("text", text))
 
@@ -456,6 +477,15 @@ class Session:
     def _on_hub_event(self, kind, ev):
         """One hub event (follower thread). Only timer traffic matters here:
         every other turn was already played by the call that started it."""
+        if kind.startswith("reading_"):
+            # read-aloud events (docs/READ_ALOUD.md): resume/start/changed
+            if self.reading_event is not None:
+                try:
+                    self.reading_event(kind, ev)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[reading] event {kind} failed: "
+                          f"{type(e).__name__}: {e}")
+            return
         if kind == "timer_fired":
             self._timer_notice(ev)
             return
@@ -519,6 +549,7 @@ class Session:
     def talk_start(self):
         if self.recorder.recording:
             return
+        self._new_turn()  # PTT press pauses read-aloud at once (any mode)
         if self._vad is not None:
             self._vad.suspend()  # Space held in always mode: the recorder takes the mic
         try:
@@ -603,6 +634,7 @@ class Session:
             # audio_url, emotion, actions — and because it lands on this
             # worker it waits behind whatever she is doing now and rides the
             # same VAD hold / echo tail as any other turn.
+            self._new_turn()  # a fired timer pauses read-aloud like any turn
             reply = str(payload.get("reply") or "").strip()
             if not reply:
                 deferred = self._arm_deferred_music(payload.get("music_after_speech"))
@@ -638,6 +670,9 @@ class Session:
                     print("(heard nothing, try again)")
                     viewer.emit("error", text="(heard nothing, try again)")
                 return
+            # this segment passed the noise filter: it IS a new turn —
+            # read-aloud pauses at the current sentence before anything else
+            self._new_turn()
             # fix words Whisper misheard (Farina -> Furina): the corrected
             # text is what the bubble shows and what the hub ever sees
             text = asr.apply_corrections(text, self.cfg).strip()
@@ -660,6 +695,20 @@ class Session:
                         if not text:
                             viewer.emit("status", state="idle")
                             return
+            # Read-aloud local fast path (docs/READ_ALOUD.md): while a book
+            # is open, the short exact control phrases are matched HERE —
+            # instant and offline, before the hub AND before the name gate
+            # ("pause" should not need to say her name mid-chapter).
+            if self.reading_filter is not None:
+                try:
+                    handled, _repl = self.reading_filter(text)
+                except Exception as e:  # noqa: BLE001 — never eat her turn
+                    print(f"[reading] router failed: {type(e).__name__}: {e}")
+                else:
+                    if handled:
+                        viewer.emit("heard", text=text)
+                        viewer.emit("status", state="idle")
+                        return
             # The name gate (after the corrections and the dictation router):
             # VAD segments only; push-to-talk and typed text are intent.
             # An ignored utterance never reaches the hub, the bubble or the
@@ -671,6 +720,16 @@ class Session:
             viewer.emit("heard", text=text)
         else:
             text = payload
+            # typed control phrases ride the same local fast path
+            if self.reading_filter is not None:
+                try:
+                    handled, _repl = self.reading_filter(text)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[reading] router failed: {type(e).__name__}: {e}")
+                else:
+                    if handled:
+                        viewer.emit("status", state="idle")
+                        return
         print(f"You:  {text}")
         viewer.emit("status", state="thinking")
         # voice=True (docs/API.md): this text came off a mic — the hub tells

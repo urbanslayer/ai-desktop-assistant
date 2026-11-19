@@ -317,12 +317,57 @@ class HubClient:
         except ValueError:
             return {}
 
-    def tts_audio(self, text, persona=None):
-        """POST /api/tts: WAV bytes of `text` in a persona's voice (no cache)."""
+    def tts_audio(self, text, persona=None, speed=None):
+        """POST /api/tts: WAV bytes of `text` in a persona's voice (no cache).
+        speed (0.5-2.0, docs/READ_ALOUD.md) is a pitch-preserving stretch —
+        sent only when != 1.0 so hubs that predate it keep working."""
         body = {"text": text}
         if persona:
             body["persona"] = persona
+        if speed is not None and abs(float(speed) - 1.0) > 1e-6:
+            body["speed"] = float(speed)
         return self._call("POST", "/api/tts", json=body, timeout=AUDIO_TIMEOUT).content
+
+    # ── Reading bookmarks & uploads (docs/READ_ALOUD.md) ─────
+    def reading_list(self, status=None):
+        params = {"status": status} if status else None
+        return self._json("GET", "/api/reading", params=params)
+
+    def reading_get(self, doc_key):
+        return self._json("GET", f"/api/reading/{doc_key}")
+
+    def reading_put(self, doc_key, body):
+        return self._json("PUT", f"/api/reading/{doc_key}", json=body)
+
+    def reading_delete(self, doc_key):
+        self._call("DELETE", f"/api/reading/{doc_key}")
+        return True
+
+    def reading_resume(self, doc_key):
+        """Ask the hub to publish reading_resume (web page's Resume)."""
+        return self._json("POST", f"/api/reading/{doc_key}/resume")
+
+    def reading_uploads_list(self):
+        return self._json("GET", "/api/reading/uploads")
+
+    def upload_stream(self, upload_id, dest_path, timeout=AVATAR_TIMEOUT):
+        """Stream GET /api/reading/uploads/{id} into dest_path (never the
+        whole file in memory)."""
+        resp = self._call("GET", f"/api/reading/uploads/{upload_id}",
+                          stream=True, timeout=timeout)
+        try:
+            with open(dest_path, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    fh.write(chunk)
+        finally:
+            resp.close()
+        return dest_path
+
+    def reading_upload_read(self, upload_id, chapter=None):
+        """Web page's Read aloud button → reading_start event."""
+        body = {"chapter": chapter} if chapter is not None else {}
+        return self._json("POST", f"/api/reading/uploads/{upload_id}/read",
+                          json=body)
 
     # ── Avatars ──────────────────────────────────────────────
     def avatar_file(self, persona_id, avatar_version):
@@ -425,10 +470,26 @@ def announce_persona(state):
     from riko import viewer  # lazy: viewer imports this module at startup
     viewer.emit("persona", id=active["id"], name=active["name"],
                 avatar_version=active["avatar_version"])
+    # persona-change watchers (read-aloud pauses mid-book, docs/READ_ALOUD.md)
+    if _on_persona_change is not None:
+        try:
+            _on_persona_change(active)
+        except Exception:  # noqa: BLE001 — a watcher must not break the switch
+            pass
     # new persona, new custom animation list (docs/SELF_ANIMATION.md) —
     # this runs on the hub poller / switch caller's thread, never Qt
     refresh_custom_animations()
     return True
+
+
+_on_persona_change = None  # fn(active_persona); set by desktop.py (read-aloud)
+
+
+def set_on_persona_change(fn):
+    """Register a watcher fired whenever the ACTIVE persona changes (any
+    source: keyword turn, riko-ctl, web page, another PC). None clears."""
+    global _on_persona_change
+    _on_persona_change = fn
 
 
 # ── custom keyframe animations (docs/SELF_ANIMATION.md) ───────────

@@ -415,20 +415,25 @@ def awareness_gate_tools(sense):
 # executors: dict[str, callable])`. Registered packs ride the awareness
 # gate: their tools appear with desktop_* and vanish with it, and the
 # hub re-registration in toggle_awareness picks them up automatically.
+# Packs registered with always=True (read-aloud, docs/READ_ALOUD.md) skip
+# the awareness gate: they ship whenever their own feature is enabled.
 _EXTRA_PROVIDERS: list = []
+_EXTRA_PROVIDERS_ALWAYS: list = []
 
 
-def register_extra(provider):
+def register_extra(provider, always=False):
     """Register an extra tool pack (idempotent). Call AFTER start_desktop:
     re-register the catalogue (runtime.set_tools(desktop_tools(sense),
     make_executors(...))) to publish it right away."""
-    if provider not in _EXTRA_PROVIDERS:
-        _EXTRA_PROVIDERS.append(provider)
+    lane = _EXTRA_PROVIDERS_ALWAYS if always else _EXTRA_PROVIDERS
+    if provider not in lane:
+        lane.append(provider)
 
 
 def unregister_extra(provider):
-    if provider in _EXTRA_PROVIDERS:
-        _EXTRA_PROVIDERS.remove(provider)
+    for lane in (_EXTRA_PROVIDERS, _EXTRA_PROVIDERS_ALWAYS):
+        if provider in lane:
+            lane.remove(provider)
 
 
 def _collect_extra(sense):
@@ -442,6 +447,20 @@ def _collect_extra(sense):
             ex.update(dict(e))
         except Exception as exc:  # noqa: BLE001
             print(f"[client] extra tool provider failed: "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+    return tools, ex
+
+
+def _collect_always():
+    """(tools, executors) from the awareness-ungated packs (read-aloud)."""
+    tools, ex = [], {}
+    for provider in list(_EXTRA_PROVIDERS_ALWAYS):
+        try:
+            t, e = provider(sense=None) or ([], {})
+            tools.extend(list(t))
+            ex.update(dict(e))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[client] always-on tool provider failed: "
                   f"{type(exc).__name__}: {exc}", flush=True)
     return tools, ex
 
@@ -479,6 +498,8 @@ def desktop_tools(sense=None):
         tools += sense_tools()
         extra, _ = _collect_extra(sense)
         tools += extra
+    always_tools, _ = _collect_always()
+    tools += always_tools
     return tools
 
 
@@ -1066,6 +1087,8 @@ def make_executors(bridge, sense=None, awareness_toggle=None):
         ex.update(sense.executors())
         _, extra = _collect_extra(sense)
         ex.update(extra)
+    _, always_ex = _collect_always()
+    ex.update(always_ex)
     return ex
 
 
