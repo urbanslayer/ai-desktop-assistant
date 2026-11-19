@@ -1539,6 +1539,27 @@ def main():
                                                 bridge=browser)
         except Exception as e:  # noqa: BLE001 — commands off must not kill the app
             print(f"[desktop] command tools unavailable ({e})", flush=True)
+    # Read-aloud (docs/READ_ALOUD.md): she narrates books/notes/documents in
+    # her own voice. Tools ship whenever reading.enabled is on — NOT behind
+    # the awareness gate (client_tools register_extra(..., always=True)).
+    # The manager owns narration, bookmarks, the local control phrases and
+    # the hub reading_resume / reading_start / reading_changed events.
+    reading_svc = None
+    try:
+        from riko import reading as reading_pack
+        reading_svc = reading_pack.install(cfg, session=session, sense=sense,
+                                           runtime=runtime, bridge=browser)
+        if reading_svc is not None:
+            session.reading_filter = reading_svc.route
+            session.on_new_turn = reading_svc.on_new_turn
+            session.reading_event = reading_svc.on_hub_event
+            # persona switch mid-book pauses (covers keyword turns, riko-ctl,
+            # the web page and the state poller — announce_persona fires here)
+            hub_client.set_on_persona_change(
+                lambda _active: reading_svc.on_persona_switch())
+    except Exception as e:  # noqa: BLE001 — read-aloud off must not kill the app
+        reading_svc = None
+        print(f"[desktop] read-aloud unavailable ({e})", flush=True)
     hub_client.start_state_poller()  # notice switches made from the web page or another PC
     session.follow_hub_events()  # hub-fired timer replies reach her like normal turns (docs/TIMERS.md D)
     session.greet_on_start()  # she says hello once when the page is ready (desktop.greet_on_start)
@@ -1678,6 +1699,23 @@ def main():
             on = cmd.partition(":")[2] == "on"
             dictation_action.setChecked(on)
             tray.setToolTip("Riko — dictating" if on else "Riko")
+        elif cmd.startswith("reading-ui:"):  # read-aloud state → the tray
+            # submenu (docs/READ_ALOUD.md): shown only while a session exists
+            state = cmd.partition(":")[2]
+            try:
+                reading_menu.menuAction().setVisible(state != "idle")
+            except Exception:  # noqa: BLE001
+                pass
+            if reading_svc is not None:
+                st = reading_svc.status()
+                if st.get("title"):
+                    reading_title_action.setText(
+                        f"{st['title']} — chapter "
+                        f"{int(st.get('chapter_index', 0)) + 1}/"
+                        f"{int(st.get('chapters_total', 1))}, "
+                        f"{round(float(st.get('progress', 0)) * 100)}%")
+                reading_toggle_action.setText(
+                    "Pause" if state == "reading" else "Resume")
         elif cmd == "reset-size":  # tray Reset size: the page resets scale +
             # camera and POSTs scale 1.0 back through /control/avatar-scale
             win.js("window.riko && riko.resetSize && riko.resetSize()")
@@ -1894,7 +1932,9 @@ def main():
                     "visible": win.isVisible(), "listen_mode": session.listen_mode,
                     "name_gate": session.name_gate,
                     "avatar_scale": scale_state["cur"],
-                    "dictation": typing_svc.dictation.status() if typing_svc else None}
+                    "dictation": typing_svc.dictation.status() if typing_svc else None,
+                    "reading": (reading_svc.status() if reading_svc is not None
+                                else {"state": "idle", "enabled": False})}
         elif cmd == "mem":
             # riko-ctl mem: write the on-demand diagnostics report
             # (riko/memdiag.py). Runs on the HTTP thread; gc.get_objects() in
@@ -1968,6 +2008,45 @@ def main():
             if typing_svc is None:
                 return {"ok": False, "error": "typing tools are off"}
             return {"ok": True, "note": typing_svc.engine.stop()}
+        elif cmd == "read":
+            # riko-ctl read <sub> (docs/READ_ALOUD.md)
+            if reading_svc is None:
+                return {"ok": False,
+                        "error": "read-aloud is off (reading.enabled: false)"}
+            sub = str(args.get("action") or "status").strip().lower()
+            ctl_map = {"pause": "pause", "resume": "resume", "stop": "stop",
+                       "next": "next_paragraph", "back": "previous_paragraph",
+                       "next-chapter": "next_chapter",
+                       "prev-chapter": "previous_chapter", "status": None}
+            if sub not in ctl_map:
+                return {"ok": False, "error": "read: pause|resume|stop|next|back|"
+                                              "next-chapter|prev-chapter|status"}
+            try:
+                if ctl_map[sub] is None:
+                    return {"ok": True, **reading_svc.status()}
+                return {"ok": True, **reading_svc.control(ctl_map[sub])}
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": str(e)}
+        elif cmd.startswith("read_"):
+            # app-local shortcuts (desktop.shortcuts, never Super): the page
+            # POSTs /control/<action> straight from its key handler
+            if reading_svc is None:
+                return {"ok": False,
+                        "error": "read-aloud is off (reading.enabled: false)"}
+            ctl_map = {"read_stop": "stop", "read_next": "next_paragraph",
+                       "read_back": "previous_paragraph",
+                       "read_next_chapter": "next_chapter",
+                       "read_prev_chapter": "previous_chapter"}
+            if cmd == "read_toggle":
+                action = ("pause" if reading_svc.state == "reading" else "resume")
+            else:
+                action = ctl_map.get(cmd)
+            if action is None:
+                return {"ok": False, "error": f"unknown command {cmd}"}
+            try:
+                return {"ok": True, **reading_svc.control(action)}
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": str(e)}
         elif cmd == "browser-status":
             on = bool(browser and browser.connected())
             return {"ok": True, "enabled": runtime is not None, "connected": on,
@@ -2307,6 +2386,8 @@ def main():
             music_player.ws, playback_beat, log=print)
         music_feed.start()
         app.aboutToQuit.connect(music_feed.stop)
+    if reading_svc is not None:  # flush the bookmark + stop narration cleanly
+        app.aboutToQuit.connect(reading_svc.shutdown)
 
     # Soloist builds expire 90 days after their build date: check at start
     # and every 6 h, ALWAYS off the Qt thread (downloads + version probes).
@@ -2346,6 +2427,46 @@ def main():
     menu.addAction(dictation_action)
     menu.addAction(stop_typing_action)
     menu.addMenu(touch_menu)
+    # ── Read-aloud (docs/READ_ALOUD.md): a submenu that exists only while a
+    # reading session is open; 'reading-ui:<state>' shows/updates it (see
+    # on_command). Toggle/stop reuse the same control path as the shortcuts. ──
+    reading_menu = QMenu("Reading", menu)
+    reading_title_action = reading_menu.addAction("—")
+    reading_title_action.setEnabled(False)
+    reading_toggle_action = QAction("Pause", reading_menu)
+    reading_stop_action = QAction("Stop", reading_menu)
+    reading_next_ch_action = QAction("Next chapter", reading_menu)
+    reading_prev_ch_action = QAction("Previous chapter", reading_menu)
+    for _a, _act in ((reading_toggle_action, "read_toggle"),
+                     (reading_stop_action, "read_stop"),
+                     (reading_next_ch_action, "read_next_chapter"),
+                     (reading_prev_ch_action, "read_prev_chapter")):
+        if sc.get(_act):
+            _a.setText(f"{_a.text()}{hint(_act)}")
+
+    def _reading_run(action):
+        """Tray read controls run off the Qt thread — a hub save while the
+        hub is down can take seconds and the tray must not freeze."""
+        if reading_svc is None:
+            return
+        threading.Thread(target=lambda: reading_svc.control(action),
+                         daemon=True, name="riko-reading-tray").start()
+
+    reading_toggle_action.triggered.connect(
+        lambda checked=False: _reading_run(
+            "pause" if (reading_svc and reading_svc.state == "reading")
+            else "resume"))
+    reading_stop_action.triggered.connect(
+        lambda checked=False: _reading_run("stop"))
+    reading_next_ch_action.triggered.connect(
+        lambda checked=False: _reading_run("next_chapter"))
+    reading_prev_ch_action.triggered.connect(
+        lambda checked=False: _reading_run("previous_chapter"))
+    menu.addMenu(reading_menu)
+    reading_menu.menuAction().setVisible(False)  # until a session exists
+    if reading_svc is not None:
+        reading_svc.on_state_change = lambda state: bridge.command.emit(
+            f"reading-ui:{state}")
     for label, fn in ((f"Show / hide{hint('hide')}", toggle_window),
                       (f"Forget the chat{hint('forget')}", session.forget),
                       ("Reset size", lambda checked=None: on_command("reset-size")),

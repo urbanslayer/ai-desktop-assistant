@@ -30,6 +30,9 @@ a compositor keybind or a script, without focusing her first.
                             (no argument = hidden prompt, blank answer just
                              checks; `obsidian-key <key>` stores it; saved
                              0600 in ~/.config/riko/obsidian.json)
+    riko-ctl read SUB   control read-aloud (docs/READ_ALOUD.md):
+                        pause | resume | stop | next | back |
+                        next-chapter | prev-chapter | status
     riko-ctl quit
     riko-ctl status
     riko-ctl mem        write a memory diagnostics report (tracemalloc/gc/buffers/
@@ -54,7 +57,8 @@ COMMANDS = {"type", "talk", "talk-start", "talk-stop", "toggle", "show", "hide",
             "personas", "persona", "persona-next", "quit", "status",
             "approve", "deny", "browser-status", "browser-token", "wave", "listen-mode",
             "name-gate", "listen",
-            "desktop-sense", "dictation", "stop-typing", "obsidian-key", "mem"}
+            "desktop-sense", "dictation", "stop-typing", "obsidian-key", "mem",
+            "read"}
 
 
 def focus_window():
@@ -98,6 +102,14 @@ def main():
         body = {"enabled": sys.argv[2].strip().lower()}
     if cmd == "dictation" and len(sys.argv) > 2:
         body = {"enabled": sys.argv[2].strip().lower()}
+    if cmd == "read":
+        sub = (sys.argv[2] if len(sys.argv) > 2 else "status").strip().lower()
+        allowed = {"pause", "resume", "stop", "next", "back", "next-chapter",
+                   "prev-chapter", "status"}
+        if sub not in allowed:
+            sys.exit("riko-ctl read pause|resume|stop|next|back|"
+                     "next-chapter|prev-chapter|status")
+        body = {"action": sub}
     if cmd == "obsidian-key":
         # the key is a secret: prompt (hidden) when not given, and prefer
         # the tray dialog when there is no terminal to type into
@@ -143,7 +155,7 @@ def main():
         sys.exit(0)
     if cmd in ("status", "personas", "persona", "persona-next", "browser-status",
                "listen-mode", "name-gate", "desktop-sense", "dictation",
-               "stop-typing") or not reply.get("ok", True):
+               "stop-typing", "read") or not reply.get("ok", True):
         print(json.dumps(reply))
     sys.exit(0 if reply.get("ok", True) else 1)
 
