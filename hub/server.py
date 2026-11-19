@@ -2201,6 +2201,18 @@ def create_app(data_dir, api_key: str | None = None,
                     if "generate_animation" in offered_names
                     else _intents.INVENT_NUDGE,
                     "invent request without an animation tool")
+            # generated-move claim twin (Round M2): the reply CLAIMS a new
+            # move or dance ('I made up a little spin') while no animation
+            # tool ran this turn — call the tool or take the claim back.
+            elif (timer is None
+                  and ("create_animation" in offered_names
+                       or "generate_animation" in offered_names)
+                  and _intents.claims_generated_move(out["text"])):
+                guard_nudge, guard_why = (
+                    _intents.MOTION_INVENT_NUDGE
+                    if "generate_animation" in offered_names
+                    else _intents.INVENT_NUDGE,
+                    "claimed a new move without an animation tool")
         if guard_nudge:
             log.info("[turn] nudged: %s persona=%s", guard_why, pid)
             retry_msgs = messages + [
@@ -4209,6 +4221,8 @@ def create_app(data_dir, api_key: str | None = None,
 
     # ── standalone ──────────────────────────────────────────────────────
     app.state.store = store
+    app.state.events = events          # tests: publish/read the same ring
+    app.state.motion = motion          # tests: swap the motion service
     app.state.brain = brain
     app.state.mcp = mcp_manager
     app.state.persona_lock_for = persona_lock_for  # tests: hold it to force reason=busy
