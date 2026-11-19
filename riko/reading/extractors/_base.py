@@ -30,7 +30,9 @@ def strip_footnote_marks(text: str) -> str:
 
 
 def clean_ws(text: str) -> str:
-    """Collapse runs of spaces/tabs; strip per line; drop empty lines."""
+    """Collapse runs of spaces/tabs; strip per line; drop empty lines.
+    BOMs from converted files (soffice .doc → txt) never ride along."""
+    text = text.replace("\ufeff", "")
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
     return "\n".join(ln for ln in lines if ln)
 
