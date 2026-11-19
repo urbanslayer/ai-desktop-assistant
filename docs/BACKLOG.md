@@ -164,8 +164,13 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
    see Done (2026-11-09) above.
 6. **She creates her own animations** (owner request), for whichever avatar is active at the time.
    **Tier 1 DONE 2026-11-11 — LLM-authored keyframes per docs/SELF_ANIMATION.md** (create/keep/delete/list/adapt
-   tools, model-scoped storage, preview-then-keep, web Animations section; owner live test pending). Tier 2
-   (text-to-motion on eve) stays plan only.
+   tools, model-scoped storage, preview-then-keep, web Animations section; owner live test pending). **Tier 2
+   DONE 2026-11-19 — text-to-motion on eve** (docs/SELF_ANIMATION.md rounds M1/M2): MoMask service `riko-motion`
+   on eve :8003 → standard VRMA → hub `generate_animation` tool (draft/preview/keep like keyframes, plays on every
+   model) → desktop cache → page. The page's VRMA playback was fixed on the way (proved with a Blender-exported
+   reference clip on 3 rigs), which also fixes owner drop-in `.vrma` clips. Hub deployed with
+   `RIKO_MOTION_URL/KEY`. Owner live test: restart `uv run desktop.py`, ask her to "make up a little bow / a
+   stretch / a wave", then "keep it".
    - **Shape:** she authors a named animation as data: keyframes of VRM humanoid bone rotations,
      expressions and timing, in the same format as the built-in gestures in `client/js/gestures.js`.
      She can then play it later through an action tag (`[act:my_bow]`) or a tool, like the built-ins.
