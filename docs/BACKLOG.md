@@ -219,8 +219,11 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
    text gate entirely, or arm it).
 9. **Read aloud: full narration of a document, note or book** (owner request 2026-11-13). The mirror
    of dictation (docs/TYPING.md): she can type what he says, so she should also read a whole text out
-   loud. **Round R1 started 2026-11-18 — contract `docs/READ_ALOUD.md`** (Reading section in the History
-   tab: default, owner skipped the question).
+   loud. **DONE 2026-11-19 (round R1 + R1-fix) — contract `docs/READ_ALOUD.md`**; hub deployed to eve
+   (reading routes, `/api/tts` `speed` verified live: 1.5× = 5.04 s → 3.36 s and ASR still transcribes it
+   word-perfect). Reading section in the History tab (default, owner skipped the question). Owner live test
+   pending: restart `uv run desktop.py`, then "read me <a note/file>", pause/resume/next chapter, "carry on
+   with my book" after a restart.
    - **Sources** (all on the PC, so this is a DESKTOP client tool, like the typing tools):
      - the active or a named **Obsidian** note (`obsidian_read`, Local REST API);
      - the file open in **Kate** (active document from `kate_tabs()` / window title → read the file
