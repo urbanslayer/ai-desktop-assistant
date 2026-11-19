@@ -11,6 +11,7 @@ The desktop is the cache between the hub and the avatar page:
 """
 import json
 import pathlib
+import re
 import time
 
 import pytest
@@ -245,6 +246,24 @@ def test_page_actions_event_glue_present():
     assert "registerInlineAnimations(acts" in body
     assert body.index("registerInlineAnimations(acts") < body.index("director.say(")
     assert "actions: acts" in body  # the director schedules the very same list
+
+
+def test_page_module_script_parses(tmp_path):
+    """The whole inline <script type=module> must PARSE (node --check).
+
+    A page syntax error is invisible to every python test yet kills every
+    capture (shots=0) — e.g. an `await` inside the non-async
+    `new Promise((ok, bad) => …)` executor of loadCustomVrma (M2 WIP)."""
+    import subprocess
+
+    m = re.search(r'<script type="module">(.*?)</script>', INDEX_HTML, re.S)
+    assert m, "inline module script not found"
+    f = tmp_path / "page.mjs"
+    f.write_text(m.group(1))
+    node = "/usr/bin/node" if pathlib.Path("/usr/bin/node").exists() else "node"
+    p = subprocess.run([node, "--check", str(f)],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr[:800]
 
 
 # ── desktop.py glue (Qt side; assert the wiring exists, offscreen-safe) ──

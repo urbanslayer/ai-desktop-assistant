@@ -1720,8 +1720,9 @@
       try {
         const res = await fetch(a.url, { cache: 'no-store' });
         if (!res.ok) return;
+        const buf = await res.arrayBuffer();
         const gltf = await new Promise((ok, bad) =>
-          loader.parse(await res.arrayBuffer(), '', ok, bad));
+          loader.parse(buf, '', ok, bad));
         const vrma = gltf.userData.vrmAnimations?.[0];
         if (!vrma) return;
         vrmas[a.name] = vrma;
