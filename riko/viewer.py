@@ -20,11 +20,13 @@ No page open? The clip plays on your speakers instead.
 import json
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import unquote
 
 from riko import appstate, hub_client, roam, shortcuts
@@ -41,6 +43,9 @@ PORT = int(os.environ.get("RIKO_PORT") or 8080)  # override with RIKO_PORT=... (
 _clips = queue.Queue()          # voice clips waiting for the page
 _events = queue.Queue()         # UI events waiting for the page
 _finished = threading.Event()   # set when the page says a clip ended
+_clip_failed = threading.Event()   # the page reported /done reason=error
+_clip_stopped = threading.Event()  # stop_page_clip cut the waiting clip
+_current_clip = ""              # clip URL play() pushed (for /done matching)
 _page_last_seen = float("-inf")  # when the page last asked /next (time.monotonic); never yet
 _page_ready_seen = float("-inf")  # when the page last asked /next?r=1 (audio can play); never yet
 _settings = {}                  # the desktop: section of the config, for the page
@@ -71,9 +76,10 @@ read-aloud chunks (narrator) share one mouth — never two clips at once
 
 def stop_page_clip():
     """Stop the clip the page is playing RIGHT NOW (read-aloud barge-in /
-    pause). The waiting play() returns immediately; a late /done is
-    harmless (it only re-sets the event)."""
+    pause). The waiting play() returns immediately (report "stopped"); a
+    late /done is harmless (it only re-sets the event)."""
     emit("command", cmd="voice:stop")
+    _clip_stopped.set()
     _finished.set()
     if not page_open():
         # the no-page fallback plays on the speakers: cut that too
@@ -194,8 +200,7 @@ class _Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/done":
-            self._read_body()  # drain: keep-alive connection must not desync
-            _finished.set()
+            _finish_report(self._read_body())  # drain: keep-alive must not desync
             return self._send(b"{}", "application/json")
         # Everything else changes state, so insist on JSON: a random web page can't send that
         # cross-origin without a CORS preflight, which this server never approves.
@@ -303,32 +308,126 @@ def start(cfg):
     return server
 
 
+def _clip_id(url):
+    """(basename, query) of a clip URL: what identifies one pushed clip."""
+    u = str(url or "").strip()
+    if not u:
+        return ("", "")
+    path, _, query = u.partition("?")
+    return (path.replace("\\", "/").rsplit("/", 1)[-1], query)
+
+
+def _finish_report(raw_body):
+    """Report from the page's /done: tell a clean finish from a failed load.
+
+    The page posts {reason, clip} (client/js/voice_done.js): reason 'error'
+    means the clip never played (404, decode failure) — the old body-less
+    report made a failed load look like the end of the sentence, which is
+    how an unheard read-aloud chunk marked its document 'finished'. A clip
+    that doesn't match the one play() pushed is a late report for an
+    already-cut clip: harmless, ignored. A body-less /done (old page) keeps
+    the old meaning: the current clip ended.
+    """
+    reason, clip = "ended", None
+    if raw_body:
+        try:
+            body = json.loads(raw_body)
+        except (ValueError, TypeError):
+            body = None
+        if isinstance(body, dict):
+            reason = str(body.get("reason") or "ended")
+            clip = body.get("clip")
+    if (clip is not None and _current_clip
+            and _clip_id(clip) != _clip_id(_current_clip)):
+        return  # late report for a clip already replaced/cut
+    if reason == "error":
+        _clip_failed.set()
+    _finished.set()
+
+
+def _stage_clip(wav_path):
+    """Make `wav_path` reachable by the page.
+
+    The page loads clips from the viewer's static root (client/audio/), so
+    a narrator wav living in the reading cache (or anywhere else) 404s and
+    is never heard. Copies it into the served dir under a unique name;
+    returns (path_to_serve, error_or_None). Old files are pruned to keep
+    the dir bounded (riko.wav and friends are never touched)."""
+    src = Path(wav_path)
+    audio_dir = ROOT / "client" / "audio"
+    try:
+        if src.resolve().parent == audio_dir.resolve():
+            return src, None
+    except OSError:
+        pass
+    try:
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        staged = audio_dir / f"clip-{int(time.time() * 1000)}-{os.getpid()}-{src.name}"
+        shutil.copyfile(src, staged)
+    except OSError as exc:
+        return src, f"{src.name}: {exc}"
+    try:
+        clips = sorted(audio_dir.glob("clip-*-*-*"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in clips[12:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return staged, None
+
+
 def play(wav_path, text=None, emotion="neutral", actions=None):
     """Show her line and play her voice on the avatar page (or the speakers if no page is open).
 
-    wav_path may be None (tts: none): then only the speech bubble shows. Returns when she is done.
+    wav_path may be None (tts: none): then only the speech bubble shows. Returns when she is done,
+    with a report of what the page actually did: "ended" (played to the end), "failed" (the clip
+    never played — bad file or staging failure), "stopped" (stop_page_clip cut it) or "timeout"
+    (the page never reported). Callers that must only count REAL speech (read-aloud bookmarks)
+    act on this report; callers that ignore it keep working.
+
     emotion is forwarded to the page (the director turns it into a face + gesture);
     old hubs may not send one, hence the default.
     actions is the ChatResult's body-action list (docs/BODY.md §5): [{name, at}]
     scheduled by the page's director against her speech; absent/None = [].
     """
+    global _current_clip
     emotion = emotion or "neutral"
     actions = actions or []
     if wav_path is None:
         if text:
             emit("say", text=text, emotion=emotion, actions=actions)
-        return
+        return "ended"
     duration = sf.info(wav_path).duration
     with play_lock:  # one mouth: a chat reply and a read-aloud chunk never overlap
         if page_open():
+            wav_path, err = _stage_clip(wav_path)
+            if err:
+                print(f"[viewer] clip never reached the page: {err}", flush=True)
+                emit("error", text=f"audio clip failed to load: {err}")
+                return "failed"
             if text:
                 emit("say", text=text, seconds=duration, emotion=emotion, actions=actions)
             _finished.clear()
-            _clips.put(f"audio/{wav_path.name}?v={time.time()}")  # ?v= so the browser never replays the old clip
+            _clip_failed.clear()
+            _clip_stopped.clear()
+            _current_clip = f"audio/{wav_path.name}?v={time.time()}"  # ?v= so the browser never replays the old clip
+            _clips.put(_current_clip)
             if not _finished.wait(timeout=duration + 10):
-                print("[viewer] the page never said the clip ended; carrying on")
+                print("[viewer] the page never said the clip ended; carrying on", flush=True)
+                _current_clip = ""
+                return "timeout"
+            _current_clip = ""
+            if _clip_stopped.is_set():
+                return "stopped"
+            if _clip_failed.is_set():
+                return "failed"
+            return "ended"
         else:
             print("[viewer] no avatar page open, playing on speakers")
             data, sample_rate = sf.read(wav_path)
             sd.play(data, sample_rate)
             sd.wait()
+            return "ended"

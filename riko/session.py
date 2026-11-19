@@ -84,6 +84,14 @@ class Session:
         self.reading_filter: Optional[Callable[[str], tuple]] = None
         self.on_new_turn: Optional[Callable[[], None]] = None
         self.reading_event: Optional[Callable[[str, dict], None]] = None
+        # docs/READ_ALOUD.md: "narration starts after the current turn's
+        # speech has finished". The worker swaps in a fresh UNSET event at
+        # every turn start and sets it in the finally once the turn's speech
+        # is over; ReadingManager waits on it before touching the voice
+        # (a read_aloud tool call lands mid-turn, while the reply is still
+        # on its way to the page — the unheard-narration bug of 2026-11-19).
+        self.turn_speech_gate = threading.Event()
+        self.turn_speech_gate.set()
         self._events_stop = None     # stop Event of the events follower thread
         # song ticker fast path (docs/SPOTIFY_NOTES.md): (uri, playing,
         # wall-clock) of the last snapshot forwarded from the desktop's
@@ -595,6 +603,9 @@ class Session:
     def _worker(self):
         while True:
             kind, payload = self._turns.get()
+            # narration waits on this until the turn has said its piece
+            gate = threading.Event()
+            self.turn_speech_gate = gate
             # She must not hear herself: the VAD ignores frames and forgets
             # any half-built segment for the whole turn — thinking AND
             # speaking (viewer.play returns when the page says the clip
@@ -607,6 +618,8 @@ class Session:
                 print(f"[error] {type(e).__name__}: {e}")
                 viewer.emit("error", text=f"{type(e).__name__}: {e}")
             finally:
+                # the turn's speech is done: narration may start now
+                gate.set()
                 # The ears come back the moment the echo settles — and only
                 # for the echo: a turn that made no sound (ignored noise,
                 # tts: none) resumes instantly. Everything else (idle status,

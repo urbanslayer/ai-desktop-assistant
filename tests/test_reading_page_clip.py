@@ -124,6 +124,10 @@ def _wait_until(fn, timeout=20.0):
     return False
 
 
+def _finish(doc_key, fake_hub):
+    return (fake_hub.bookmarks.get(doc_key) or {}).get("status") == "finished"
+
+
 def test_page_hears_the_reply_then_the_narration(real_page_env, fake_hub, tmp_path,
                                                  monkeypatch):
     """Tool call mid-turn → reply speech → narration, in that order, and
@@ -150,10 +154,9 @@ def test_page_hears_the_reply_then_the_narration(real_page_env, fake_hub, tmp_pa
 
     try:
         s.submit_text("please read speaking_test.txt")
-        assert _wait_until(
-            lambda: (fake_hub.bookmarks.get(prepared.doc_key) or {}).get("status")
-            == "finished", f"never finished: {fake_hub.bookmarks}")
-        assert _wait_until(lambda: len(page.snapshot()) >= 2, 5), \
+        assert _wait_until(lambda: _finish(prepared.doc_key, fake_hub)), \
+            f"never finished: {fake_hub.bookmarks}"
+        assert _wait_until(lambda: len(page.snapshot()) >= 2), \
             f"page never got both clips: {page.snapshot()}"
     finally:
         fake_hub.chat_hook = None
