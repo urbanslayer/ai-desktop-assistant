@@ -1829,10 +1829,16 @@ def main():
             blob = f.read()
         ln = struct.unpack_from("<I", blob, 12)[0]
         doc = json.loads(blob[20:20 + ln])
-        times = [doc["accessors"][ch["sampler"]["input"]]["input"][-1]
-                 for anim in doc.get("animations", [])
-                 for ch in anim.get("channels", [])]
-        return round(max(times), 3)
+        times = []
+        for anim in doc.get("animations", []):
+            samplers = anim.get("samplers", [])
+            for ch in anim.get("channels", []):
+                # channels reference samplers BY INDEX; the sampler's "input"
+                # accessor carries the keyframe times in its "max"[0]
+                acc = doc["accessors"][samplers[ch["sampler"]]["input"]]
+                mx = acc.get("max") or [0.0]
+                times.append(float(mx[0]))
+        return round(max(times or [0.0]), 3)
 
     for item in args.custom_vrma:
         name, _, path = item.partition("=")
