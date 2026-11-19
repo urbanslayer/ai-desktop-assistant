@@ -564,3 +564,23 @@ VRMA clips (`motion.playGesture` with a clip), not at VRMA itself, so it is fixe
 **Ownership (round M2):** M2-hub = `hub/**`, `tests/test_hub_*`, `docs/API.md`. M2-client = `riko/**`,
 `desktop.py`, `client/**`, `motion/**` (+ the eve riko-motion redeploy), `tests/test_motion_*`,
 `tests/test_custom_anim*`/new desktop tests, README; M2-client owns the capture slot.
+
+### Live issue: "do a spin" → a jump with arms up, no spin (owner report 2026-11-19) — round M3 (queued)
+
+Evidence (hub tools log #170, history #784–#787, persona jahoda): the motion service was healthy (the hub polled its
+`/health` in that window) so `generate_animation` should have been offered, but the model called the Tier-1
+`create_animation` with a keyframe doc "full hip-driven 360 turn mid-air". The keyframe format has **no whole-body
+yaw** (only per-bone rotations + `hips_y`); the doc twists spine/head ±14–18° and lifts the hips 10 cm, which is
+exactly what the owner saw. The reply then narrated a full twirl (`*does the little spin…*`) — a claim the doc can't
+do. Required (M3):
+1. When the motion service is healthy, requests for full-body / turning / travelling moves (spin, twirl, turn
+   around, pirouette, cartwheel, dance, jump-turn, walk…) go to `generate_animation` deterministically: a hub
+   request matcher pre-selects it (the description is the owner's words), and a `create_animation` call whose
+   description/name asks for a turn is redirected to `generate_animation` (logged), never stored as keyframes.
+2. Keyframe lint: a doc whose description claims a spin/turn/360 but has no whole-body rotation fails with a clear
+   tool error naming `generate_animation` (or, with the service down, says plainly she can't turn her whole body
+   with keyframes).
+3. Claim guard: stage directions/claims of a spin/twirl when the turn's stored animation doesn't turn are re-run
+   once (existing guard chain), and the speech cleaner already drops `*…*` stage directions from TTS (check).
+4. Prove with the live service: "can you do a spin for me?" → `generate_animation` → VRMA whose hips yaw covers
+   ≥ 300° → page capture on Jahoda shows her facing away mid-clip and back at the end.
