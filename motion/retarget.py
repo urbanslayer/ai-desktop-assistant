@@ -487,7 +487,19 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
                 dd = _unit(j[t, 16 if side > 0 else 17] - anchor)
                 if dd is not None:
                     d = dd
-                e2c = G_uc[:, 1]
+                # twist reference: the elbow hinge plane (never parallel to
+                # d once the arm has any bend; the old G_uc @ Y ref was
+                # degenerate when the arm swings through vertical)
+                cst = _HINGES["leftUpperArm" if side > 0 else "rightUpperArm"]
+                up_j, kn_j, lo_j = (13, 16, 18) if side > 0 else (14, 17, 19)
+                theta_a = _hinge_theta(j[t, kn_j] - j[t, up_j],
+                                       j[t, lo_j] - j[t, kn_j], cst[3])
+                n_arm = n_sticky.get((up_j, kn_j, lo_j))
+                if n_arm is not None and theta_a > 0.05:
+                    e2r = _hinge_refs(cst, theta_a)[0]
+                    e2c = n_arm
+                else:  # arm straight: twist unobservable, keep rest twist
+                    e2c = G_uc[:, 1]
             elif mode == "shoulder":  # upperChest: full torso frame
                 e2c = _unit(j[t, 13] - j[t, 14])
             elif mode == "two_spine":  # twist reference: the hip line
