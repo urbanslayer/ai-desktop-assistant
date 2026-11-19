@@ -1,0 +1,31 @@
+services:
+  riko-motion:
+    build: .
+    container_name: riko-motion
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    env_file: .env
+    environment:
+      MOMASK_CKPTS: /app/checkpoints
+      MOMASK_DIR: /opt/momask
+    volumes:
+      - motion-weights:/app/checkpoints
+      - motion-clip:/root/.cache/clip
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8003/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+volumes:
+  motion-weights:
+  motion-clip:
