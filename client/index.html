@@ -178,6 +178,7 @@
              GESTURE_HEADROOM, FOOT_MARGIN_PX, SCALE_MAX,
              pixelsPerMetre } from './js/scale.js';
     import { createAudioClockWatch, audioPlaybackReady } from './js/voice_gate.js';
+    import { makeVoiceDoneReporter, stopVoicePlayback } from './js/voice_done.js';
 
     // Arm BEFORE any fetch: every POST response body the page never reads
     // is cancelled right after, so Chromium doesn't pin one in-flight
@@ -1371,6 +1372,11 @@
         if (Number.isFinite(y)) { pose.stopKeyframes(); pose.sit(y, viewH()); }
       } else if (cmd === 'stand') {
         pose.stand();
+      } else if (cmd === 'voice:stop') {
+        // the viewer cut her current sentence (read-aloud pause/barge-in,
+        // docs/READ_ALOUD.md): the old page ignored this and kept playing.
+        voiceStopSeq++;
+        voiceClipId = stopVoicePlayback(voice);
       } else if (cmd.startsWith('touch-mode:')) {
         const m = cmd.slice('touch-mode:'.length);
         if (m === 'off' || m === 'quiet' || m === 'chatty') touchMode = m;
@@ -3316,7 +3322,15 @@
                     // scale/wheel/resizeWindow for the capture harness and manual QA
 
     // ── Ask Python for her next line and UI events, tell it when a clip is done ──
-    voice.onended = voice.onerror = () => fetch('/done', { method: 'POST' });
+    // /done reports WHICH clip ended and WHY (voice_done.js): an element that
+    // failed to load a clip must never be reported as a sentence spoken to
+    // the end — the read-aloud bookmark counts on the difference (the live
+    // unheard-narration bug of 2026-11-19).
+    let voiceClipId = '';   // URL of the clip on the element ('' = idle/stopped)
+    let voiceStopSeq = 0;   // bumped by voice:stop: a clip being prepped is cancelled
+    const reportVoiceDone = makeVoiceDoneReporter();
+    voice.onended = () => reportVoiceDone('ended', voiceClipId);
+    voice.onerror = () => reportVoiceDone('error', voiceClipId);
     // the REAL spoken audio duration of the reply being streamed: refine
     // the bubble scroll pace so the last line lands when she stops talking
     voice.addEventListener('durationchange', () => {
@@ -3448,14 +3462,17 @@
           await (await fetch('/next' + (voiceReady() ? '?r=1' : ''))).json();
         if (audio) {
           voicePending = true;
+          const stopSeq = voiceStopSeq;
           try {
             // Get the audio path LIVE BEFORE the bubble lights up: the 'say'
             // event rides this same response, and bubble + voice must start
             // together (she mouths the FIRST words, not the tail).
             await ensureAudioRunning();
             events.forEach(handle);
+            if (voiceStopSeq !== stopSeq) return;   // voice:stop landed while prepping
             vprobe({ ev: 'clipQueued', state: audioCtx.state,
                      ctxTime: +audioCtx.currentTime.toFixed(3), frames: framesRendered });
+            voiceClipId = audio;   // BEFORE src: a failed load must report THIS clip
             voice.src = audio;
             voicePlays++;
             await voice.play();
