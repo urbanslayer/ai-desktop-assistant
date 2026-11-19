@@ -359,3 +359,50 @@ forward from the hip, straight-ish while low, knee stays forward; plus circular 
 up/out/down (elbowFwd ≤ 0 everywhere). Per rig: Jahoda/Furina/sample 8/8 frames PASS each
 (`~/.hermes/cache/scratch/grab_live/sheet_<rig>.png`; sample-only evidence in
 `docs/evidence/grab_live_sample_sheet.png`).
+
+## Sit on top of a window (BACKLOG item 7 follow-on, round T2 — 2026-11-18)
+
+Status: **contract written 2026-11-18** (owner: "work on items 6, 7 and 9 overnight"; the follow-on scope — the
+plan's "the same could work later for sitting on top of a window" — was the recommended option of a question
+that timed out: default, owner skipped). Hyprland only, like the existing sit-on-edge; other desktops keep the
+monitor-edge behaviour unchanged.
+
+### What the owner gets
+
+- Drag her so her hips come down onto the **top edge of another window** (e.g. the lower half of a vertical
+  split, a floating terminal): she sits on it with her legs dangling over that window's title/content, exactly
+  like sitting on the screen bottom. Lift her up (hips > `stand_gap` above) → she stands.
+- Drag her **down through** the edge (hips more than `drop_through` = 60 px below the window top while still
+  dragging) → she stands and slips off; the next edge below (another window or the monitor bottom) applies.
+- If the window she sits on **closes, moves, resizes its top edge by ≥ `republish`, is minimised/goes to another
+  workspace, or becomes fullscreen**, she stands up (no automatic window moves). Checked by a slow read-only
+  poll (`sit_window_poll_s`, default 2 s) only while she sits on a window; never continuously otherwise.
+
+### Rules
+
+- **Edge candidates** (pure function in `riko/touch_desk.py`, fixture-tested): from ONE `hyprctl -j clients` +
+  `-j monitors` read (the existing reader — no second hyprctl call per tick): the monitor's usable bottom (as
+  today) plus the top edge of every OTHER client that is mapped, not hidden, on the active workspace of HER
+  monitor (or pinned), not fullscreen, whose horizontal span overlaps her hips' x (the bbox `parts.hips` centre
+  in screen px) by ≥ `sit_window_min_overlap` (default 40 px) on each side of the hips centre — i.e. the hips
+  centre sits at least 40 px inside the window's left/right edges — and whose top edge lies inside her monitor's
+  usable rect. Convert to window CSS px like `edge_y_from_hypr` (scale divided).
+- **Pick**: the highest candidate edge at or below her hips minus `sit_delta` (the nearest surface under her);
+  the monitor bottom is always the last candidate. A window that overlaps HER window entirely (she is in front
+  of a maximised/tiled window) still counts — that's the normal tiled layout.
+- **Geometry only:** window titles/classes are never logged, sent to the hub or shown; the tool log stays
+  untouched. Works with desktop awareness off (it reads no titles), and `desktop.touch.sit_on_windows`
+  (default **true**) turns it off.
+- Reuse `SitWatcher` semantics and the existing page commands (`sit:<edge_y_css>` / `stand`) — **no page
+  changes**. The page already pins hips to the line; the edge may now be anywhere in the window, not only near
+  the bottom.
+- The watcher still arms only during/after drags (3 s windows, as today) plus the slow poll while seated on a
+  window. Zero hyprctl dispatches: this feature only READS.
+- Verified with recorded fixtures (`tests/fixtures/hypr_real_*.json` shapes, extended with a split layout and
+  a floating window) + fake runners + offscreen Qt only — never the live session. The owner does the live check.
+
+### Ownership (round T2)
+
+`riko/touch_desk.py`, `desktop.py` (SitEdgeMonitor), `character_config.yaml` `desktop.touch` keys
+(`sit_on_windows`, `drop_through`, `sit_window_poll_s`, `sit_window_min_overlap`), `tests/test_touch_*`,
+`tests/fixtures/hypr_*`, README touch section → **T2-sit** child. Nothing in `client/**` or `hub/**`.
