@@ -17,6 +17,7 @@ import numpy as np
 MOMASK_PIN = "94a6636c9c463b7a9414c3401a6f1b67e6c51824"
 MOMASK_DIR = os.environ.get("MOMASK_DIR", "/app/momask")
 MOMASK_CKPTS = os.environ.get("MOMASK_CKPTS", "/app/checkpoints")
+TRANSFORMER_DIR = "t2m_nlayer8_nhead6_ld384_ff1024_cdp0.1_rvq6ns"
 FPS = 20
 MIN_SECONDS, MAX_SECONDS = 1.0, 8.0
 
@@ -59,16 +60,16 @@ class MoMaskEngine:
         if MOMASK_DIR not in sys.path:
             sys.path.insert(0, MOMASK_DIR)
         import torch
-        from types import SimpleNamespace
         from utils.get_opt import get_opt
         from models.vq.model import RVQVAE, LengthEstimator
         from models.mask_transformer.transformer import MaskTransformer
 
         dev = torch.device(prefer if torch.cuda.is_available() else "cpu")
         ck = MOMASK_CKPTS
-        base = SimpleNamespace(checkpoints_dir=ck, dataset_name="t2m",
-                               name="t2m", device=dev)
-        model_opt = get_opt(pjoin(ck, "t2m", "t2m", "opt.txt"), device=dev)
+        # official zip layout: ck/t2m/<transformer-dir>/opt.txt carries the
+        # main opt (same shape as the authors' gen_t2m root_dir)
+        model_opt = get_opt(pjoin(ck, "t2m", TRANSFORMER_DIR, "opt.txt"),
+                            device=dev)
         vq_opt = get_opt(pjoin(ck, "t2m", model_opt.vq_name, "opt.txt"),
                          device=dev)
         vq_opt.dim_pose = 263
@@ -110,8 +111,8 @@ class MoMaskEngine:
             dropout=model_opt.dropout, clip_dim=512,
             cond_drop_prob=model_opt.cond_drop_prob,
             clip_version="ViT-B/32", opt=model_opt)
-        ckpt = _load_ckpt(pjoin(ck, "t2m", "t2m", "model", "latest.tar"),
-                          dev)
+        ckpt = _load_ckpt(pjoin(ck, "t2m", TRANSFORMER_DIR, "model",
+                                "latest.tar"), dev)
         t2m_transformer.load_state_dict(
             ckpt["t2m_transformer" if "t2m_transformer" in ckpt else "trans"],
             strict=False)

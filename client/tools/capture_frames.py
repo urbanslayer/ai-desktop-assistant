@@ -1766,7 +1766,7 @@ def main():
         # late enough that the rig has definitely woken on swiftshader;
         # capture secs are anchored to wake, budget ~25 s load headroom
         Handler.queue = [
-            (25.0, {"type": "say", "text": "Look what I practised!",
+            (6.5, {"type": "say", "text": "Look what I practised!",
                     "emotion": "happy", "seconds": 3,
                     "actions": [{"name": n, "at": 0.2}
                                 for n in Handler.vrmas]}),
