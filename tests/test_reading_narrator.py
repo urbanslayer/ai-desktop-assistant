@@ -418,6 +418,25 @@ def test_reading_start_downloads_upload_to_cache(env):
     view.release()
 
 
+def test_reading_start_crafted_upload_id_rejected(env, monkeypatch):
+    # review R1 finding 5: a crafted event must not write outside the cache
+    mgr, view, sess, hub, tmp_path = env
+    from riko.reading import narrator as N
+    errs = []
+    monkeypatch.setattr(N.viewer, "emit",
+                        lambda kind, **kw: errs.append((kind, kw)))
+    assert mgr.on_hub_event("reading_start",
+                            {"upload_id": "../escape", "filename": "a.txt"})
+    assert mgr.state == "idle"
+    assert errs and errs[0][0] == "error" and "upload id" in errs[0][1]["text"]
+    assert not (tmp_path / "escape.txt").exists()
+    # unknown type is refused too (no .bin fallback write)
+    assert mgr.on_hub_event("reading_start",
+                            {"upload_id": "up1", "filename": "tool.exe"})
+    assert not (tmp_path / "cache" / "up1.exe").exists()
+    assert len(errs) == 2 and "document type" in errs[1][1]["text"]
+
+
 def test_reading_resume_same_doc_and_other_doc(env, tmp_path, monkeypatch):
     # appedit file-safety: readable files must live under $HOME
     monkeypatch.setenv("HOME", str(tmp_path))
