@@ -384,6 +384,61 @@ INVENT_NUDGE = ("The owner asked you to invent a move or dance. Call "
                 "rest pose), then tell them what you made and ask whether "
                 "to keep it.")
 
+MOTION_INVENT_NUDGE = ("The owner asked you to invent a move or dance. Call "
+                       "generate_animation now (real generated motion; "
+                       "preferred while offered), then tell them what you "
+                       "made and ask whether to keep it.")
+
+
+# ── generate-a-move detector (docs/SELF_ANIMATION.md Round M2) ──────────────
+#
+# animations.detect_invent_request catches invent/make up/cook up/come up
+# with/dream up/improvise. This closes the ROUND M2 gap: the plain
+# generated-motion verbs — 'generate/generate me a dance', 'create a new
+# move'. Deliberately narrow: bare 'make a move' reads as everyday language
+# ('make a move out of here'), so plain verbs only count when an explicit
+# move noun follows within a few words AND the sentence is imperative-ish or
+# names us; the strong verbs (generate/invent/dream up/come up with/
+# cook up/make up/think up/improvise) keep the wide net of the base matcher.
+# The tools are still the decider; a false positive costs one extra turn
+# hint, and the model still has to call a tool or repeat the claim.
+_MOTION_GENERATE_VERBS = r"generate|generat(?:e|ing)|produce|build"
+_GENERATE_RES = [re.compile(p, re.IGNORECASE) for p in [
+    rf"\b(?:{_MOTION_GENERATE_VERBS})\b[^.!?\n]{{0,16}}\b"
+    r"(?:move|moves|dance|dances|animation|animations|gesture|gestures|"
+    r"idle|idles)\b",
+]]
+
+_MOVE_CLAIM_RES = [re.compile(p, re.IGNORECASE) for p in [
+    # first-person claims of inventing/generating a move without the tool
+    r"\bi(?:'|’)?(?:’|'|i)?\s*(?:have|had|just)?\s*(?:just\s+|now\s+)?"
+    r"(?:invent(?:ed)|generat(?:ed)|creat(?:ed)|produc(?:ed)|made|"
+    r"dream(?:ed)?\s+up|come\s+up\s+with|cook(?:ed)?\s+up|"
+    r"improvis(?:ed))\b[^.!?\n]{0,28}\b"
+    r"(?:move|moves|dance|dances|animation|animations|gesture|gestures|"
+    r"idle|idles)\b",
+    r"\b(?:here|that)\s+(?:is|s|’s|'s)\b[^.!?\n]{0,20}\b"
+    r"(?:new|fresh|brand)\b[^.!?\n]{0,16}\b"
+    r"(?:move|dance|animation|gesture)\b",
+]]
+
+
+def detect_generate_request(text: str) -> bool:
+    """True when the owner asks for GENERATED motion ('generate me a
+    dance', 'produce a new move'). Narrow by design; see the comment
+    above."""
+    s = str(text or "").strip()
+    if len(s) > 200:
+        return False
+    return any(p.search(s) for p in _GENERATE_RES)
+
+
+def claims_generated_move(reply: str) -> bool:
+    """True when a reply claims to have created/invented a move or dance
+    (used with the invent detector to re-offer the tool nudge)."""
+    text = str(reply or "")
+    return any(p.search(text) for p in _MOVE_CLAIM_RES)
+
 
 def promises_action(reply: str) -> bool:
     """True when a final reply announces an action it did not take yet

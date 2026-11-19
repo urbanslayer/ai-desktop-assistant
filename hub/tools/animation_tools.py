@@ -1,11 +1,14 @@
 """Custom animation hub tools (docs/SELF_ANIMATION.md).
 
 create_animation / keep_animation / delete_animation / list_animations /
-adapt_animation for one chat turn. All names address the persona's KEPT or
+adapt_animation for one chat turn, plus generate_animation (Round M2)
+while the motion service answers. All names address the persona's KEPT or
 DRAFT animations on the model the clients are currently wearing (the
 persona's stored VRM sha256, 'default' without an upload) — except
 list_animations (every model of the persona) and adapt_animation (which
 copies a named animation from another model onto this one, re-clamped).
+Generated VRMA rows are model-independent (they list on every model);
+adapt_animation on one says so instead of copying.
 
 Validation + clamping live in hub/animations.py; a rejected animation comes
 back as {"error": "<what to fix>"} so the model can repair and retry in the
@@ -19,10 +22,13 @@ The create_animation preview action also carries the validated animation
 JSON INLINE (docs/SELF_ANIMATION.md): the reply and the async cache refresh
 race, so the page registers the inline copy before director.say() sees the
 name — bounded by MAX_INLINE_ANIMATION_CHARS, larger docs ride the refresh
-path only.
+path only. A generate_animation preview instead carries vrma_url +
+duration_s + loop: the desktop downloads the clip file before it lets the
+reply through (Round M2 seam).
 """
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any, Callable, Mapping
 
@@ -30,6 +36,11 @@ try:  # package import (repo root)
     from .. import animations as _animations
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path (Docker)
     import animations as _animations  # type: ignore[no-redef]
+
+try:
+    from .. import motion_client as _motion
+except (ImportError, SystemError):
+    import motion_client as _motion  # type: ignore[no-redef]
 
 # reply-carried inline animation cap (the validated doc is a few KB; this
 # only guards against a pathological keyframe blob eating the chat payload)
@@ -91,12 +102,17 @@ TOOL_DESCRIPTIONS = {
     "create_animation": "Invent a new move: write keyframes, the hub "
                         "validates+clamps them, save a draft, preview it, "
                         "ask the owner to keep it.",
+    "generate_animation": "Generate a real full-body move with the motion "
+                          "model from a text description (prefer it over "
+                          "create_animation when offered); saves a draft "
+                          "and previews it.",
     "keep_animation": "Keep a drafted animation as a permanent move of this "
                       "model.",
     "delete_animation": "Delete an animation of this model.",
     "list_animations": "List the persona's custom animations across models.",
-    "adapt_animation": "Copy an animation from another VRM model onto the "
-                       "current one, re-clamped.",
+    "adapt_animation": "Copy a keyframe animation from another VRM model "
+                       "onto the current one, re-clamped (generated clips "
+                       "already work on every model).",
 }
 
 
@@ -113,18 +129,24 @@ def inline_animation_doc(clean: dict) -> dict | None:
 
 def build_animation_specs(store: Any, persona_id: str,
                           anim_api: Mapping[str, Callable[..., Any]],
-                          capture: dict, events: Any = None) -> list:
-    """The five animation tools for one turn. `anim_api` binds 'sha'
+                          capture: dict, events: Any = None,
+                          motion: Any = None) -> list:
+    """The animation tools for one turn. `anim_api` binds 'sha'
     (current model sha256) and 'auto_keep' (bool). `capture` is the turn's
-    mutable dict: create_animation stores the reply-carried preview play
+    mutable dict: create/generate_animation store the reply-carried play
     action under 'preview_action' (docs/SELF_ANIMATION.md). `events` is the
     hub event bus: every store mutation publishes `animations_changed`
     there, exactly like the /api/personas/.../animations routes — the
-    desktop follows that event to refresh its custom-animation cache."""
+    desktop follows that event to refresh its custom-animation cache.
+    `motion` (motion.MotionService | None) gates generate_animation: the
+    tool is only offered while the service is configured AND /health is
+    ok (cached verdict, re-checked at most every 60 s)."""
     from .registry import ToolSpec
 
     sha = anim_api["sha"]
     auto_keep = anim_api["auto_keep"]
+    motion_on = bool(motion is not None and motion.configured
+                     and motion.health())
 
     def publish_changed(model_sha: str) -> None:
         if events is not None:
@@ -216,6 +238,95 @@ def build_animation_specs(store: Any, persona_id: str,
         return json.dumps({"ok": True, "deleted": row["name"]},
                           ensure_ascii=False)
 
+    def run_generate(args: dict) -> str:
+        args = args or {}
+        if motion is None or not motion.configured:
+            return json.dumps(
+                {"error": "the motion service is not configured "
+                          "(RIKO_MOTION_URL / RIKO_MOTION_KEY)"},
+                ensure_ascii=False)
+        try:
+            seconds = args.get("seconds")
+            if seconds is None:
+                seconds = 4.0
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return json.dumps({"error": "seconds must be a number "
+                                        "between 1 and 8"},
+                              ensure_ascii=False)
+        lo, hi = _animations.GENERATED_SECONDS
+        if not (lo <= seconds <= hi):
+            return json.dumps({"error": f"seconds must be between {lo:g} "
+                                        f"and {hi:g} (got {seconds:g})"},
+                              ensure_ascii=False)
+        loop = bool(args.get("loop", False))
+        desc = str(args.get("description") or "").strip()
+        if not desc:
+            return json.dumps({"error": "describe the move (description): "
+                                        "what the body does, in plain words"},
+                              ensure_ascii=False)
+        try:
+            clean = _animations.validate_generated(
+                args.get("name"), desc, seconds, loop)
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        # MoMask-style prompt: deterministic rewrite, no LLM call
+        prompt = _animations.motion_prompt(desc)
+        try:
+            payload = motion.generate(prompt, seconds=seconds, loop=loop)
+        except _motion.MotionError as exc:
+            return json.dumps({"error": exc.message}, ensure_ascii=False)
+        try:
+            vrma = base64.b64decode(str(payload["vrma_b64"]), validate=True)
+        except (ValueError, TypeError, KeyError) as exc:
+            return json.dumps({"error": "the motion service returned a "
+                                        "clip that is not valid base64"},
+                              ensure_ascii=False)
+        if not vrma.startswith(_motion.VRMA_MAGIC):
+            return json.dumps({"error": "the motion service returned a file "
+                                        "that is not a .vrma (binary glTF)"},
+                              ensure_ascii=False)
+        duration = payload.get("seconds")
+        try:
+            duration = float(duration) if duration is not None else seconds
+        except (TypeError, ValueError):
+            duration = seconds
+        clean["duration_s"] = round(min(_animations.MAX_DURATION,
+                                        max(0.4, duration)), 3)
+        status = "kept" if auto_keep() else "draft"
+        row = store.add_animation(persona_id, sha(), clean, status=status,
+                                  kind=_animations.KIND_VRMA,
+                                  source="motion", vrma_bytes=vrma)
+        if row is None:
+            return json.dumps({
+                "error": f"'{clean['name']}' already exists for this "
+                         "persona (names are unique across hand-written "
+                         "and generated moves) — rename it or "
+                         "delete_animation first"}, ensure_ascii=False)
+        # the preview action points at the clip file instead of carrying
+        # keyframes inline: the desktop caches the file before the reply
+        # reaches the page (Round M2), so the same-turn race cannot lose.
+        capture["preview_action"] = {
+            "name": row["name"], "at": 0.0,
+            "type": "gesture", "custom": True, "preview": True,
+            "vrma_url": (f"/api/personas/{persona_id}/animations/"
+                         f"{row['name']}/vrma"),
+            "duration_s": row["duration_s"], "loop": row["loop"]}
+        publish_changed(sha())
+        return json.dumps({
+            "ok": True, "name": row["name"], "status": row["status"],
+            "duration_s": row["duration_s"], "kind": "vrma",
+            "message": (
+                f"Generated {row['name']} ({row['duration_s']:g}s of real "
+                "generated motion) and you are performing it now as a "
+                "preview; " + (
+                    "it is saved: tell the owner, no need to ask."
+                    if status == "kept" else
+                    "it is saved as a draft: describe it and ask the owner "
+                    "whether to keep it (keep_animation) or delete it "
+                    "(delete_animation).")),
+        }, ensure_ascii=False)
+
     def run_list(args: dict) -> str:
         current = sha()
         rows = store.list_animations(persona_id)
@@ -223,13 +334,15 @@ def build_animation_specs(store: Any, persona_id: str,
             "model_sha256": current,
             "animations": [{
                 "name": r["name"], "description": r["description"],
+                "kind": r.get("kind", "keyframes"),
                 "duration_s": r["duration_s"], "status": r["status"],
                 "loop": r["loop"], "on_current_model":
-                    r["model_sha256"] == current,
+                    r["model_sha256"] == current or r["model_sha256"] is None,
                 "model_sha256": r["model_sha256"]} for r in rows],
             "note": "only animations on the current model can be performed "
-                    "or previewed; adapt_animation brings another model's "
-                    "move over"}, ensure_ascii=False)
+                    "or previewed (generated kind=vrma clips work on every "
+                    "model); adapt_animation brings another model's "
+                    "keyframe move over"}, ensure_ascii=False)
 
     def run_adapt(args: dict) -> str:
         n = _animations.normalize_name(args.get("name"))
@@ -237,8 +350,17 @@ def build_animation_specs(store: Any, persona_id: str,
             return json.dumps({"error": "give the animation's name"},
                               ensure_ascii=False)
         current = sha()
-        rows = [r for r in store.list_animations(persona_id)
-                if r["name"] == n and r["model_sha256"] != current]
+        named = [r for r in store.list_animations(persona_id)
+                 if r["name"] == n]
+        # a generated clip is model-independent by definition (docs/
+        # SELF_ANIMATION.md M2): never copy it, just say it already works
+        if any(r.get("kind") == _animations.KIND_VRMA for r in named):
+            return json.dumps({
+                "ok": True, "name": n,
+                "note": f"'{n}' is a generated (VRMA) clip: it already "
+                        "works on every model — nothing to adapt"},
+                ensure_ascii=False)
+        rows = [r for r in named if r["model_sha256"] != current]
         src_model = _animations.normalize_name(args.get("from_model"))
         if src_model:
             rows = [r for r in rows if r["model_sha256"] == src_model]
@@ -290,13 +412,48 @@ def build_animation_specs(store: Any, persona_id: str,
                  description="Invent a new move or dance: hand-write "
                              "keyframes; the hub validates, clamps, saves; "
                              "you perform it now as a preview, then ask to "
-                             "keep it. " + doc_desc,
+                             "keep it. "
+                             + ("If generate_animation is offered, prefer "
+                                "IT for invent/make-up asks (real generated "
+                                "motion); use create_animation only for "
+                                "simple pose-authored moves. " if motion_on
+                                else "")
+                             + doc_desc,
                  parameters={"type": "object", "properties": {
                      "animation": {"type": "object",
                                    "description": "the animation doc"}},
                      "required": ["animation"]},
                  source="hub", risk="act", run=run_create,
                  label=lambda args: "invent a move"),
+        ToolSpec(name="generate_animation", display="generate_animation",
+                 description="Generate a real full-body move or dance with "
+                             "the text-to-motion model (PREFERRED for "
+                             "'make up / invent / generate a move, dance "
+                             "or animation' asks while offered): the hub "
+                             "rewrites the description into a motion-model "
+                             "prompt, renders a .vrma clip that plays on "
+                             "EVERY avatar, saves it as a draft and you "
+                             "perform it now as a preview, then ask to "
+                             "keep it. description: what the body does in "
+                             "plain words (e.g. 'waves hello with the "
+                             "right hand'); the hub turns it into 'a "
+                             "person …' form itself. The clip works on "
+                             "any model — no adapt step.",
+                 parameters={"type": "object", "properties": {
+                     "name": name_prop,
+                     "description": {"type": "string",
+                                     "description": "the move in plain "
+                                     "words (no names)"},
+                     "seconds": {"type": "number",
+                                 "description": "clip length 1..8 "
+                                                "(default 4)"},
+                     "loop": {"type": "boolean",
+                              "description": "loop the clip (default "
+                                             "false)"}},
+                     "required": ["name", "description"]},
+                 source="hub", risk="act", run=run_generate,
+                 label=lambda args: "generate a move",
+                 available=motion_on),
         ToolSpec(name="keep_animation", display="keep_animation",
                  description="Keep a drafted animation (the owner said yes) "
                              "so it becomes a permanent move of this model.",
@@ -320,10 +477,13 @@ def build_animation_specs(store: Any, persona_id: str,
                  source="hub", risk="read", run=run_list,
                  label=lambda args: "list animations"),
         ToolSpec(name="adapt_animation", display="adapt_animation",
-                 description="Bring an animation made for another VRM model "
-                             "onto the current one, re-clamped to this "
-                             "body's limits. from_model is optional (needed "
-                             "only when the name exists on several models).",
+                 description="Bring a hand-authored (keyframe) animation "
+                             "made for another VRM model onto the current "
+                             "one, re-clamped to this body's limits. "
+                             "Generated (VRMA) clips need no adapt: they "
+                             "already work on every model. from_model is "
+                             "optional (needed only when the name exists "
+                             "on several models).",
                  parameters={"type": "object", "properties": {
                      "name": name_prop,
                      "from_model": {"type": "string",

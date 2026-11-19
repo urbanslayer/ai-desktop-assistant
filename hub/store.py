@@ -17,7 +17,7 @@ try:  # package import (repo root) vs standalone (`python server.py` in hub/)
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path
     import memory as _memory  # type: ignore[no-redef]
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # Voice migration for personas written before the voice round (docs/VOICE.md):
 # a bland design-mode voice with a random seed, so they keep talking after the
@@ -198,6 +198,19 @@ CREATE TABLE IF NOT EXISTS reading_uploads(
 );
 """
 
+# Motion round (docs/SELF_ANIMATION.md Round M2): animations gain
+# `kind` (keyframes | vrma) + provenance for generated clips. A vrma row
+# retargets to ANY model, so its model_sha256 is ANIM_MODEL_ANY ('') and
+# every model-scoped listing includes it; the .vrma bytes live on disk
+# under the data dir (vrma_file relative to it), never in the DB row.
+# create-if-missing ALTERs in _migrate: safe on a hub.db written by any
+# older version.
+
+# model_sha256 sentinel for model-independent (VRMA) animation rows
+ANIM_MODEL_ANY = ""
+KIND_KEYFRAMES = "keyframes"
+KIND_VRMA = "vrma"
+
 
 def now_iso() -> str:
     """ISO-8601 UTC, second precision, e.g. 2026-11-03T18:00:00Z."""
@@ -323,6 +336,19 @@ class Store:
         if version < 11:  # read-aloud round (docs/READ_ALOUD.md): bookmarks
             # + uploads; create-if-missing so an existing hub.db is untouched
             self.db.executescript(_SCHEMA_V11)
+        if version < 12:  # motion round (docs/SELF_ANIMATION.md M2):
+            # kind/source/vrma_file on animations, create-if-missing so an
+            # existing hub.db at any older version is upgraded in place.
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(animations)")}
+            if "kind" not in cols:
+                self.db.execute("ALTER TABLE animations ADD COLUMN "
+                                "kind TEXT NOT NULL DEFAULT 'keyframes'")
+            if "source" not in cols:
+                self.db.execute("ALTER TABLE animations ADD COLUMN "
+                                "source TEXT NOT NULL DEFAULT ''")
+            if "vrma_file" not in cols:
+                self.db.execute("ALTER TABLE animations ADD COLUMN "
+                                "vrma_file TEXT NOT NULL DEFAULT ''")
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
 
@@ -461,8 +487,12 @@ class Store:
             self.db.execute("DELETE FROM personas WHERE id=?", (pid,))
             self.db.execute("DELETE FROM messages WHERE persona=?", (pid,))
             self.db.execute("DELETE FROM timers WHERE persona_id=?", (pid,))
+            vrma_rows = self.db.execute(
+                "SELECT vrma_file FROM animations WHERE persona_id=? "
+                "AND vrma_file<>''", (pid,)).fetchall()
             self.db.execute("DELETE FROM animations WHERE persona_id=?", (pid,))
             self.db.commit()
+            self._drop_vrma_files(vrma_rows)
             return ids
 
     def bump_avatar(self, pid: str) -> dict | None:
@@ -787,41 +817,121 @@ class Store:
         return out
 
     # ── custom animations (docs/SELF_ANIMATION.md) ───────────────────────
+    # kinds: 'keyframes' rows are scoped to one avatar model (model_sha256
+    # = the persona VRM sha); 'vrma' rows are model-independent (their
+    # model_sha256 is ANIM_MODEL_ANY and every model-scoped lookup/listing
+    # matches them — a VRMA clip retargets to any rig). The .vrma bytes
+    # live in data_dir/animations/, never in the DB row.
+
+    @property
+    def animations_dir(self) -> Path:
+        return self.path.parent / "animations"
+
+    def _vrma_path(self, rel_name: str) -> Path:
+        return self.animations_dir / rel_name
+
     @staticmethod
     def _animation_dict(row) -> dict:
         try:
             kfs = json.loads(row["keyframes_json"])
         except ValueError:
             kfs = []
-        return {"id": row["id"], "persona_id": row["persona_id"],
-                "model_sha256": row["model_sha256"], "name": row["name"],
-                "description": row["description"],
-                "duration_s": row["duration_s"], "loop": bool(row["loop"]),
-                "ease": row["ease"], "keyframes": kfs, "status": row["status"],
-                "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        keys = row.keys()
+        kind = row["kind"] if "kind" in keys else KIND_KEYFRAMES
+        model = row["model_sha256"]
+        if kind == KIND_VRMA:
+            model = None      # contract: a vrma row has no model hash
+        out = {"id": row["id"], "persona_id": row["persona_id"],
+               "model_sha256": model, "name": row["name"],
+               "description": row["description"],
+               "duration_s": row["duration_s"], "loop": bool(row["loop"]),
+               "ease": row["ease"], "keyframes": kfs, "status": row["status"],
+               "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        out["kind"] = kind
+        out["source"] = (row["source"] if "source" in keys else "")
+        return out
+
+    def _animation_match_sql(self, model_sha256: str) -> tuple[str, list]:
+        """WHERE fragment selecting one model's rows: exact-model keyframe
+        rows PLUS every model-independent vrma row (docs/SELF_ANIMATION.md
+        M2: generated clips list on every model of the persona)."""
+        return ("(model_sha256=? OR kind=?)", [model_sha256, KIND_VRMA])
+
+    def _name_conflict(self, persona_id: str, name: str, model_sha256: str,
+                       kind: str, exclude_id: int | None = None) -> bool:
+        """Names are unique per persona ACROSS kinds (docs/SELF_ANIMATION.md
+        M2): a vrma row shows on every model, so it blocks the same name as
+        a keyframe row on any model, and vice versa. Keyframe-vs-keyframe
+        stays per-model (that is how adapt copies work)."""
+        where, args = ["persona_id=?", "name=?"], [persona_id, name]
+        args = [str(a) for a in args]
+        if kind == KIND_VRMA:
+            pass                                   # blocks every model/kind
+        else:
+            where.append("(kind=? OR model_sha256=?)")
+            args += [KIND_VRMA, model_sha256]
+        sql = f"SELECT id FROM animations WHERE {' AND '.join(where)}"
+        if exclude_id is not None:
+            sql += " AND id<>?"
+            args.append(str(exclude_id))
+        with self._lock:
+            return self.db.execute(sql, args).fetchone() is not None
 
     def add_animation(self, persona_id: str, model_sha256: str, doc: dict,
-                      status: str = "draft") -> dict | None:
-        """Store one validated keyframe doc (animations.validate_animation
-        output). None when (persona, model, name) already exists."""
+                      status: str = "draft", *, kind: str = KIND_KEYFRAMES,
+                      source: str = "",
+                      vrma_bytes: bytes | None = None) -> dict | None:
+        """Store one validated animation. kind='keyframes': `doc` is an
+        animations.validate_animation output, scoped to `model_sha256`.
+        kind='vrma': model-independent (ANIM_MODEL_ANY), `vrma_bytes` are
+        written to data/animations/ and only the relative filename is kept
+        in the row. None when the (persona, model, name) row or a
+        cross-kind name conflict already exists, or the disk write fails
+        (then no row is kept)."""
+        if kind == KIND_VRMA:
+            model_sha256 = ANIM_MODEL_ANY
+        if self._name_conflict(persona_id, doc["name"], model_sha256, kind):
+            return None          # unique per persona across both kinds
         ts = now_iso()
+        rel_file = ""
         try:
             with self._lock:
                 cur = self.db.execute(
                     "INSERT INTO animations(persona_id,model_sha256,name,"
                     "description,duration_s,loop,ease,keyframes_json,status,"
-                    "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "created_at,updated_at,kind,source,vrma_file) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (persona_id, model_sha256, doc["name"],
                      str(doc.get("description") or ""),
                      float(doc["duration_s"]), 1 if doc.get("loop") else 0,
                      doc.get("ease", "smooth"),
-                     json.dumps(doc.get("keyframes") or []), status, ts, ts))
+                     json.dumps(doc.get("keyframes") or []), status, ts, ts,
+                     kind, source, ""))
                 self.db.commit()
                 aid = cur.lastrowid
         except sqlite3.IntegrityError:
             return None
         if aid is None:
             return None
+        if vrma_bytes is not None:
+            # blob on disk (never in the DB row); keyed by row id (unique
+            # table-wide, so renames/personas never collide) — a failed
+            # write removes the row again.
+            rel_file = f"{aid}.vrma"
+            try:
+                self.animations_dir.mkdir(parents=True, exist_ok=True)
+                self._vrma_path(rel_file).write_bytes(vrma_bytes)
+            except OSError:
+                with self._lock:
+                    self.db.execute("DELETE FROM animations WHERE id=?",
+                                    (aid,))
+                    self.db.commit()
+                return None
+            with self._lock:
+                self.db.execute(
+                    "UPDATE animations SET vrma_file=? WHERE id=?",
+                    (rel_file, aid))
+                self.db.commit()
         with self._lock:
             row = self.db.execute("SELECT * FROM animations WHERE id=?",
                                   (aid,)).fetchone()
@@ -829,21 +939,39 @@ class Store:
 
     def get_animation(self, persona_id: str, name: str,
                       model_sha256: str) -> dict | None:
+        cond, args = self._animation_match_sql(model_sha256)
         with self._lock:
             row = self.db.execute(
-                "SELECT * FROM animations WHERE persona_id=? AND "
-                "model_sha256=? AND name=?",
-                (persona_id, model_sha256, name)).fetchone()
+                f"SELECT * FROM animations WHERE persona_id=? AND name=? "
+                f"AND {cond}", [persona_id, name] + args).fetchone()
         return self._animation_dict(row) if row else None
+
+    def get_animation_vrma(self, persona_id: str, name: str,
+                           model_sha256: str) -> bytes | None:
+        """The stored .vrma bytes of one vrma row (None for keyframe rows
+        or a missing/corrupt file)."""
+        cond, args = self._animation_match_sql(model_sha256)
+        with self._lock:
+            row = self.db.execute(
+                f"SELECT * FROM animations WHERE persona_id=? AND name=? "
+                f"AND {cond}", [persona_id, name] + args).fetchone()
+        if row is None or not row["vrma_file"]:
+            return None
+        try:
+            return self._vrma_path(row["vrma_file"]).read_bytes()
+        except OSError:
+            return None
 
     def list_animations(self, persona_id: str, model_sha256: str | None = None,
                         status: str | None = None) -> list[dict]:
         """Kept first, then drafts, newest first inside each group.
-        model_sha256=None lists across every model of the persona."""
+        model_sha256=None lists across every model of the persona; a model
+        filter ALSO includes the model-independent vrma rows."""
         where, args = ["persona_id=?"], [persona_id]
         if model_sha256 is not None:
-            where.append("model_sha256=?")
-            args.append(model_sha256)
+            cond, cond_args = self._animation_match_sql(model_sha256)
+            where.append(cond)
+            args += cond_args
         if status:
             where.append("status=?")
             args.append(status)
@@ -854,11 +982,13 @@ class Store:
         return [self._animation_dict(r) for r in rows]
 
     def animation_models(self, persona_id: str) -> list[str]:
-        """Every model sha this persona has animations on (creation order)."""
+        """Every model sha this persona has keyframe animations on
+        (creation order; the vrma sentinel is not a model)."""
         with self._lock:
             rows = self.db.execute(
                 "SELECT model_sha256 FROM animations WHERE persona_id=? "
-                "GROUP BY model_sha256 ORDER BY MIN(id)", (persona_id,)).fetchall()
+                "AND model_sha256<>? GROUP BY model_sha256 ORDER BY MIN(id)",
+                (persona_id, ANIM_MODEL_ANY)).fetchall()
         return [r["model_sha256"] for r in rows]
 
     def iter_animations(self) -> list[dict]:
@@ -887,9 +1017,11 @@ class Store:
                          *, new_name: str | None = None,
                          description: str | None = None,
                          status: str | None = None) -> tuple[dict | None, str]:
-        """Patch name/description/status. Returns (row, '') on success,
-        (None, 'missing') when the row is gone, (None, 'conflict') when the
-        new name already exists on the same persona+model."""
+        """Patch name/description/status (works for both kinds — a vrma row
+        is addressed through the same model argument). Returns (row, '') on
+        success, (None, 'missing') when the row is gone, (None, 'conflict')
+        when the new name already exists on the same persona+model OR on
+        the other kind anywhere in the persona."""
         sets, vals = ["updated_at=?"], [now_iso()]
         if new_name is not None:
             sets.append("name=?")
@@ -900,37 +1032,58 @@ class Store:
         if status is not None:
             sets.append("status=?")
             vals.append(status)
+        cond, cond_args = self._animation_match_sql(model_sha256)
         with self._lock:
             row = self.db.execute(
-                "SELECT * FROM animations WHERE persona_id=? AND "
-                "model_sha256=? AND name=?",
-                (persona_id, model_sha256, name)).fetchone()
+                f"SELECT * FROM animations WHERE persona_id=? AND name=? "
+                f"AND {cond}", [persona_id, name] + cond_args).fetchone()
             if row is None:
                 return None, "missing"
+            kind = row["kind"] if "kind" in row.keys() else KIND_KEYFRAMES
+            row_id, row_model = row["id"], row["model_sha256"]
+        # _name_conflict takes the lock itself: check it OUTSIDE this block
+        if (new_name is not None
+                and self._name_conflict(persona_id, new_name, row_model,
+                                        kind, exclude_id=row_id)):
+            return None, "conflict"
+        with self._lock:
             try:
                 self.db.execute(
                     f"UPDATE animations SET {','.join(sets)} WHERE id=?",
-                    (*vals, row["id"]))
+                    (*vals, row_id))
             except sqlite3.IntegrityError:
                 return None, "conflict"
             self.db.commit()
             row = self.db.execute("SELECT * FROM animations WHERE id=?",
-                                  (row["id"],)).fetchone()
+                                  (row_id,)).fetchone()
         return self._animation_dict(row), ""
 
     def delete_animation(self, persona_id: str, name: str,
                          model_sha256: str) -> dict | None:
-        """Delete by persona+model+name; returns the removed row or None."""
+        """Delete by persona+name on this model (or a model-independent
+        vrma row); returns the removed row or None. Drops the .vrma file."""
+        cond, cond_args = self._animation_match_sql(model_sha256)
         with self._lock:
             row = self.db.execute(
-                "SELECT * FROM animations WHERE persona_id=? AND "
-                "model_sha256=? AND name=?",
-                (persona_id, model_sha256, name)).fetchone()
+                f"SELECT * FROM animations WHERE persona_id=? AND name=? "
+                f"AND {cond}", [persona_id, name] + cond_args).fetchone()
             if row is None:
                 return None
             self.db.execute("DELETE FROM animations WHERE id=?", (row["id"],))
             self.db.commit()
+        self._drop_vrma_files([row])
         return self._animation_dict(row)
+
+    def _drop_vrma_files(self, rows) -> None:
+        """Best-effort removal of the .vrma blobs of these DB rows."""
+        for row in rows:
+            keys = row.keys()
+            rel = row["vrma_file"] if "vrma_file" in keys else ""
+            if rel:
+                try:
+                    self._vrma_path(rel).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ── long-term memory facts (docs/WALK_MEMORY.md M) ─────────────────
     # scope: "user" (shared across personas) or "persona:<id>" (private note)

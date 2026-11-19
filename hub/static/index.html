@@ -299,11 +299,12 @@
       </div>
       <div id="alist" style="margin-top:10px"></div>
       <p class="hint">Moves she invented herself — just ask in Chat ("make up a little victory
-        dance"). Animations belong to one VRM model: rows tagged <b>other model</b> were made for
-        a different avatar and only become playable when she wears it again (ask her to
-        <b>adapt</b> one). <b>Keep</b> makes a draft permanent so she can use it any time
-        (<code>[act:name]</code>); <b>Preview</b> tells the connected clients to perform it right
-        now and needs a client build with custom-animation playback.</p>
+        dance"). Rows tagged <b>generated</b> are real generated clips (motion service) and play
+        on <b>every</b> avatar; hand-authored ones belong to one VRM model — rows tagged
+        <b>other model</b> were made for a different avatar and only become playable when she
+        wears it again (ask her to <b>adapt</b> one). <b>Keep</b> makes a draft permanent so she
+        can use it any time (<code>[act:name]</code>); <b>Preview</b> tells the connected clients
+        to perform it right now and needs a client build with custom-animation playback.</p>
       <div class="err" id="aerr"></div>
       <p class="hint" id="apreviewnote" hidden></p>
     </div>
@@ -563,6 +564,17 @@
       <button class="btn small" id="spdevices">Refresh devices</button>
       <div class="err" id="sp-err"></div>
       <div class="hint" id="sp-ok"></div>
+
+      <!-- Motion service (docs/SELF_ANIMATION.md Round M2): read-only
+           state card. RIKO_MOTION_URL / RIKO_MOTION_KEY are server env —
+           the key never reaches this page, only configured/healthy. -->
+      <h2 style="margin-top:14px">Motion service <span class="chip" id="mo-status">…</span></h2>
+      <p class="hint">Text-to-motion generation on the GPU box (MoMask → .vrma clip): while
+        <b>healthy</b>, she gets the <b>generate_animation</b> tool and invents real generated
+        moves that play on <b>every</b> avatar (no adapt needed). Configured with the hub
+        server's env vars <code>RIKO_MOTION_URL</code> + <code>RIKO_MOTION_KEY</code> — not
+        editable here. <b>healthy</b> = the service passed its health check within the last
+        minute; she may also be told to try again shortly while its GPU is busy.</p>
     </div>
   </section>
 
@@ -1316,6 +1328,9 @@ function snapSettings() {
 async function loadSettings() {
   try {
     const s = await api("/api/settings");
+    const mo = s.motion || {};
+    $("mo-status").textContent = !mo.configured ? "not configured"
+      : (mo.healthy ? "configured · healthy" : "configured · offline");
     const llm = s.llm;
     const src = s.llm_source || {};
     const defBase = ((s.defaults || {}).llm || {}).base_url || "";
@@ -1937,12 +1952,17 @@ async function loadAnimations() {
       ? `${r.animations.length} total · ${r.animations.filter((a) => a.status === "kept").length} kept` : "";
     $("alist").innerHTML = r.animations.map((a) => {
       const m = encodeURIComponent(a.model_sha256 || "");
+      const vrma = a.kind === "vrma";
       return `<div class="msg ai">🕺 <b>${esc(a.name)}</b>` +
         ` <span class="chip">${esc(a.status)}</span>` +
-        (a.model_sha256 === r.model_sha256 ? ""
+        (vrma ? ' <span class="chip">generated · every model</span>'
+          : a.model_sha256 === r.model_sha256 ? ""
           : ` <span class="chip">other model ${esc((a.model_sha256 || "").slice(0, 8))}</span>`) +
         `<div class="meta">${esc(a.description || "")} · ${esc(a.duration_s)}s` +
-        (a.loop ? " · loops" : "") + ` · model ${esc((a.model_sha256 || "").slice(0, 12))}</div>` +
+        (a.loop ? " · loops" : "") +
+        (vrma ? " · generated clip (works on every avatar)"
+              : ` · model ${esc((a.model_sha256 || "").slice(0, 12))}`) +
+        `</div>` +
         `<button class="btn small apreview" data-name="${esc(a.name)}" data-model="${m}">Preview</button> ` +
         (a.status === "draft"
           ? `<button class="btn small akeep" data-name="${esc(a.name)}" data-model="${m}">Keep</button> ` : "") +

@@ -36,6 +36,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import emotion as _emotion
     from . import intents as _intents
     from . import memory as _memory
+    from . import motion_client as _motion
     from . import reading as _reading
     from . import speech as _speech
     from . import touch as _touch
@@ -64,6 +65,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import emotion as _emotion  # type: ignore[no-redef]
     import intents as _intents  # type: ignore[no-redef]
     import memory as _memory  # type: ignore[no-redef]
+    import motion_client as _motion  # type: ignore[no-redef]
     import reading as _reading  # type: ignore[no-redef]
     import speech as _speech  # type: ignore[no-redef]
     import touch as _touch  # type: ignore[no-redef]
@@ -300,7 +302,8 @@ def create_app(data_dir, api_key: str | None = None,
                mcp_defaults: dict | None = None,
                timers_defaults: dict | None = None,
                location_defaults: dict | None = None,
-               spotify_defaults: dict | None = None) -> FastAPI:
+               spotify_defaults: dict | None = None,
+               motion_service=None) -> FastAPI:
     """Build the hub app over `data_dir` (SQLite + avatars live there).
 
     api_key None/empty disables auth. llm_defaults fills any LLM settings
@@ -328,6 +331,12 @@ def create_app(data_dir, api_key: str | None = None,
         store.set_version(1)
 
     brain = _brain.Brain()
+    # text-to-motion client (docs/SELF_ANIMATION.md Round M2): __main__
+    # builds it from RIKO_MOTION_URL / RIKO_MOTION_KEY; tests inject their
+    # own instance. Default (no injection): not configured → the
+    # generate_animation tool is never offered.
+    motion = motion_service if motion_service is not None \
+        else _motion.MotionService()
     llm_defaults = dict(llm_defaults or {})
     tts_defaults = dict(tts_defaults or {})
     tools_defaults = dict(tools_defaults or {})
@@ -834,6 +843,9 @@ def create_app(data_dir, api_key: str | None = None,
             "spotify": spotify_settings(),
             "spotify_source": spotify_source,
             "spotify_connected": spotify_hub.connected(),
+            # motion service (docs/SELF_ANIMATION.md Round M2): state only —
+            # configured/healthy, never the key, never the raw health payload
+            "motion": motion.status(),
             "defaults": {"llm": defaults_public,
                          "tts": default_tts(),
                          "tools": default_tools(),
@@ -1571,7 +1583,7 @@ def create_app(data_dir, api_key: str | None = None,
                 {"sha": lambda: anim_sha(pid),
                  "auto_keep": lambda: bool(
                      animations_settings().get("auto_keep"))},
-                anim_capture, events=events)
+                anim_capture, events=events, motion=motion)
             hub_specs += _timers.build_timer_specs(store, pid, turn_timers_api,
                                                    lambda: timer_capture)
             # music phase 1 (docs/SPOTIFY_NOTES.md): the spotify_* player
@@ -2175,12 +2187,32 @@ def create_app(data_dir, api_key: str | None = None,
                     _intents.TOOL_TALK_NUDGE,
                     "cited tool results without a tool call")
             # invent twin (docs/SELF_ANIMATION.md): "make up a dance"
-            # answered in words while create_animation sat offered.
-            elif (timer is None and "create_animation" in offered_names
-                  and _animations.detect_invent_request(text)):
+            # answered in words while the animation tools sat offered.
+            # Round M2: 'generate me a dance' joins the detector, and the
+            # nudge prefers generate_animation while the motion service is
+            # healthy (the tool itself is only offered then).
+            elif (timer is None
+                  and ("create_animation" in offered_names
+                       or "generate_animation" in offered_names)
+                  and (_animations.detect_invent_request(text)
+                       or _intents.detect_generate_request(text))):
                 guard_nudge, guard_why = (
-                    _intents.INVENT_NUDGE,
-                    "invent request without create_animation")
+                    _intents.MOTION_INVENT_NUDGE
+                    if "generate_animation" in offered_names
+                    else _intents.INVENT_NUDGE,
+                    "invent request without an animation tool")
+            # generated-move claim twin (Round M2): the reply CLAIMS a new
+            # move or dance ('I made up a little spin') while no animation
+            # tool ran this turn — call the tool or take the claim back.
+            elif (timer is None
+                  and ("create_animation" in offered_names
+                       or "generate_animation" in offered_names)
+                  and _intents.claims_generated_move(out["text"])):
+                guard_nudge, guard_why = (
+                    _intents.MOTION_INVENT_NUDGE
+                    if "generate_animation" in offered_names
+                    else _intents.INVENT_NUDGE,
+                    "claimed a new move without an animation tool")
         if guard_nudge:
             log.info("[turn] nudged: %s persona=%s", guard_why, pid)
             retry_msgs = messages + [
@@ -2715,13 +2747,21 @@ def create_app(data_dir, api_key: str | None = None,
             return err(404, f"no animation '{name}' on this model")
         action = {"name": name, "at": 0.0,
                   "type": "gesture", "custom": True, "preview": True}
-        # carry the animation inline too (SELF_ANIMATION.md): the page may
-        # not have refreshed its cache since this animation appeared
-        inline = _anim_tools.inline_animation_doc({
-            k: row[k] for k in ("name", "description", "duration_s", "loop",
-                                "ease", "keyframes") if k in row})
-        if inline is not None:
-            action["animation"] = inline
+        if row.get("kind") == _animations.KIND_VRMA:
+            # generated clip: the desktop downloads the file (cached by
+            # persona/name) instead of receiving keyframes inline
+            action["vrma_url"] = (f"/api/personas/{persona_id}/animations/"
+                                  f"{name}/vrma")
+            action["duration_s"] = row["duration_s"]
+            action["loop"] = row["loop"]
+        else:
+            # carry the animation inline too (SELF_ANIMATION.md): the page
+            # may not have refreshed its cache since this appeared
+            inline = _anim_tools.inline_animation_doc({
+                k: row[k] for k in ("name", "description", "duration_s",
+                                    "loop", "ease", "keyframes") if k in row})
+            if inline is not None:
+                action["animation"] = inline
         events.publish("action", persona_id=persona_id, emotion=None,
                        actions=[action])
         # honest delivery (the owner asked): the play only lands if a desktop
@@ -2735,7 +2775,28 @@ def create_app(data_dir, api_key: str | None = None,
             out["reason"] = "no desktop online"
         return out
 
-
+    @app.get("/api/personas/{persona_id}/animations/{name}/vrma")
+    def get_animation_vrma(persona_id: str, name: str):
+        """The stored .vrma bytes of a generated animation (Round M2).
+        Model-independent — no model parameter. Bearer-auth like every
+        /api/ route; the desktop downloads and caches by persona/name."""
+        if not store.persona_exists(persona_id):
+            return err(404, f"no persona '{persona_id}'")
+        n = _animations.normalize_name(name)
+        if not n:
+            return err(400, "name must match ^[a-z][a-z0-9_]{1,31}$")
+        data = store.get_animation_vrma(persona_id, n, "")
+        if data is None:
+            row = store.get_animation(persona_id, n, "")
+            if row is None:
+                return err(404, f"no generated (vrma) animation '{n}' for "
+                                "this persona")
+            return err(404, f"the stored clip file for '{n}' is missing on "
+                            "disk")
+        return Response(content=data, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store",
+                                 "Content-Disposition":
+                                     f'inline; filename="{n}.vrma"'})
 
     @app.get("/api/settings")
     def get_settings():
@@ -4160,6 +4221,8 @@ def create_app(data_dir, api_key: str | None = None,
 
     # ── standalone ──────────────────────────────────────────────────────
     app.state.store = store
+    app.state.events = events          # tests: publish/read the same ring
+    app.state.motion = motion          # tests: swap the motion service
     app.state.brain = brain
     app.state.mcp = mcp_manager
     app.state.persona_lock_for = persona_lock_for  # tests: hold it to force reason=busy
@@ -4261,7 +4324,16 @@ def main():
         "ha_url": os.getenv("RIKO_HA_URL", ""),
         "ha_token": os.getenv("RIKO_HA_TOKEN", ""),
     }
+    # text-to-motion (docs/SELF_ANIMATION.md Round M2): RIKO_MOTION_URL is
+    # the riko-motion base URL (eve), RIKO_MOTION_KEY its bearer token; both
+    # set = the generate_animation tool may be offered (health-gated).
+    motion_defaults = {
+        "url": os.getenv("RIKO_MOTION_URL", ""),
+        "key": os.getenv("RIKO_MOTION_KEY", ""),
+    }
     app = create_app(data_dir, api_key=os.getenv("RIKO_HUB_KEY") or None,
+                     motion_service=_motion.MotionService(
+                         motion_defaults["url"], motion_defaults["key"]),
                      llm_defaults=llm_defaults, tts_defaults=tts_defaults,
                      tools_defaults=tools_defaults, mcp_defaults=mcp_defaults,
                      location_defaults=location_defaults,
@@ -4276,6 +4348,7 @@ def main():
           f"tts={tts_defaults['base_url'] or '(off)'} "
           f"searxng={tools_defaults['searxng_url'] or '(off)'} "
           f"homeassistant={'on' if mcp_defaults['ha_url'] and mcp_defaults['ha_token'] else '(off)'} "
+          f"motion={motion_defaults['url'] or '(not configured)'} "
           f"mcp={'on' if mcp_available() else 'unavailable: mcp package not installed'}")
     uvicorn.run(app, host=host, port=port)
 

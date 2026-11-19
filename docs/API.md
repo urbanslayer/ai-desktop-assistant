@@ -252,6 +252,7 @@ history (your cursor may then jump *backwards*; if
 | `PUT /api/personas/{id}/animations/{name}` | edit `{name?, description?, status?}` (keep = `{"status":"kept"}`) |
 | `DELETE /api/personas/{id}/animations/{name}` | delete → `204` |
 | `POST /api/personas/{id}/animations/{name}/preview` | publish the play action to clients |
+| `GET /api/personas/{id}/animations/{name}/vrma` | the stored `.vrma` bytes of a generated animation (docs/SELF_ANIMATION.md Round M2; `application/octet-stream`, model-independent) |
 | `GET /` | web config page (no auth; asks for the key) |
 
 ### GET /api/health
@@ -836,6 +837,8 @@ is what the page PUTs as `settings.location`.
   "touch": {"mode": "quiet", "cooldown_s": 45, "max_per_10min": 4},   // docs/TOUCH.md
   "reading": {"max_upload_mb": 512},                   // docs/READ_ALOUD.md
   "animations": {"auto_keep": false},                                 // docs/SELF_ANIMATION.md
+  "motion": {"configured": true, "healthy": true},  // riko-motion (Round M2): READ-ONLY
+               // state; env-driven, the key is never returned here
   "switch_phrases": ["switch to", "change to", "become", "persona",
                      "talk to", "i want to talk to"],
   "timezone": "",                                  // saved override, "" = server zone
@@ -1573,7 +1576,52 @@ In replies, `[act:victory_dance]` resolves only against the persona's
 preview play action above. The five craft tools are listed under *Tools*;
 the web page has an **Animations** tab (Preview / Keep / Rename / Delete).
 Every change publishes `animations_changed`; a persona delete drops all of
-its animation rows.
+its animation rows (generated clips included — their files on disk go too).
+
+### Generated animations — VRMA clips (docs/SELF_ANIMATION.md Round M2)
+
+When the motion service is configured (env `RIKO_MOTION_URL` +
+`RIKO_MOTION_KEY`, see *Motion service* below), she can also **generate**
+real full-body motion from a text description. A generated row is a
+different **kind**: `kind:"vrma"`, `source:"motion"`, **no model hash** —
+the clip retargets to ANY avatar, so it lists (and plays) on every model
+of the persona, and `model_sha256` reads `null`:
+
+```bash
+curl -s -H "$AUTH" "$HUB/api/personas/riko/animations?model=any-sha-here"
+# {"model_sha256":"…","animations":[{…,
+#   "name":"gen_wave","description":"waves hello with the right hand",
+#   "duration_s":2.0,"loop":false,"kind":"vrma","source":"motion",
+#   "model_sha256":null,"status":"draft","keyframes":[]}, …]}
+#   every model-scoped listing includes the vrma rows.
+
+curl -s -H "$AUTH" "$HUB/api/personas/riko/animations/gen_wave/vrma" \
+  --output gen_wave.vrma
+# the stored binary glTF (.vrma) bytes; 404 for keyframe rows or a missing
+# file. The bytes live on disk under the hub data dir (animations/), never
+# in the DB row; the desktop downloads and caches by persona/name.
+
+curl -s -H "$AUTH" -X POST "$HUB/api/personas/riko/animations/gen_wave/preview"
+# publishes actions:[{"name":"gen_wave","at":0.0,"type":"gesture",
+#                     "custom":true,"preview":true,
+#                     "vrma_url":"/api/personas/riko/animations/gen_wave/vrma",
+#                     "duration_s":2.0,"loop":false}]
+#   a vrma preview carries vrma_url/duration_s/loop instead of an inline
+#   `animation` doc: the client fetches the clip (cached) before playing.
+#   The chat-turn generate_animation preview action has the SAME shape.
+```
+
+Names are unique per persona **across both kinds** (a `vrma` row blocks a
+keyframe row of the same name on any model and vice versa). PUT/DELETE and
+the keep/delete/list tools address vrma rows by name exactly like keyframe
+rows; `adapt_animation` on a generated clip answers that it **already works
+on every model** (nothing to copy). The web page's Animations tab tags such
+rows **generated · every model**. The hub-side prompt rewrite is
+deterministic ("waves hello" → "a person waves hello", ≤30 words, names
+stripped); the motion service itself (MoMask → VRMA, repo `motion/`) speaks
+`POST /generate {text, seconds, seed?, loop?}` → `{fps, frames, seconds,
+ms, vrma_b64}` with bearer auth, and refuses with `503 gpu busy` — which
+she reports as "try again shortly".
 
 ## Voice & audio (docs/VOICE.md)
 
@@ -1842,6 +1890,7 @@ Built-in hub tools:
 | `fetch_page` | GET a URL, extract readable text (title + paragraphs/heads/lists, ≤ 20 000 chars, ≤ 10 MB, ≤ 20 s). Refuses loopback/private IPs unless `allow_private_fetch` |
 | `get_time` | hub clock as ISO-8601 with UTC offset |
 | `create_animation` / `keep_animation` / `delete_animation` / `list_animations` / `adapt_animation` | custom animation craft (see *Custom animations* below); `delete_animation` defaults to `ask` |
+| `generate_animation` | text-to-motion generation (Round M2, docs/SELF_ANIMATION.md): saves a model-independent VRMA draft via the motion service and carries its preview. Offered ONLY while `RIKO_MOTION_URL`+`RIKO_MOTION_KEY` are set and the service's cached `/health` is ok (re-checked at most every 60 s); PREFERRED over `create_animation` for "make up / invent / generate a move" asks |
 | `spotify_play` / `spotify_control` / `spotify_now_playing` / `spotify_devices` / `spotify_transfer` / `spotify_like_current` / `spotify_playlists` | music over the Spotify Web API (see *Spotify* above); **not offered** until Spotify is configured, always listed for permissions |
 | `reading_list` | in-progress read-aloud bookmarks → `{message, items:[…]}` (see *Read aloud* above); reads the hub store only, never wakes a desktop |
 
@@ -2005,6 +2054,27 @@ Server** integration:
   the literal text `Bearer ${RIKO_HA_TOKEN}`; only the hub process, which
   reads `RIKO_HA_TOKEN` from its own environment at connect time, ever sees
   the value.
+
+## Motion service (`RIKO_MOTION_URL` + `RIKO_MOTION_KEY`, docs/SELF_ANIMATION.md Round M2)
+
+`RIKO_MOTION_URL` is the base URL of the `riko-motion` server (MoMask
+text-to-motion → VRMA, repo `motion/`) on the GPU box, e.g.
+`http://192.0.2.51:8003`; `RIKO_MOTION_KEY` is the bearer token that
+server expects (its own `.env`). Both set = **configured**; the hub then
+probes `GET /health` **at most once per 60 s** (cached either way, so a
+chat turn never serialises more than one probe) and offers the
+`generate_animation` tool only while that cached verdict is ok. Unset or
+unhealthy simply means the tool is not offered — nothing else changes.
+
+- `POST {RIKO_MOTION_URL}/generate` (bearer key) `{text, seconds, seed?,
+  loop?}` → `{fps, frames, seconds, ms, vrma_b64}`; `503 gpu busy` refusals
+  are reported to the model as "try again shortly". The hub is the only
+  client of this service; clients never call it.
+- `GET /api/settings` exposes `"motion": {"configured": …, "healthy": …}`
+  only — the URL is not echoed and the key never leaves the hub process
+  (the Settings page shows a Motion service card with that state).
+- Generated clips are stored hub-side (kind `vrma`, bytes on disk under
+  the hub data dir) — see *Generated animations — VRMA clips* above.
 
 ## Events long-poll
 

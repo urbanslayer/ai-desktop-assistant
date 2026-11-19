@@ -2,8 +2,8 @@
 
 Status: **round R1 started 2026-11-18** (owner: "start working on BACKLOG items 6, 7 and 9 overnight").
 Owner decisions from 2026-11-13 are in docs/BACKLOG.md item 9 and are binding here. The one open fork asked on
-2026-11-18 (where the bookmarks show on the web page) timed out: **default (owner skipped) = a "Reading"
-section in the History tab.** It is easy to move.
+2026-11-18 (where the bookmarks show on the web page) timed out, so it shipped as a "Reading" section in the History tab; **owner confirmed 2026-11-19: "history is
+fine".**
 
 ## What the owner gets
 
