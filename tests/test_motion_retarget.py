@@ -19,6 +19,16 @@ def q_rot(axis: tuple[float, float, float], deg: float) -> np.ndarray:
     return np.concatenate([ax * math.sin(a), [math.cos(a)]])  # xyzw
 
 
+def test_a_pose_rest_matches_vrm_rigs():
+    """Canonical rest must mirror VRM humanoid rest: arms hang ~38 deg
+    below horizontal, so identity local quats leave the rig at its own rest
+    (loader writes samples straight onto rig bones)."""
+    j0 = R.fk_pose({})
+    # j indices: 13/14 shoulder joints, 20/21 hand tips
+    assert j0[20, 1] - j0[13, 1] < -0.30  # left hand under left shoulder
+    assert j0[21, 1] - j0[14, 1] < -0.30
+
+
 def test_rest_pose_is_identity():
     j0 = R.fk_pose({})
     tr = R.joints_to_tracks(np.stack([j0] * 8))
@@ -68,7 +78,7 @@ def _random_pose(rng: np.random.default_rng, max_deg: float) -> dict:
             continue
         if bone.endswith("Shoulder"):  # twist only (the invisible DOF)
             side = 1 if bone.startswith("left") else -1
-            pose[bone] = q_rot((side, 0, 0), rng.uniform(-25, 25))
+            pose[bone] = q_rot((side * 0.788, -0.6157, 0), rng.uniform(-25, 25))
             continue
         if bone.endswith("LowerArm") or bone.endswith("LowerLeg"):
             # bend about the exact anatomical hinge axis used by the IK
@@ -91,7 +101,7 @@ _FULL_BONES = [
 # direction-only bones: world direction to compare = FK world_rot @ axis
 _DIR_AXIS = {
     "spine": (0, 1, 0), "chest": (0, 1, 0), "neck": (0, 1, 0),
-    "leftHand": (1, 0, 0), "rightHand": (-1, 0, 0),
+    "leftHand": (0.788, -0.6157, 0), "rightHand": (-0.788, -0.6157, 0),
 }
 # direction computed directly from FK joint differences (bone -> (child, frm))
 _DIR_JOINTS = {
