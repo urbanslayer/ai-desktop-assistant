@@ -402,7 +402,7 @@ def _clean_doc(name="victory_dance"):
     return clean
 
 
-def test_schema_version_is_11():
+def test_schema_version_matches_store():
     from hub.store import SCHEMA_VERSION
     assert SCHEMA_VERSION == 12
 
