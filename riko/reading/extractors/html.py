@@ -26,6 +26,7 @@ class _BlockParser(HTMLParser):
         self._table_rows = 0
         self._buf: list[str] = []
         self._in_block = False
+        self._inline_skip = 0   # inside <sup>/<sub>: footnote marks, dropped
 
     def _flush(self):
         text = " ".join("".join(self._buf).split())
@@ -55,12 +56,16 @@ class _BlockParser(HTMLParser):
             self._table_rows += 1
             return
         if tag in _INLINE_SKIP:
+            self._inline_skip += 1
             return
         if tag in _BLOCK or tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self._flush()
             self._in_block = True
 
     def handle_endtag(self, tag):
+        if tag in _INLINE_SKIP:
+            self._inline_skip = max(0, self._inline_skip - 1)
+            return
         if tag in _SKIP:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
@@ -89,7 +94,8 @@ class _BlockParser(HTMLParser):
             self._flush()
 
     def handle_data(self, data):
-        if self._skip_depth or self._pre_depth or self._table_depth:
+        if (self._skip_depth or self._pre_depth or self._table_depth
+                or self._inline_skip):
             return
         if data:
             self._buf.append(data)

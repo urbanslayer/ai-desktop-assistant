@@ -28,6 +28,8 @@ def install(cfg, *, session=None, sense=None, runtime=None, manager=None,
     from . import sources as sources_mod
 
     rcfg = load_config(cfg or {})
+    if not rcfg.get("enabled", True):
+        return None
     hub = hub or hub_client_mod.get()
 
     if manager is None:

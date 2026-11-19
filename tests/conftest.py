@@ -32,6 +32,11 @@ os.environ.setdefault("RIKO_APP_STATE_DIR", os.path.join(_TEST_STATE_ROOT, "apps
 os.environ.setdefault("RIKO_ROAM_STATE", os.path.join(_TEST_STATE_ROOT, "roam_x.json"))
 os.environ.setdefault("RIKO_CONFIG_DIR", os.path.join(_TEST_STATE_ROOT, "config"))
 os.environ.setdefault("RIKO_AVATAR_CACHE", os.path.join(_TEST_STATE_ROOT, "avatars"))
+# read-aloud (docs/READ_ALOUD.md): uploads/downloads cache + the offline
+# bookmark pending file (via RIKO_APP_STATE_DIR above) never touch the
+# owner's ~/.cache/riko or ~/.config/riko.
+os.environ.setdefault("RIKO_READING_CACHE",
+                      os.path.join(_TEST_STATE_ROOT, "reading_cache"))
 # Belt and braces: anything resolving XDG_CONFIG_HOME/riko also lands in
 # the throwaway dir instead of the owner's ~/.config/riko.
 os.environ.setdefault("XDG_CONFIG_HOME", os.path.join(_TEST_STATE_ROOT, "xdg"))

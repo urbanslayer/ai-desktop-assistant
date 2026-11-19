@@ -2,8 +2,19 @@
 
 from __future__ import annotations
 
+import re
+
 from ._base import (Chapter, Extractor, clean_ws, is_heading_line, para,
                     stream_lines, strip_footnote_marks)
+
+# lone page furniture ("Page 5", "- 12 -", "3/240") is dropped per contract
+_PAGE_LINE = re.compile(
+    r"^\s*(?:[-–—\s]*\d{1,5}[-–—\s]*|page\s+\d+(?:\s+of\s+\d+)?"
+    r"|\d+\s*/\s*\d+)\s*$", re.IGNORECASE)
+
+
+def _is_page_line(line: str) -> bool:
+    return bool(_PAGE_LINE.match(line))
 
 
 def _paragraph_iter(path):
@@ -24,6 +35,8 @@ def _paragraph_iter(path):
         stripped = line.strip()
         if not stripped:
             yield from flush()
+            continue
+        if _is_page_line(stripped):
             continue
         if is_heading_line(stripped):
             yield from flush()
@@ -65,7 +78,7 @@ def _range_iter(path, start, end):
         s = line.strip()
         if is_heading_line(s):
             yield para(s, "heading")
-        elif s:
+        elif s and not _is_page_line(s):
             yield from _flow([s])
 
 

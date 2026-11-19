@@ -137,6 +137,8 @@ class EpubExtractor(Extractor):
                 {(doc_index[h], t) for t, h in toc_clean
                  if h in doc_index}.union({(0, "Front matter")}))
             # drop the placeholder if a real entry owns the first doc
+            if any(i == 0 and t != "Front matter" for i, t in bounds):
+                bounds = [(i, t) for i, t in bounds if t != "Front matter"]
             entries = [(i, t) for i, t in bounds]
             for n, (start, title) in enumerate(entries):
                 end = entries[n + 1][0] if n + 1 < len(entries) else len(docs)

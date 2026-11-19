@@ -25,6 +25,8 @@ _PREFORMATTED = {_TEXT + "p"}
 
 def _collect_text(el, skip=_SKIP_TAGS) -> str:
     pieces: list[str] = []
+    if el.text:
+        pieces.append(el.text)
     stack = [(el, iter(el))]
     # manual DFS so we can skip note subtrees without recursion limits
     while stack:

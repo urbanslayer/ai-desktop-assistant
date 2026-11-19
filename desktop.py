@@ -1207,6 +1207,65 @@ def build_dictation_action(menu, typing_svc, apply_toggle):
     return action
 
 
+def build_reading_menu(parent_menu, control_fn, state_fn, keys=None):
+    """The tray's 'Reading' submenu (docs/READ_ALOUD.md): exists only while
+    a reading session is open ('reading-ui:<state>' shows it, see
+    reading_menu_update). Built apart from main() so an offscreen Qt test
+    can drive the real slots. control_fn(action) runs the control OFF the
+    Qt thread — a hub save while the hub is down can take seconds and the
+    tray must not freeze; state_fn() -> 'reading'|'paused'|'idle'."""
+    keys = keys or {}
+
+    def hint(action):
+        return f"  ({keys[action]})" if keys.get(action) else ""
+
+    parts = {"hints": {a: hint(a) for a in
+                       ("read_toggle", "read_stop", "read_next_chapter",
+                        "read_prev_chapter")}}
+    reading_menu = QMenu("Reading", parent_menu)
+    title = reading_menu.addAction("—")
+    title.setEnabled(False)
+    toggle = QAction("Pause" + parts["hints"]["read_toggle"], reading_menu)
+    stop = QAction("Stop" + parts["hints"]["read_stop"], reading_menu)
+    nxt = QAction("Next chapter" + parts["hints"]["read_next_chapter"],
+                  reading_menu)
+    prv = QAction("Previous chapter" + parts["hints"]["read_prev_chapter"],
+                  reading_menu)
+
+    def run(action):
+        threading.Thread(target=lambda: control_fn(action),
+                         daemon=True, name="riko-reading-tray").start()
+
+    toggle.triggered.connect(
+        lambda checked=False: run(
+            "pause" if state_fn() == "reading" else "resume"))
+    stop.triggered.connect(lambda checked=False: run("stop"))
+    nxt.triggered.connect(lambda checked=False: run("next_chapter"))
+    prv.triggered.connect(lambda checked=False: run("previous_chapter"))
+    parts.update(menu=reading_menu, title=title, toggle=toggle,
+                 stop=stop, next=nxt, prev=prv)
+    parent_menu.addMenu(reading_menu)
+    reading_menu.menuAction().setVisible(False)  # until a session exists
+    return parts
+
+
+def reading_menu_update(parts, state, status):
+    """Reflect a 'reading-ui:<state>' command on the submenu (Qt thread)."""
+    try:
+        parts["menu"].menuAction().setVisible(state != "idle")
+    except Exception:  # noqa: BLE001 — menu torn down mid-quit
+        pass
+    st = status or {}
+    if st.get("title"):
+        parts["title"].setText(
+            f"{st['title']} — chapter {int(st.get('chapter_index', 0)) + 1}/"
+            f"{int(st.get('chapters_total', 1))}, "
+            f"{round(float(st.get('progress', 0)) * 100)}%")
+    parts["toggle"].setText(
+        ("Pause" if state == "reading" else "Resume")
+        + parts["hints"].get("read_toggle", ""))
+
+
 def sync_name_gate_action(action, session):
     """Keep the 'Only when I say her name' tick honest: checked from the
     session's state, enabled only while always-listen runs (the name gate
@@ -1702,20 +1761,9 @@ def main():
         elif cmd.startswith("reading-ui:"):  # read-aloud state → the tray
             # submenu (docs/READ_ALOUD.md): shown only while a session exists
             state = cmd.partition(":")[2]
-            try:
-                reading_menu.menuAction().setVisible(state != "idle")
-            except Exception:  # noqa: BLE001
-                pass
-            if reading_svc is not None:
-                st = reading_svc.status()
-                if st.get("title"):
-                    reading_title_action.setText(
-                        f"{st['title']} — chapter "
-                        f"{int(st.get('chapter_index', 0)) + 1}/"
-                        f"{int(st.get('chapters_total', 1))}, "
-                        f"{round(float(st.get('progress', 0)) * 100)}%")
-                reading_toggle_action.setText(
-                    "Pause" if state == "reading" else "Resume")
+            reading_menu_update(
+                reading_parts, state,
+                reading_svc.status() if reading_svc is not None else None)
         elif cmd == "reset-size":  # tray Reset size: the page resets scale +
             # camera and POSTs scale 1.0 back through /control/avatar-scale
             win.js("window.riko && riko.resetSize && riko.resetSize()")
@@ -2427,43 +2475,12 @@ def main():
     menu.addAction(dictation_action)
     menu.addAction(stop_typing_action)
     menu.addMenu(touch_menu)
-    # ── Read-aloud (docs/READ_ALOUD.md): a submenu that exists only while a
-    # reading session is open; 'reading-ui:<state>' shows/updates it (see
-    # on_command). Toggle/stop reuse the same control path as the shortcuts. ──
-    reading_menu = QMenu("Reading", menu)
-    reading_title_action = reading_menu.addAction("—")
-    reading_title_action.setEnabled(False)
-    reading_toggle_action = QAction("Pause", reading_menu)
-    reading_stop_action = QAction("Stop", reading_menu)
-    reading_next_ch_action = QAction("Next chapter", reading_menu)
-    reading_prev_ch_action = QAction("Previous chapter", reading_menu)
-    for _a, _act in ((reading_toggle_action, "read_toggle"),
-                     (reading_stop_action, "read_stop"),
-                     (reading_next_ch_action, "read_next_chapter"),
-                     (reading_prev_ch_action, "read_prev_chapter")):
-        if sc.get(_act):
-            _a.setText(f"{_a.text()}{hint(_act)}")
-
-    def _reading_run(action):
-        """Tray read controls run off the Qt thread — a hub save while the
-        hub is down can take seconds and the tray must not freeze."""
-        if reading_svc is None:
-            return
-        threading.Thread(target=lambda: reading_svc.control(action),
-                         daemon=True, name="riko-reading-tray").start()
-
-    reading_toggle_action.triggered.connect(
-        lambda checked=False: _reading_run(
-            "pause" if (reading_svc and reading_svc.state == "reading")
-            else "resume"))
-    reading_stop_action.triggered.connect(
-        lambda checked=False: _reading_run("stop"))
-    reading_next_ch_action.triggered.connect(
-        lambda checked=False: _reading_run("next_chapter"))
-    reading_prev_ch_action.triggered.connect(
-        lambda checked=False: _reading_run("previous_chapter"))
-    menu.addMenu(reading_menu)
-    reading_menu.menuAction().setVisible(False)  # until a session exists
+    # ── Read-aloud (docs/READ_ALOUD.md): submenu appears with the session ──
+    reading_parts = build_reading_menu(
+        menu,
+        control_fn=lambda a: reading_svc.control(a) if reading_svc else None,
+        state_fn=lambda: reading_svc.state if reading_svc else "idle",
+        keys=sc)
     if reading_svc is not None:
         reading_svc.on_state_change = lambda state: bridge.command.emit(
             f"reading-ui:{state}")
