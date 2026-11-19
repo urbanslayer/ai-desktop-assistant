@@ -282,11 +282,20 @@ CTL_MATCH = [
     ("skip to chapter twenty-second", ("goto_chapter", 22)),
     ("where are we in the book", "where"),
     ("where did we stop reading", "where"),
+    # review R1 finding 3: chapter-skip phrasings are next_chapter
+    ("Skip this chapter", "next_chapter"),
+    ("skip the chapter", "next_chapter"),
+    ("skip to the next chapter", "next_chapter"),
+    ("skip a chapter", "next_chapter"),
 ]
 CTL_SPARE = ["pause the movie", "stop talking", "did you pause it",
              "resume the game", "what are you reading",
              "I read a book yesterday", "where are we going with this",
-             "tell me a story about a book", "read me a story"]
+             "tell me a story about a book", "read me a story",
+             # review R1 finding 1: music phrasing never matches reading
+             "pause the music", "stop the music", "next song",
+             "skip this track", "skip", "next", "resume the music",
+             "play", "pause spotify", "resume playback"]
 START_MATCH = [
     ("read me Dune", {"query": "Dune"}),
     ("Okay Furina, read aloud ~/Books/dune.epub",
@@ -300,12 +309,32 @@ START_MATCH = [
      {"query": "Trips/Lisbon.md", "from_start": True}),
     ("read /home/user/books/dune.epub chapter five",
      {"path": "/home/user/books/dune.epub", "chapter": 5}),
+    # review R1 finding 4: note -> obsidian hint, stripped connector;
+    # Kate object phrasings -> kate; file/document -> file only with a
+    # path-like or filename-like object
+    ("Okay Furina, read me my note about the trip.",
+     {"source": "obsidian", "query": "trip"}),
+    ("read my obsidian note about lisbon",
+     {"source": "obsidian", "query": "lisbon"}),
+    ("read the note on home insurance",
+     {"source": "obsidian", "query": "home insurance"}),
+    ("what's open in Kate", {"source": "kate"}),
+    ("read the file report.pdf", {"source": "file", "query": "report.pdf"}),
+    ("read the document dune.epub", {"source": "file",
+                                     "query": "dune.epub"}),
 ]
 START_SPARE = ["I read a book yesterday", "what are you reading?",
                "have you read Dune", "read the room", "stop and just chat",
                "did I read that", "reading is fun",
                "can you read the news tomorrow", "read the news later",
-               "what chapter are we on", "pause"]
+               "what chapter are we on", "pause",
+               # review R1 finding 2: generic creative asks — she makes
+               # those up herself, no read-aloud pre-act
+               "Read me a story.", "read me a poem", "read me a joke",
+               "read me something", "read me anything",
+               "read me something nice", "read me a funny story",
+               "read me a short story", "read me the story",
+               "read a joke to me", "read me some poetry"]
 
 
 @pytest.mark.parametrize("text,expect", CTL_MATCH)

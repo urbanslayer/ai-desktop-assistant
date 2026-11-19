@@ -1314,6 +1314,7 @@ _RD_CONTROLS = [
         r"|go\s+back\s+a\s+paragraph)$", re.IGNORECASE)),
     ("next_chapter", re.compile(
         r"^(?:next\s+chapter|skip\s+to\s+(?:the\s+)?next\s+chapter"
+        r"|skip\s+(?:this|the|my|a|one)?\s*chapter"
         r"|advance\s+(?:the\s+)?chapter|chapter\s+forward)$",
         re.IGNORECASE)),
     ("previous_chapter", re.compile(
@@ -1370,6 +1371,25 @@ def detect_reading_control(text: str, vocative_names=()) -> dict | None:
     return None
 
 
+# Review R1 finding 1: a control phrase without a reading noun ('Pause.',
+# 'resume it', 'skip ahead') is ambiguous with music/other domains — the
+# server pre-acts it only over a live reading session (hub.reading.
+# control_gate_ok + the store's newest bookmark). Phrases that name the
+# object ('pause the book', 'next chapter') always pre-act.
+_RD_CONTROL_NOUN = re.compile(
+    r"\b(?:reading|read|book|books|chapter|chap|part|paragraph|story"
+    r"|stories|narration|audiobook|novel|document|article|page)\b",
+    re.IGNORECASE)
+
+
+def reading_control_has_noun(text: str, vocative_names=()) -> bool:
+    """True when the control phrase names a reading object explicitly
+    ('pause the book', 'skip this chapter'); False for bare verbs
+    ('Pause.', 'resume it', 'skip ahead')."""
+    return bool(_RD_CONTROL_NOUN.search(
+        normalize_reading_text(text, vocative_names)))
+
+
 # start gate: the verb leads the normalised message
 _RD_START_GATE = re.compile(
     r"^(?:read|narrate|recite|carry\s+on\s+with|continue\s+reading"
@@ -1405,6 +1425,34 @@ _RD_FUTURE = re.compile(
     r"|if\b|next\s+(?:week|month|time|year)|in\s+\d+\s*(?:min|hour|day"
     r"|week))\b", re.IGNORECASE)
 
+# Review R1 finding 2: generic creative asks — "Read me a story", "read me
+# something nice" — she makes those up herself; a bare read verb + article
+# + creative noun with NO title/path/note/file/chapter cue is chat, not a
+# read-aloud session. Full-object match only: "a story about whales" keeps
+# its query.
+_RD_GENERIC_ASK = re.compile(
+    r"^(?:(?:a|an|one|some|any|the)\s+)?"
+    r"(?:(?:nice|funny|good|great|short|long|new|old|bedtime|scary"
+    r"|random|cool|interesting|weird|happy|fairy|quick|little)[\s-]+)*"
+    r"(?:story|stories|tale|tales|joke|jokes|poem|poems|poetry|song|songs"
+    r"|something|anything|thing)"
+    r"(?:\s+(?:nice|funny|good|great|short|new|bedtime))?$",
+    re.IGNORECASE)
+
+# Review R1 finding 4: source hints. A note object names Obsidian; a
+# file/document object is source 'file' only with a path- or filename-like
+# target; the Kate shapes stay with the kate matcher.
+_RD_NOTE_CUE = re.compile(
+    r"\b(?:my|the|this|that|a|an|one|our)\s+(?:obsidian\s+)?note\b"
+    r"|\bobsidian\s+note\b", re.IGNORECASE)
+_RD_FILE_CUE = re.compile(r"\b(?:file|document)\b", re.IGNORECASE)
+# 'what's open in Kate' = "read what's open in Kate" — question-shaped but
+# an imperative ask in practice, and 'what' would otherwise trip the shared
+# request negatives.
+_RD_WHATS_KATE = re.compile(
+    r"^what(?:['\u2019]?s|\s+is)?\s+(?:the\s+)?(?:file\s+|doc\s+"
+    r"|document\s+)?open(?:ed)?\s+in\s+kate\b", re.IGNORECASE)
+
 
 def detect_reading_start(text: str, vocative_names=()) -> dict | None:
     """The read-aloud START the message imperatively asks for (or None):
@@ -1416,9 +1464,15 @@ def detect_reading_start(text: str, vocative_names=()) -> dict | None:
     raw = str(text or "").strip()
     if not raw:
         return None
+    norm0 = normalize_reading_text(raw, vocative_names).strip()
+    if _RD_WHATS_KATE.match(norm0):
+        # 'what's open in Kate' names no object: the Kate document IS the
+        # ask (checked before the shared negatives, which reject 'what').
+        return {"query": None, "path": None, "source": "kate",
+                "chapter": None, "from_start": bool(_RD_FROM_START.search(norm0))}
     if _REQUEST_NEGATIVES.search(raw):
         return None
-    norm = normalize_reading_text(raw, vocative_names).strip()
+    norm = norm0
     if not norm or _REQUEST_NEGATIVES.search(norm):
         return None
     if not _RD_START_GATE.match(norm):
@@ -1459,6 +1513,15 @@ def detect_reading_start(text: str, vocative_names=()) -> dict | None:
             pass
     if _RD_KATE.search(norm):
         out["source"] = "kate"
+    elif (_RD_NOTE_CUE.search(norm) and not out["path"]
+          and not rel_token):
+        # 'my note about the trip' is an Obsidian note (the vault is the
+        # note store); an explicit doc token (Trips/Lisbon.md) stays auto
+        out["source"] = "obsidian"
+    elif _RD_FILE_CUE.search(norm) and (out["path"] or rel_token):
+        # 'the file <x>' only pins the source when <x> is path-like or
+        # filename-like; 'the file about the trip' keeps the fuzzy order
+        out["source"] = "file"
     # the title/object: strip the verb phrase, pronoun shells, path and
     # chapter clause; what reads as a name is the query
     obj = norm
@@ -1474,10 +1537,15 @@ def detect_reading_start(text: str, vocative_names=()) -> dict | None:
     obj = re.sub(r"\b(?:chapter|chap|part)\s*(?:no\.?\s*|#)?\s*\d{1,3}\b",
                  " ", obj, flags=re.IGNORECASE)
     obj = re.sub(r"\b(?:from\s+(?:the\s+)?(?:start|beginning)|from\s+scratch"
-                 r"|again\s+from|open(?:ed)?|currently|actively?\b|tab"
+                 r"|\bagain\s+from|open(?:ed)?|currently|actively?\b|tab"
                  r"|in\s+kate|kate|please|now|aloud|the\s+uploaded"
                  r"|uploaded|read|reading|rest|on)\b", " ", obj,
                  flags=re.IGNORECASE)
+    if out["source"] == "obsidian":
+        # 'my note about the trip' → query 'trip': the connector and the
+        # word 'note' are not part of the note title (finding 4)
+        obj = re.sub(r"\b(?:about|regarding|called|named|titled|obsidian"
+                     r"|note|notes)\b", " ", obj, flags=re.IGNORECASE)
     obj = re.sub(r"[,.!?\"`'~]+", " ", obj)
     obj = re.sub(r"\s+", " ", obj).strip(" .,!?\"'`")
     prev = None
@@ -1487,6 +1555,10 @@ def detect_reading_start(text: str, vocative_names=()) -> dict | None:
                      "", obj, flags=re.IGNORECASE).strip()
     if rel_token and not out["path"]:
         obj = rel_token  # keep the document token exactly
+    if (obj and out["source"] is None and not out["path"]
+            and rel_token is None and out["chapter"] is None
+            and _RD_GENERIC_ASK.fullmatch(obj)):
+        return None    # generic creative ask: she makes one up (finding 2)
     if resume_book and not obj:
         out["source"] = "bookmark"
     if obj and not out["path"]:
