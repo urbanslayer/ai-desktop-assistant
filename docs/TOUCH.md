@@ -387,8 +387,11 @@ monitor-edge behaviour unchanged.
   in screen px) by ≥ `sit_window_min_overlap` (default 40 px) on each side of the hips centre — i.e. the hips
   centre sits at least 40 px inside the window's left/right edges — and whose top edge lies inside her monitor's
   usable rect. Convert to window CSS px like `edge_y_from_hypr` (scale divided).
-- **Pick**: the highest candidate edge at or below her hips minus `sit_delta` (the nearest surface under her);
-  the monitor bottom is always the last candidate. A window that overlaps HER window entirely (she is in front
+- **Pick** (revised 2026-11-19 after the owner's live test — see "Live fix" below): a window edge is a sit
+  candidate while her hips are inside its **landing band** `[edge − sit_delta, edge + drop_through)`, or when
+  the hips CROSSED the edge downward since the previous tick (previous hips above `edge − sit_delta`, current
+  hips below it — the 4 Hz tick can't be relied on to catch the hips inside an 8 px band). Among candidates pick
+  the edge nearest her hips; the monitor bottom is always the last candidate. A window that overlaps HER window entirely (she is in front
   of a maximised/tiled window) still counts — that's the normal tiled layout.
 - **Geometry only:** window titles/classes are never logged, sent to the hub or shown; the tool log stays
   untouched. Works with desktop awareness off (it reads no titles), and `desktop.touch.sit_on_windows`
@@ -406,3 +409,15 @@ monitor-edge behaviour unchanged.
 `riko/touch_desk.py`, `desktop.py` (SitEdgeMonitor), `character_config.yaml` `desktop.touch` keys
 (`sit_on_windows`, `drop_through`, `sit_window_poll_s`, `sit_window_min_overlap`), `tests/test_touch_*`,
 `tests/fixtures/hypr_*`, README touch section → **T2-sit** child. Nothing in `client/**` or `hub/**`.
+
+### Live fix (owner report 2026-11-19)
+
+Owner: "she started sitting, as it seemed like she was near the top edge of a window. I moved her, and now she
+will not sit back down on that window." Cause in the first contract's own rule: an edge only counted while it was
+at or below `hips − sit_delta`, i.e. the hips had to be caught by a 4 Hz tick within 8 px ABOVE the edge; a drag
+that carries the hips past the edge between two ticks never sits, so the first sit was luck. Plus the "slipped
+edge stays gone until a new drag window" rule must not outlive the drag that slipped (any release = a new
+window). Required: crossing detection + landing band as above, slipped edges re-enabled on release, and a drag
+replay test with REALISTIC hips traces (hips samples 250 ms apart moving 40–200 px per tick across the edge,
+both directions, several speeds) proving: sits on every downward crossing, never on an upward pass, re-sits on
+the same window after standing/slipping/re-dragging, and today's monitor-edge behaviour unchanged.
