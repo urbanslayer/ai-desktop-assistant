@@ -517,10 +517,50 @@ humanoid VRMA. One file plays on every model, so Tier-2 animations need no per-m
    wave/stretch, feet within 3 cm of the floor except during the hop, no bone flips (frame-to-frame rotation
    jump < 40°), facing preserved (character-forward from toes/eyes landmarks).
 
-### Round M2 (after M1 review) — plan
+### Round M1 result (merged 2026-11-19, c20b6b0)
 
-Hub tool `generate_animation(name, description, seconds?)` (act / ALWAYS; offered only when the motion service
-is configured and healthy) → calls the service → stores the VRMA as a `kind: "vrma"` animation row (draft, same
-preview/keep/delete/rename flow, model-independent) → desktop cache serves it to the page, which registers it in
-the director's playable library like VRMA drop-ins. Plus web page tag "generated", tools-log entry, an
-`animations_changed` event on every path (route AND tool).
+Service live on eve (`riko-motion`, :8003, cuda, ~0.5 s warm per clip, ~1 GB VRAM peak delta). The five prompts
+generate and play on sample/Furina/Jahoda (14/15 gate cells). Reviewer's look at the contact sheets: wave reads
+as a right-hand wave on all three rigs; bow and hop read correctly; **stretch never gets the arms above the head**
+(they stop at about T-pose height); spin lifts a leg high and the toes sink ~3-4 cm. The writer currently bakes
+an A-pose (~38°) rest offset, because the clip landed ~45° low on every rig. That points at how the page APPLIES
+VRMA clips (`motion.playGesture` with a clip), not at VRMA itself, so it is fixed properly in M2.
+
+### Round M2 — integration + correctness (contract)
+
+**Seam (both children implement literally):**
+- Hub animation rows gain `kind: "keyframes" | "vrma"` (existing rows = keyframes). A vrma row has `name,
+  description, duration_s, loop, status (draft|kept), created_at, source: "motion"`, and **no model hash** (VRMA
+  retargets to any model, so it is listed for every model of the persona: `?model=current|all|<sha>` include it).
+- `GET /api/personas/{id}/animations/{name}/vrma` → `model/gltf-binary` bytes (404 for keyframe rows).
+- Hub tool `generate_animation(name, description, seconds? 1..8 default 4, loop? false)` (act / ALWAYS; offered
+  only while the motion service is configured AND `/health` ok, re-checked ≤ every 60 s): rewrites the description
+  into MoMask style ("a person …", ≤ 30 words, no names), calls `POST {RIKO_MOTION_URL}/generate`
+  (`Authorization: Bearer RIKO_MOTION_KEY`, both hub env vars; settings card shows configured/healthy only), stores a
+  draft (or kept under `animations.auto_keep`), publishes `animations_changed` on BOTH the tool path and any route
+  path, and returns a one-line `message`. Same preview flow as keyframes: the reply carries a preview action
+  `{name, at, preview: true, vrma_url: "/api/personas/<id>/animations/<name>/vrma", duration_s, loop}`. Names are
+  reserved like keyframes (no built-ins, unique per persona across both kinds). keep/delete/rename/list tools and
+  the web Animations section handle both kinds (tag "generated").
+- Desktop: the custom-animations cache downloads every vrma row's file (by name+created_at) into its cache dir,
+  the viewer serves it at `/custom-vrma/<name>.vrma`, and `/custom-animations.json` lists
+  `{name, kind: "vrma", url, duration_s, loop}`. **A reply whose action carries `vrma_url` is held until that file
+  is cached and the page has registered it** (fetch → `custom-animations:set` → then the say), so the same-turn
+  preview never loses the race (docs above, Layer 3).
+- Page: loads vrma entries like drop-ins, `createVRMAnimationClip`, registers each in the director's playable
+  library with its real duration (`director.library({name: {loop, duration}})`) and **plays the WHOLE clip** (no
+  ~2.9 s gesture-budget fade; looped clips loop until the next action) with a short blend in/out.
+- **Correct VRMA application:** a standard VRMA (T-pose rest, identity rest rotations, as VRM 1.0 /
+  three-vrm-animation define it) must reproduce its authored pose on the rig. Prove it with a REFERENCE clip that
+  our own code did not write: export a VRMA from Blender 5.2 + the VRM add-on (`env -i` launch, see the owner's
+  pmx2vrm scripts if present; otherwise build one with the vendored three-vrm-animation's own data model in node)
+  holding three poses: both arms straight overhead, right arm straight forward, left arm straight out sideways.
+  Measured on all three rigs, each hand is within 10 cm of where that pose puts it (arm length from the rig). If
+  the page's clip application layers the clip on top of the idle/rest arm pose, fix the page (clip bones replace,
+  not add). Then remove the A-pose hack from `motion/retarget.py`/`vrma.py` so our files are standard VRMA again,
+  redeploy riko-motion, and re-run the five prompts: stretch must reach both hands above the head (hand y > head
+  y on all three rigs) and spin's toes must stay ≥ −3 cm (toe-sole floor clamp in the retarget).
+
+**Ownership (round M2):** M2-hub = `hub/**`, `tests/test_hub_*`, `docs/API.md`. M2-client = `riko/**`,
+`desktop.py`, `client/**`, `motion/**` (+ the eve riko-motion redeploy), `tests/test_motion_*`,
+`tests/test_custom_anim*`/new desktop tests, README; M2-client owns the capture slot.
