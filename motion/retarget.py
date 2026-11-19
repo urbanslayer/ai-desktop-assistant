@@ -512,7 +512,16 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
                 # degenerate reference: zero twist relative to rest
                 e2r_arr = np.asarray(e2r)
                 e2c = e2r_arr - d * float(e2r_arr @ d)
-            gseq[bone].append(_two_vector_quat(e1r, np.asarray(e2r), d, e2c))
+            gfit = _two_vector_quat(e1r, np.asarray(e2r), d, e2c)
+            if mode == "clavicle":
+                # anatomical clavicle rotation is small (~<30 deg); cap the
+                # deviation from the chest so the arm bone absorbs the rest
+                # through the parent-relative pass (whole chain stays exact)
+                delta = q_mul(q_inv(gpar), gfit)
+                ang = float(q_angle_deg(q_id(), delta))
+                if ang > 28.0:
+                    gfit = q_mul(gpar, q_slerp(q_id(), delta, 28.0 / ang))
+            gseq[bone].append(gfit)
 
     # pass 2: global -> local relative to the VRM chain parent, then
     # sign-continuous + lightly smoothed over time
