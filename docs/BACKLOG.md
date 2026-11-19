@@ -189,7 +189,10 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
      `mirrorPose`), `director.js`, action tags (`hub/body.py`), and the persona `appearance` field.
 7. **Touch and posing: interacting with her body, not just moving her** (owner request). **DONE 2026-11-11 —
    docs/TOUCH.md** (limb grab with IK, pat/poke/tickle + hub `/api/touch` reactions, sit on the screen edge;
-   owner live test pending). Original plan kept below.
+   owner live test pending). **Follow-on DONE 2026-11-19 — sit on top of a window** (docs/TOUCH.md round T2,
+   Hyprland; `desktop.touch.sit_on_windows`). Owner live check: tile two windows top/bottom, drag her hips onto
+   the lower window's top → she sits there; lift → stands; drag down through it → slips to the next edge;
+   close/fullscreen/move that window → she stands within ~2 s. Original plan kept below.
    - **Sit on the screen edge:** drag her down so her legs go past the bottom of the screen, and she
      sits on the edge with her legs dangling off-screen. Lift her back up and she stands again.
      Detection: during a window drag, if the hips come within a small margin of the bottom of the
