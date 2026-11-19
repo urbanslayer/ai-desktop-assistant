@@ -339,6 +339,29 @@ export class AvatarMotion {
       else action.fadeIn(BLEND_IN);
       action.play();
       this.gesture.action = action;
+      // three's PropertyMixer SKIPS writing a bone whenever the accumulated
+      // track value is unchanged since the last frame (apply() diffs the two
+      // accumulator slots) — keyframe holds and constant / all-identity
+      // tracks therefore never rewrite the bone, and every offset we add
+      // after mixer.update (breath!) accumulates on top instead of being
+      // refreshed. So the clip's QUATERNION channels are applied by hand
+      // every frame below (absolute value = authored pose, slerped toward
+      // rest by the gesture weight); the mixer stays only for position and
+      // blendshape channels, where a stale-hold write is harmless.
+      const owned = [];
+      for (const tr of clip.tracks) {
+        const dot = tr.name.indexOf('.');
+        if (dot <= 0 || tr.name.slice(dot + 1) !== 'quaternion') continue;
+        const node = this.scene.getObjectByName(tr.name.slice(0, dot));
+        if (!node) continue;
+        // rest = the bone's value when we attached this persona (arms already
+        // lowered): the clip's "no motion" value must land there, not on the
+        // raw bind rest.
+        const bname = [...this._boneCache.entries()].find(([, n]) => n === node)?.[0];
+        const rest = (bname && this._rest.get(bname)) || node.quaternion.clone();
+        owned.push({ ip: tr.createInterpolant(new Float32Array(4)), node, rest: rest.clone() });
+      }
+      this.gesture.clipBones = owned;
     }
   }
 
@@ -355,8 +378,12 @@ export class AvatarMotion {
       g.action.fadeOut(BLEND_OUT);
       const a = g.action;
       setTimeout(() => { a.stop(); a.reset(); }, BLEND_OUT * 1000 + 60);
-      if (this.gesture === g) this.gesture = null;   // the mixer keeps fading the clip out
     }
+    // pose gestures hand their fade to the ghost slot; clip gestures stay
+    // live so the manual pass can ease the authored pose back to rest over
+    // BLEND_OUT (the mixer's fadeOut alone would leave the bones stranded:
+    // see the write-skip note in playGesture).
+    if (this.gesture === g && !g.clip) this.gesture = null;
   }
 
   // ── per frame (call BEFORE vrm.update) ──────────────────────
@@ -420,9 +447,20 @@ export class AvatarMotion {
         if (GESTURE_BONES[g.name].includes('neck')) gestureW = Math.max(gestureW, g.w);
         if (GESTURE_BONES[g.name].includes('hips')) hipsW = Math.max(hipsW, g.w);
       }
-      if (g.ending && (g.w <= 0.001 || !d)) this.gesture = null;
+      if (g.ending && (g.w <= 0.001 || (!g.clip && !d))) this.gesture = null;
     }
     if (this.mixer) this.mixer.update(dt);
+    // absolute clip pose (see playGesture): every frame, every quaternion
+    // channel, immune to three's unchanged-value write skip.
+    if (vrma && this.gesture && this.gesture.clipBones) {
+      const ct = this.gesture.action ? this.gesture.action.time : this.gesture.t;
+      const w = clamp(this.gesture.w, 0, 1);
+      for (const { ip, node, rest } of this.gesture.clipBones) {
+        const v = ip.evaluate(ct);
+        node.quaternion.set(v[0], v[1], v[2], v[3]);
+        if (w < 1) node.quaternion.slerp(rest, 1 - w);
+      }
+    }
 
     // ── gaze (eyes + the smoothed head-follow target) ──
     const gaze = this._gaze(dt, vrma);
@@ -788,6 +826,18 @@ export class AvatarMotion {
       bodyTurn: this._bodyTurn,
       headQuat: (() => { const n = this._node && this._node('head');
         return n ? [n.quaternion.x, n.quaternion.y, n.quaternion.z, n.quaternion.w] : null; })(),
+      // VRMA forensics (docs/SELF_ANIMATION.md M2): live bone values on the
+      // clip-owned chain + gesture state (capture harness gates read this).
+      clipBones: (() => {
+        const g = this.gesture;
+        if (!(g && g.clip)) return null;
+        const q = (b) => { const n = this._node(b);
+          return n ? [+n.quaternion.x.toFixed(3), +n.quaternion.y.toFixed(3),
+                     +n.quaternion.z.toFixed(3), +n.quaternion.w.toFixed(3)] : null; };
+        return { spine: q('spine'), hips: q('hips'), rUpperArm: q('rightUpperArm'),
+                 w: +g.w.toFixed(2), t: g.action ? +g.action.time.toFixed(2) : null,
+                 owned: g.clipBones ? g.clipBones.length : 0 };
+      })(),
       energy: this._energy,
       walking: this.walkActive ? +this.walkActive.w.toFixed(3) : 0,
     };
