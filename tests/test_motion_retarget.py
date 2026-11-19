@@ -212,6 +212,37 @@ def test_frame_jump_gate_on_shaky_input():
         assert max(d) < 40.0, f"{bone} jump {max(d):.1f} deg"
 
 
+def test_anti_inversion_guard_caps_fast_spins():
+    """REGRESSION (M1 offline gates 2026-11-19): MoMask 'spins around once'
+    and 'stretches' produced GLOBAL adjacent-frame bone jumps of 54/69 deg,
+    over the 40 deg contract gate. joints_to_tracks must smooth such violent
+    spans under the gate while keeping the gesture's amplitude."""
+    T = 60
+    bursts = []
+    for t in range(T):  # a near-flip burst: 100 deg/frame for 3 frames, hold
+        a = np.radians(100 * min(t, 3) + (t - 3) * 2)
+        # z-axis: raises the T-pose arm, so the burst is visible in joint
+        # positions (an x-axis spin would be an invisible axial twist)
+        q = np.array([0.0, 0.0, np.sin(a / 2), np.cos(a / 2)])  # xyzw
+        bursts.append(R.fk_pose({"rightUpperArm": q}))
+    tr = R.joints_to_tracks(np.stack(bursts))
+    worst = R._worst_global_jump(tr["rotations"], T)
+    assert worst < 40.0, f"guard let a {worst:.1f} deg global jump through"
+    # the arm still moves: global rightUpperArm peaks well above rest
+    peak = 0.0
+    g = R.q_id()
+    for t in range(T):
+        g = R.q_mul(g, tr["rotations"]["rightUpperArm"][t]) if t else \
+            tr["rotations"]["rightUpperArm"][t]
+        peak = max(peak, R.q_angle_deg(R.q_id(), g))
+    assert peak > 45.0, f"guard flattened the gesture (peak {peak:.1f} deg)"
+    # quiet clips must pass through untouched by the guard
+    calm = R.joints_to_tracks(np.stack([R.fk_pose({})] * T))
+    assert R._worst_global_jump(calm["rotations"], T) < 1e-3
+    for bone, qs in calm["rotations"].items():
+        assert max(R.q_angle_deg(R.q_id(), q) for q in qs) < 1.0, bone
+
+
 # ── VRMA writer ─────────────────────────────────────────────────────────────
 
 def _sample_tracks():

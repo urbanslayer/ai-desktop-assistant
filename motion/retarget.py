@@ -467,8 +467,12 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
                     n_obs = -n_obs      # plane-normal double-cover: track it
                 if prev is None:
                     if raw < 0.9 or n_obs is None:
-                        # limb still ~straight at clip start: zero twist
-                        gseq[bone].append(gpar)
+                        # limb still ~straight at clip start: the hinge twist
+                        # is unobservable, but the arm DIRECTION is not —
+                        # match it with zero local twist (the old gpar
+                        # fallback dropped straight-arm elevation entirely)
+                        local = q_between(e1r, q_mat(gpar).T @ d)
+                        gseq[bone].append(q_mul(gpar, local))
                         continue
                     n_used = n_obs
                 elif n_obs is None:
@@ -559,8 +563,46 @@ def joints_to_tracks(joints: np.ndarray, fps: int = FPS,
             w = (i + 1) / (k + 1)
             hips_trans[T - 1 - i] = hips_trans[T - 1 - i] * (1 - w) + hips_trans[0] * w
 
+    # anti-inversion guard (M1 contract gate): a rendered frame pair must
+    # never move any bone's GLOBAL orientation more than 40 deg. MoMask
+    # sometimes generates genuinely violent spans for 20 fps (spin/stretch);
+    # extra 5-tap binomial passes on the local tracks until the global
+    # worst clears the gate (quiet clips never enter the loop). Edge frames
+    # are smoothed with clipped windows too — a spike at frame 0 would
+    # otherwise survive untouched.
+    for _ in range(8):
+        worst = _worst_global_jump(out_rot, T)
+        if worst <= 39.5:
+            break
+        for bone in out_rot:
+            arr = out_rot[bone]
+            if T < 3:
+                continue
+            idx = np.clip(np.arange(T)[:, None] + np.array([-2, -1, 0, 1, 2]),
+                          0, T - 1)
+            w = np.array([1.0, 4.0, 6.0, 4.0, 1.0]) / 16.0
+            sm = (arr[idx] * w[None, :, None]).sum(axis=1)
+            nrm = np.maximum(np.linalg.norm(sm, axis=1, keepdims=True), 1e-9)
+            out_rot[bone] = sm / nrm
+
     return {"times": times, "fps": fps, "duration": (T - 1) / fps,
             "rotations": out_rot, "hips_translation": hips_trans}
+
+
+def _worst_global_jump(rotations: dict[str, np.ndarray], T: int) -> float:
+    """Max GLOBAL (FK-composited) bone rotation between adjacent frames."""
+    worst, g = 0.0, {}
+    for bone in REST_TREE:
+        q = rotations.get(bone)
+        if q is None or T < 2:
+            continue
+        parent = REST_TREE[bone][0]
+        gq = q if parent is None else np.stack(
+            [q_mul(g[parent][t], q[t]) for t in range(T)])
+        g[bone] = gq
+        for t in range(T - 1):
+            worst = max(worst, q_angle_deg(gq[t], gq[t + 1]))
+    return worst
 
 
 def fk_pose(bone_local_quats: dict[str, np.ndarray],
