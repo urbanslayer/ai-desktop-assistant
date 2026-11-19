@@ -505,6 +505,76 @@ def doc_from_row(row: dict) -> dict:
             "keyframes": row.get("keyframes") or []}
 
 
+# ── generated VRMA animations (docs/SELF_ANIMATION.md Round M2) ────────────
+#
+# A vrma row is model-independent (the clip retargets to any rig), carries
+# source: "motion" and no model hash, and its bytes live on disk under the
+# hub data dir — never in the DB row. The name/description/loop rules are
+# the keyframe ones (no built-ins; the store additionally makes names
+# unique per persona ACROSS both kinds).
+
+KIND_KEYFRAMES = "keyframes"
+KIND_VRMA = "vrma"
+GENERATED_SECONDS = (1.0, 8.0)   # the motion service's /generate range
+PROMPT_MAX_WORDS = 30            # MoMask prompt cap (contract: <= 30 words)
+
+# tokens a deterministic rewrite must not leave in the prompt: our persona
+# names / pronoun subjects (MoMask prompts are third-person "a person …")
+_PROMPT_DROP_SUBJECT = re.compile(
+    r"^(?:riko|she|he|they|i|you|her|his|my|the (?:girl|woman|companion|"
+    r"character|vtuber)|a (?:girl|woman|character|vtuber))\b[\s,]*",
+    re.IGNORECASE)
+# a capitalised word NOT at the sentence start reads as a proper name
+_PROMPT_NAMEISH = re.compile(r"(?<=\s)[A-Z][A-Za-z]{1,}\b")
+
+
+def motion_prompt(description: str) -> str:
+    """Deterministic rewrite of her/our description into a MoMask-style
+    prompt: "a person <does the thing>", <= 30 words, no names, no LLM
+    call. 'waves hello with the right hand' -> 'a person waves hello with
+    the right hand'; an already well-shaped prompt passes through
+    (word-capped)."""
+    s = str(description or "").replace('"', " ").replace("'", " ")
+    s = _PROMPT_NAMEISH.sub("", s)          # strip proper-noun-looking tokens
+    s = re.sub(r"\s+", " ", s).strip()
+    s = _PROMPT_DROP_SUBJECT.sub("", s).strip()
+    s = re.sub(r"\bRiko\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    s = s.strip(".;,!")
+    if not s:
+        s = "moving gently"
+    if not re.match(r"^(?:a person|someone|somebody|people|humans?)\b", s):
+        s = f"a person {s}"
+    return " ".join(s.split()[:PROMPT_MAX_WORDS])
+
+
+def validate_generated(name, description, duration_s, loop) -> dict:
+    """Normalise one generated VRMA row's fields (name rules are the
+    keyframe ones). Raises ValueError('animation_error: …')."""
+    errors = []
+    n = normalize_name(name)
+    if not n or not NAME_RE.match(n):
+        errors.append("name must match ^[a-z][a-z0-9_]{1,31}$ (lowercase "
+                      "letters, digits, underscores, starting with a letter)")
+    elif n in reserved_names():
+        errors.append(f"name '{n}' is reserved (built-in gesture/action "
+                      "name); pick a different one")
+    desc = str(description or "").strip()
+    if len(desc) > MAX_DESCRIPTION_CHARS:
+        desc = desc[:MAX_DESCRIPTION_CHARS].rstrip()
+    if not _num(duration_s) or not (_as_f(duration_s) > 0):
+        errors.append("duration_s must be a positive number of seconds")
+        duration_s = None  # type: ignore[assignment]
+    else:
+        duration_s = min(MAX_DURATION, _as_f(duration_s))
+    if not isinstance(loop, bool):
+        loop = False
+    if errors:
+        raise ValueError("animation_error: " + "; ".join(errors[:MAX_ERRORS]))
+    return {"name": n, "description": desc,
+            "duration_s": round(_as_f(duration_s), 3), "loop": loop}
+
+
 # ── invent-a-move detector (intents fallback, docs/SELF_ANIMATION.md) ───────
 
 _INVENT_RE = re.compile(
