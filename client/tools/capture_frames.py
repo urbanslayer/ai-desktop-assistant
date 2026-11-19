@@ -1359,6 +1359,23 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if (path in ("/", "/index.html")
+                and os.environ.get("RIKO_QA_VRMA_DBG")):
+            # M1 diagnosis ONLY (env-gated, harness-side, page untouched):
+            # the page loads .vrma drop-ins inside a silent catch{} and keeps
+            # the parsed set in module scope, so a failed load is invisible
+            # from the outside. Echo the page with two console.log probes.
+            with open(os.path.join(CLIENT, "index.html"), encoding="utf-8") as f:
+                html = f.read()
+            html = html.replace(
+                "if (vrma) vrmas[item.name] = vrma;",
+                "console.log('[m1dbg] parsed', item.name, Boolean(vrma));"
+                "if (vrma) vrmas[item.name] = vrma;")
+            html = html.replace(
+                "} catch { /* no animations directory",
+                "} catch (e) { console.log('[m1dbg] vrma load FAILED:', "
+                "e && (e.stack || e.message || String(e))); /*")
+            return self._send(html.encode("utf-8"), "text/html")
         if path == "/settings":
             if Handler.personas:
                 # exactly what the real viewer serves for the ACTIVE persona:
@@ -1378,9 +1395,18 @@ class Handler(SimpleHTTPRequestHandler):
                     for n in Handler.vrmas]})
             return self._json({"animations": []})
         if path.startswith("/vrmas/"):
-            p = Handler.vrmas.get(path[len("/vrmas/"):])
+            # the page fetches '/vrmas/<name>.vrma' (see the /animations.json
+            # listing below); Handler.vrmas is keyed by the bare NAME — the
+            # old lookup used the full stem, never hit, and answered the JSON
+            # stub below with HTTP 200. The page then parsed '{"animations":
+            # []}' as glTF -> "Unsupported asset" -> silent catch{} -> the
+            # clip NEVER entered director.library (unknown action).
+            stem = path[len("/vrmas/"):]
+            if stem.endswith(".vrma"):
+                stem = stem[: -len(".vrma")]
+            p = Handler.vrmas.get(stem)
             if p is None:
-                return self._json({"animations": []})
+                return self.send_error(404)  # page: if (!res.ok) continue
             with open(p, "rb") as f:
                 return self._send(f.read(), "model/gltf-binary")
         if path == "/custom-animations.json":
