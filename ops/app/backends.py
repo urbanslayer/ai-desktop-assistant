@@ -106,12 +106,14 @@ class BackendSupervisor:
                  config_provider: Callable[[], dict[str, Any]],
                  backend_cmds: dict[str, list[str]] | None = None,
                  *, init_timeout: float = INIT_TIMEOUT,
-                 call_timeout: float = CALL_TIMEOUT):
+                 call_timeout: float = CALL_TIMEOUT,
+                 extra_env: dict[str, dict[str, str]] | None = None):
         self.data_dir = data_dir
         self._config = config_provider
         self._cmds = {name: list(cmd) for name, cmd in DEFAULT_CMDS.items()}
         for name, cmd in (backend_cmds or {}).items():
             self._cmds[name] = list(cmd)
+        self._extra_env = {name: dict(env) for name, env in (extra_env or {}).items()}
         self.init_timeout = init_timeout
         self.call_timeout = call_timeout
         self.runtimes = {name: BackendRuntime(name)
@@ -183,8 +185,10 @@ class BackendSupervisor:
             timeout or self.call_timeout)
 
     # -- internals -----------------------------------------------------------
-    def _env_base(self) -> dict[str, str]:
-        return dict(BASE_ENV)
+    def _env_base(self, name: str) -> dict[str, str]:
+        env = dict(BASE_ENV)
+        env.update(self._extra_env.get(name, {}))
+        return env
 
     def _build_spec(self, name: str, sec: dict[str, Any]) -> StdioServerParameters | None:
         cmd = self._cmds[name]
@@ -194,7 +198,7 @@ class BackendSupervisor:
             return None
         if name == "linux":
             sshhome = write_ssh_config(self.data_dir, sec.get("hosts") or [])
-            env = self._env_base()
+            env = self._env_base("linux")
             env.update({
                 "HOME": sshhome,
                 # the server always passes known_hosts explicitly — point it
@@ -210,7 +214,7 @@ class BackendSupervisor:
             cfg = self._proxmox_config(sec)
             self._write_private_json(self._proxmox_cfg_path, cfg)
             host, port = self._split_url(sec.get("url", ""), 8006)
-            env = self._env_base()
+            env = self._env_base("proxmox")
             env.update({
                 "PROXMOX_MCP_CONFIG": self._proxmox_cfg_path,
                 "PROXMOX_HOST": host, "PROXMOX_PORT": str(port),
@@ -221,7 +225,7 @@ class BackendSupervisor:
                 env["MCP_TOOL_ALLOWLIST"] = ",".join(allow)
             return StdioServerParameters(command=cmd[0], args=cmd[1:], env=env)
         # opnsense — API settings only; NEVER any SSH settings.
-        env = self._env_base()
+        env = self._env_base("opnsense")
         env.update({
             "OPNSENSE_HOST": sec.get("url", ""),
             "OPNSENSE_API_KEY": sec.get("api_key", ""),

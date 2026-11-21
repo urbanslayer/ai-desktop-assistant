@@ -40,7 +40,8 @@ class OpsService:
 
     def __init__(self, key: str, data_dir: str,
                  backend_cmds: dict[str, list[str]] | None = None,
-                 *, init_timeout: float = 60.0, call_timeout: float = 60.0):
+                 *, init_timeout: float = 60.0, call_timeout: float = 60.0,
+                 extra_env: dict[str, dict[str, str]] | None = None):
         if not key:
             raise RuntimeError("RIKO_OPS_KEY is not set — refusing to start")
         self.key = key
@@ -51,7 +52,8 @@ class OpsService:
         self.ssh_public_key, self.ssh_fingerprint = ensure_keypair(data_dir)
         self.supervisor = BackendSupervisor(
             data_dir, lambda: self._cfg, backend_cmds,
-            init_timeout=init_timeout, call_timeout=call_timeout)
+            init_timeout=init_timeout, call_timeout=call_timeout,
+            extra_env=extra_env)
         self.gateways = {name: BackendGateway(name, self.supervisor,
                                               lambda: self._cfg)
                          for name in BACKENDS}
@@ -217,14 +219,16 @@ class OpsService:
 def create_app(*, key: str | None = None, data_dir: str | None = None,
                backend_cmds: dict[str, list[str]] | None = None,
                init_timeout: float = 60.0,
-               call_timeout: float = 60.0) -> OpsService:
+               call_timeout: float = 60.0,
+               extra_env: dict[str, dict[str, str]] | None = None) -> OpsService:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)sZ %(levelname)s %(name)s %(message)s")
     key = key if key is not None else os.environ.get("RIKO_OPS_KEY", "")
     data_dir = data_dir or os.environ.get("RIKO_OPS_DATA", "/data")
     return OpsService(key, data_dir, backend_cmds,
-                      init_timeout=init_timeout, call_timeout=call_timeout)
+                      init_timeout=init_timeout, call_timeout=call_timeout,
+                      extra_env=extra_env)
 
 
 def main() -> None:

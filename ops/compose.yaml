@@ -1,0 +1,25 @@
+# riko-ops — homelab MCP gateway (docs/HOMELAB.md Part A). Run from ops/.
+services:
+  riko-ops:
+    build: .
+    container_name: riko-ops
+    restart: unless-stopped
+    ports:
+      - "8004:8004"
+    env_file:
+      # `cp .env.example .env` before `docker compose up`; compose config
+      # stays valid without it (required: false), the app itself refuses to
+      # start when RIKO_OPS_KEY ends up empty.
+      - path: .env
+        required: false
+    volumes:
+      - riko-ops-data:/data
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8004/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+
+volumes:
+  riko-ops-data:

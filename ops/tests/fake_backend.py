@@ -15,6 +15,7 @@ second call within the same session proves the held ClientSession is reused.
 import asyncio
 import os
 import sys
+import time
 
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
@@ -57,7 +58,7 @@ async def main() -> None:
         if DIE == "first" and calls == 1:
             os._exit(3)  # child dies mid-call -> supervisor sees crash
         if HANG == "first" and calls == 1:
-            await asyncio.sleep(3600)  # wedged: ping watchdog will fire
+            time.sleep(3600)  # block the whole server loop: pings go unanswered
         return CallToolResult(content=[TextContent(type="text",
                                                    text=f"echo:{params.name}")],
                               is_error=False)
