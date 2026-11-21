@@ -116,6 +116,7 @@
     <button data-tab="memory">Memory</button>
     <button data-tab="timers">Timers</button>
     <button data-tab="animations">Animations</button>
+    <button data-tab="homelab">Homelab</button>
     <button data-tab="settings">Settings</button>
     <button data-tab="chat">Chat test</button>
   </nav>
@@ -308,6 +309,81 @@
       <div class="err" id="aerr"></div>
       <p class="hint" id="apreviewnote" hidden></p>
     </div>
+  </section>
+
+  <!-- ──────────────────────────── homelab (docs/HOMELAB.md Part B) ── -->
+  <section id="tab-homelab" hidden>
+    <div class="card">
+      <h2>Homelab <span class="chip" id="olink">…</span>
+        <button class="btn small" id="oreload" style="float:right">Reload</button></h2>
+      <div id="obadges"></div>
+      <p class="hint" id="ostrip"></p>
+      <div class="err" id="oerr"></div>
+      <p class="hint" id="okick" hidden>riko-ops is not configured on this hub: put
+        <code>RIKO_OPS_URL</code> (e.g. <code>http://192.0.2.11:8004</code>) and
+        <code>RIKO_OPS_KEY</code> in the hub's <code>.env</code> on eve (see
+        <code>hub/.env.example</code>) and restart the hub container.</p>
+    </div>
+    <div id="ocards" hidden>
+      <div class="card">
+        <h2>Linux hosts <label style="display:inline;font-size:12px;margin-left:10px"><input type="checkbox" id="olinuxen" style="width:auto;vertical-align:middle"> enabled</label></h2>
+        <table class="tbl" id="ohosts"></table>
+        <p><button class="btn small" id="ohostadd">+ add host</button></p>
+        <label>riko-ops SSH public key</label>
+        <textarea id="opubkey" rows="2" readonly></textarea>
+        <p><span class="hint" id="ofpr"></span>
+          <button class="btn small" id="ocopykey">Copy</button></p>
+        <p class="hint">Owner steps on each host: create a normal user without sudo
+          (e.g. <code>riko-ops</code>) and add the key above to its
+          <code>~/.ssh/authorized_keys</code>. Status checks are read-only.</p>
+        <button class="btn primary" id="olinuxsave" disabled>Save Linux</button>
+        <span class="hint" id="olinux-ok"></span>
+      </div>
+      <div class="card">
+        <h2>Proxmox <label style="display:inline;font-size:12px;margin-left:10px"><input type="checkbox" id="pen" style="width:auto;vertical-align:middle"> enabled</label></h2>
+        <div class="row">
+          <div><label>URL</label><input id="purl" placeholder="https://192.0.2.30:8006"></div>
+          <div><label>Token ID</label><input id="ptid" placeholder="riko@pve!riko-ops"></div>
+        </div>
+        <label>Token secret (write-only)</label>
+        <input id="psecret" type="password" autocomplete="new-password" placeholder="not set">
+        <label style="display:inline"><input type="checkbox" id="ptls" style="width:auto;vertical-align:middle"> verify TLS</label>
+        <p class="hint">Owner steps on PVE: create user <code>riko@pve</code>, add an API token
+          for it with privilege separation enabled, and give it role <b>PVEAuditor</b> on
+          <code>/</code>. Paste the token into the field above once — it is stored only in
+          riko-ops and shown back as “set”.</p>
+        <button class="btn primary" id="opmsave" disabled>Save Proxmox</button>
+        <span class="hint" id="opm-ok"></span>
+      </div>
+      <div class="card">
+        <h2>OPNsense <label style="display:inline;font-size:12px;margin-left:10px"><input type="checkbox" id="oen" style="width:auto;vertical-align:middle"> enabled</label></h2>
+        <label>URL</label><input id="ourl" placeholder="https://192.0.2.1">
+        <div class="row">
+          <div><label>API key (write-only)</label><input id="oapikey" type="password" autocomplete="new-password" placeholder="not set"></div>
+          <div><label>API secret (write-only)</label><input id="opsec" type="password" autocomplete="new-password" placeholder="not set"></div>
+        </div>
+        <label style="display:inline"><input type="checkbox" id="otls" style="width:auto;vertical-align:middle"> verify TLS</label>
+        <p class="hint">Owner steps on OPNsense: create a user in a group with read-only
+          (GET-only / dashboard + diagnostics view) privileges only, and create its API key.
+          Never enter SSH details here.</p>
+        <button class="btn primary" id="oopssave" disabled>Save OPNsense</button>
+        <span class="hint" id="oops-ok"></span>
+      </div>
+      <details class="card">
+        <summary>Advanced — extra allowed tools per backend</summary>
+        <label>linux</label><input id="oexlinux" placeholder="tool_a, tool_b">
+        <label>proxmox</label><input id="oexprm" placeholder="tool_a, tool_b">
+        <label>opnsense</label><input id="oexops" placeholder="tool_a, tool_b">
+        <p class="hint">Names only. Widening a backend's allowlist lets tools that are not
+          marked read-only through — the hub then <b>asks before each call</b>.</p>
+        <button class="btn primary" id="oadvsave" disabled>Save Advanced</button>
+        <span class="hint" id="oadv-ok"></span>
+      </details>
+    </div>
+    <p class="hint">Actions on hosts (restarts and friends) do not run from this tab: the
+      desktop app's <b>run_command</b> does them over SSH with the hosts from
+      <code>commands.hosts</code> in <code>character_config.local.yaml</code>, and every
+      action asks the owner first.</p>
   </section>
 
   <!-- ──────────────────────────── settings ── -->
@@ -641,6 +717,7 @@ function show(tab) {
   if (tab === "memory") loadMemory();
   if (tab === "timers") loadTimers();
   if (tab === "animations") loadAnimations();
+  if (tab === "homelab") loadHomelab();
   if (tab === "chat") eventsLoop();  // restart if it died (key set later, hub was down)
 }
 
@@ -2144,6 +2221,233 @@ $("tchsave").onclick = async () => {
     $("tch-ok").textContent = "touch settings saved.";
     await loadTouch();
   } catch (e) { $("tch-err").textContent = e.message; }
+};
+
+/* ── homelab (docs/HOMELAB.md Part B: riko-ops on eve) ─────────────────
+   The hub proxies riko-ops's admin API under /api/homelab/*: this card
+   is only a UI for it. Secrets are write-only (blank = keep, the GETs
+   only ever show {set: true|false}); Save stays disabled until the
+   config loaded, and each Save sends only the fields that changed. */
+const OBE = ["linux", "proxmox", "opnsense"];
+let osnap = null;   // last loaded masked config (change detection)
+
+function oErr(m) { $("oerr").textContent = m || ""; }
+
+function ohud(st) {
+  $("olink").textContent = !st.configured ? "not configured"
+    : (st.reachable ? "riko-ops reachable" : "riko-ops unreachable");
+  $("ostrip").textContent = st.error || "";
+  $("okick").hidden = !!st.configured;
+  $("ocards").hidden = !st.configured;
+  $("obadges").innerHTML = OBE.map((n) => {
+    const m = (st.mcp || {})[n] || {};
+    let chip;
+    if (m.state === "ready") chip = "ready · " + (m.tools || 0) + " tools";
+    else if (m.state === "error") chip = "error: " + (m.error || "failed");
+    else if (m.state === "starting") chip = "connecting…";
+    else if (m.state === "unavailable") chip = "hub has no mcp package";
+    else chip = "off";
+    return "<p><b>" + n + "</b> <span class=\"chip\">" + esc(chip) + "</span> "
+      + "<button class=\"btn small\" data-obt=\"" + n + "\">Test</button> "
+      + "<span class=\"hint\" id=\"ot-" + n + "\"></span></p>";
+  }).join("");
+  document.querySelectorAll("#obadges button[data-obt]").forEach((b) => {
+    b.onclick = () => oTest(b.dataset.obt);
+  });
+}
+
+async function oTest(name, host) {
+  const slot = $("ot-" + name);
+  if (slot) slot.textContent = "testing…";
+  try {
+    const out = await api(`/api/homelab/test/${name}`,
+                          { method: "POST", json: host ? { host } : {} });
+    if (slot) slot.textContent = (out.state === "ready" ? "ok" : "failed")
+      + (out.error ? " — " + out.error : "");
+  } catch (e) {
+    if (slot) slot.textContent = "failed — " + e.message;
+  }
+}
+
+function oSecretPlaceholder(el, masked) {
+  el.placeholder = (masked && masked.set) ? "set — blank keeps it" : "not set";
+}
+
+function hostRowHtml(h) {
+  return "<tr>" + ["alias", "host", "user", "port"].map((f) =>
+    "<td><input data-f=\"" + f + "\" value=\"" + esc(h[f] ?? "") + "\""
+    + (f === "port" ? " style=\"width:70px\"" : " style=\"width:130px\"")
+    + "></td>").join("")
+    + "<td><button class=\"btn small\" data-htest>Test</button> "
+    + "<button class=\"btn small danger\" data-hrm>remove</button>"
+    + "<span class=\"hint\" data-hres></span></td></tr>";
+}
+
+function wireHostRows() {
+  document.querySelectorAll("#ohosts button[data-hrm]").forEach((b) => {
+    b.onclick = () => b.closest("tr").remove();
+  });
+  document.querySelectorAll("#ohosts button[data-htest]").forEach((b) => {
+    b.onclick = async () => {
+      const tr = b.closest("tr");
+      const alias = tr.querySelector("[data-f=alias]").value.trim();
+      const res = tr.querySelector("[data-hres]");
+      res.textContent = " testing…";
+      try {
+        // templated form keeps the static page-routes check honest
+        const out = await api(`/api/homelab/test/${"linux"}`,
+                              { method: "POST", json: { host: alias } });
+        res.textContent = " " + (out.state === "ready" ? "ok"
+                                                       : "failed — " + out.error);
+      } catch (e) { res.textContent = " failed — " + e.message; }
+    };
+  });
+}
+
+function renderHosts(hosts) {
+  $("ohosts").innerHTML = "<tr><th>alias</th><th>host</th><th>user</th>"
+    + "<th>port</th><th></th></tr>"
+    + (hosts || []).map((h) => hostRowHtml(h || {})).join("");
+  wireHostRows();
+}
+
+function collectHosts() {
+  return [...document.querySelectorAll("#ohosts tr")].slice(1)
+    .map((tr) => ({
+      alias: tr.querySelector("[data-f=alias]").value.trim(),
+      host: tr.querySelector("[data-f=host]").value.trim(),
+      user: tr.querySelector("[data-f=user]").value.trim(),
+      port: Number(tr.querySelector("[data-f=port]").value || 22),
+    }));
+}
+
+function renderHomelab(cfg) {
+  cfg = cfg || {};
+  const l = cfg.linux || {};
+  $("olinuxen").checked = !!l.enabled;
+  renderHosts(l.hosts || []);
+  const p = cfg.proxmox || {};
+  $("pen").checked = !!p.enabled;
+  $("purl").value = p.url || "";
+  $("ptid").value = p.token_id || "";
+  $("psecret").value = "";
+  oSecretPlaceholder($("psecret"), p.token_secret);
+  $("ptls").checked = p.verify_tls !== false;
+  const o = cfg.opnsense || {};
+  $("oen").checked = !!o.enabled;
+  $("ourl").value = o.url || "";
+  $("oapikey").value = "";
+  oSecretPlaceholder($("oapikey"), o.api_key);
+  $("opsec").value = "";
+  oSecretPlaceholder($("opsec"), o.api_secret);
+  $("otls").checked = o.verify_tls !== false;
+  $("oexlinux").value = (l.extra_allow || []).join(", ");
+  $("oexprm").value = (p.extra_allow || []).join(", ");
+  $("oexops").value = (o.extra_allow || []).join(", ");
+  $("ocards").hidden = false;
+  ["olinuxsave", "opmsave", "oopssave", "oadvsave"].forEach(
+    (id) => { $(id).disabled = false; });
+}
+
+async function loadHomelab() {
+  oErr("");
+  try {
+    const st = await api("/api/homelab/status");
+    ohud(st);
+    if (!st.configured) { $("ocards").hidden = true; return; }
+    osnap = await api("/api/homelab/config");
+    renderHomelab(osnap);
+    api("/api/homelab/ssh-key").then((k) => {
+      $("opubkey").value = k.public_key || "";
+      $("ofpr").textContent = "fingerprint " + (k.fingerprint || "");
+    }).catch(() => {});
+  } catch (e) { oErr(e.message); }
+}
+
+async function homelabPut(section, payload) {
+  const out = await api("/api/homelab/config",
+                        { method: "PUT", json: { [section]: payload } });
+  osnap = out.config;
+  renderHomelab(out.config);
+  ohud(await api("/api/homelab/status"));
+}
+
+$("oreload").onclick = loadHomelab;
+$("ohostadd").onclick = () => {
+  $("ohosts").insertAdjacentHTML("beforeend", hostRowHtml({ port: 22 }));
+  wireHostRows();
+};
+$("ocopykey").onclick = async () => {
+  const t = $("opubkey").value;
+  let ok = false;
+  try { await navigator.clipboard.writeText(t); ok = true; }
+  catch (e) {   // http page: fall back to select + execCommand
+    $("opubkey").select();
+    try { ok = document.execCommand("copy"); } catch (e2) { /* ignore */ }
+  }
+  $("ocopykey").textContent = ok ? "Copied" : "Copy failed";
+  setTimeout(() => { $("ocopykey").textContent = "Copy"; }, 1500);
+};
+$("olinuxsave").onclick = async () => {
+  oErr(""); $("olinux-ok").textContent = "";
+  const payload = { enabled: $("olinuxen").checked, hosts: collectHosts() };
+  if (osnap && JSON.stringify(payload) === JSON.stringify(
+      { enabled: !!(osnap.linux || {}).enabled,
+        hosts: (osnap.linux || {}).hosts || [] })) {
+    $("olinux-ok").textContent = "no changes."; return;
+  }
+  try { await homelabPut("linux", payload); $("olinux-ok").textContent = "saved."; }
+  catch (e) { oErr(e.message); }
+};
+$("opmsave").onclick = async () => {
+  oErr(""); $("opm-ok").textContent = "";
+  const cur = (osnap || {}).proxmox || {};
+  const p = {};
+  if ($("purl").value !== (cur.url || "")) p.url = $("purl").value;
+  if ($("ptid").value !== (cur.token_id || "")) p.token_id = $("ptid").value;
+  if ($("psecret").value !== "") p.token_secret = $("psecret").value;
+  if ($("ptls").checked !== (cur.verify_tls !== false)) p.verify_tls = $("ptls").checked;
+  if ($("pen").checked !== !!cur.enabled) p.enabled = $("pen").checked;
+  if (!Object.keys(p).length) { $("opm-ok").textContent = "no changes."; return; }
+  try {
+    await homelabPut("proxmox", p);
+    $("opm-ok").textContent = "saved.";
+  } catch (e) { oErr(e.message); }
+};
+$("oopssave").onclick = async () => {
+  oErr(""); $("oops-ok").textContent = "";
+  const cur = (osnap || {}).opnsense || {};
+  const o = {};
+  if ($("ourl").value !== (cur.url || "")) o.url = $("ourl").value;
+  if ($("oapikey").value !== "") o.api_key = $("oapikey").value;
+  if ($("opsec").value !== "") o.api_secret = $("opsec").value;
+  if ($("otls").checked !== (cur.verify_tls !== false)) o.verify_tls = $("otls").checked;
+  if ($("oen").checked !== !!cur.enabled) o.enabled = $("oen").checked;
+  if (!Object.keys(o).length) { $("oops-ok").textContent = "no changes."; return; }
+  try {
+    await homelabPut("opnsense", o);
+    $("oops-ok").textContent = "saved.";
+  } catch (e) { oErr(e.message); }
+};
+$("oadvsave").onclick = async () => {
+  oErr(""); $("oadv-ok").textContent = "";
+  const parse = (v) => v.split(/[,\s]+/).map((x) => x.trim()).filter(Boolean);
+  const body = {};
+  const ids = { linux: "oexlinux", proxmox: "oexprm", opnsense: "oexops" };
+  for (const [name, id] of Object.entries(ids)) {
+    const want = parse($(id).value);
+    const have = ((osnap || {})[name] || {}).extra_allow || [];
+    if (JSON.stringify(want) !== JSON.stringify(have)) {
+      body[name] = { extra_allow: want };
+    }
+  }
+  if (!Object.keys(body).length) { $("oadv-ok").textContent = "no changes."; return; }
+  try {
+    await api("/api/homelab/config", { method: "PUT", json: body });
+    $("oadv-ok").textContent = "saved.";
+    osnap = await api("/api/homelab/config");
+    renderHomelab(osnap);
+  } catch (e) { oErr(e.message); }
 };
 
 startCreate();
