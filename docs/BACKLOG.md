@@ -320,8 +320,10 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
       direct no-hub path is wanted at all.
 11. **Homelab control: Linux servers, Proxmox, OPNsense via MCP** (owner request 2026-11-18). She can
     check on and (later) manage the home servers: "is the NAS up?", "why is eve slow?", "restart the
-    Jellyfin container", "which device is hammering the firewall?". Plan only. Research done
-    2026-11-18 (below); a future `docs/HOMELAB.md` will hold the contract.
+    Jellyfin container", "which device is hammering the firewall?". **IN PROGRESS 2026-11-21** (overnight):
+    contract and owner decisions in `docs/HOMELAB.md` (riko-ops on eve :8004 — Nemu was out of RAM/swap;
+    Homelab tab on the hub page for the keys; remote actions via `run_command(host=…)`). Research done
+    2026-11-18 (below).
     - **Shape: a separate "riko-ops" service, not more servers inside the hub container.** One small
       compose project (on eve or a Proxmox LXC) runs the chosen MCP servers with **streamable HTTP**
       transport behind a bearer key; the hub's existing MCP client (R2-M, `hub/mcpmanager.py`, which
