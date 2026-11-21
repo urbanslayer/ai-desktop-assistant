@@ -52,6 +52,16 @@ services:
       # the ${RIKO_HA_TOKEN} placeholder, expanded at connect time.
       RIKO_HA_URL: "${RIKO_HA_URL:-}"
       RIKO_HA_TOKEN: "${RIKO_HA_TOKEN:-}"
+      # Homelab (docs/HOMELAB.md Part B): RIKO_OPS_URL is the riko-ops base
+      # URL (eve, e.g. http://192.0.2.11:8004), RIKO_OPS_KEY its bearer key.
+      # Both set = the hub adds the env-default MCP servers linux/proxmox/
+      # opnsense (<RIKO_OPS_URL>/mcp/<name> with the Bearer ${RIKO_OPS_KEY}
+      # placeholder expanded at connect time) for the backends riko-ops
+      # reports configured+enabled, and the Homelab tab proxies its admin
+      # API. Backend secrets live only in riko-ops; the hub forwards and
+      # never stores them.
+      RIKO_OPS_URL: "${RIKO_OPS_URL:-}"
+      RIKO_OPS_KEY: "${RIKO_OPS_KEY:-}"
       # Motion service (docs/SELF_ANIMATION.md Round M2): RIKO_MOTION_URL is
       # the riko-motion base URL (the GPU box, e.g. http://192.0.2.51:8003),
       # RIKO_MOTION_KEY its bearer token. Both set = the generate_animation

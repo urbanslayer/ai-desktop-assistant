@@ -34,6 +34,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import brain as _brain
     from . import clients as _clients
     from . import emotion as _emotion
+    from . import homelab as _homelab
     from . import intents as _intents
     from . import memory as _memory
     from . import motion_client as _motion
@@ -63,6 +64,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import brain as _brain  # type: ignore[no-redef]
     import clients as _clients  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
+    import homelab as _homelab  # type: ignore[no-redef]
     import intents as _intents  # type: ignore[no-redef]
     import memory as _memory  # type: ignore[no-redef]
     import motion_client as _motion  # type: ignore[no-redef]
@@ -310,9 +312,11 @@ def create_app(data_dir, api_key: str | None = None,
     field the user has not saved via PUT /api/settings (api_key included);
     saved values always win. tts_defaults / tools_defaults do the same for
     the `tts` / `tools` settings objects (RIKO_TTS_* / RIKO_SEARXNG_URL).
-    mcp_defaults {"ha_url","ha_token"} (RIKO_HA_URL / RIKO_HA_TOKEN) offers
-    the built-in Home Assistant MCP server while no server named
-    'homeassistant' is saved (see mcp_servers)."""
+    mcp_defaults {"ha_url","ha_token","ops_url","ops_key"} (RIKO_HA_URL /
+    RIKO_HA_TOKEN / RIKO_OPS_URL / RIKO_OPS_KEY) offers the built-in
+    Home Assistant MCP server while no server named 'homeassistant' is
+    saved, and the riko-ops homelab servers (linux/proxmox/opnsense) for
+    its configured+enabled backends (see mcp_servers, hub/homelab.py)."""
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     avatars_dir = data_dir / "avatars"
@@ -667,6 +671,18 @@ def create_app(data_dir, api_key: str | None = None,
                 "headers": {"Authorization": "Bearer ${RIKO_HA_TOKEN}"},
                 "default_permission": "always"}
 
+    # Homelab (docs/HOMELAB.md Part B): riko-ops on eve. When RIKO_OPS_URL +
+    # RIKO_OPS_KEY are set (mcp_defaults) the gateway mirrors its admin API
+    # onto /api/homelab/* and, for every backend riko-ops reports
+    # configured+enabled, offers env-default MCP servers 'linux',
+    # 'proxmox', 'opnsense' (same semantics as the homeassistant preset:
+    # a saved server of the same name wins, disable/edit on the page,
+    # reset restores). The header keeps the ${RIKO_OPS_KEY} placeholder —
+    # the key itself stays in the hub environment, never in the database.
+    homelab = _homelab.OpsGateway(str(mcp_defaults.get("ops_url") or ""),
+                                  str(mcp_defaults.get("ops_key") or ""),
+                                  events)
+
     def mcp_servers() -> list[dict]:
         servers = stored_mcp().get("servers")
         out = [s for s in servers if isinstance(s, dict)] \
@@ -674,6 +690,9 @@ def create_app(data_dir, api_key: str | None = None,
         preset = ha_preset()
         if preset and not any(s.get("name") == "homeassistant" for s in out):
             out = out + [preset]
+        for s in homelab.servers():
+            if not any(x.get("name") == s["name"] for x in out):
+                out = out + [s]
         return out
 
     # ── spotify settings + hub (music phase 1, docs/SPOTIFY_NOTES.md) ──
@@ -794,6 +813,9 @@ def create_app(data_dir, api_key: str | None = None,
                         for k in TOOLS_DEFAULTS}
         has_mcp = isinstance(stored_mcp().get("servers"), list)
         preset = ha_preset()
+        # env-default servers the reset button restores: HA preset + the
+        # currently-active riko-ops backends (docs/HOMELAB.md Part B)
+        env_mcp = ([preset] if preset else []) + homelab.servers()
         saved_memory = stored_memory()
         memory_source = {k: ("saved" if k in saved_memory else "default")
                          for k in MEMORY_DEFAULTS}
@@ -856,8 +878,8 @@ def create_app(data_dir, api_key: str | None = None,
                              or "quiet")),
                          "reading": default_reading(),
                          "animations": default_animations(),
-                         "mcp": {"servers": public_mcp_servers([preset])
-                                 if preset else []},
+                         "mcp": {"servers": public_mcp_servers(env_mcp)
+                                 if env_mcp else []},
                          "switch_phrases": list(_brain.DEFAULT_SWITCH_PHRASES),
                          "timezone": default_timezone(),
                          "location": default_location(),
@@ -871,7 +893,7 @@ def create_app(data_dir, api_key: str | None = None,
             "reading_source": reading_source,
             "animations_source": animations_source,
             "mcp_source": {"servers": "saved" if has_mcp
-                           else ("env" if preset else "default")},
+                           else ("env" if env_mcp else "default")},
         }
 
     def persona_lookup() -> dict[str, str]:
@@ -1739,6 +1761,11 @@ def create_app(data_dir, api_key: str | None = None,
             mcp_notes = mcp_manager.prompt_notes(offered_names)
             if mcp_notes:
                 system += "\n\n" + mcp_notes
+            # Homelab (docs/HOMELAB.md Part B): one short block while a
+            # riko-ops MCP server is on offer; host aliases are names only
+            homelab_notes = homelab.prompt_block(offered_names)
+            if homelab_notes:
+                system += "\n\n" + homelab_notes
         # weather round (docs/API.md "Weather"): one line naming the owner's
         # place, whether or not tools are on — it also grounds time and
         # local questions. The local-time line above already follows the
@@ -4298,12 +4325,116 @@ def create_app(data_dir, api_key: str | None = None,
     @app.post("/api/mcp/{name}/restart")
     def post_mcp_restart(name: str):
         """Reconnect a server now (skips the reconnect backoff)."""
+        if name in _homelab.BACKENDS and homelab.configured:
+            # reconnect = the moment to re-read which riko-ops backends
+            # should exist (docs/HOMELAB.md Part B refresh triggers)
+            try:
+                homelab.refresh(lambda: mcp_manager.sync(mcp_servers()))
+            except Exception:
+                pass
         outcome = mcp_manager.restart(name)
         if outcome == "unknown":
             return err(404, f"no MCP server '{name}'")
         if outcome == "disabled":
             return err(409, f"MCP server '{name}' is disabled")
         return {"ok": True}
+
+    # ── Homelab: riko-ops proxy (docs/HOMELAB.md Part B) ────────────────
+    # Bodies are passed through, never logged; secret values are re-masked
+    # defensively on the way out (hub/homelab.py). riko-ops unreachable →
+    # 502, not configured → 503, riko-ops validation → its 4xx.
+    def homelab_fail(e: _homelab.OpsError) -> JSONResponse:
+        code = (503 if e.kind == "not_configured"
+                else 422 if e.kind == "rejected" and e.status in (400, 404, 422)
+                else 502)
+        return JSONResponse({"error": e.message, "detail": e.message},
+                            status_code=code)
+
+    def homelab_resync() -> None:
+        """Apply the env-default server list and reconnect the active
+        homelab servers right now (the save/test path: riko-ops restarted
+        its backends, so old sessions are stale)."""
+        mcp_manager.sync(mcp_servers())
+        for name in homelab.active():
+            try:
+                mcp_manager.restart(name)
+            except Exception:
+                pass
+
+    @app.get("/api/homelab/status")
+    def get_homelab_status():
+        """{configured, reachable, error, backends (riko-ops's view), mcp
+        (hub-side connection rows for linux/proxmox/opnsense)}."""
+        rows = {r["name"]: r for r in mcp_manager.status(mcp_servers())
+                if r.get("name") in _homelab.BACKENDS}
+        if not homelab.configured:
+            return {"configured": False, "reachable": False,
+                    "error": _homelab.NOT_CONFIGURED_MSG,
+                    "backends": {}, "mcp": rows}
+        try:
+            ops_status = homelab.admin_status()
+        except _homelab.OpsError as e:
+            return {"configured": True, "reachable": False,
+                    "error": e.message, "backends": {}, "mcp": rows}
+        return {"configured": True, "reachable": True, "error": "",
+                "backends": ops_status.get("backends") or {}, "mcp": rows}
+
+    @app.get("/api/homelab/config")
+    def get_homelab_config():
+        """riko-ops's config with every secret shown as {set: bool}."""
+        try:
+            return homelab.admin_get_config()
+        except _homelab.OpsError as e:
+            return homelab_fail(e)
+
+    @app.put("/api/homelab/config")
+    async def put_homelab_config(request: Request):
+        """Partial update forwarded to riko-ops (deep-merge there: an
+        absent secret = unchanged, "" = clear), then refresh the
+        env-default servers and reconnect the changed ones."""
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(422, "body must be a JSON object")
+        try:
+            config = homelab.admin_put_config(body)
+        except _homelab.OpsError as e:
+            return homelab_fail(e)
+        status = homelab.refresh(homelab_resync)
+        return {"config": config, "status": status}
+
+    @app.get("/api/homelab/ssh-key")
+    def get_homelab_ssh_key():
+        """riko-ops's SSH public key + fingerprint (public key, so not a
+        secret — the owner pastes it into authorized_keys)."""
+        try:
+            return homelab.ssh_key()
+        except _homelab.OpsError as e:
+            return homelab_fail(e)
+
+    @app.post("/api/homelab/test/{name}")
+    async def post_homelab_test(name: str, request: Request):
+        """Forward a backend test (linux: optional {host: alias}). Longer
+        timeout than the plain admin calls; refreshes the server list."""
+        if name not in _homelab.BACKENDS:
+            return err(422, f"unknown homelab backend '{name}'")
+        body: dict | None = None
+        raw = await request.body()
+        if raw:
+            try:
+                body = json.loads(raw)
+            except Exception:
+                return err(400, "invalid JSON body")
+            if not isinstance(body, dict):
+                return err(422, "body must be a JSON object")
+        try:
+            out = homelab.test(name, body)
+        except _homelab.OpsError as e:
+            return homelab_fail(e)
+        homelab.refresh(homelab_resync)
+        return out
 
     # ── client-tool channel (docs/ROUNDS.md R1-B) ──────────────────────
     @app.get("/api/clients")
@@ -4393,6 +4524,22 @@ def create_app(data_dir, api_key: str | None = None,
         events.publish("mcp_error", error=f"startup sync failed: "
                                           f"{type(e).__name__}: {e}"[:300])
 
+    # Homelab (docs/HOMELAB.md Part B): learn which riko-ops backends exist
+    # on a daemon thread — an unreachable riko-ops must never delay hub
+    # startup or chat (the 10 s timeout runs off the request path).
+    if homelab.configured:
+        def _homelab_boot() -> None:
+            try:
+                homelab.refresh(lambda: mcp_manager.sync(mcp_servers()))
+            except Exception as e:
+                try:
+                    events.publish("mcp_error", error=f"homelab refresh: "
+                                                      f"{type(e).__name__}: {e}"[:300])
+                except Exception:
+                    pass
+        threading.Thread(target=_homelab_boot, name="homelab-refresh",
+                         daemon=True).start()
+
     # ── timer scheduler (docs/TIMERS.md H) ──────────────────────────────
     # Daemon thread, claims due timers every poll_s and fires them as chat
     # turns under the persona lock (never-interrupt). start() first resets
@@ -4480,6 +4627,13 @@ def main():
     mcp_defaults = {
         "ha_url": os.getenv("RIKO_HA_URL", ""),
         "ha_token": os.getenv("RIKO_HA_TOKEN", ""),
+        # Homelab (docs/HOMELAB.md Part B): RIKO_OPS_URL is the riko-ops
+        # base URL (eve), RIKO_OPS_KEY its bearer key; both set = the
+        # linux/proxmox/opnsense env-default MCP servers + the Homelab tab.
+        # The key never enters the database — the server configs only
+        # carry the ${RIKO_OPS_KEY} placeholder.
+        "ops_url": os.getenv("RIKO_OPS_URL", ""),
+        "ops_key": os.getenv("RIKO_OPS_KEY", ""),
     }
     # text-to-motion (docs/SELF_ANIMATION.md Round M2): RIKO_MOTION_URL is
     # the riko-motion base URL (eve), RIKO_MOTION_KEY its bearer token; both
@@ -4505,6 +4659,7 @@ def main():
           f"tts={tts_defaults['base_url'] or '(off)'} "
           f"searxng={tools_defaults['searxng_url'] or '(off)'} "
           f"homeassistant={'on' if mcp_defaults['ha_url'] and mcp_defaults['ha_token'] else '(off)'} "
+          f"homelab={'on' if mcp_defaults['ops_url'] and mcp_defaults['ops_key'] else '(off)'} "
           f"motion={motion_defaults['url'] or '(not configured)'} "
           f"mcp={'on' if mcp_available() else 'unavailable: mcp package not installed'}")
     uvicorn.run(app, host=host, port=port)
