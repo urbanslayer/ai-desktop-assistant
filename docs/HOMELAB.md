@@ -191,8 +191,11 @@ Extends docs/COMMANDS.md (that doc gets a "Remote hosts" section).
   power, compositor/session, disk destroyers, wrappers, shell-string segments, too-complex). The
   allowlist auto-runs only when the host has `auto_read_only: true`; "under `$HOME`/`/etc`" file-size and
   path rules that can't be checked remotely make those commands ASK instead of auto-run. `docker ps|images|
-  logs --tail N (N ≤ 500)|stats --no-stream|inspect|compose ls|compose ps` auto-run remotely; `docker
-  restart|start|stop <name>` and `systemctl restart|start|stop <unit>` ASK. Everything else asks.
+  logs --tail N (N ≤ 500)|stats --no-stream|inspect|compose ls|compose ps` auto-run remotely;
+  `docker restart|start|stop <name>` and `systemctl restart|start|stop <unit>` ASK. Everything else asks.
+  `~`, `$HOME` and relative paths mean the REMOTE user's home: the `rm -r/-f` on `~`/home refusal and the
+  secret-path rules (`~/.ssh`, `.env`, `/etc/shadow`, …) apply to them as written, and the PC's own home
+  path is never substituted. The remote `cwd` defaults to the remote home (no local existence check).
 - Approval bubble shows **host alias + exact command**.
 - Execution: `ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ClearAllForwardings=yes -o
   ForwardAgent=no -o ForwardX11=no -o RequestTTY=no -o PermitLocalCommand=no [-p port] [-i identity
@@ -207,7 +210,38 @@ Extends docs/COMMANDS.md (that doc gets a "Remote hosts" section).
 
 ## ssh-mcp review (tufantunc/ssh-mcp 2.27.1)
 
-See the section appended by the orchestrator after the code review (below).
+Reviewed 2026-11-21 at tag `v2.27.1` (commit `69cb01f`, released the same day), ~18k lines of TypeScript.
+Built locally and probed the real `classifyCommand()` and `PolicyEngine.evaluate()` with the compiled-in
+defaults (profile role `operator`, group `prod`, `approvalPolicy: ask-destructive`).
+
+**What is good.** Serious, actively hardened code: a real shell grammar (POSIX + Windows dialects, the
+worse reading wins), wrapper/broker unwrapping for elevation (`timeout 5 sudo id` → privileged),
+`curl … | bash`, `base64 -d | sh`, interpreter `-c`/`-e` one-liners and `find -delete` → destructive,
+denylisted absolute-path deletes, re-evaluation after config reloads, per-call audit store, TOFU host
+keys, bearer auth with failure rate-limiting on the HTTP transport, `sudo -S` password kept away from the
+command's stdin (a fixed advisory), many published GHSAs fixed. Refuses to run until a config exists.
+
+**Why it isn't used for Riko (decision 5 stands).**
+
+1. **The classifier is a denylist, and its default class runs without approval.** Anything not recognised
+   as destructive/privileged is `safe` (`classifier.ts` last line), and `run-command` only asks for
+   `destructive`/`privileged` under the default `ask-destructive`. With the default rules an operator
+   profile **allowed without approval**: `rm -rf ~`, `env X=1 bash -c 'rm -rf ~'`, `echo hi > ~/.bashrc`,
+   `crontab -r`, `systemctl stop sshd`, `apt-get remove -y openssh-server`, `docker compose down -v`,
+   `docker rm -f <c>`, `docker run -v /:/host … chroot /host` (root via the docker group), `zfs destroy`,
+   `pct destroy 101`, `nc -e /bin/sh …`. `rm -rf /home/ops` was denied but `rm -rf ~` (the same
+   directory) allowed. Riko's `decide()` is an allowlist: all of those ask, and the two `rm -rf ~`
+   forms refuse.
+2. **Approval depends on MCP elicitation**, which the hub's MCP client doesn't implement, so every
+   `require-approval` would fail as `APPROVAL_UNAVAILABLE`, and the ask would never reach the owner's
+   approval bubble on the desktop. Its acceptance check also treats an `accept` without the `confirm`
+   field as approval (`content?.confirm !== false`; the field isn't `required` in the schema).
+3. **One policy for PC and servers.** `run_command(host=…)` reuses the adversarially tested
+   `riko/commands/policy.py`, the same approval bubble, the same audit line and redaction.
+
+`ask-all` would close point 1 but turns every `ls` into an ask through an approval path the hub can't
+show (point 2). If it is ever reconsidered: `approvalPolicy = "ask-all"` or role `viewer` only, a
+non-root user without docker-group membership, and elicitation support in the hub first.
 
 ## Status
 
