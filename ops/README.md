@@ -34,7 +34,7 @@ State lives in the `riko-ops-data` volume at `/data` (`config.json` 0600,
 | `GET /health` | open (no auth), for the container healthcheck |
 | `GET /admin/status` | per backend: `configured, enabled, state (off\|starting\|ready\|error), error, tools, allowed` |
 | `GET /admin/config` | config with secrets masked as `{"set": true\|false}` |
-| `PUT /admin/config` | body = partial config; **deep-merge**; secret absent = unchanged, `""` = clear; validated (400 + reason); atomic write to `/data/config.json` 0600; restarts **only** the backends whose section changed |
+| `PUT /admin/config` | body = partial config; **deep-merge**; secret absent = unchanged, `""` = clear; validated (400 + reason); atomic write to `/data/config.json` 0600; restarts **only** the backends whose section changed; answers `{"config": <masked>, "restarted": [names]}` |
 | `GET /admin/ssh-key` | `{"public_key": "ssh-ed25519 …", "fingerprint": "SHA256:…"}` — ed25519 keypair generated on first start; the **private key never leaves `/data/ssh/`** |
 | `POST /admin/test/<name>` | forces a (re)start of that backend and waits; `linux` accepts `{"host": "<alias>"}` and performs one read-only `get_system_information` call, answering only `ok`/`error` |
 
@@ -54,7 +54,9 @@ Allowed = backend base allowlist ∪ per-backend `extra_allow`, minus `deny`.
 `tools/list` is filtered; `tools/call` refuses anything else with the MCP
 error **`tool not allowed by riko-ops policy`**. Tool descriptions and
 `annotations.readOnlyHint` pass through untouched, so Riko still sees which
-tools are read-only.
+tools are read-only. The `/mcp/<name>` endpoints are **tools-only**:
+resources and prompts are not proxied (not even `tools/list`-invisible
+ones), so nothing can bypass the allowlist by reading a backend resource.
 
 | backend | base allowlist |
 | --- | --- |

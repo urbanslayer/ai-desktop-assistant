@@ -277,7 +277,11 @@ def build_app(key: str) -> FastAPI:
             return JSONResponse({"error": bad}, status_code=422)
         cfg.clear()
         cfg.update(merged)
-        return _masked(cfg)
+        # real riko-ops (ops/app/main.py h_config_put) answers with the
+        # {config, restarted} envelope — mirror it so hub tests exercise
+        # the real shape (found by the cross-system probe).
+        return {"config": _masked(cfg),
+                "restarted": [n for n in BACKENDS if n in body]}
 
     @app.get("/admin/ssh-key")
     async def admin_ssh_key():

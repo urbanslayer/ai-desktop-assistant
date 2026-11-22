@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 
 import requests
 
@@ -36,6 +37,13 @@ NOT_CONFIGURED_MSG = "homelab not configured (RIKO_OPS_URL/RIKO_OPS_KEY)"
 UNREACHABLE_MSG = "riko-ops unreachable"
 MAX_HOST_ALIASES = 32
 PROMPT_MAX_CHARS = 600
+# Boot-refresh cadence (containers restart together on eve: riko-ops is
+# often NOT up when the hub starts). Retry the first refresh with backoff
+# 15 s → 30 s → 60 s → … capped at 10 min until it succeeds, then refresh
+# slowly forever so backends enabled/disabled elsewhere are picked up.
+BOOT_BACKOFF_S = 15.0
+BOOT_BACKOFF_CAP_S = 600.0
+PERIODIC_REFRESH_S = 600.0
 
 # anything secret-shaped in a config value gets re-masked on the way out
 # (riko-ops already masks; this is the belt: token_id/extra_allow survive)
@@ -93,6 +101,7 @@ class OpsGateway:
         self._lock = threading.Lock()
         self._active: list[str] = []    # env-default servers currently wanted
         self.host_aliases: list[str] = []   # linux host NAMES only (prompt)
+        self.last_restarted: list[str] = []  # names from the last PUT response
 
     @property
     def configured(self) -> bool:
@@ -135,7 +144,21 @@ class OpsGateway:
         return mask_secrets(self._call("GET", "/admin/config"))
 
     def admin_put_config(self, config: dict):
-        return mask_secrets(self._call("PUT", "/admin/config", config))
+        out = self._call("PUT", "/admin/config", config)
+        # real riko-ops answers a PUT with {"config": <masked>, "restarted":
+        # [names]}; unwrap so the route's "config" is the masked config
+        # itself (a plain masked config has no "config" key). `restarted`
+        # is kept: those backends' tool lists changed server-side, so the
+        # hub must reconnect them even when the wanted-server set did not
+        # change (e.g. only a deny/extra_allow edit).
+        self.last_restarted = []
+        if isinstance(out, dict):
+            r = out.get("restarted")
+            if isinstance(r, list):
+                self.last_restarted = [str(n) for n in r]
+            if isinstance(out.get("config"), dict):
+                out = out["config"]
+        return mask_secrets(out)
 
     def ssh_key(self) -> dict:
         return self._call("GET", "/admin/ssh-key")
@@ -195,6 +218,53 @@ class OpsGateway:
             except Exception:
                 pass
         return status
+
+    def boot_refresh(self, sync, stop=None, *, sleep=None,
+                     backoff_s=BOOT_BACKOFF_S,
+                     backoff_cap_s=BOOT_BACKOFF_CAP_S,
+                     periodic_s=PERIODIC_REFRESH_S) -> bool:
+        """Body of the hub-start daemon thread (run until `stop` is set).
+
+        riko-ops and the hub restart together on eve, so a single boot
+        refresh loses the servers until the Homelab tab is touched.
+        Instead: retry refresh until the FIRST success with exponential
+        backoff (15 s, 30 s, 60 s, … capped at `backoff_cap_s`), then keep
+        refreshing every `periodic_s` so backends enabled/disabled
+        elsewhere are picked up too. `stop` is a threading.Event: the loop
+        sleeps through stop.wait(), so setting it exits the thread cleanly
+        (tests stop it explicitly; nothing here ever blocks startup/chat).
+        Returns True when the first refresh succeeded, False if stopped.
+        `sleep` overrides the waiting function (tests); sync failures are
+        already swallowed inside refresh().
+        """
+        def stopped() -> bool:
+            return bool(stop and stop.is_set())
+
+        def wait(seconds: float) -> bool:      # True = stopped while waiting
+            if stopped():
+                return True
+            if sleep is not None:
+                sleep(seconds)
+            elif stop is not None:
+                stop.wait(seconds)
+            else:
+                time.sleep(seconds)
+            return stopped()
+
+        delay = max(0.001, float(backoff_s))
+        succeeded = False
+        while not stopped():
+            if self.refresh(sync):
+                succeeded = True
+                break
+            if wait(delay):
+                return False
+            delay = min(delay * 2, float(backoff_cap_s))
+        while not stopped():
+            if wait(periodic_s):
+                return True
+            self.refresh(sync)
+        return succeeded
 
     # ── prompt block ────────────────────────────────────────────────────
     def prompt_block(self, offered_names: list[str]) -> str:

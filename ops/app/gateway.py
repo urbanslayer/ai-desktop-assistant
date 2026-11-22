@@ -5,6 +5,12 @@ shared backend ``ClientSession`` held by the supervisor: ``tools/list`` is
 filtered by the effective allowlist and ``tools/call`` refuses anything else
 with an MCP error. Annotations and descriptions pass through untouched (the
 Tool objects are forwarded as-is).
+
+The endpoint is **tools-only** (docs/HOMELAB.md policy): resources and
+prompts are NOT proxied to the backends at all, so the server advertises no
+resources/prompts capability and ``resources/*`` requests are answered with
+"method not found" by the MCP layer. The read-only-by-allowlist rule applies
+to tools; nothing may bypass it by reading a backend resource.
 """
 
 from __future__ import annotations
@@ -19,12 +25,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 from mcp_types import INTERNAL_ERROR, INVALID_PARAMS
 from mcp.types import (
-    ListResourcesResult,
     ListToolsResult,
-    ReadResourceResult,
     CallToolRequestParams,
     PaginatedRequestParams,
-    ReadResourceRequestParams,
 )
 
 from .backends import BackendSupervisor, allowed_tools
@@ -101,29 +104,15 @@ class BackendGateway:
                   (time.perf_counter() - start) * 1000)
             return result
 
-        async def on_list_resources(ctx, params):
-            self._check_up()
-            rt = self.supervisor.runtimes[self.name]
-            if not rt.ready:
-                return ListResourcesResult(resources=[])
-            res = await rt.session.list_resources()
-            return ListResourcesResult(resources=list(res.resources))
-
-        async def on_read_resource(ctx, params: ReadResourceRequestParams):
-            self._check_up()
-            rt = self.supervisor.runtimes[self.name]
-            if not rt.ready:
-                raise MCPError(code=INTERNAL_ERROR,
-                               message=f"backend {self.name} not ready ({rt.state})")
-            res = await rt.session.read_resource(params.uri)
-            return ReadResourceResult(contents=list(res.contents))
-
+        # tools-only on purpose: no on_list_resources / on_read_resource
+        # handlers, so the server advertises no resources capability and the
+        # MCP layer refuses resources/* with "method not found" — backend
+        # resources are never proxied (docs/HOMELAB.md read-only policy).
         return Server(
             f"riko-ops-{self.name}",
             instructions=("riko-ops read-only gateway: tools are proxied to a "
-                          "homelab backend with a riko-ops allowlist applied."),
+                          "homelab backend with a riko-ops allowlist applied; "
+                          "resources and prompts are not offered."),
             on_list_tools=on_list_tools,
             on_call_tool=on_call_tool,
-            on_list_resources=on_list_resources,
-            on_read_resource=on_read_resource,
         )

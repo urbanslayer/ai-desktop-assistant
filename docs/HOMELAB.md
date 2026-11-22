@@ -94,8 +94,9 @@ holds an **ed25519 keypair generated on first start** (private key never leaves 
   "off"|"starting"|"ready"|"error", error, tools: N, allowed: N}}}`.
 - `GET /admin/config` → the config with every secret replaced by `{"set": true|false}`; non-secrets as is.
 - `PUT /admin/config` → partial update (deep-merge; a secret field absent = unchanged, `""` = clear).
-  Validates (host aliases `^[a-z0-9][a-z0-9-]{0,31}$`, hostnames/IPs, ports, URLs https or http),
-  persists atomically, restarts only the backends whose settings changed, returns the masked config.
+  validated (host aliases `^[a-z0-9][a-z0-9-]{0,31}$`, hostnames/IPs, ports, URLs https or http),
+  persists atomically, restarts only the backends whose settings changed, returns the masked config
+  in a `{"config": …, "restarted": [names]}` envelope (the hub unwraps it).
 - `GET /admin/ssh-key` → `{public_key, fingerprint}`.
 - `POST /admin/test/<name>` → (re)connect that backend and return `{state, tools, error}`; for `linux`
   with `{"host": alias}` runs one read-only `get_system_information`-class call through the backend and
