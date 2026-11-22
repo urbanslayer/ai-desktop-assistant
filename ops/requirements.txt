@@ -1,0 +1,6 @@
+# riko-ops gateway runtime (the pinned homelab MCP backends have their own
+# venvs installed in the image; see ops/Dockerfile).
+mcp>=1.9
+uvicorn>=0.30
+starlette>=0.40
+cryptography>=42
