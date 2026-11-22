@@ -210,3 +210,27 @@ def test_animations_tab_controls():
     assert ("POST", "/api/personas/{p}/animations/{p}/preview") in pairs
     assert ("PUT", "/api/personas/{p}/animations/{p}") in pairs
     assert ("DELETE", "/api/personas/{p}/animations/{p}") in pairs
+
+
+def test_homelab_tab_controls():
+    """The Homelab tab (docs/HOMELAB.md Part B) sits between Animations and
+    Settings, and every fetch hits a real /api/homelab/* route."""
+    html = PAGE.read_text(encoding="utf-8")
+    for el in ("tab-homelab", "olink", "obadges", "ohosts", "ohostadd",
+               "opubkey", "ocopykey", "psecret", "oapikey", "opsec",
+               "oexlinux", "oadvsave"):
+        assert f'id="{el}"' in html, f"homelab control {el} missing"
+    for token in ("Homelab", "PVEAuditor", "authorized_keys",
+                  "riko@pve", "Never enter SSH details", "run_command",
+                  "Save Linux", "not configured", "commands.hosts"):
+        assert token in html, f"homelab UI token {token!r} missing"
+    tabs = re.findall(r'data-tab="([a-z]+)"', html)
+    assert tabs.index("homelab") == tabs.index("animations") + 1
+    assert tabs.index("settings") == tabs.index("homelab") + 1
+    calls, _ = page_calls()
+    pairs = {(m, p) for m, p, _ in calls}
+    assert ("GET", "/api/homelab/status") in pairs
+    assert ("GET", "/api/homelab/config") in pairs
+    assert ("PUT", "/api/homelab/config") in pairs
+    assert ("GET", "/api/homelab/ssh-key") in pairs
+    assert ("POST", "/api/homelab/test/{p}") in pairs   # backend + per-host Test

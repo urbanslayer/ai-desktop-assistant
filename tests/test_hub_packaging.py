@@ -311,3 +311,14 @@ def test_docker_compose_cli_accepts_every_compose_file():
         assert proc.returncode == 0, (
             f"docker compose config failed for {shown}:\n{proc.stderr.strip()}")
 
+
+
+def test_compose_forwards_the_homelab_env():
+    """docs/HOMELAB.md Part B: RIKO_OPS_URL/RIKO_OPS_KEY reach the hub
+    container blank-by-default, and .env.example explains them (same
+    pattern as the Home Assistant block)."""
+    svc = COMPOSE["services"]["hub"]
+    assert svc["environment"]["RIKO_OPS_URL"] == "${RIKO_OPS_URL:-}"
+    assert svc["environment"]["RIKO_OPS_KEY"] == "${RIKO_OPS_KEY:-}"
+    env_example = (HUB / ".env.example").read_text(encoding="utf-8")
+    assert "RIKO_OPS_URL=" in env_example and "RIKO_OPS_KEY=" in env_example

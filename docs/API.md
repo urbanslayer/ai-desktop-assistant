@@ -2092,6 +2092,77 @@ Server** integration:
   reads `RIKO_HA_TOKEN` from its own environment at connect time, ever sees
   the value.
 
+## Homelab — riko-ops (`RIKO_OPS_URL` + `RIKO_OPS_KEY`, docs/HOMELAB.md Part B)
+
+`RIKO_OPS_URL` is the base URL of the **riko-ops** service on eve (repo
+`ops/`, e.g. `http://192.0.2.11:8004`); `RIKO_OPS_KEY` is its bearer token.
+Both set = **configured**. riko-ops fronts the read-only backends
+(`linux`, `proxmox`, `opnsense`); the hub is only its client and page UI —
+backend secrets (Proxmox token, OPNsense key/secret, the SSH private key)
+live **only in riko-ops**, the hub forwards writes and never stores, logs
+or returns them. Home Assistant's own MCP server is untouched by all this.
+
+When configured, the hub adds **env-default MCP servers** (same semantics
+as the `homeassistant` preset: a saved server of the same name wins,
+disable/edit on the page, `POST /api/settings/reset {"mcp": true}`
+restores) for every backend riko-ops's `/admin/status` reports
+`configured && enabled`:
+
+```json
+{"name": "linux", "transport": "http", "enabled": true,
+ "url": "<RIKO_OPS_URL>/mcp/linux",
+ "headers": {"Authorization": "Bearer ${RIKO_OPS_KEY}"}}
+```
+
+(no `default_permission`: the standard MCP rule then makes `readOnlyHint`
+tools `always` and everything else `ask`). Tools surface as
+`mcp_linux__…`, `mcp_proxmox__…`, `mcp_opnsense__…`. The backend list is
+refreshed on hub start (on a background thread — an unreachable riko-ops
+never delays startup or chat), after a Homelab-tab save/test, and when an
+MCP server reconnects (`POST /api/mcp/{name}/restart`).
+
+While any homelab server is ready the chat prompt carries one short block:
+what each server is for, the linux host aliases (names only, never
+addresses), plain-spoken answers ("eve is at 92 percent memory", never
+tables/raw JSON/IPs aloud), and that actions on a host go through the
+desktop's `run_command` with `host` (which asks the owner).
+
+Routes (hub key required; bodies are never logged):
+
+```
+GET  /api/homelab/status
+# {"configured": bool, "reachable": bool, "error": "",
+#  "backends": …riko-ops /admin/status backends…,
+#  "mcp": {linux|proxmox|opnsense: {name, transport, state, error, tools,
+#          last_ok}}}     ← hub-side connection rows
+# always 200 when configured (reachable:false + error when riko-ops is
+# down — the tab needs the MCP rows either way); when not configured:
+# 200 with configured:false and error naming RIKO_OPS_URL/RIKO_OPS_KEY.
+
+GET  /api/homelab/config   # riko-ops masked config: every secret is
+                           # {"set": true|false}, re-masked defensively
+PUT  /api/homelab/config   # deep-merge forwarded to riko-ops (secret field
+                           # absent = unchanged, "" = clear) → refreshes
+                           # the env-default servers and reconnects the
+                           # changed backends
+# {"config": {masked}, "status": {…/admin/status…}}
+GET  /api/homelab/ssh-key  # {"public_key", "fingerprint"} — the key the
+                           # owner adds to each host's authorized_keys
+POST /api/homelab/test/{name}   # name ∈ linux|proxmox|opnsense (else 422);
+                           # body optional, linux takes {"host": alias};
+                           # → {state, tools, error}; refreshes the list
+```
+
+Errors: riko-ops unreachable → `502 {"error": "riko-ops unreachable",
+"detail": …}`; not configured → `503 {"error": "homelab not configured
+(RIKO_OPS_URL/RIKO_OPS_KEY)", "detail": …}` (the status route reports both
+in-band instead); a riko-ops validation refusal passes through as its own
+`400/404/422` with the message. Admin calls use a 10 s timeout, the test
+route 30 s. The web page's **Homelab** tab (between Animations and
+Settings) is the editor for all of this: blank secret = keep, secrets are
+write-only (the placeholder shows set/not set), Save is disabled until the
+config loaded and sends only changed fields.
+
 ## Motion service (`RIKO_MOTION_URL` + `RIKO_MOTION_KEY`, docs/SELF_ANIMATION.md Round M2)
 
 `RIKO_MOTION_URL` is the base URL of the `riko-motion` server (MoMask
