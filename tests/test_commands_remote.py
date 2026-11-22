@@ -261,12 +261,38 @@ def test_shell_syntax_asks(home):
     "docker ps", "docker ps -a", "docker images",
     "docker logs --tail 100 jellyfin", "docker logs --tail=500 web",
     "docker logs -n 50 web", "docker logs --tail 20 -t web",
-    "docker stats --no-stream", "docker inspect jellyfin",
+    "docker stats --no-stream",
     "docker compose ls", "docker compose ps",
 ])
 def test_remote_auto(cmd):
     d = R(cmd)
     assert d.mode == "auto", f"{cmd}: {d.mode} ({d.reason})"
+
+
+@pytest.mark.parametrize("cmd", [
+    "docker inspect jellyfin", "docker inspect -f {{.State.Running}} web",
+    "docker container inspect jellyfin", "docker image inspect nginx",
+    "docker volume inspect data", "docker network inspect bridge",
+])
+def test_remote_docker_inspect_asks_env_leak(cmd):
+    # inspect prints Config.Env: plain passwords/tokens the redactor
+    # cannot recognize would reach the model unasked.
+    d = R(cmd)
+    assert d.mode == "ask", f"{cmd}: {d.mode} ({d.reason})"
+    assert "environment" in d.reason and "tokens" in d.reason
+
+
+def test_remote_compose_config_asks():
+    d = R("docker compose config")
+    assert d.mode == "ask" and "resolved environment" in d.reason
+    assert R("docker compose -f app.yaml config").mode == "ask"
+
+
+def test_remote_secret_verbs_ask_even_under_extra_auto():
+    d = R("docker inspect jellyfin", extra_auto=["docker inspect"])
+    assert d.mode == "ask" and "environment" in d.reason
+    d = R("docker compose config", extra_auto=["docker compose"])
+    assert d.mode == "ask"
 
 
 @pytest.mark.parametrize("cmd", [

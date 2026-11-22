@@ -149,8 +149,11 @@ error listing the aliases. The tool description lists the **aliases only** (neve
   and the cat-family size/regular-file checks (`cat notes/a.txt` asks). Auto-run additionally
   requires the host's `auto_read_only: true`; with it false everything asks.
 - **Remote auto-run set**: the local read-only allowlist where the above doesn't bite, plus
-  `docker ps|images|inspect <name>|stats --no-stream|compose ls|compose ps|logs --tail N`
-  (N ≤ 500, no `-f`/`--follow`). `docker restart|start|stop <name>` and
+  `docker ps|images|stats --no-stream|compose ls|compose ps|logs --tail N`
+  (N ≤ 500, no `-f`/`--follow`). `docker inspect <name>` (any form, incl. `container|image|volume|network
+  inspect`) asks — its output prints the container's `Config.Env`, which routinely holds plain
+  passwords/API tokens the redactor cannot recognize; `docker compose config` asks for the same
+  reason (resolved environment). `docker restart|start|stop <name>` and
   `systemctl restart|start|stop <unit>` ask (recipes mark them `asks: true`). Everything else asks.
   A remote `cwd` runs as `cd -- <cwd> && <cmd>` — that exact remote string is what the approval
   shows, together with the host alias; default cwd is the remote home.

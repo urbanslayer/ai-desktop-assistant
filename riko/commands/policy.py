@@ -825,17 +825,17 @@ def _harden_git_argv(argv: list[str]) -> list[str]:
 
 def _docker_remote_auto(rest: list[str]) -> bool:
     """Remote docker verbs that auto-run on a host (docs/HOMELAB.md
-    Part C): ps | images | inspect <name> | stats --no-stream |
-    compose ls|ps | logs --tail N (N ≤ 500, no -f/--follow).
-    restart/start/stop and everything else ask."""
+    Part C): ps | images | stats --no-stream | compose ls|ps |
+    logs --tail N (N ≤ 500, no -f/--follow).
+    restart/start/stop and everything else ask — notably inspect and
+    compose config, which ask for their own reason (see
+    _docker_remote_secret_verb)."""
     toks = _paths(rest)
     flags = _flags(rest)
     if toks[:1] in (["ps"], ["images"]):
         return True
     if toks[:2] in (["compose", "ls"], ["compose", "ps"]):
         return True
-    if toks[:1] == ["inspect"]:
-        return len(toks) >= 2
     if toks[:1] == ["stats"]:
         return "--no-stream" in flags
     if toks[:1] == ["logs"]:
@@ -853,6 +853,30 @@ def _docker_remote_auto(rest: list[str]) -> bool:
                 return v.isdigit() and int(v) <= 500
         return False                    # unbounded logs: ask
     return False
+
+
+# docker subcommands under which `inspect` prints a full config object.
+_INSPECT_PARENTS = ("container", "image", "volume", "network")
+
+
+def _docker_remote_secret_verb(rest: list[str]) -> str | None:
+    """Reason string for remote docker verbs that ASK because their
+    OUTPUT leaks secrets, even though they are read-only:
+    `docker inspect` (any form) prints Config.Env, which routinely holds
+    plain database passwords and API tokens the output redactor cannot
+    recognize; `docker compose config` prints the fully resolved
+    environment. None = not one of these verbs."""
+    toks = _paths(rest)
+    if toks[:1] == ["inspect"] or (len(toks) >= 2
+                                   and toks[0] in _INSPECT_PARENTS
+                                   and toks[1] == "inspect"):
+        return ("docker inspect can print the container's environment "
+                "(Config.Env), which routinely holds passwords and API "
+                "tokens")
+    if toks[:2] == ["compose", "config"]:
+        return ("docker compose config prints the resolved environment, "
+                "which can hold secrets")
+    return None
 
 
 def _auto_rule(argv: list[str], cwd: str, home: str,
@@ -1090,6 +1114,14 @@ def decide(command: str, cwd=None, timeout=None, home=None, extra_auto=None,
                  for x in (extra_auto or []) if str(x).strip()}
         prog = _tok_name(argv[0])
         two = prog + " " + _tok_name(argv[1]) if len(argv) > 1 else ""
+        # Inspect/compose-config ask even under extra_auto: their output,
+        # not the action, is what leaks (Config.Env passwords).
+        leak = _docker_remote_secret_verb(argv[1:]) \
+            if prog == "docker" else None
+        if leak:
+            base.mode = "ask"
+            base.reason = leak
+            return base
         if prog in extra or (two and two in extra) \
                 or _auto_rule(argv, cwd_abs, home, remote=True):
             base.mode = "auto"
