@@ -131,3 +131,46 @@ flow (exact command shown, deny → not run, hub approval alone not enough), env
 output cap, redaction, cwd rules, audit line.
 Recipes: lookup finds the owner's exact phrasings (root/home volume space, memory users, GPU heat),
 every default recipe auto-runs or is explicitly `asks: true`, and config override/extend behaves.
+
+## Remote hosts (`run_command(command, cwd?, timeout?, host?)`) — docs/HOMELAB.md Part C
+
+`host` = an alias from `commands.hosts` (`{alias, ssh: "user@host" | ssh_config alias, port?,
+identity_file?, auto_read_only: bool (default true)}`; the real list lives in
+`character_config.local.yaml`; a bad entry is skipped with a `[cmd]` log line). Unknown host →
+error listing the aliases. The tool description lists the **aliases only** (never addresses). No
+`host` = the PC, exactly as before.
+
+- **Same `decide()`, remote context.** Every refusal applies unchanged (sudo/su, power, session,
+  disk destroyers, wrappers, shell strings, too-complex). `~`, `$HOME` and relative paths mean the
+  **remote** user's home (judged over a `~` sentinel — the PC's own home is never substituted), so
+  the `rm -r/-f` on `~`/`$HOME` refusal and the secret-path rules (`~/.ssh`, `.env`, `/etc/shadow`,
+  …) apply to them as written.
+- **Checks the PC can't make → ask, never auto.** cwd existence (any explicit remote `cwd` asks)
+  and the cat-family size/regular-file checks (`cat notes/a.txt` asks). Auto-run additionally
+  requires the host's `auto_read_only: true`; with it false everything asks.
+- **Remote auto-run set**: the local read-only allowlist where the above doesn't bite, plus
+  `docker ps|images|stats --no-stream|compose ls|compose ps|logs --tail N`
+  (N ≤ 500, no `-f`/`--follow`). `docker inspect <name>` (any form, incl. `container|image|volume|network
+  inspect`) asks — its output prints the container's `Config.Env`, which routinely holds plain
+  passwords/API tokens the redactor cannot recognize; `docker compose config` asks for the same
+  reason (resolved environment). `docker restart|start|stop <name>` and
+  `systemctl restart|start|stop <unit>` ask (recipes mark them `asks: true`). Everything else asks.
+  A remote `cwd` runs as `cd -- <cwd> && <cmd>` — that exact remote string is what the approval
+  shows, together with the host alias; default cwd is the remote home.
+- **Execution** (argv, no local shell; stdin `/dev/null`; same timeout process-group kill, output
+  cap, redaction, env scrub, one-at-a-time lock, tray cancel):
+  `ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ClearAllForwardings=yes -o ForwardAgent=no -o
+  ForwardX11=no -o RequestTTY=no -o PermitLocalCommand=no [-p port] [-i identity -o
+  IdentitiesOnly=yes] <ssh-target> -- <remote string>` — option names verified with `ssh -G` on
+  OpenSSH 10.6. The remote string is `shlex.join(argv)` (hardened git argv included) for
+  single-argv commands and the exact approved string for shell-syntax ones. ssh targets starting
+  with `-` or containing whitespace/control characters are rejected at config parse (option
+  injection). Env scrub removes `SSH_AUTH_SOCK`, so keys must be file keys (`identity_file` or the
+  user's ssh config). Exit **255** → the result says `ssh connection failed` with the stderr tail.
+- **Audit**: `[cmd] auto|approved|denied|refused <command> @<alias> (<remote cwd>) exit=N …`.
+- **Recipes** gain host-aware entries (`host: "<host>"`): *is \<host\> up / how loaded is \<host\>*
+  → `uptime` on that host, *disk space on \<host\>* → `df -h`, *what containers are running on
+  \<host\>* → `docker ps`, *restart the \<name\> container on \<host\>* → `docker restart <name>`
+  (`asks: true`, templated). The honesty rule judges host recipes under the remote context.
+- Tests never open a real ssh: the runner is injected; the exact ssh argv is asserted.
+
