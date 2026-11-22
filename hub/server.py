@@ -305,6 +305,7 @@ def create_app(data_dir, api_key: str | None = None,
                timers_defaults: dict | None = None,
                location_defaults: dict | None = None,
                spotify_defaults: dict | None = None,
+               homelab_defaults: dict | None = None,
                motion_service=None) -> FastAPI:
     """Build the hub app over `data_dir` (SQLite + avatars live there).
 
@@ -4526,11 +4527,30 @@ def create_app(data_dir, api_key: str | None = None,
 
     # Homelab (docs/HOMELAB.md Part B): learn which riko-ops backends exist
     # on a daemon thread — an unreachable riko-ops must never delay hub
-    # startup or chat (the 10 s timeout runs off the request path).
+    # startup or chat (the 10 s timeout runs off the request path). The hub
+    # and riko-ops restart together on eve, so this is not a one-shot: the
+    # thread retries the boot refresh with backoff (15 s doubling, capped
+    # at 10 min) until its FIRST success, then keeps refreshing every
+    # ~10 min so backends enabled/disabled elsewhere are picked up.
+    # homelab_defaults {"backoff_s","backoff_cap_s","periodic_s","sleep"}
+    # lets tests speed the cadence up; app.state.homelab_stop is a
+    # threading.Event the thread sleeps through — set it to stop cleanly.
+    app.state.homelab_stop = None
     if homelab.configured:
+        homelab_stop = threading.Event()
+        hb = dict(homelab_defaults or {})
+
         def _homelab_boot() -> None:
             try:
-                homelab.refresh(lambda: mcp_manager.sync(mcp_servers()))
+                homelab.boot_refresh(
+                    lambda: mcp_manager.sync(mcp_servers()), homelab_stop,
+                    sleep=hb.get("sleep"),
+                    backoff_s=hb.get("backoff_s",
+                                     _homelab.BOOT_BACKOFF_S),
+                    backoff_cap_s=hb.get("backoff_cap_s",
+                                         _homelab.BOOT_BACKOFF_CAP_S),
+                    periodic_s=hb.get("periodic_s",
+                                      _homelab.PERIODIC_REFRESH_S))
             except Exception as e:
                 try:
                     events.publish("mcp_error", error=f"homelab refresh: "
@@ -4539,6 +4559,7 @@ def create_app(data_dir, api_key: str | None = None,
                     pass
         threading.Thread(target=_homelab_boot, name="homelab-refresh",
                          daemon=True).start()
+        app.state.homelab_stop = homelab_stop
 
     # ── timer scheduler (docs/TIMERS.md H) ──────────────────────────────
     # Daemon thread, claims due timers every poll_s and fires them as chat
@@ -4574,6 +4595,13 @@ def create_app(data_dir, api_key: str | None = None,
     @app.on_event("shutdown")
     async def _mcp_shutdown():
         await run_in_threadpool(mcp_manager.shutdown)
+
+    @app.on_event("shutdown")
+    async def _homelab_shutdown():
+        # stop the boot/periodic refresh thread (the real hub path; tests
+        # set app.state.homelab_stop themselves in teardown)
+        if app.state.homelab_stop is not None:
+            app.state.homelab_stop.set()
 
     @app.on_event("shutdown")
     async def _timers_shutdown():

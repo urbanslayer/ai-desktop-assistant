@@ -12,6 +12,7 @@ agent/tool transports that mask Bearer-literals cannot corrupt the source.
 """
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -36,7 +37,11 @@ def _mcp_app_teardown():
     yield
     while _APPS:
         try:
-            _APPS.pop().state.mcp.shutdown()
+            app = _APPS.pop()
+            stop = getattr(app.state, "homelab_stop", None)
+            if stop is not None:
+                stop.set()          # unblock the boot/periodic thread first
+            app.state.mcp.shutdown()
         except Exception:
             pass
 
@@ -48,13 +53,18 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def start_fake_ops(port: int) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, FAKE, "--http", str(port),
+                             "--key", KEY],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+
 @pytest.fixture()
 def ops(monkeypatch):
     """Fake riko-ops subprocess + the matching hub mcp_defaults + env key."""
     port = free_port()
-    proc = subprocess.Popen([sys.executable, FAKE, "--http", str(port),
-                             "--key", KEY],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = start_fake_ops(port)
     base = f"http://127.0.0.1:{port}"
     import requests
     deadline = time.monotonic() + 20
@@ -73,11 +83,12 @@ def ops(monkeypatch):
     proc.wait(timeout=5)
 
 
-def hub(tmp_path, mcp_defaults=None, steps=None):
+def hub(tmp_path, mcp_defaults=None, steps=None, homelab_boot=None):
     llm = ScriptedLLM(steps or [{"content": "ok"}])
     app = create_app(tmp_path / "hubdata",
                      llm_defaults={"base_url": llm.base_url, "model": "auto"},
-                     mcp_defaults=mcp_defaults)
+                     mcp_defaults=mcp_defaults,
+                     homelab_defaults=homelab_boot)
     _APPS.append(app)
     client = TestClient(app)
     client._llm = llm
@@ -163,6 +174,65 @@ def test_502_when_unreachable(tmp_path):
         assert call.status_code == 502 and "unreachable" in call.json()["error"]
     assert client.put("/api/homelab/config", json={"linux": {}}
                       ).status_code == 502
+
+
+# ── boot retry (riko-ops not up yet when the hub starts) ─────────────────────
+
+def test_boot_refresh_backoff_then_periodic():
+    """Unit: retry 15 s, 30 s, 60 s, … capped at 10 min until the FIRST
+    success, then one refresh every 600 s until stop; returns True."""
+    g = hl.OpsGateway("http://x", "k")
+    calls = {"n": 0}
+
+    def fake_refresh(sync):
+        calls["n"] += 1
+        return {} if calls["n"] <= 8 else {"backends": {}}
+    g.refresh = fake_refresh
+    slept: list[float] = []
+    stop = threading.Event()
+
+    def fake_sleep(s):
+        slept.append(s)
+        if len(slept) >= 11:
+            stop.set()
+    assert g.boot_refresh(lambda: None, stop, sleep=fake_sleep) is True
+    assert slept == [15, 30, 60, 120, 240, 480, 600,   # backoff, cap 10 min
+                     600, 600, 600, 600]               # periodic refreshes
+
+
+def test_boot_refresh_stops_before_first_success():
+    g = hl.OpsGateway("http://x", "k")
+    g.refresh = lambda sync: {}          # riko-ops never reachable
+    stop = threading.Event()
+    g.boot_refresh(lambda: None, stop, sleep=lambda s: stop.set())
+    # boot_refresh returned False (stopped) — and a pre-set stop exits at once
+    assert g.boot_refresh(lambda: None, stop, sleep=lambda s: None) is False
+
+
+def test_boot_retry_discovers_ops_started_after_hub(tmp_path, monkeypatch):
+    """Integration: the hub boots while riko-ops is DOWN (both containers
+    restart together on eve). Startup/chat stay live, nothing is offered;
+    when riko-ops comes UP the retrying boot thread finds it and the env-
+    default server appears WITHOUT anyone touching the Homelab tab."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"      # nothing listening yet
+    monkeypatch.setenv("RIKO_OPS_KEY", KEY)
+    t0 = time.monotonic()
+    client = hub(tmp_path, mcp_defaults={"ops_url": base, "ops_key": KEY},
+                 homelab_boot={"backoff_s": 0.2, "backoff_cap_s": 0.4,
+                               "periodic_s": 2.0})
+    # hub 'started' instantly despite the dead riko-ops (thread, not path)
+    assert time.monotonic() - t0 < 5.0
+    assert client.get("/api/health").status_code == 200
+    rows = {r["name"] for r in client.get("/api/mcp/status").json()}
+    assert "linux" not in rows
+    proc = start_fake_ops(port)            # ... and now riko-ops comes up
+    try:
+        row = wait_state(client, "linux", "ready")   # pure retry discovery
+        assert row["tools"] >= 1
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
 
 
 # ── the configured path: status, masking, ssh-key, tests ────────────────────
