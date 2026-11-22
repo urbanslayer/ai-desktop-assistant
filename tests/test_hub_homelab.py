@@ -239,6 +239,9 @@ def test_boot_retry_discovers_ops_started_after_hub(tmp_path, monkeypatch):
 
 def test_status_config_masking_and_ssh_key(tmp_path, ops):
     client = hub(tmp_path, mcp_defaults=ops["defaults"])
+    # the boot-refresh daemon thread is async: wait until it has synced
+    # before asserting the hub-side mcp row exists
+    wait_state(client, "linux", "ready")
     st = client.get("/api/homelab/status")
     assert st.status_code == 200
     body = st.json()
