@@ -13,6 +13,9 @@ WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 if str(WORKTREE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKTREE_ROOT))
 
+# Offline tests must never ssh-keyscan TEST-NET hosts (blackholed, slow).
+os.environ.setdefault("RIKO_OPS_SSH_KEYSCAN", "0")
+
 FAKE_BACKEND = str(Path(__file__).resolve().parent / "fake_backend.py")
 PY = sys.executable
 

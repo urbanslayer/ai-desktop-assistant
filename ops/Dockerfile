@@ -18,8 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 RUN git clone https://github.com/vespo92/OPNSenseMCP.git /opt/opnsense-mcp \
     && git -C /opt/opnsense-mcp checkout "${OPNSENSE_MCP_COMMIT}"
 WORKDIR /opt/opnsense-mcp
-# npm ci is flaky on this repo's lockfile (observed); plain install + prune
-RUN npm install --no-audit --no-fund \
+# npm 10.9 (shipped with node:22) chokes on this repo's lockfile with
+# "Cannot read properties of null (reading 'edgesOut')"; npm 12 installs it
+# fine (verified). npm ci is additionally flaky on this repo (observed).
+RUN npm install -g npm@12 \
+    && npm install --no-audit --no-fund \
     && npm run build \
     && npm prune --omit=dev \
     && node dist/index.js --version

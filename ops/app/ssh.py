@@ -110,6 +110,12 @@ def write_ssh_config(data_dir: str, hosts: list[dict]) -> str:
     ssh_dir = os.path.join(data_dir, "ssh")
     os.makedirs(ssh_dir, exist_ok=True)
     os.chmod(ssh_dir, SSH_DIR_MODE)
+    # linux-mcp-server 1.8.0 READS the known_hosts path eagerly (asyncssh
+    # known_hosts=<path>): it must exist before the first connection.
+    known_hosts = os.path.join(ssh_dir, "known_hosts")
+    if not os.path.exists(known_hosts):
+        fd = os.open(known_hosts, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIV_MODE)
+        os.close(fd)
     text = render_ssh_config(hosts, ssh_dir)
 
     direct = os.path.join(data_dir, "ssh_config")

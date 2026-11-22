@@ -44,3 +44,7 @@ def test_ssh_config_render_per_alias(tmp_path):
     # also exposed directly at <data>/ssh_config for ops humans
     assert (tmp_path / "ssh_config").read_text() == text
     assert stat.S_IMODE(os.stat(cfg_path).st_mode) == 0o600
+    # known_hosts must exist up-front: linux-mcp-server reads it eagerly
+    kh = tmp_path / "ssh" / "known_hosts"
+    assert kh.exists() and kh.read_text() == ""
+    assert stat.S_IMODE(os.stat(kh).st_mode) == 0o600

@@ -227,3 +227,41 @@ def test_disabled_backend_off_and_unconfigured_off(tmp_path):
         finally:
             await sup.stop()
     asyncio.run(run())
+
+
+def test_known_hosts_has_token_parsing():
+    text = (
+        "# comment\n"
+        "\n"
+        "eve ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n"
+        "[pve.example.com]:2222,198.51.100.9 ssh-ed25519 AAAA\n"
+        "@cert-authority *.example.com ssh-ed25519 AAAA\n"
+    )
+    kh = BackendSupervisor._known_hosts_has
+    assert kh(text, "eve")
+    assert kh(text, "[pve.example.com]:2222")
+    assert kh(text, "198.51.100.9")
+    assert kh(text, "*.example.com")
+    assert not kh(text, "eve2")
+    assert not kh(text, "pve.example.com")  # bracketed form only
+
+
+def test_prefetch_host_keys_offline_graceful(tmp_path):
+    """Unreachable host: warning only, known_hosts stays without the host."""
+    sup, _ = make_supervisor(tmp_path, BASE_CFG, init_timeout=5, call_timeout=5)
+    sup.keyscan_enabled = True
+    hosts = [{"alias": "far", "host": "192.0.2.1", "user": "user", "port": 2}]
+    asyncio.run(sup._prefetch_host_keys(hosts))  # port 2: connection refused fast
+    path = tmp_path / "ssh" / "known_hosts"
+    content = path.read_text() if path.exists() else ""
+    assert "192.0.2.1" not in content
+
+
+def test_prefetch_host_keys_disabled_is_noop(tmp_path):
+    sup, _ = make_supervisor(tmp_path, BASE_CFG, init_timeout=5, call_timeout=5)
+    sup.keyscan_enabled = False
+    asyncio.run(sup._prefetch_host_keys(
+        [{"alias": "eve", "host": "192.0.2.10", "user": "user"}]))
+    path = tmp_path / "ssh" / "known_hosts"
+    content = path.read_text() if path.exists() else ""
+    assert "192.0.2.10" not in content

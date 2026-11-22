@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -116,6 +117,9 @@ class BackendSupervisor:
         self._extra_env = {name: dict(env) for name, env in (extra_env or {}).items()}
         self.init_timeout = init_timeout
         self.call_timeout = call_timeout
+        # TOFU host-key pre-population via ssh-keyscan; disabled by tests and
+        # can be turned off operationally with RIKO_OPS_SSH_KEYSCAN=0.
+        self.keyscan_enabled = os.environ.get("RIKO_OPS_SSH_KEYSCAN", "1") != "0"
         self.runtimes = {name: BackendRuntime(name)
                          for name in ("linux", "proxmox", "opnsense")}
         self._tasks: dict[str, asyncio.Task] = {}
@@ -322,11 +326,77 @@ class BackendSupervisor:
                 asyncio.gather(wake.wait(), stop.wait(), return_exceptions=True),
                 seconds)
 
+    async def _prefetch_host_keys(self, hosts: list[dict[str, Any]]) -> None:
+        """TOFU pre-population of known_hosts (docs/HOMELAB.md Part A).
+
+        The asyncssh fork linux-mcp-server pins has no StrictHostKeyChecking
+        'accept-new' support: an unknown host key is a hard failure. So before
+        (re)starting the linux backend we run ssh-keyscan for every configured
+        alias whose host key is not yet pinned, and append the results to
+        /data/ssh/known_hosts (0600, audit-visible, admin-editable). First
+        contact is trust-on-first-use; later changes to a pinned key make the
+        connection fail loudly instead of silently re-trusting.
+        """
+        path = os.path.join(self.data_dir, "ssh", "known_hosts")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                existing = fh.read()
+        except OSError:
+            existing = ""
+        keyscan = shutil.which("ssh-keyscan") if self.keyscan_enabled else None
+        if not keyscan:
+            return
+        for ent in hosts:
+            host = str(ent.get("host") or ent.get("alias") or "").strip()
+            if not host:
+                continue
+            port = int(ent.get("port") or 22)
+            token = f"[{host}]:{port}" if port != 22 else host
+            if self._known_hosts_has(existing, token):
+                continue
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [keyscan, "-p", str(port), "-T", "5", host],
+                    capture_output=True, text=True, timeout=20,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                logger.warning("ssh-keyscan failed for %s (host stays unpinned)", host)
+                continue
+            lines = [ln for ln in proc.stdout.splitlines() if ln and not ln.startswith("#")]
+            if not lines:
+                logger.warning("ssh-keyscan returned no keys for %s:%s", host, port)
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            existing += "\n".join(lines) + "\n"
+            logger.info("pinned host key(s) for %s via ssh-keyscan (TOFU)", token)
+
+    @staticmethod
+    def _known_hosts_has(text: str, token: str) -> bool:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("@"):  # @cert-authority / @revoked marker
+                parts = line.split()
+                hosts_field = parts[1] if len(parts) > 1 else ""
+            else:
+                parts = line.split(None, 1)
+                hosts_field = parts[0] if parts else ""
+            if token in [p.strip() for p in hosts_field.split(",")]:
+                return True
+        return False
+
     async def _session_life(self, name: str, sec: dict[str, Any]) -> None:
         rt = self.runtimes[name]
         spec = self._build_spec(name, sec)
         if spec is None:
             raise RuntimeError(f"backend command not found: {self._cmds[name][0]}")
+        if name == "linux":
+            await self._prefetch_host_keys(sec.get("hosts") or [])
         rt.launch_count += 1
         async with stdio_client(spec) as (read, write):
             async with ClientSession(read, write) as session:
