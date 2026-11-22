@@ -69,15 +69,15 @@ class Server:
                               for n, r in self.svc.supervisor.runtimes.items()})
 
     async def mcp(self, path):
-        """Return (ClientSession, cleanup-coroutine-holder stack)."""
+        """Return (ClientSession, cleanup-stack, InitializeResult)."""
         stack = AsyncExitStack()
         hc = await stack.enter_async_context(
             httpx.AsyncClient(headers=H.bearer(KEY), timeout=30))
         r, w = await stack.enter_async_context(
             streamable_http_client(self.base + path, http_client=hc))
         session = await stack.enter_async_context(ClientSession(r, w))
-        await session.initialize()
-        return session, stack
+        init = await session.initialize()
+        return session, stack, init
 
 
 def test_gateway_list_filter_call_refuse(tmp_path, caplog):
@@ -87,7 +87,7 @@ def test_gateway_list_filter_call_refuse(tmp_path, caplog):
         async with Server(tmp_path) as srv:
             await srv.wait_ready()
             # linux endpoint: annotation-filtered list + proxied call
-            session, stack = await srv.mcp("/mcp/linux")
+            session, stack, _init = await srv.mcp("/mcp/linux")
             try:
                 tools = (await session.list_tools()).tools
                 assert [t.name for t in tools] == ["ok_tool"]
@@ -102,7 +102,7 @@ def test_gateway_list_filter_call_refuse(tmp_path, caplog):
             finally:
                 await stack.aclose()
             # opnsense endpoint: curated list hides both fake tools
-            session, stack = await srv.mcp("/mcp/opnsense")
+            session, stack, _init = await srv.mcp("/mcp/opnsense")
             try:
                 assert (await session.list_tools()).tools == []
                 with pytest.raises(MCPError) as ei:
@@ -112,7 +112,7 @@ def test_gateway_list_filter_call_refuse(tmp_path, caplog):
                 await stack.aclose()
             # extra_allow widens the effective list live
             srv.svc._cfg["linux"]["extra_allow"] = ["denied_tool"]
-            session, stack = await srv.mcp("/mcp/linux")
+            session, stack, _init = await srv.mcp("/mcp/linux")
             try:
                 names = {t.name for t in (await session.list_tools()).tools}
                 assert names == {"ok_tool", "denied_tool"}
@@ -124,6 +124,29 @@ def test_gateway_list_filter_call_refuse(tmp_path, caplog):
         assert "backend=linux tool=denied_tool" in audit and "result=error" in audit
         assert "zz" not in audit  # argument values never leak into the audit
 
+    asyncio.run(amain())
+
+
+def test_resources_not_proxied(tmp_path):
+    """The gateway is tools-only: no resources capability is advertised and
+    resources/list + resources/read are refused (the fake backend does serve
+    a resources capability itself — the gateway must not forward it)."""
+    async def amain():
+        async with Server(tmp_path) as srv:
+            await srv.wait_ready()
+            session, stack, init = await srv.mcp("/mcp/linux")
+            try:
+                caps = init.capabilities
+                assert caps.resources is None
+                assert caps.prompts is None
+                with pytest.raises(MCPError) as ei:
+                    await session.list_resources()
+                assert "not found" in str(ei.value).lower()
+                with pytest.raises(MCPError) as ei:
+                    await session.read_resource("file:///etc/passwd")
+                assert "not found" in str(ei.value).lower()
+            finally:
+                await stack.aclose()
     asyncio.run(amain())
 
 

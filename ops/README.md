@@ -54,7 +54,9 @@ Allowed = backend base allowlist ∪ per-backend `extra_allow`, minus `deny`.
 `tools/list` is filtered; `tools/call` refuses anything else with the MCP
 error **`tool not allowed by riko-ops policy`**. Tool descriptions and
 `annotations.readOnlyHint` pass through untouched, so Riko still sees which
-tools are read-only.
+tools are read-only. The `/mcp/<name>` endpoints are **tools-only**:
+resources and prompts are not proxied (not even `tools/list`-invisible
+ones), so nothing can bypass the allowlist by reading a backend resource.
 
 | backend | base allowlist |
 | --- | --- |
