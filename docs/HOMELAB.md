@@ -246,3 +246,8 @@ non-root user without docker-group membership, and elicitation support in the hu
 ## Status
 
 - 2026-11-21: contract written; Parts A+B dispatched (overnight), Part C after.
+- 2026-11-22: **Part C implemented** (branch `homelab-cmd`): `run_command(host=…)` per the
+  contract above — same `decide()` with remote-home rules, host-aware recipes, exact ssh argv
+  (options verified against `ssh -G`, OpenSSH 10.6), `@<alias>` audit line; docs/COMMANDS.md
+  gained the *Remote hosts* section; hosts are configured in `commands.hosts`
+  (`character_config.local.yaml` on the owner's PC).

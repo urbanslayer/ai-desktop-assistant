@@ -402,6 +402,21 @@ commands:
   # bubble when run (that is fine — set `asks: true` on such entries).
   # `recipes: false` clears the whole catalogue.
   recipes: []            # e.g. [{ask: "disk space please", command: "df -h"}]
+  # Remote homelab hosts for run_command(host=...) — docs/COMMANDS.md
+  # 'Remote hosts' + docs/HOMELAB.md Part C. Each: {alias, ssh, port?,
+  # identity_file?, auto_read_only?}. alias is [a-z0-9-] ≤32 chars; ssh is
+  # "user@host" or an ssh_config alias; auto_read_only (default true) =
+  # read-only allowlist commands run unattended there, false = everything
+  # asks. Keys must work unattended (BatchMode ssh: an identity_file or
+  # the user's ~/.ssh/config — the agent env has no SSH_AUTH_SOCK).
+  # The real list belongs in character_config.local.yaml (the owner's
+  # file); bad entries are skipped with a [cmd] log line at startup.
+  hosts: []
+  # e.g.
+  #  - {alias: eve, ssh: "user@192.0.2.10"}
+  #  - {alias: nas, ssh: nas-gateway, port: 2222,
+  #     identity_file: "~/.ssh/id_ed25519"}      # ssh_config alias + own key
+  #  - {alias: pve, ssh: "user@192.0.2.30", auto_read_only: false}
 
 # Always-listen name gate (riko/name_gate.py; tray "Only when I say her name",
 # riko-ctl listen name-gate on|off). Only ever bites in always mode:
