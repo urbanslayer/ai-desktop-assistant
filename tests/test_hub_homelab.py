@@ -332,6 +332,26 @@ def test_saved_server_wins_disable_and_reset(tmp_path, ops):
     wait_state(client, "linux", "ready")
 
 
+def test_put_config_reconnects_restarted_backends(tmp_path, ops):
+    """A config edit that changes NO server set (e.g. deny/extra_allow)
+    must still reconnect the backends riko-ops restarted — otherwise the
+    hub keeps serving the old tool list forever (probe finding)."""
+    client = hub(tmp_path, mcp_defaults=ops["defaults"])
+    wait_state(client, "linux", "ready")
+    mgr = client.app.state.mcp
+    seen: list[str] = []
+    orig = mgr.restart
+    mgr.restart = lambda name: (seen.append(name), orig(name))[1]
+    try:
+        r = client.put("/api/homelab/config",
+                       json={"linux": {"extra_allow": ["restart_service"]}})
+        assert r.status_code == 200
+        assert "linux" in seen          # restarted list from riko-ops honored
+        assert "proxmox" not in seen    # untouched backend untouched
+    finally:
+        mgr.restart = orig
+
+
 def test_refresh_after_homelab_tab_save(tmp_path, ops):
     client = hub(tmp_path, mcp_defaults=ops["defaults"])
     wait_state(client, "linux", "ready")

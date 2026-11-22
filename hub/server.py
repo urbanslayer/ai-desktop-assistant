@@ -4404,6 +4404,16 @@ def create_app(data_dir, api_key: str | None = None,
         except _homelab.OpsError as e:
             return homelab_fail(e)
         status = homelab.refresh(homelab_resync)
+        # riko-ops restarted every backend this write touched; refresh()
+        # only syncs when the WANTED server set changed, so reconnect the
+        # restarted ones explicitly — their tool lists (deny/extra_allow)
+        # otherwise stay stale on the hub until the next (re)connect.
+        for name in homelab.last_restarted:
+            if name in homelab.active():
+                try:
+                    mcp_manager.restart(name)
+                except Exception:
+                    pass
         return {"config": config, "status": status}
 
     @app.get("/api/homelab/ssh-key")

@@ -101,6 +101,7 @@ class OpsGateway:
         self._lock = threading.Lock()
         self._active: list[str] = []    # env-default servers currently wanted
         self.host_aliases: list[str] = []   # linux host NAMES only (prompt)
+        self.last_restarted: list[str] = []  # names from the last PUT response
 
     @property
     def configured(self) -> bool:
@@ -143,7 +144,21 @@ class OpsGateway:
         return mask_secrets(self._call("GET", "/admin/config"))
 
     def admin_put_config(self, config: dict):
-        return mask_secrets(self._call("PUT", "/admin/config", config))
+        out = self._call("PUT", "/admin/config", config)
+        # real riko-ops answers a PUT with {"config": <masked>, "restarted":
+        # [names]}; unwrap so the route's "config" is the masked config
+        # itself (a plain masked config has no "config" key). `restarted`
+        # is kept: those backends' tool lists changed server-side, so the
+        # hub must reconnect them even when the wanted-server set did not
+        # change (e.g. only a deny/extra_allow edit).
+        self.last_restarted = []
+        if isinstance(out, dict):
+            r = out.get("restarted")
+            if isinstance(r, list):
+                self.last_restarted = [str(n) for n in r]
+            if isinstance(out.get("config"), dict):
+                out = out["config"]
+        return mask_secrets(out)
 
     def ssh_key(self) -> dict:
         return self._call("GET", "/admin/ssh-key")

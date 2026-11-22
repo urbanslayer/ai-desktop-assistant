@@ -34,7 +34,7 @@ State lives in the `riko-ops-data` volume at `/data` (`config.json` 0600,
 | `GET /health` | open (no auth), for the container healthcheck |
 | `GET /admin/status` | per backend: `configured, enabled, state (off\|starting\|ready\|error), error, tools, allowed` |
 | `GET /admin/config` | config with secrets masked as `{"set": true\|false}` |
-| `PUT /admin/config` | body = partial config; **deep-merge**; secret absent = unchanged, `""` = clear; validated (400 + reason); atomic write to `/data/config.json` 0600; restarts **only** the backends whose section changed |
+| `PUT /admin/config` | body = partial config; **deep-merge**; secret absent = unchanged, `""` = clear; validated (400 + reason); atomic write to `/data/config.json` 0600; restarts **only** the backends whose section changed; answers `{"config": <masked>, "restarted": [names]}` |
 | `GET /admin/ssh-key` | `{"public_key": "ssh-ed25519 …", "fingerprint": "SHA256:…"}` — ed25519 keypair generated on first start; the **private key never leaves `/data/ssh/`** |
 | `POST /admin/test/<name>` | forces a (re)start of that backend and waits; `linux` accepts `{"host": "<alias>"}` and performs one read-only `get_system_information` call, answering only `ok`/`error` |
 
