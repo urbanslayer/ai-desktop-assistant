@@ -256,3 +256,31 @@ non-root user without docker-group membership, and elicitation support in the hu
   (options verified against `ssh -G`, OpenSSH 10.6), `@<alias>` audit line; docs/COMMANDS.md
   gained the *Remote hosts* section; hosts are configured in `commands.hosts`
   (`character_config.local.yaml` on the owner's PC).
+- 2026-11-22: **All three parts merged and deployed.** riko-ops runs on eve (`~/AI/Docker/riko-ops`,
+  :8004, healthy, ~50 MB RAM; key only in its `.env`); the hub has `RIKO_OPS_URL/KEY` and shows the
+  **Homelab** tab. Review fixes: exact gateway pins (`mcp==2.3.0`), no MCP resource/prompt proxying,
+  hub discovery retries until riko-ops is up (15 s doubling to 10 min, then every 10 min), a PUT now
+  reconnects the backends riko-ops restarted, and remote `docker inspect` / `compose config` ask (they
+  print container env secrets). The cross-system probe (`scripts/homelab_cross_system_probe.py`: real
+  riko-ops image + throwaway sshd + real scratch hub + one real chat) passed 22/22: she answered uptime
+  and memory for the test host through `mcp_linux__*` with no address spoken, and a deny edit removed
+  the tool from the hub. Live hub: all three backends `off` (no credentials yet), Home Assistant
+  unchanged (ready, 21 tools).
+- Waiting on the owner: the accounts and keys (see *Owner steps*).
+
+## Owner steps (to switch it on)
+
+1. **Linux hosts:** on each host, create a non-root user without sudo (and outside the `docker` group,
+   unless container status matters to you: that group is root-equivalent), and add the public key from
+   the Homelab tab to its `~/.ssh/authorized_keys`. Then add the row (alias / address / user / port) on
+   the tab and press Test.
+2. **Proxmox:** Datacenter → Permissions: add user `riko@pve`, then an API token for it with privilege
+   separation on, then the **PVEAuditor** role on `/` for the token. Enter the URL, token ID
+   (`riko@pve!<name>`) and secret, then press Test.
+3. **OPNsense:** System → Access → Groups: create a group with read-only privileges (dashboard,
+   diagnostics and status pages only), add a user to it, and create an API key for that user. Enter the
+   URL, key and secret, then press Test. Never give it SSH details.
+4. **Remote commands from the desktop app:** restart `uv run desktop.py`. The hosts `eve` and `nemu` are
+   already in `character_config.local.yaml` (`commands.hosts`) with your own keys. Read-only commands
+   run without asking; restarts and everything else pop the approval bubble.
+
