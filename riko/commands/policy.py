@@ -293,7 +293,12 @@ def _deny_destroyer(argv: list[str], cwd: str, home: str) -> str | None:
 
 def _resolve(token: str, cwd: str, home: str) -> str:
     p = expand(token, home)
-    return p if p.startswith("/") else os.path.normpath(os.path.join(cwd, p))
+    if p.startswith("/") or (home == REMOTE_HOME
+                             and p == REMOTE_HOME
+                             or (home == REMOTE_HOME
+                                 and p.startswith(REMOTE_HOME + "/"))):
+        return p        # absolute — or already in the REMOTE home space
+    return os.path.normpath(os.path.join(cwd, p))
 
 
 def _under(token: str, cwd: str, home: str, roots) -> bool:
@@ -1020,8 +1025,9 @@ def decide(command: str, cwd=None, timeout=None, home=None, extra_auto=None,
     if not cwd_abs.startswith("/"):
         if remote is not None:
             # remote-relative: relative to the REMOTE home, not the PC's
-            if cwd_abs in (".", REMOTE_HOME):
-                cwd_abs = REMOTE_HOME
+            if cwd_abs in (".", REMOTE_HOME) or cwd_abs.startswith(
+                    REMOTE_HOME + "/"):
+                cwd_abs = os.path.normpath(cwd_abs)
             else:
                 cwd_abs = os.path.normpath(
                     os.path.join(REMOTE_HOME, cwd_abs))
