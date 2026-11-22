@@ -77,6 +77,20 @@ DEFAULT_RECIPES: tuple[dict, ...] = (
     {"ask": "docker images on this machine", "command": "docker images"},
     {"ask": "docker compose projects", "command": "docker compose ls",
      "note": "pass cwd=<project directory> for the right compose file"},
+    # ── host-aware (docs/HOMELAB.md Part C): `host` marks a recipe that
+    # runs with run_command's host parameter — <host> is the alias she
+    # uses; the same policy judges it under the REMOTE context.
+    {"ask": "is <host> up / how loaded is <host>", "command": "uptime",
+     "host": "<host>",
+     "note": "run_command(command='uptime', host=<alias>) — auto-runs on "
+             "hosts with auto_read_only"},
+    {"ask": "disk space on <host>", "command": "df -h", "host": "<host>"},
+    {"ask": "what containers are running on <host>", "command": "docker ps",
+     "host": "<host>"},
+    {"ask": "restart the <name> container on <host>",
+     "command": "docker restart <name>", "host": "<host>",
+     "asks": True, "templated": True,
+     "note": "replace <name>/<host>; always pops the approval bubble"},
 )
 
 DESC_BUDGET = 900            # max chars for the 'common asks -> command' block
@@ -89,12 +103,15 @@ _STOP = {"what", "whats", "is", "the", "a", "an", "of", "my", "i",
 
 def compact_desc(recipes, budget: int = DESC_BUDGET) -> str:
     """The 'common asks -> command' block for the run_command tool
-    description: as many defaults as fit the budget, catalogue order."""
+    description: as many defaults as fit the budget, catalogue order.
+    Host recipes render as `... -> <cmd> on <host>` (docs/HOMELAB.md C)."""
     parts, used = [], 0
     for r in recipes:
         if r.get("templated"):
             continue
         piece = f"{r['ask']} -> {r['command']}"
+        if r.get("host"):
+            piece += f" on host {r['host']}"
         if used + len(piece) + 2 > budget:
             break
         parts.append(piece)
@@ -120,7 +137,7 @@ def merge_recipes(block) -> list[dict]:
             if not ask or not cmd:
                 continue
             clean = {"ask": ask, "command": cmd}
-            for k in ("note", "asks", "templated"):
+            for k in ("note", "asks", "templated", "host"):
                 if entry.get(k) is not None:
                     clean[k] = entry[k]
             merged[ask] = clean          # same ask -> override; new -> append
@@ -154,7 +171,9 @@ def lookup(query: str, recipes: list[dict], limit: int = 6) -> list[dict]:
 def validate(recipes: list[dict] | None = None, home=None) -> list[str]:
     """Every recipe auto-runs as written OR is marked asks:true;
     templated recipes must be asks:true and carry a <placeholder>.
-    Returns a list of problems ([] = the catalogue is honest)."""
+    Host recipes (`host` set) are judged under the REMOTE context
+    (docs/HOMELAB.md Part C). Returns a list of problems
+    ([] = the catalogue is honest)."""
     from . import policy
     problems = []
     for r in (recipes if recipes is not None else DEFAULT_RECIPES):
@@ -171,9 +190,16 @@ def validate(recipes: list[dict] | None = None, home=None) -> list[str]:
         if templated:
             problems.append(f"templated recipe must set asks: true: {cmd}")
             continue
-        d = policy.decide(cmd, home=home)
+        if r.get("host"):
+            d = policy.decide(cmd, home=home,
+                              remote=policy.RemoteTarget(
+                                  alias=str(r["host"]), auto_read_only=True))
+            where = " on a host"
+        else:
+            d = policy.decide(cmd, home=home)
+            where = ""
         if d.mode != "auto":
-            problems.append(f"{cmd!r} ({ask!r}) is not auto-run "
+            problems.append(f"{cmd!r} ({ask!r}) is not auto-run{where} "
                             f"(mode={d.mode}{', ' + d.reason if d.reason else ''}"
                             f") — run it through policy or mark asks: true")
     return problems

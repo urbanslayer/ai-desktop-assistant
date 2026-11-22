@@ -15,18 +15,34 @@ package, so tests never execute real commands.
 """
 from __future__ import annotations
 
-from .policy import (DEFAULT_TIMEOUT, MAX_TIMEOUT, Decision, decide,
-                     has_shell_syntax, touches_secret)
+from .hosts import RemoteHost, parse_hosts, ssh_argv
+from .policy import (DEFAULT_TIMEOUT, MAX_TIMEOUT, Decision, RemoteTarget,
+                     decide, has_shell_syntax, touches_secret)
 from .recipes import (DEFAULT_RECIPES, compact_desc, lookup, merge_recipes,
                       validate as validate_recipes)
 from .service import ASK_PREFIX, CMD_TOKEN_TTL, CommandService
 
 
-def command_tools(recipes=None) -> list:
-    """The client-tool catalogue entries (same shape as the other packs)."""
+def command_tools(recipes=None, hosts=None) -> list:
+    """The client-tool catalogue entries (same shape as the other packs).
+    `hosts` = {alias: RemoteHost}: only the ALIAS names go into the tool
+    description (never addresses/users)."""
     obj = {"type": "object", "additionalProperties": False}
     desc_block = compact_desc(recipes if recipes is not None
                               else DEFAULT_RECIPES)
+    aliases = sorted(hosts) if hosts else []
+    host_prop: dict = {
+        "type": "string",
+        "description": ("run on this homelab host (ssh) instead of the "
+                        "owner's PC: "
+                        + (f"configured hosts: {', '.join(aliases)}."
+                           if aliases else "no hosts are configured yet"))}
+    if aliases:
+        host_prop["enum"] = aliases
+    remote_desc = (" Pass host=<alias> to run the same rules on a "
+                   "homelab host over ssh (~ and relative paths mean the "
+                   "REMOTE home; the approval shows the host and the "
+                   "exact command). " if aliases else "")
     return [
         {"name": "run_command", "risk": "act", "permission_default": "always",
          "description": (
@@ -39,18 +55,23 @@ def command_tools(recipes=None) -> list:
              "pkexec refused outright), no interactive programs (use cat, "
              "top -b -n1), output capped at 8000 chars per stream. You "
              "cannot widen the allowlist yourself. Returns quickly: "
-             "timeout default 20 s, max 120 s. Common asks -> command: "
+             "timeout default 20 s, max 120 s. " + remote_desc +
+             "Common asks -> command: "
              + desc_block + " (more via command_recipes)."),
          "parameters": dict(obj, properties={
              "command": {"type": "string",
                          "description": "the exact command line to run"},
              "cwd": {"type": "string",
                      "description": f"working directory (default $HOME; "
-                                    f"outside $HOME//tmp needs approval)"},
+                                    f"outside $HOME//tmp needs approval; "
+                                    f"for host runs: the REMOTE path, "
+                                    f"asking because it cannot be checked "
+                                    f"from the PC)"},
              "timeout": {"type": "integer",
                          "description": f"seconds, default "
                                         f"{int(DEFAULT_TIMEOUT)}, max "
-                                        f"{int(MAX_TIMEOUT)}"}},
+                                        f"{int(MAX_TIMEOUT)}"},
+             "host": host_prop},
              required=["command"])},
         {"name": "command_recipes", "risk": "read",
          "permission_default": "always",
@@ -126,7 +147,8 @@ def install(sense=None, *, cfg=None, runtime=None, bridge=None,
                              printer=printer, recipes=recipes)
 
     def provider(sense=None):
-        return command_tools(recipes), command_executors(service, recipes)
+        return (command_tools(recipes, service.hosts),
+                command_executors(service, recipes))
 
     client_tools.register_extra(provider)
 
@@ -156,7 +178,8 @@ def install(sense=None, *, cfg=None, runtime=None, bridge=None,
 
 
 __all__ = ["ASK_PREFIX", "CMD_TOKEN_TTL", "CommandPack", "CommandService",
-           "Decision", "decide", "has_shell_syntax", "touches_secret",
+           "Decision", "RemoteTarget", "decide", "has_shell_syntax",
+           "touches_secret", "RemoteHost", "parse_hosts", "ssh_argv",
            "command_tools", "command_executors", "install",
            "DEFAULT_RECIPES", "compact_desc", "lookup", "merge_recipes",
            "validate_recipes", "DEFAULT_TIMEOUT", "MAX_TIMEOUT"]

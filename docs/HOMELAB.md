@@ -191,8 +191,12 @@ Extends docs/COMMANDS.md (that doc gets a "Remote hosts" section).
   power, compositor/session, disk destroyers, wrappers, shell-string segments, too-complex). The
   allowlist auto-runs only when the host has `auto_read_only: true`; "under `$HOME`/`/etc`" file-size and
   path rules that can't be checked remotely make those commands ASK instead of auto-run. `docker ps|images|
-  logs --tail N (N ≤ 500)|stats --no-stream|inspect|compose ls|compose ps` auto-run remotely;
-  `docker restart|start|stop <name>` and `systemctl restart|start|stop <unit>` ASK. Everything else asks.
+  logs --tail N (N ≤ 500)|stats --no-stream|compose ls|compose ps` auto-run remotely;
+  `docker inspect <name>` (any form, incl. `container|image|volume|network inspect`) ASKS — its output
+  prints the container's environment (`Config.Env`), which routinely holds plain passwords and API
+  tokens the redactor can't recognize; `docker compose config` ASKS (it prints the resolved
+  environment/secrets). `docker restart|start|stop <name>` and `systemctl restart|start|stop <unit>`
+  ASK. Everything else asks.
   `~`, `$HOME` and relative paths mean the REMOTE user's home: the `rm -r/-f` on `~`/home refusal and the
   secret-path rules (`~/.ssh`, `.env`, `/etc/shadow`, …) apply to them as written, and the PC's own home
   path is never substituted. The remote `cwd` defaults to the remote home (no local existence check).
@@ -246,3 +250,8 @@ non-root user without docker-group membership, and elicitation support in the hu
 ## Status
 
 - 2026-11-21: contract written; Parts A+B dispatched (overnight), Part C after.
+- 2026-11-22: **Part C implemented** (branch `homelab-cmd`): `run_command(host=…)` per the
+  contract above — same `decide()` with remote-home rules, host-aware recipes, exact ssh argv
+  (options verified against `ssh -G`, OpenSSH 10.6), `@<alias>` audit line; docs/COMMANDS.md
+  gained the *Remote hosts* section; hosts are configured in `commands.hosts`
+  (`character_config.local.yaml` on the owner's PC).

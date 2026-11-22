@@ -45,6 +45,21 @@ from ..desktop_sense.apps import (_SESSION_IDS, _is_session_name, _tok_name,
 DEFAULT_TIMEOUT = 20.0
 MAX_TIMEOUT = 120.0
 
+# docs/HOMELAB.md Part C: in a remote context `~`/`$HOME`/relative paths
+# mean the REMOTE user's home, which the PC can't resolve — the decision
+# runs over this sentinel instead of the PC's home, so `~` stays `~` in
+# the expansion and the PC's own home path is never substituted.
+REMOTE_HOME = "~"
+
+
+@dataclass(frozen=True)
+class RemoteTarget:
+    """Pass to decide() to judge a command for a configured homelab host
+    (docs/HOMELAB.md Part C). `alias` is display/audit only;
+    `auto_read_only=False` means every command asks, allowlist or not."""
+    alias: str
+    auto_read_only: bool = True
+
 # ── outright refusals (approval does not unlock these) ─────────
 ELEVATE = {"sudo", "su", "doas", "pkexec", "run0"}
 SESSION_EXTRA = {"hyprctl", "swaymsg", "loginctl"}
@@ -109,6 +124,8 @@ class Decision:
     timeout: float = DEFAULT_TIMEOUT
     secret_touch: bool = False   # args touch a secret path (approval warns)
     timed_out_default: bool = False
+    remote: str = ""             # host alias when judged for a homelab host
+    cwd_given: bool = False      # cwd was passed explicitly (not defaulted)
 
 
 def _split(command: str) -> list[str]:
@@ -137,12 +154,14 @@ def has_shell_syntax(command: str) -> bool:
 
 def expand(token, home: str) -> str:
     """~ / $HOME / vars expanded (the ~ of THIS home param, not the live
-    one — tests pass a fake home), then normalised."""
+    one — tests pass a fake home), then normalised. `$HOME` is replaced
+    BEFORE expandvars so a remote decision (home = REMOTE_HOME sentinel)
+    never lets the PC's own home leak in."""
     t = str(token)
+    t = t.replace("$HOME", home)
     if t == "~" or t.startswith("~/"):
         t = home + t[1:]
     t = os.path.expandvars(t)
-    t = t.replace("$HOME", home)
     if t == "~" or t.startswith("~/"):
         t = home + t[1:]
     return os.path.normpath(t) if "/" in t or t.startswith("~") else t
@@ -274,7 +293,12 @@ def _deny_destroyer(argv: list[str], cwd: str, home: str) -> str | None:
 
 def _resolve(token: str, cwd: str, home: str) -> str:
     p = expand(token, home)
-    return p if p.startswith("/") else os.path.normpath(os.path.join(cwd, p))
+    if p.startswith("/") or (home == REMOTE_HOME
+                             and p == REMOTE_HOME
+                             or (home == REMOTE_HOME
+                                 and p.startswith(REMOTE_HOME + "/"))):
+        return p        # absolute — or already in the REMOTE home space
+    return os.path.normpath(os.path.join(cwd, p))
 
 
 def _under(token: str, cwd: str, home: str, roots) -> bool:
@@ -799,8 +823,69 @@ def _harden_git_argv(argv: list[str]) -> list[str]:
     return out
 
 
-def _auto_rule(argv: list[str], cwd: str, home: str) -> bool:
-    """True = this single-argv command is on the read-only allowlist."""
+def _docker_remote_auto(rest: list[str]) -> bool:
+    """Remote docker verbs that auto-run on a host (docs/HOMELAB.md
+    Part C): ps | images | stats --no-stream | compose ls|ps |
+    logs --tail N (N ≤ 500, no -f/--follow).
+    restart/start/stop and everything else ask — notably inspect and
+    compose config, which ask for their own reason (see
+    _docker_remote_secret_verb)."""
+    toks = _paths(rest)
+    flags = _flags(rest)
+    if toks[:1] in (["ps"], ["images"]):
+        return True
+    if toks[:2] in (["compose", "ls"], ["compose", "ps"]):
+        return True
+    if toks[:1] == ["stats"]:
+        return "--no-stream" in flags
+    if toks[:1] == ["logs"]:
+        if any(f in ("-f", "--follow") or f.startswith("--follow=")
+               or ("f" in f[1:] and f.startswith("-") and "--" not in f)
+               for f in flags):
+            return False
+        for i, t in enumerate(rest):
+            if t in ("--tail", "-n"):
+                n = rest[i + 1] if i + 1 < len(rest) else ""
+                return n.isdigit() and int(n) <= 500
+            if t.startswith("--tail=") or (t.startswith("-n")
+                                           and t[2:].isdigit()):
+                v = t.split("=", 1)[1] if "=" in t else t[2:]
+                return v.isdigit() and int(v) <= 500
+        return False                    # unbounded logs: ask
+    return False
+
+
+# docker subcommands under which `inspect` prints a full config object.
+_INSPECT_PARENTS = ("container", "image", "volume", "network")
+
+
+def _docker_remote_secret_verb(rest: list[str]) -> str | None:
+    """Reason string for remote docker verbs that ASK because their
+    OUTPUT leaks secrets, even though they are read-only:
+    `docker inspect` (any form) prints Config.Env, which routinely holds
+    plain database passwords and API tokens the output redactor cannot
+    recognize; `docker compose config` prints the fully resolved
+    environment. None = not one of these verbs."""
+    toks = _paths(rest)
+    if toks[:1] == ["inspect"] or (len(toks) >= 2
+                                   and toks[0] in _INSPECT_PARENTS
+                                   and toks[1] == "inspect"):
+        return ("docker inspect can print the container's environment "
+                "(Config.Env), which routinely holds passwords and API "
+                "tokens")
+    if toks[:2] == ["compose", "config"]:
+        return ("docker compose config prints the resolved environment, "
+                "which can hold secrets")
+    return None
+
+
+def _auto_rule(argv: list[str], cwd: str, home: str,
+               remote: bool = False) -> bool:
+    """True = this single-argv command is on the read-only allowlist.
+    remote=True judges the REMOTE allowlist (docs/HOMELAB.md Part C):
+    the cat-family needs a local stat (size/regular-file under $HOME)
+    that cannot be done over ssh, so those ask; docker gains the remote
+    read verbs."""
     if not argv:
         return False
     first = _tok_name(argv[0])
@@ -808,7 +893,7 @@ def _auto_rule(argv: list[str], cwd: str, home: str) -> bool:
     if first in _BARE_AUTO:
         return True
     if first in _READ_FILES:
-        return _read_files_auto(rest, cwd, home)
+        return False if remote else _read_files_auto(rest, cwd, home)
     if first == "ip":
         sub = _paths(rest)
         return bool(sub) and sub[0] in ("addr", "link", "route")
@@ -919,15 +1004,28 @@ def _auto_rule(argv: list[str], cwd: str, home: str) -> bool:
     if first in ("python", "python3", "node"):
         return _flags(rest) == ["--version"]
     if first == "docker":
+        if remote:
+            return _docker_remote_auto(rest)
         toks = _paths(rest)
         return toks[:1] in (["ps"], ["images"]) or toks[:2] == ["compose", "ls"]
     return False
 
 
 def decide(command: str, cwd=None, timeout=None, home=None, extra_auto=None,
-           now=None) -> Decision:
-    """Full policy pass over one command string. Never executes anything."""
-    home = os.path.expanduser(home or os.environ.get("HOME") or "~")
+           now=None, remote=None) -> Decision:
+    """Full policy pass over one command string. Never executes anything.
+
+    remote=RemoteTarget(...) judges the command for a homelab host
+    (docs/HOMELAB.md Part C): `~`/`$HOME`/relative paths mean the REMOTE
+    user's home (the REMOTE_HOME sentinel — the PC's own home is never
+    substituted), every refusal applies unchanged, and the checks that
+    need the local filesystem (cwd exists, cat-family file size) can't
+    be made, so those ask. Auto-run additionally requires
+    remote.auto_read_only."""
+    if remote is not None:
+        home = REMOTE_HOME       # never the PC's home
+    else:
+        home = os.path.expanduser(home or os.environ.get("HOME") or "~")
     raw = str(command or "").strip()
     if not raw:
         return Decision(command=raw, mode="refuse", reason="empty command")
@@ -945,11 +1043,21 @@ def decide(command: str, cwd=None, timeout=None, home=None, extra_auto=None,
         return Decision(command=raw, mode="refuse", reason=str(e))
 
     # working directory
-    cwd_tok = str(cwd or "").strip() or home
-    cwd_abs = expand(cwd_tok, home)
+    cwd_tok = str(cwd or "").strip()
+    cwd_given = bool(cwd_tok)
+    cwd_abs = expand(cwd_tok or home, home)
     if not cwd_abs.startswith("/"):
-        cwd_abs = os.path.abspath(cwd_abs)
-    exists = os.path.isdir(cwd_abs)
+        if remote is not None:
+            # remote-relative: relative to the REMOTE home, not the PC's
+            if cwd_abs in (".", REMOTE_HOME) or cwd_abs.startswith(
+                    REMOTE_HOME + "/"):
+                cwd_abs = os.path.normpath(cwd_abs)
+            else:
+                cwd_abs = os.path.normpath(
+                    os.path.join(REMOTE_HOME, cwd_abs))
+        else:
+            cwd_abs = os.path.abspath(cwd_abs)
+    exists = True if remote is not None else os.path.isdir(cwd_abs)
     secret = any(touches_secret(t, home) for t in argv_all) \
         or touches_secret(cwd_tok, home)
 
@@ -960,7 +1068,9 @@ def decide(command: str, cwd=None, timeout=None, home=None, extra_auto=None,
     except _ShellUncertain:
         return Decision(command=raw, mode="refuse", reason=too_complex,
                         cwd=cwd_abs, exists=exists, timeout=tmo,
-                        secret_touch=secret, shell=shell)
+                        secret_touch=secret, shell=shell,
+                        remote=remote.alias if remote is not None else "",
+                        cwd_given=cwd_given)
     # The refusal set sees EVERY segment and looks THROUGH wrapper
     # programs and shell strings (rule 1: refusals hold even with
     # approval, so `env sudo ls` or `bash -c "ls; rm -rf ~"` must not
@@ -970,11 +1080,57 @@ def decide(command: str, cwd=None, timeout=None, home=None, extra_auto=None,
         if denied:
             return Decision(command=raw, mode="refuse", reason=denied,
                             cwd=cwd_abs, exists=exists, timeout=tmo,
-                            secret_touch=secret, shell=shell)
+                            secret_touch=secret, shell=shell,
+                            remote=remote.alias if remote is not None else "",
+                            cwd_given=cwd_given)
     argv = ["bash", "-c", raw] if shell else argv_all
 
     base = Decision(command=raw, argv=argv, shell=shell, cwd=cwd_abs,
-                    exists=exists, timeout=tmo, secret_touch=secret)
+                    exists=exists, timeout=tmo, secret_touch=secret,
+                    remote=remote.alias if remote is not None else "",
+                    cwd_given=cwd_given)
+
+    if remote is not None:
+        if shell:
+            base.mode = "ask"
+            base.reason = "it uses shell syntax (the remote shell runs it " \
+                          "exactly as written)"
+            return base
+        if cwd_given:
+            base.mode = "ask"
+            base.reason = f"the remote working directory {cwd_abs} cannot " \
+                          f"be checked from the PC"
+            return base
+        if secret:
+            base.mode = "ask"
+            base.reason = "the arguments touch a secret path"
+            return base
+        if not remote.auto_read_only:
+            base.mode = "ask"
+            base.reason = f"host '{remote.alias}' runs nothing unattended " \
+                          f"(auto_read_only: false)"
+            return base
+        extra = {str(x).strip().lower()
+                 for x in (extra_auto or []) if str(x).strip()}
+        prog = _tok_name(argv[0])
+        two = prog + " " + _tok_name(argv[1]) if len(argv) > 1 else ""
+        # Inspect/compose-config ask even under extra_auto: their output,
+        # not the action, is what leaks (Config.Env passwords).
+        leak = _docker_remote_secret_verb(argv[1:]) \
+            if prog == "docker" else None
+        if leak:
+            base.mode = "ask"
+            base.reason = leak
+            return base
+        if prog in extra or (two and two in extra) \
+                or _auto_rule(argv, cwd_abs, home, remote=True):
+            base.mode = "auto"
+            base.argv = _harden_git_argv(argv)
+            return base
+        base.mode = "ask"
+        base.reason = f"'{prog}' is not on the remote read-only auto-run " \
+                      f"allowlist for host '{remote.alias}'"
+        return base
 
     if shell:
         base.mode = "ask"
