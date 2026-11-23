@@ -74,7 +74,47 @@ never argument values.
 | --- | --- | --- |
 | linux-mcp-server | `1.8.0` (PyPI) | venv `/opt/backends/linux` |
 | proxmox-mcp-plus | `0.7.2` (PyPI) | venv `/opt/backends/proxmox` |
-| OPNSenseMCP (vespo92) | git `c2313b49076aa82f49f295079e5d1ee86b381e34` (main, 2026-11) | cloned + `tsc`-built in a `node:22` stage into `/opt/opnsense-mcp` |
+| OPNSenseMCP (vespo92) | git `c2313b49076aa82f49f295079e5d1ee86b381e34` (main, 2026-11), **build-time patched** (`ops/patches/`, see below) | cloned, `git apply`, `tsc`-built in a `node:22` stage into `/opt/opnsense-mcp`; guard + path normaliser unit-tested in the build |
+
+### The OPNsense build patch (`ops/patches/opnsense-25.7-readonly-ops.patch`)
+
+Live testing against the owner's OPNsense (25.7+) on 2026-11-23 showed the
+pinned build's read-only mode does not actually work there. Three fixes, all
+applied by `git apply` in the Dockerfile stage 1 (the pinned commit itself is
+unchanged; `ops/patches/opnsense-readonly-guard.test.mjs` runs in the build):
+
+1. **Read-only grid-search POSTs are allowed.** OPNsense implements its UI
+   grid searches (`searchLease`, `searchItem`, `searchRule`, `searchArp`, …)
+   as **POSTs that are pure reads** (body: only `current`/`rowCount`/`sort`/
+   `searchPhrase`). The upstream `OPNSENSE_READ_ONLY` guard blocks every
+   non-GET, so every search tool failed. `guardMutation` now lets a POST
+   through only when the final path segment (after resolving `..` and
+   stripping query strings) starts with `search` **and** the body carries
+   only those grid keys — `setSearch`, `/x/searchFoo/../set`, non-search
+   `set*/apply*` paths and search paths with foreign body keys stay blocked.
+2. **API paths are normalised to snake_case.** OPNsense's per-permission ACLs
+   match the **literal URL** and are defined snake_case
+   (`api/diagnostics/interface/get_arp*`, `search_arp*`, `get_routes*`, …),
+   while vespo92 calls camelCase (`getArp`): the router accepts both, the ACL
+   does not, so a correctly privileged API user 403s on camelCase. Every
+   request path now passes through `normalizeApiPath()` at the single axios
+   choke point (camelCase action segments → snake_case; UUID-shaped,
+   hyphenated and already-snake segments untouched; query strings preserved).
+3. **No more fabricated empty/all-clear results.** Several tools swallowed
+   API errors, which made Riko say "no leases" / "routing is fine" when the
+   API simply couldn't be read. Patched to raise instead: `listLeases`
+   (→ `list_dhcp_leases`, `find_device_*`, `get_guest_devices`,
+   `get_devices_by_interface`), firewall `rule.list/get` (→ `list_firewall_rules`,
+   `get_firewall_rule`, `find_firewall_rules`), `listOverview` + 
+   `getInterfaceConfig` (→ `interface_list_overview`, `interface_get_config`),
+   `getAllSettings` (→ `system_get_settings`), Monit `getStatus` (→
+   `monit_status`), and the routing-table/NAT checks inside
+   `routing_diagnostics` (an unreadable check now appears as a warning — the
+   all-clear only prints when the data was actually read).
+   `get_interfaces` returned `{}` on 25.7+ (VLAN-form widget options; the old
+   `/interfaces/overview/list` endpoint is removed) — patched to use the
+   server's existing 25.7+ interface-overview fallback
+   (`/diagnostics/interface/get_interface_names|statistics|config`).
 
 ### Why the OPNsense backend is a git pin and not npm `0.11.0`
 
@@ -92,12 +132,29 @@ Additionally the read-only flag alone is not enough (some visible tools still
 mutate, e.g. `configure`, `create_backup`, `list_backups`, `nat_*`,
 `dhcp_leases_reload`), so riko-ops applies its own curated allowlist on top:
 `ops/app/opnsense_tools.py` — 40 read-only tools, **one source-evidence
-comment per entry** (each name was checked in the pinned commit's `src/` to
-be GET-only; the few grid-search POSTs are query-only reads and are called
-out). Denied by construction: everything `cli_`/`ssh_`/`nat_`/
+comment per entry** (each name was checked in the pinned commit's `src/` for
+its whole code path; the grid-search POSTs are query-only reads and are
+called out per entry; all entries were re-checked after the build patch and
+none fabricates an empty/all-clear result on API errors anymore, so none had
+to be removed). Denied by construction: everything `cli_`/`ssh_`/`nat_`/
 `create|delete|update|apply|restore|reload|…` — enforced by
 `ops/tests/test_opnsense_tools.py` (deny-prefix assertions + a snapshot of
 the pinned 74-tool list). No SSH credentials are ever passed to this backend.
+
+**Live status against the owner's OPNsense (25.7+, 2026-11-23, before the
+privilege fixes):** `/core/system/status`, `/interfaces/overview/export`,
+`/interfaces/vlan_settings/*` and `/dhcpv4/leases/search_lease` answer 200;
+`/diagnostics/interface/*`, `/firewall/*`, `/unbound/*`, `/monit/*`,
+`/routing/settings/get`, `/trust/cert/search` and `/core/firmware/info`
+return 403 until the owner grants the matching (snake_case-ACL) privileges;
+`/interfaces/overview/list`, `/core/service/status`, `/interfaces/settings/get`,
+`/firewall/settings/get`, `/firewall/nat/get`, `/system/settings/get` are gone
+in this version, and `/haproxy/*` + `/acmeclient/*` 404 because those plugins
+are not installed — the affected tools return honest errors in those states,
+never empty lists or an all-clear. Verification: `ops/tests/stub_opnsense.py`
+(snake_case-only stub API — camelCase requests get 403, mirroring the ACL)
+driven end-to-end through the gateway against the built image
+(`ops/tests/test_opnsense_stub_e2e.py`, needs docker + the built image).
 
 ## How the linux backend gets its SSH config
 
