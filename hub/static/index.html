@@ -348,10 +348,14 @@
         <label>Token secret (write-only)</label>
         <input id="psecret" type="password" autocomplete="new-password" placeholder="not set">
         <label style="display:inline"><input type="checkbox" id="ptls" style="width:auto;vertical-align:middle"> verify TLS</label>
-        <p class="hint">Owner steps on PVE: create user <code>riko@pve</code>, add an API token
-          for it with privilege separation enabled, and give it role <b>PVEAuditor</b> on
-          <code>/</code>. Paste the token into the field above once — it is stored only in
-          riko-ops and shown back as “set”.</p>
+        <p class="hint">Owner steps on PVE: Datacenter → Permissions → Users → Add user
+          <code>riko</code> in realm <b>Proxmox VE authentication server</b> (<code>riko@pve</code>,
+          not Linux PAM). Permissions → Add → User Permission: path <code>/</code>, role
+          <b>PVEAuditor</b>. API Tokens → Add for <code>riko@pve</code> (e.g. ID
+          <code>riko-ops</code>, privilege separation on), then Permissions → Add → API Token
+          Permission: path <code>/</code>, role <b>PVEAuditor</b>. Both grants are needed: a
+          separated token gets only what the user AND the token both have. Paste the token secret
+          into the field above once — it is stored only in riko-ops and shown back as “set”.</p>
         <button class="btn primary" id="opmsave" disabled>Save Proxmox</button>
         <span class="hint" id="opm-ok"></span>
       </div>
