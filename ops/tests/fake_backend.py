@@ -7,6 +7,8 @@ Behaviour driven by env so one script covers all scenarios:
   FAKE_DIE     "init"  -> exit before answering initialize
                "first" -> exit right after becoming ready
   FAKE_HANG    "first" -> after becoming ready, stop answering (ping hangs)
+  FAKE_ERROR   comma list of names whose tools/call returns an ERROR result
+               (is_error=True) instead of the ok echo
 
 Each tools/call echoes the tool name so tests can assert the round trip; a
 second call within the same session proves the held ClientSession is reused.
@@ -33,6 +35,7 @@ RO = set((os.environ.get("FAKE_RO") or ",".join(
     t for t in TOOLS if t != "denied_tool")).split(","))
 DIE = os.environ.get("FAKE_DIE", "")
 HANG = os.environ.get("FAKE_HANG", "")
+ERROR = set(t for t in os.environ.get("FAKE_ERROR", "").split(",") if t)
 
 calls = 0
 ready_once = asyncio.Event()
@@ -59,6 +62,9 @@ async def main() -> None:
             os._exit(3)  # child dies mid-call -> supervisor sees crash
         if HANG == "first" and calls == 1:
             time.sleep(3600)  # block the whole server loop: pings go unanswered
+        if params.name in ERROR:
+            return CallToolResult(content=[TextContent(
+                type="text", text=f"error:{params.name}")], is_error=True)
         return CallToolResult(content=[TextContent(type="text",
                                                    text=f"echo:{params.name}")],
                               is_error=False)

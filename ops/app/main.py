@@ -24,7 +24,7 @@ from starlette.routing import Route
 from .. import __version__
 from .backends import BackendSupervisor
 from .config import BACKENDS, ConfigError, ConfigStore, deep_merge, is_configured, mask, validate
-from .gateway import BackendGateway
+from .gateway import BackendGateway, tool_result_failed
 from .ssh import ensure_keypair, private_key_mode
 
 logger = logging.getLogger("riko-ops")
@@ -194,7 +194,7 @@ class OpsService:
                 try:
                     result = await self.supervisor.call(
                         name, LINUX_TEST_TOOL, {"host": alias}, timeout=45)
-                    ok = not getattr(result, "isError", False)
+                    ok = not tool_result_failed(result)
                     if not ok:
                         error = "test call failed"
                 except Exception:

@@ -127,6 +127,32 @@ def test_gateway_list_filter_call_refuse(tmp_path, caplog):
     asyncio.run(amain())
 
 
+def test_audit_error_result(tmp_path, caplog):
+    """Regression: mcp 2.x renamed CallToolResult.isError -> is_error; the
+    audit line must log result=error for a backend tool ERROR result
+    (the old getattr(..., "isError", False) silently logged ok)."""
+    caplog.set_level(logging.INFO, logger="riko-ops.audit")
+
+    async def amain():
+        async with Server(tmp_path, extra_env={"linux": {
+                "FAKE_TOOLS": "ok_tool,error_tool",
+                "FAKE_ERROR": "error_tool"}}) as srv:
+            await srv.wait_ready()
+            session, stack, _init = await srv.mcp("/mcp/linux")
+            try:
+                res = await session.call_tool("error_tool", {"host": "eve"})
+                assert res.is_error is True
+                assert res.content[0].text == "error:error_tool"
+            finally:
+                await stack.aclose()
+        audit = "\n".join(rec.getMessage() for rec in caplog.records
+                          if rec.name == "riko-ops.audit")
+        assert ("backend=linux tool=error_tool args_keys=[host] result=error"
+                in audit)
+
+    asyncio.run(amain())
+
+
 def test_resources_not_proxied(tmp_path):
     """The gateway is tools-only: no resources capability is advertised and
     resources/list + resources/read are refused (the fake backend does serve
