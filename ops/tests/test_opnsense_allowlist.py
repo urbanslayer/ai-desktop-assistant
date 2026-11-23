@@ -101,7 +101,10 @@ def test_allowlist_size_snapshot():
 
 def test_tracked_opnsense_files_use_example_values_only():
     for p in [PATCH_FILE, GUARD_TEST, OPS / "app" / "opnsense_tools.py",
-              OPS / "README.md", OPS / "Dockerfile"]:
+              OPS / "README.md", OPS / "Dockerfile",
+              OPS / "patches" / "generate_upstream_patch.py",
+              OPS / "tests" / "stub_opnsense.py",
+              OPS / "tests" / "test_opnsense_stub_e2e.py"]:
         text = p.read_text()
         assert not re.search(r"192\.168\.", text), f"real LAN range in {p}"
         assert not re.search(r"gott\.", text), f"real domain in {p}"
