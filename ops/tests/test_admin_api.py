@@ -124,6 +124,26 @@ def test_admin_test_linux_host_roundtrip(tmp_path):
         assert client.post("/admin/test/grafana", json={}).status_code == 404
 
 
+def test_admin_test_linux_error_result_reports_not_ok(tmp_path):
+    """Regression: with mcp 2.x's is_error flag, a linux host whose
+    get_system_information call returns a tool ERROR (e.g. ssh auth failure)
+    must come back ok=False with an error message — the old
+    getattr(..., "isError", False) silently reported ok=True."""
+    with make_client(tmp_path, extra_env={"linux": {
+            "FAKE_TOOLS": "get_system_information,ok_tool",
+            "FAKE_ERROR": "get_system_information"}}) as (client, _):
+        r = client.put("/admin/config", json={
+            "linux": {"enabled": True, "hosts": [
+                {"alias": "eve", "host": "192.0.2.10", "user": "user"}]}})
+        assert r.status_code == 200
+        r = client.post("/admin/test/linux", json={"host": "eve"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["state"] == "ready"
+        assert body["ok"] is False
+        assert body["error"] == "test call failed"
+
+
 def test_mcp_endpoints_require_bearer(tmp_path):
     with make_client(tmp_path) as (client, _):
         r = client.post("/mcp/linux", headers={"Authorization": "Nope"})

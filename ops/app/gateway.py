@@ -38,6 +38,20 @@ POLICY_ERROR = "tool not allowed by riko-ops policy"
 audit_logger = logging.getLogger("riko-ops.audit")
 
 
+def tool_result_failed(result: Any) -> bool:
+    """True when a tools/call result is an MCP tool error.
+
+    mcp>=2 renamed the CallToolResult flag to snake_case ``is_error``; the
+    old camelCase ``isError`` attribute no longer exists on the pydantic
+    model, so ``getattr(result, "isError", False)`` silently reads False and
+    errors were logged as ok. Check the current name first, legacy second.
+    """
+    flag = getattr(result, "is_error", None)
+    if flag is None:
+        flag = getattr(result, "isError", False)
+    return bool(flag)
+
+
 def audit(name: str, tool: str, arguments: dict[str, Any] | None,
           ok: bool, ms: float) -> None:
     """One audit line per tools/call: backend, tool, argument KEYS (never
@@ -100,7 +114,7 @@ class BackendGateway:
                 raise MCPError(code=INTERNAL_ERROR,
                                message=f"backend {self.name} call failed") from exc
             audit(self.name, params.name, arguments,
-                  not getattr(result, "isError", False),
+                  not tool_result_failed(result),
                   (time.perf_counter() - start) * 1000)
             return result
 
