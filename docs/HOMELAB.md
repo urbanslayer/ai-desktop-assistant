@@ -74,7 +74,7 @@ as an MCP **streamable HTTP** endpoint at `/mcp/<name>` (`name` ∈ `linux`, `pr
 | name | package | pin | target account (owner creates) |
 |---|---|---|---|
 | `linux` | `linux-mcp-server` (PyPI, rhel-lightspeed) | `==1.8.0` | a dedicated non-root user without sudo on each host, with riko-ops's public key in `authorized_keys` |
-| `proxmox` | `proxmox-mcp-plus` (PyPI, RekklesNA) | `==0.7.2` | API token for a user with the **PVEAuditor** role on `/` (privilege separation on) |
+| `proxmox` | `proxmox-mcp-plus` (PyPI, RekklesNA) | `==0.7.2` | API token of `riko@pve` (PVE realm), **PVEAuditor** on `/` granted to the user AND the privilege-separated token |
 | `opnsense` | `vespo92/OPNSenseMCP` | npm `opnsense-mcp-server@0.11.0`, OR a pinned `main` commit if that commit really contains the `OPNSENSE_READ_ONLY` mode (verify by building it and listing tools with it set; if it works, use it as an extra layer) | API key/secret of a user in a group with read-only (`GET`-only / dashboard+diagnostics view) privileges; **no SSH credentials are ever configured** |
 
 All installed at image build time (no `uvx`/`npx` downloads at runtime). Linux host aliases: riko-ops
@@ -162,7 +162,7 @@ A new top-level tab button `Homelab` (after Animations, before Settings). Follow
   riko-ops's **SSH public key** with a Copy button and the exact owner steps (create a non-root user
   without sudo, add the key to its `authorized_keys`).
 - **Proxmox:** URL, token ID, token secret (write-only), verify TLS, enabled; steps: create user
-  `riko@pve`, an API token with privilege separation, role **PVEAuditor** on `/`.
+  `riko@pve` (Proxmox VE realm, not PAM), role **PVEAuditor** on `/` for the user AND for its privilege-separated API token (the token gets the intersection).
 - **OPNsense:** URL, API key + secret (write-only), verify TLS, enabled; steps: a user in a group with
   read-only privileges only, create its API key; never enter SSH details.
 - Advanced (collapsed): `extra_allow` per backend, with the warning that widened tools ask each time.
@@ -274,9 +274,14 @@ non-root user without docker-group membership, and elicitation support in the hu
    unless container status matters to you: that group is root-equivalent), and add the public key from
    the Homelab tab to its `~/.ssh/authorized_keys`. Then add the row (alias / address / user / port) on
    the tab and press Test.
-2. **Proxmox:** Datacenter → Permissions: add user `riko@pve`, then an API token for it with privilege
-   separation on, then the **PVEAuditor** role on `/` for the token. Enter the URL, token ID
-   (`riko@pve!<name>`) and secret, then press Test.
+2. **Proxmox:** Datacenter → Permissions → Users: add user `riko` in realm **Proxmox VE authentication
+   server** (`riko@pve`, not Linux PAM: no shell account on the node, nothing to keep in sync across
+   cluster nodes, and the token is the only credential used). Permissions → Add → User Permission: path
+   `/`, user `riko@pve`, role **PVEAuditor**. API Tokens → Add: user `riko@pve`, a token ID (e.g.
+   `riko-ops`), privilege separation on; then Permissions → Add → API Token Permission: path `/`, that
+   token, role **PVEAuditor**. Both grants are needed: a privilege-separated token gets the INTERSECTION
+   of its own and the user's permissions. Enter the URL, token ID (`riko@pve!riko-ops`) and secret, then
+   press Test.
 3. **OPNsense:** System → Access → Groups: create a group with read-only privileges (dashboard,
    diagnostics and status pages only), add a user to it, and create an API key for that user. Enter the
    URL, key and secret, then press Test. Never give it SSH details.
