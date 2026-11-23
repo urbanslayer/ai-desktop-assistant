@@ -81,7 +81,8 @@ never argument values.
 Live testing against the owner's OPNsense (25.7+) on 2026-11-23 showed the
 pinned build's read-only mode does not actually work there. Three fixes, all
 applied by `git apply` in the Dockerfile stage 1 (the pinned commit itself is
-unchanged; `ops/patches/opnsense-readonly-guard.test.mjs` runs in the build):
+unchanged; `ops/patches/opnsense-readonly-guard.test.mjs` runs in the build;
+the patch is regenerated from the pin by `ops/patches/generate_upstream_patch.py`):
 
 1. **Read-only grid-search POSTs are allowed.** OPNsense implements its UI
    grid searches (`searchLease`, `searchItem`, `searchRule`, `searchArp`, …)

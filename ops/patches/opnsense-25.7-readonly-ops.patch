@@ -190,7 +190,7 @@ index 91f892e..a06a836 100644
  
      return issues;
 diff --git a/src/resources/firewall/rule.ts b/src/resources/firewall/rule.ts
-index e6fc663..4273b67 100644
+index e6fc663..1ed1c72 100644
 --- a/src/resources/firewall/rule.ts
 +++ b/src/resources/firewall/rule.ts
 @@ -98,11 +98,11 @@ export class FirewallRuleResource {
@@ -223,6 +223,20 @@ index e6fc663..4273b67 100644
      }
      
      if (this.debugMode) {
+@@ -226,7 +230,12 @@ export class FirewallRuleResource {
+         }
+       }
+     } catch (error) {
+-      logger.warn('Could not fetch all rules via get endpoint:', error);
++      // riko-ops patch: the settings API read failed — surface it instead of
++      // reporting an empty rule set (list() still falls back to the legacy
++      // pf rule reads; if those fail too it raises).
++      throw new Error(
++        `Failed to read firewall rules: ${error instanceof Error ? error.message : String(error)}`
++      );
+     }
+     
+     return [];
 diff --git a/src/resources/network/interfaces.ts b/src/resources/network/interfaces.ts
 index 2cf947c..e6b0882 100644
 --- a/src/resources/network/interfaces.ts
