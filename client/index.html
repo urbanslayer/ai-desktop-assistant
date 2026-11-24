@@ -2114,6 +2114,9 @@ import { solveHopLegs } from './js/legs.js';
     let danceLegLive = false;   // ...including the planted-leg IK solve
     let danceLastSample = null; // for QA only
     let danceMoveRing = [];     // {t, m, x, y, z} head samples over one bar (travel QA)
+    let qaT0 = 0;               // capture spec clock origin (aligns qa.tAt with the -t<sec>s- names)
+    let qaPrevStatus = null;    // dance status transition stamp for the QA fade grace
+    let qaStatusAt = -1e9;      // page seconds (qaT0 clock) of the last status switch
     let danceFootRest = null;   // planted feet's world spots, taken pre-dance
     let danceToeRest = null;    // ...same for the toe landmarks (heel-lift QA)
     let danceKneeAngRest = null; // interior knee angle (deg) per side, at rest
@@ -2505,6 +2508,10 @@ import { solveHopLegs } from './js/legs.js';
     function danceQALive() {
       if (!vrm) return null;
       if (!(danceSt.on || danceLive || DANCE_SHOT)) return null;
+      if (danceSt.status !== qaPrevStatus) {
+        qaPrevStatus = danceSt.status;
+        qaStatusAt = (performance.now() - qaT0) / 1000;
+      }
       const dev = (b) => {          // deviation from the rest pose (rad, euler XYZ)
         const n = danceNode(b), r = motion._rest.get(b);
         if (!n || !r) return null;
@@ -2783,6 +2790,8 @@ import { solveHopLegs } from './js/legs.js';
       return {
         on: danceSt.on, weight: +s.weight.toFixed(3),
         status: danceSt.status, busy: danceSt.busy,
+        tAt: +((performance.now() - qaT0) / 1000).toFixed(3),
+        statusAt: +qaStatusAt.toFixed(3),
         bpm: danceSt.bpm,
         move: s.move, beat: +s.beat.toFixed(2),
         forcedMove: danceSt.forceMove || null,
@@ -3290,6 +3299,7 @@ import { solveHopLegs } from './js/legs.js';
     }
     if (CAPTURE) {
       const wokeAt = performance.now();
+      qaT0 = wokeAt;   // so danceQA.tAt matches the -t<sec>s- frame names
       // VRM load latency can slide the --touch spec behind these fixed
       // capture times (furina 15 MB lags ~0.5 s, so the drag was only half
       // done at capture time). Gate each capture on the interaction actually

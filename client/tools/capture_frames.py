@@ -861,7 +861,16 @@ def evaluate_dance_gates(outdir, rig=None):
         if w > 1.0 + eps:
             bad.append(f"weight>1({w})")
         if qa.get("status") == "speaking" and not busy and w > 0.45 + eps:
-            bad.append(f"speaking-not-gentle(w={w})")
+            # The fade to gentle (js/dance.js FADE_INTENSITY = 0.5 s, eased)
+            # is docs-designed: the frames right AFTER a status switch carry
+            # w on its way down from 1.0. The page stamps when it actually
+            # saw the switch (statusAt) on the same clock as the frame names
+            # (tAt), so only the settled steady state is graded.
+            t_at, s_at = qa.get("tAt"), qa.get("statusAt")
+            in_fade = (t_at is not None and s_at is not None
+                       and 0.0 <= t_at - s_at <= 0.6)
+            if not in_fade:
+                bad.append(f"speaking-not-gentle(w={w})")
         h = ax(a.get("head"))
         hips = ax(a.get("hips"))
         nk = ax(a.get("neck"))
