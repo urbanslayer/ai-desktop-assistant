@@ -115,6 +115,66 @@ Relative to the rest pose, every frame, both intensities:
 | `docs/DANCE.md` | reviewer (child reports contract concerns instead of editing) |
 | `hub/**` | untouched (no hub change in D1) |
 
+## Round D2: livelier arms, more sway, one-knee bends (owner feedback 2026-11-24)
+
+Owner, after the first live test (she dances): "her arms are too static; she should move her arms slightly
+as well and move side to side more instead of just up and down, and occasionally only bend one knee. Arm
+move can be slow up and down of her lower arms, or larger movements occasionally with her whole arm. Open
+hands, fingers spread, lower arms up, bent at elbows and moving side to side so her hands are almost level
+with the lower part of her head." Reference: a YouTube clip (t=481-494 s) of a hologram character dancing;
+reviewer's frame analysis below (frames kept in the reviewer's scratch dir only, never in the repo).
+
+### Reference move: `hands_up_sway` (from the clip, measured by eye on 1/6 s frames)
+- Upper arms out ~40-50 deg from the torso (in the frontal plane, slightly forward), elbows bent ~90-100 deg,
+  forearms pointing up and a little outward; hands OPEN, palms forward, fingers spread, at chin / lower-face
+  height, about 1-1.5 head-widths out to the side of the head (never in front of the face).
+- Both hands travel side to side TOGETHER with the body sway (same direction), ~0.5 head-width each way,
+  one side per beat pair (~0.8-1 s per side at the clip's tempo); small wrist/forearm wiggle on the beat.
+- Hips sway clearly side to side under it with a weight shift: the weight goes onto one leg (straight) while
+  the other knee bends forward/inward (one-knee bend), then it swaps. Head tilts slightly toward the weighted
+  side.
+
+### Changes
+1. **Arms never static.** Every move gets a slow forearm motion: elbows bend up/down (lower arms rise and
+   fall, ~0.3-0.5 rad elbow travel), alternating or together, at half or quarter tempo. Gentle mode
+   (talking/listening) keeps a small version (≤ 40 % of full).
+2. **Occasional big arm moves.** `hands_up_sway` (above) is a new preset and comes up regularly: about
+   every 2nd-3rd move slot, never twice in a row. Add one more whole-arm move of your choice in the same
+   spirit (e.g. `arm_wave`: arms out to the sides at shoulder height, slow wave through the elbows/wrists,
+   or alternating arm raise to head height). Big arm moves are full intensity only; in gentle mode they fall
+   back to the forearm motion.
+3. **More side to side.** Side sway is the main motion, up/down is secondary: hips side shift up to
+   ±0.06 m (was ±0.03), with hips roll following the weight shift and the head counter-tilting a little.
+   Every move has some side-to-side component.
+4. **One-knee bends.** Occasionally (several times per move slot, and always in `hands_up_sway`) only ONE
+   knee bends: weight on the other, straight leg, the bent knee goes forward (anatomical bend, knee in
+   front of the hip-ankle line), that hip drops slightly (pelvis roll), the foot stays planted (toe drift
+   ≤ 1.5 cm; a heel lift up to 3 cm on the bent leg is allowed). Alternate sides.
+5. **Open hands, fingers spread** during raised-arm moves, via finger bones where the rig has them
+   (proximal/intermediate/distal, thumb): spread = small abduction + straight fingers, relaxed slight curl
+   otherwise. Null-guard: rigs without finger bones just skip it (`sample_avatar.vrm` has no weighted
+   finger bones; check Jahoda and Furina and report which have them).
+
+### D2 limits (replace the D1 values where they differ)
+- hips side shift `|hipsX|` ≤ 0.06 m; hips roll ≤ 0.15 rad; hipsY -0.05..0.
+- arms are gated by WHAT THEY DO, measured in the world on each rig (no per-rig sign constants; VRM 0.x arm
+  signs are mirrored vs the sample): in `hands_up_sway` at the pose extremes, each hand's height lies between
+  the shoulder and the eyes (target: chin / mouth level ±0.5 head-height), its lateral distance from the head
+  centre is 1-2 head-widths, elbow bend 70-120 deg, the forearm points upward (hand above elbow), and the
+  hand never enters the face box (head bbox in screen space + 10 % margin). Hands never cross the body
+  midline, never go behind the torso, never pass through the torso capsule; hand-to-hand gap ≥ 1 head-width.
+- every move: elbow travel visible (≥ 0.25 rad peak-to-peak per bar at full intensity); hands/head/feet
+  inside the canvas with ≥ 5 % margin in every frame (raised hands included, at the owner's default
+  framing and 420x680).
+- one-knee bend: bent knee flex 15-45 deg, other knee ≤ 8 deg; knee forward of its hip-ankle line along
+  character forward (measured from rig landmarks).
+- unchanged: neck never rotated; head yaw ≤ 0.25 rad, pitch -0.15..0.2, roll ≤ 0.15; spine+chest ≤ 8 deg;
+  return to rest within 1.5 s of off; gentle ≤ 40 % of full; dance yields to gestures/grab/sit/walk/keyframes.
+
+### Round D2 ownership (one client-side child)
+`client/js/dance.js`, its tests, `client/index.html` (dance stage only), `client/tools/capture_frames.py` +
+`client/tools/dance_sheet.py`. No desktop or hub change.
+
 ## Not in D1 (backlog)
 
 - Tier 2: beat/tempo sync by listening to the player's own PipeWire stream (identify by Soloist's
