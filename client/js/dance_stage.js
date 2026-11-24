@@ -169,11 +169,18 @@ export function danceArmTargets(rig, mode, p) {
     }
     fwdc += (p.armWig.z * 0.6) * hl;
     // lateral measured from the HEAD CENTRE (the gate's own reference),
-    // the sway slides both hands together with the body.
+    // the sway slides both hands together with the body. The SUM of base
+    // lat + sway is what the 1-2 head-width world gate measures, so clamp
+    // the sum into the band (in world-left units, per side): when the chord
+    // solve saturates lat at latMaxHw (long-armed rigs), the outward sway
+    // saturates too instead of pushing the hand out of the band at the sway
+    // extreme (t=34.83 failure: 1.85 + 0.32 = 2.17 hw).
+    const latWorld = s * lat + (p.armSway || 0) * spec.swayHw;
+    const lo = s > 0 ? spec.latMinHw : -spec.latMaxHw;
+    const hi = s > 0 ? spec.latMaxHw : -spec.latMinHw;
     let target = add(rig.head, [0, y - rig.head[1], 0]);
-    target = add(target, mul(L, s * lat));
+    target = add(target, mul(L, clamp(latWorld, lo, hi) * hl));
     target = add(target, mul(F, fwdc));
-    target = add(target, mul(L, (p.armSway || 0) * spec.swayHw * hl));
     const pole = add(add(mul(L, s * spec.pole[0]), [0, spec.pole[1], 0]),
       mul(F, -spec.pole[2]));
     out[side] = { target, pole };
@@ -267,19 +274,38 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
     // shoulder's reach cone on short-armed rigs). Pulling the target in
     // laterally instead keeps the IK landing exactly on it, inside the band.
     const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
-    const vR = sub(finalT0, S);
     const maxR = (arm.l1 + arm.l2) * 0.97;
-    let finalT = finalT0;
-    if (Math.hypot(...vR) > maxR) {
+    const pullToReach = (target) => {
+      const v = sub(target, S);
+      if (Math.hypot(...v) <= maxR) return target;
       const pullH = mul(leftUnit(F), -sgnS);      // toward the head axis
-      const c = dot(vR, pullH);
-      const disc = c * c - (dot(vR, vR) - maxR * maxR);
-      if (disc >= 0) finalT = add(finalT0, mul(pullH, -c - Math.sqrt(disc)));
-    }
+      const c = dot(v, pullH);
+      const disc = c * c - (dot(v, v) - maxR * maxR);
+      return disc >= 0 ? add(target, mul(pullH, -c - Math.sqrt(disc))) : target;
+    };
+    const finalT = pullToReach(finalT0);
+    // scale the shoulder->target chord so the two-bone interior elbow angle
+    // (degrees) stays inside [loDeg, hiDeg]; exact for the IK final pose.
+    const chordClamp = (target) => {
+      const v = sub(target, S);
+      const d = Math.hypot(...v);
+      if (d < 1e-6) return target;
+      const cd = (deg) => Math.sqrt(Math.max(0, arm.l1 * arm.l1 + arm.l2 * arm.l2
+        - 2 * arm.l1 * arm.l2 * Math.cos(deg * Math.PI / 180)));
+      const lo = cd(72);
+      const hi = cd(118);
+      return (d < lo || d > hi) ? add(S, mul(v, clamp(d, lo, hi) / d)) : target;
+    };
     const sol0 = solveTwoBoneIK(S, finalT, arm.l1, arm.l2, t.pole, { maxFlexDeg: 145 });
     if (!sol0) continue;
-    const flexed = flexTargetAroundHinge({ shoulder: S }, sol0.elbow, finalT,
-      (p.elbowFlex || 0)[side], F);
+    // Flexing the target around the solved hinge swings it forward and can
+    // push it OUT of reach again; without the same pull-back the second IK
+    // ray-clamps outward and the hand leaves the 1-2 head-width lat band.
+    // The chord clamp then keeps the FINAL world elbow angle inside the
+    // docs 70-120 deg band (72/118 margin): the flex drive (up to 0.5 rad)
+    // plus the wig ride can otherwise fold the chord past the lower gate.
+    const flexed = chordClamp(pullToReach(flexTargetAroundHinge({ shoulder: S }, sol0.elbow, finalT,
+      (p.elbowFlex || 0)[side], F)));
     const sol = solveTwoBoneIK(S, flexed, arm.l1, arm.l2, t.pole, { maxFlexDeg: 145 });
     if (!sol) continue;
     solved[side] = sol;

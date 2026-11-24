@@ -473,6 +473,14 @@ function gentleScale(slow, full) {
   for (const sk of ['hipsY', 'hipsX', ...GENTLE_SCALED]) {
     if (Number.isFinite(slow[sk])) out[sk] = slow[sk] * GENTLE;
   }
+  // The raised-arm IK path chord-clamps its target at the 70-120 deg world
+  // elbow gate, so FULL-mode world travel saturates (drive 0.5 rad lands
+  // ~0.33 in the world) while the gentle forearm-ride fallback maps ~1:1.
+  // Scale the gentle elbow drive a bit under GENTLE so the MEASURED world
+  // ratio stays under the docs 40 % cap.
+  for (const sk of ['elbowL', 'elbowR']) {
+    if (Number.isFinite(slow[sk])) out[sk] = slow[sk] * GENTLE * 0.6;
+  }
   return out;
 }
 
