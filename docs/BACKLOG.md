@@ -117,7 +117,7 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
            login (`spotifyd authenticate`, a one-time browser flow) under ~/.cache/spotifyd, never by Riko.
          - `external`: the owner runs it as a systemd user service (`systemctl --user enable --now
            spotifyd`) and the desktop only targets it by device name.
-       - The now-playing popup reads state from the hub (Web API `currently-playing`) or locally from
+       - The now-playing popup reads state from the hub (Web API `GET /me/player`, which also names the active device; D1.1) or locally from
          spotifyd's MPRIS. Prefer MPRIS on desktop: instant, no polling quota.
      - **Elsewhere:**
        - **eve:** no speakers, so not useful there.
