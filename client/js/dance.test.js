@@ -351,7 +351,12 @@ export function makeRig() {
     const foot = mk(`${side}Foot`, lo, 0, -0.44, -0.03);
     mk(`${side}Toes`, foot, 0, -0.04, 0.075);  // planted-heel QA landmark
                                                // (human ankle->toe / leg ratio)
-    const ua = mk(`${side}UpperArm`, chest, s * 0.18, 0.10, 0);
+    // D2: shoulder half-width 0.72 head-widths — the same head-referenced
+    // proportion the capture rigs measure (Jahoda/sample_avatar ≈ 0.76hw).
+    // A 1.1hw+ fixture shoulder eats the docs 1-2hw hand band down to a
+    // few centimetres and the raised-arm gate set (band x elbow x forearm
+    // tilt x travel) becomes jointly infeasible for a body no rig has.
+    const ua = mk(`${side}UpperArm`, chest, s * 0.115, 0.10, 0);
     // D2: stylized-character arm proportions (2.3 head-lengths of reach,
     // like the owner's reference rigs and the captures). A human-ratio
     // 3.3-head-length arm cannot fold a chin-height hand into the docs'
