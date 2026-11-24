@@ -2145,14 +2145,25 @@ import { solveHopLegs } from './js/legs.js';
         for (const b of bs) { const n = p(b); if (n) return n; }
         return null;
       };
-      const ti = pick('IndexDistal', 'IndexIntermediate', 'IndexProximal');
-      const tp = pick('PinkyDistal', 'PinkyIntermediate', 'PinkyProximal');
-      const spreadDeg = (ti && tp) ? ang(ti, o, tp) : null;
-      const m1 = pick('MiddleProximal'), m2 = pick('MiddleIntermediate'),
-            m3 = pick('MiddleDistal');
-      const straightDeg = (m1 && m2 && m3) ? ang(m1, m2, m3) : null;
+      // rigs without a mapped index chain (VRM 0.x rigs ship 3-4 finger
+      // chains): fall back through finger PAIRS, never guess a bone.
+      let spreadDeg = null, spreadPair = null;
+      for (const [a, b] of [['Index', 'Pinky'], ['Middle', 'Pinky'],
+        ['Ring', 'Pinky'], ['Index', 'Ring'], ['Middle', 'Ring']]) {
+        const ta = pick(`${a}Distal`, `${a}Intermediate`, `${a}Proximal`);
+        const tb = pick(`${b}Distal`, `${b}Intermediate`, `${b}Proximal`);
+        const v = (ta && tb) ? ang(ta, o, tb) : null;
+        if (v != null) { spreadDeg = v; spreadPair = a + '-' + b; break; }
+      }
+      let straightDeg = null;
+      for (const f of ['Middle', 'Ring', 'Index']) {
+        const m1 = pick(`${f}Proximal`), m2 = pick(`${f}Intermediate`),
+              m3 = pick(`${f}Distal`);
+        const v = (m1 && m2 && m3) ? ang(m1, m2, m3) : null;
+        if (v != null) { straightDeg = v; break; }
+      }
       return spreadDeg == null && straightDeg == null
-        ? null : { spreadDeg, straightDeg };
+        ? null : { spreadDeg, straightDeg, spreadPair };
     }
 
     function danceNode(b) {
