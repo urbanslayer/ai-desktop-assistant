@@ -1,6 +1,6 @@
 # Dancing to music (round D1)
 
-Status: contract written 2026-11-24, round D1 dispatched. Owner request: "when music is playing, the
+Status: **D1 DONE 2026-11-24** (merged f62cf77; 6 moves gated on sample, Jahoda and Furina; owner live test pending). Owner request: "when music is playing, the
 avatar should dance along; small movements are fine; a set of pre-created default movements is fine."
 
 ## Owner decisions (2026-11-24)

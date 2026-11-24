@@ -361,7 +361,7 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
       through ssh-mcp or Riko's own command policy.
 
 12. **Dancing to music** (owner request 2026-11-24): she dances along while music plays on her own desktop
-    player (the "Riko" Connect device). Contract: docs/DANCE.md. **D1 (in progress):** preset groove moves
+    player (the "Riko" Connect device). Contract: docs/DANCE.md. **D1 DONE 2026-11-24 (owner live test pending):** preset groove moves
     at a fixed, configurable tempo, gentle sway while she talks/listens, yields to gestures/grabs/walks,
     tray toggle. **Tier 2 (later):** beat/tempo sync by listening to the player's own PipeWire stream
     (Spotify no longer gives tempo/beat data to new apps), a prompt line so she knows she's dancing.
