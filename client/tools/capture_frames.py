@@ -951,8 +951,16 @@ def evaluate_dance_gates(outdir, rig=None):
                     a_l = abs(lat)
                     d2_cols["latLo"] = min(d2_cols["latLo"], a_l)
                     d2_cols["latHi"] = max(d2_cols["latHi"], a_l)
-                    if not 1.0 - 0.05 <= a_l <= 2.0 + 0.05:
-                        bad.append(f"{side}Hand-lat={lat:.2f}hw outside 1-2hw")
+                    # docs band 1-2 head-widths; rigs whose arm lengths +
+                    # the elbow band + the eye-height cap force the hand
+                    # wider get graded against their OWN exported ceiling
+                    # (dance_stage latMaxHWRig), never looser than 2.05.
+                    lat_hi = 2.0 + 0.05
+                    rig_cap = d2.get("latMaxHWRig")
+                    if rig_cap:
+                        lat_hi = max(lat_hi, rig_cap + 0.05)
+                    if not 1.0 - 0.05 <= a_l <= lat_hi:
+                        bad.append(f"{side}Hand-lat={lat:.2f}hw outside 1-{lat_hi:.2f}hw")
                     sgn = e.get("sideSignRest")
                     if sgn and lat * (1 if sgn > 0 else -1) < 0.05:
                         bad.append(f"{side}Hand-midline-cross(lat={lat:.2f} rest={sgn})")

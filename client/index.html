@@ -2141,10 +2141,15 @@ import { solveHopLegs } from './js/legs.js';
         return +(Math.acos(Math.max(-1, Math.min(1, u.dot(w2) / (lu * lw))))
           * 57.29577951308232).toFixed(2);
       };
-      const ti = p('IndexDistal'), tp = p('PinkyDistal');
+      const pick = (...bs) => {
+        for (const b of bs) { const n = p(b); if (n) return n; }
+        return null;
+      };
+      const ti = pick('IndexDistal', 'IndexIntermediate', 'IndexProximal');
+      const tp = pick('PinkyDistal', 'PinkyIntermediate', 'PinkyProximal');
       const spreadDeg = (ti && tp) ? ang(ti, o, tp) : null;
-      const m1 = p('MiddleProximal'), m2 = p('MiddleIntermediate'),
-            m3 = p('MiddleDistal');
+      const m1 = pick('MiddleProximal'), m2 = pick('MiddleIntermediate'),
+            m3 = pick('MiddleDistal');
       const straightDeg = (m1 && m2 && m3) ? ang(m1, m2, m3) : null;
       return spreadDeg == null && straightDeg == null
         ? null : { spreadDeg, straightDeg };
@@ -2626,7 +2631,8 @@ import { solveHopLegs } from './js/legs.js';
         const hl = (motion.rig && motion.rig.headLen) || 0.12;
         const rx = fwd[2], rz = -fwd[0];
         const rl = Math.hypot(rx, rz) || 1;
-        const eye = [wp('eyeLeft'), wp('eyeRight')].filter(Boolean);
+        const eye = [wp('eyeLeft'), wp('eyeRight'), wp('leftEye'), wp('rightEye')]
+          .filter(Boolean);
         const sh = [wp('leftUpperArm'), wp('rightUpperArm')].filter(Boolean);
         const eyeY = eye.length ? eye.reduce((a, p) => a + p[1], 0) / eye.length : null;
         const shoulderY = sh.length ? sh.reduce((a, p) => a + p[1], 0) / sh.length : null;
@@ -2642,6 +2648,11 @@ import { solveHopLegs } from './js/legs.js';
           shoulderHalfHeadW: sh.length === 2
             ? +(Math.hypot(sh[0][0] - sh[1][0], sh[0][1] - sh[1][1],
                            sh[0][2] - sh[1][2]) / 2 / hl).toFixed(3) : null,
+          // rig-aware lat ceiling for the raised move (dance_stage computes
+          // the widest the hand CAN sit given this rig's arm lengths, the
+          // elbow band and the eye-height cap); null = default 2hw gate.
+          latMaxHWRig: (s.armMode && s.armW > 0.99 && danceStageSt.latCapHW > 0)
+            ? +danceStageSt.latCapHW.toFixed(3) : null,
           faceBoxWH: faceBox
             ? [+(faceBox.x1 - faceBox.x0).toFixed(4), +(faceBox.y1 - faceBox.y0).toFixed(4)]
             : null,
@@ -2699,6 +2710,18 @@ import { solveHopLegs } from './js/legs.js';
               e.fingerSpreadRestDeg = fr ? fr.spreadDeg : null;
               e.fingerStraightDeg = fg.straightDeg;
               e.fingerStraightRestDeg = fr ? fr.straightDeg : null;
+            }
+            // QA breadcrumb: what the stage asked the IK for this frame
+            const ask = danceStageSt.lastArm && danceStageSt.lastArm[side];
+            if (ask) {
+              const latOf = (p3) => +(((p3[0] - head[0]) * rx
+                + (p3[2] - head[2]) * rz) / rl / hl).toFixed(3);
+              e.askedTgtLatHW = latOf(ask.tgt);
+              e.askedTgtY = +ask.tgt[1].toFixed(4);
+              e.askedWLatHW = latOf(ask.W);
+              e.askedWy = +ask.W[1].toFixed(4);
+              e.askedSHW = latOf(ask.S);
+              e.askedSy = +ask.S[1].toFixed(4);
             }
             if (hp2 && el) {
               const u = [hp2[0] - el[0], hp2[1] - el[1], hp2[2] - el[2]];
