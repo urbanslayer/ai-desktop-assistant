@@ -245,13 +245,17 @@ def test_page_ready_seed_carries_the_dance_state(dance_env, monkeypatch):
 def test_bridge_forwards_dance_commands_to_page():
     # the bug-C lesson (test_music_ticker): a command on the bridge with no
     # forwarding branch falls off the end and the page never learns. The
-    # dance: prefix must ride the same pump as music:.
+    # dance: prefix must ride the same pump as music: — a dedicated
+    # startswith("dance:") branch (kept separate from the literal
+    # startswith("music:") line the ticker test guards).
     src = (REPO / "desktop.py").read_text()
-    assert 'elif cmd.startswith(("music:", "dance:")):' in src
-    block = src.split('elif cmd.startswith(("music:", "dance:")):')[1]\
+    assert 'elif cmd.startswith("dance:"):' in src
+    block = src.split('elif cmd.startswith("dance:"):')[1]\
         .split("elif")[0]
     assert 'viewer.emit("command", cmd=cmd)' in block
     assert "riko.onCommand" in block
+    # and the ticker's own music: literal branch must survive untouched
+    assert 'elif cmd.startswith("music:"):' in src
 
 
 # ── tray checkbox (the test_desktop_mpris pattern) ────────────────────────────

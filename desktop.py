@@ -1949,10 +1949,15 @@ def main():
             # blocks on the hub here.
             viewer.emit("command", cmd=cmd)
             win.js(f"window.riko && riko.onCommand && riko.onCommand({json.dumps(cmd)})")
-        elif cmd.startswith(("music:", "dance:")):  # tray ▸ Show song
-            # ticker, any music:* — and the dance:state / dance:toggle page
-            # commands (docs/DANCE.md D1) — any music:*/dance:* command
-            # crosses this bridge to the page. Live bug 2026-11-12: these
+        elif cmd.startswith("dance:"):  # tray ▸ Dance to music + the
+            # session's dance:state page commands (docs/DANCE.md D1) —
+            # same bridge as music:* below: an un-forwarded command falls
+            # off the end of on_command and the page never hears the
+            # groove switch.
+            viewer.emit("command", cmd=cmd)
+            win.js(f"window.riko && riko.onCommand && riko.onCommand({json.dumps(cmd)})")
+        elif cmd.startswith("music:"):  # tray ▸ Show song
+            # ticker, any music:* — live bug 2026-11-12: these
             # were emitted onto this bridge but no branch forwarded them —
             # the command fell off the end of on_command and the page never
             # hid the bar.
