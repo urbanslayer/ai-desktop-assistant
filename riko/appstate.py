@@ -147,6 +147,37 @@ def save_music_ticker(on: bool) -> bool:
         return False
 
 
+def load_music_dance() -> bool | None:
+    """The persisted 'Dance to music' tray choice (docs/DANCE.md round D1),
+    or None when never chosen — then desktop.music.dance in the config
+    decides. RIKO_MUSIC_DANCE_START=1/0 is the env override for tests and
+    launchers (never raises)."""
+    env = (os.environ.get("RIKO_MUSIC_DANCE_START") or "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    try:
+        data = json.loads(state_path("music_dance").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    on = data.get("on") if isinstance(data, dict) else None
+    return on if isinstance(on, bool) else None
+
+
+def save_music_dance(on: bool) -> bool:
+    """Persist the dance-to-music choice. Non-bools are ignored, not written."""
+    if not isinstance(on, bool):
+        return False
+    try:
+        path = state_path("music_dance")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"on": on}), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 def load_music_mpris() -> bool | None:
     """The persisted 'Media players (MPRIS)' tray choice
     (riko/music/mpris.py), or None when never chosen — then

@@ -155,6 +155,12 @@
     import { Director } from './js/director.js';
     import { GESTURES, vowelWeights, IK_ARM_GESTURES } from './js/gestures.js';
     import { gestureEnvelope } from './js/ik.js';
+// Groove engine (docs/DANCE.md D1) — pure; the page owns the stage below.
+import {
+  danceState, setOn as danceSetOn, setStatus as danceSetStatus,
+  setBusy as danceSetBusy, sample as danceSample,
+} from './js/dance.js';
+import { solveHopLegs } from './js/legs.js';
     import { AvatarMotion } from './js/motion.js';
     import {
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
@@ -1390,6 +1396,16 @@
         // tray Music ▸ Show song ticker (docs/SPOTIFY_NOTES.md)
         tState = setEnabled(tState, cmd.slice('music:ticker:'.length) === '1');
         tickerPaint();
+      } else if (cmd.startsWith('dance:state ')) {
+        // desktop: music is playing on HER player on this machine (D1).
+        // {"on":bool,"bpm":int} — the groove engine's only input; the page
+        // adds status + busy on top. Also flips the director's dancing flag.
+        try {
+          const p = JSON.parse(cmd.slice('dance:state '.length));
+          danceApplyState(!!p.on, p.bpm);
+        } catch { /* junk payload: keep the current groove state */ }
+      } else if (cmd.startsWith('dance:toggle:')) {
+        danceApplyState(cmd.endsWith(':1'), 0);
       } else if (cmd.startsWith('music:state ')) {
         // now_playing forwarded by the desktop session: the ticker's truth
         try { musicSnapshot(JSON.parse(cmd.slice('music:state '.length))); }
@@ -2028,6 +2044,213 @@
     // acceptance thresholds RELATIVE to her size, and the NDC projection of
     // both hands/elbows so "inside the canvas with margin" is measurable.
     // (the character faces +z in this page; chest falls back to upperChest/spine)
+    // ── Dance to music (docs/DANCE.md round D1) ──────────────────────────
+    // js/dance.js is the pure groove engine; this is the page's stage. It
+    // feeds the groove the truths the page owns — the desktop's
+    // 'dance:state {"on":bool,"bpm":int}' (music playing on HER player on
+    // this machine), the status stream, and what she's busy with this frame
+    // (gesture / VRMA clip / keyframe / grab / sit / walk) — and paints the
+    // sampled frame onto the rig the way motion.js does: every bone's rest
+    // quaternion composed with the clamped offset (never `+=`), the hips
+    // dip driven through the planted-feet leg IK (js/legs.js solveHopLegs,
+    // the same path as the props hop), and the neck never rotated by the
+    // groove. Every bone lookup is null-guarded: the owner's VRM 0.x rigs
+    // have no `chest`. The director gets setDancing() so the groove
+    // replaces her autonomous idle gestures and roam walks (D1).
+    const danceSt = danceState({ seed: (Date.now() ^ (Math.random() * 0xffffffff)) >>> 0 });
+    const _danceE = new THREE.Euler();
+    const _danceQ = new THREE.Quaternion();
+    const _danceV = new THREE.Vector3();
+    let danceLive = false;      // the groove touched bones last frame
+    let danceLegLive = false;   // ...including the planted-leg IK solve
+    let danceLastSample = null; // for QA only
+    let danceHeadRing = [];     // {t, y} head samples over one bar (travel QA)
+    let danceFootRest = null;   // planted feet's world spots, taken pre-dance
+    let danceFwd = null, danceFwdSrc = null;
+
+    function danceNode(b) {
+      return motion._node(b) || (vrm && vrm.humanoid.getNormalizedBoneNode(b)) || null;
+    }
+    function danceBusyNow() {
+      // gesture / VRMA clip (gesture with clip), grab or sit (pose.active),
+      // a walk in progress (motion's walk layer owns the hips), and the
+      // touch-rig frame freeze (TOUCH_SPEC — she poses, she doesn't dance)
+      return !!(motion.gesture || motion._ghost || motion.walkActive
+                || (pose && (pose.active || pose.sitState)) || TOUCH_SPEC);
+    }
+    function danceSnapshotFeet() {
+      if (!vrm || danceFootRest) return;
+      vrm.scene.updateMatrixWorld(true);
+      const m = {};
+      for (const side of ['left', 'right']) {
+        const f = danceNode(side + 'Foot');
+        if (f) m[side] = f.getWorldPosition(new THREE.Vector3()).toArray();
+      }
+      danceFootRest = m;
+    }
+    function danceApplyState(on, bpm) {
+      if (on && vrm && !danceLive) danceSnapshotFeet();
+      danceSetOn(danceSt, !!on, Number(bpm) || 0, T());
+      director.setDancing(T(), !!on);  // groove replaces idle gestures + roam
+    }
+    function danceForwardDir() {
+      // the rest-posed body's screen-forward (XZ unit), cached per rig load
+      if (danceFwdSrc && danceFwdSrc === pose._legRest && danceFwd) return danceFwd;
+      let f = [0, 0, 1];
+      try { f = pose.debug().worldForward || f; } catch (e) { /* rig not ready */ }
+      const L = Math.hypot(f[0], f[2]) || 1;
+      danceFwd = [f[0] / L, 0, f[2] / L];
+      danceFwdSrc = pose._legRest;
+      return danceFwd;
+    }
+    function danceFrame() {
+      if (!vrm) return;
+      const now = T();
+      danceSetBusy(danceSt, danceBusyNow(), now);
+      if (!danceSt.on && !danceLive) return;  // asleep: bones belong to motion
+      const s = danceSample(danceSt, now);
+      danceLastSample = s;
+      if (s.weight <= 1e-6 && Math.abs(s.hipsY) < 1e-5 && Math.abs(s.hipsX) < 1e-5) {
+        // faded to nothing: motion has ALREADY rewritten every bone it owns
+        // to its own pose this frame — hand back the hips position (exact
+        // rest, no drift) and sleep. The leg bones sit at rest too (they're
+        // in motion's bone set); nothing here may `+=`.
+        if (danceLive) {
+          const hips = danceNode('hips'), rp = motion._restPos;
+          if (hips && rp && !motion.walkActive) hips.position.set(rp.x, rp.y, rp.z);
+        }
+        danceLive = false; danceLegLive = false; danceHeadRing = [];
+        return;
+      }
+      if (!danceLive) danceSnapshotFeet();
+      danceLive = true;
+      // 1) groove rotations composed onto the rest pose motion just wrote.
+      for (const [bone, rot] of Object.entries(s.offsets)) {
+        const n = danceNode(bone);
+        if (!n) continue;                 // VRM 0.x rigs: no chest — skip
+        _danceE.set(rot.x || 0, rot.y || 0, rot.z || 0);
+        n.quaternion.multiply(_danceQ.setFromEuler(_danceE));
+      }
+      // 2) hips dip + weight shift as ABSOLUTE positions (rest + offset;
+      // the walk layer owns hips.position.y while a walk runs — busy fade
+      // zeroes the dip, and the walk rewrite wins anyway).
+      const hips = danceNode('hips'), rp = motion._restPos;
+      if (hips && rp) {
+        hips.position.x = rp.x + s.hipsX;
+        if (!motion.walkActive) hips.position.y = rp.y + s.hipsY;
+      }
+      // 3) the dip bends the planted legs (docs/SELF_ANIMATION.md "Hops
+      // bend the legs"): the same solveHopLegs path as the props hop.
+      const legs = motion.rig && motion.rig.legs, legRest = pose._legRest;
+      if (s.hipsY < -1e-4 && legs && legRest) {
+        vrm.scene.updateMatrixWorld(true);
+        const fwd = danceForwardDir();
+        const map = {};
+        for (const side of ['left', 'right']) {
+          const hipN = danceNode(side + 'UpperLeg');
+          if (!hipN || !legRest[side]) continue;
+          map[side] = {
+            hip: legRest[side].hip, knee: legRest[side].knee,
+            ankle: legRest[side].ankle,
+            hipLive: hipN.getWorldPosition(_danceV).toArray(),
+          };
+        }
+        const solved = solveHopLegs({ legs: map, forward: fwd,
+                                      hipsY: Math.min(s.hipsY, -0.012) });
+        let wrote = false;
+        for (const side of ['left', 'right']) {
+          const sol = solved[side];
+          if (!sol) continue;
+          for (const [key, q] of Object.entries(sol)) {
+            const n = danceNode(side + key);
+            const rest = motion._rest.get(side + key);
+            if (!n || !rest) continue;
+            // twist-locked: solved from the rest chain, composed the same way
+            n.quaternion.copy(rest).multiply(_danceQ.set(q.x, q.y, q.z, q.w));
+            wrote = true;
+          }
+        }
+        danceLegLive = wrote;
+      } else if (danceLegLive) {
+        danceLegLive = false;  // motion wrote exact rest for the legs already
+      }
+      // 4) head-travel sampler (capture QA): one bar of head-Y history
+      if (CAPTURE === 'dance') {
+        const head = danceNode('head');
+        if (head) {
+          vrm.scene.updateMatrixWorld(true);
+          head.getWorldPosition(_danceV);
+          danceHeadRing.push({ t: now, y: _danceV.y });
+          const bar = 60 / Math.max(40, danceSt.bpm) * 4;
+          while (danceHeadRing.length && danceHeadRing[0].t < now - bar) danceHeadRing.shift();
+        }
+      }
+    }
+    function danceQALive() {
+      if (!vrm) return null;
+      if (!(danceSt.on || danceLive || CAPTURE === 'dance')) return null;
+      const dev = (b) => {          // deviation from the rest pose (rad, euler XYZ)
+        const n = danceNode(b), r = motion._rest.get(b);
+        if (!n || !r) return null;
+        const q2 = n.quaternion.clone().multiply(r.clone().invert());
+        const e2 = new THREE.Euler().setFromQuaternion(q2, 'XYZ');
+        return [+e2.x.toFixed(4), +e2.y.toFixed(4), +e2.z.toFixed(4)];
+      };
+      vrm.scene.updateMatrixWorld(true);
+      const wp = (b) => {
+        const n = danceNode(b);
+        return n ? n.getWorldPosition(new THREE.Vector3()).toArray() : null;
+      };
+      const feet = {};
+      for (const side of ['left', 'right']) {
+        const w = wp(side + 'Foot'), r0 = danceFootRest && danceFootRest[side];
+        feet[side] = {
+          world: w && w.map((v) => +v.toFixed(4)),
+          driftM: (w && r0) ? +Math.hypot(w[0] - r0[0], w[2] - r0[2]).toFixed(4) : null,
+        };
+      }
+      let p2p = 0;
+      if (danceHeadRing.length > 2) {
+        let lo = Infinity, hi = -Infinity;
+        for (const s of danceHeadRing) { if (s.y < lo) lo = s.y; if (s.y > hi) hi = s.y; }
+        p2p = hi - lo;
+      }
+      const head = wp('head');
+      const ankleY = pose._legRest
+        ? Math.min(pose._legRest.left.ankle[1], pose._legRest.right.ankle[1]) : 0.08;
+      const standingM = head ? head[1] + 0.09 - ankleY : null;
+      const ndcP = (p) => {
+        if (!p) return null;
+        _danceV.set(p[0], p[1], p[2]).project(camera);
+        return [+_danceV.x.toFixed(3), +_danceV.y.toFixed(3)];
+      };
+      const s = danceLastSample || { weight: 0, move: null, beat: 0, hipsY: 0, hipsX: 0, offsets: {} };
+      return {
+        on: danceSt.on, weight: +danceSt.lastWeight.toFixed(3),
+        target: danceSt.target, status: danceSt.status, busy: danceSt.busy,
+        bpm: danceSt.bpm, bpmSource: danceSt.bpmSource,
+        move: s.move, beat: +s.beat.toFixed(2),
+        hipsY: +s.hipsY.toFixed(4), hipsX: +s.hipsX.toFixed(4),
+        angles: {
+          head: dev('head'), hips: dev('hips'), spine: dev('spine'),
+          chest: dev('chest'), neck: dev('neck'),
+          leftUpperArm: dev('leftUpperArm'), rightUpperArm: dev('rightUpperArm'),
+          leftLowerArm: dev('leftLowerArm'), rightLowerArm: dev('rightLowerArm'),
+          leftUpperLeg: dev('leftUpperLeg'), rightUpperLeg: dev('rightUpperLeg'),
+          leftLowerLeg: dev('leftLowerLeg'), rightLowerLeg: dev('rightLowerLeg'),
+        },
+        feet,
+        headTravelM: +p2p.toFixed(4),
+        headTravelPct: (head && standingM) ? +((p2p / standingM) * 100).toFixed(2) : null,
+        standingM: standingM && +standingM.toFixed(3),
+        ndcMarkers: {
+          head: ndcP(head ? [head[0], (motion.rig && motion.rig.headTop) || head[1] + 0.09, head[2]] : null),
+          leftHand: ndcP(wp('leftHand')), rightHand: ndcP(wp('rightHand')),
+          leftFoot: ndcP(feet.left.world), rightFoot: ndcP(feet.right.world),
+        },
+      };
+    }
+
     window.rikoMeasure = () => {
       if (!vrm) return null;
       const names = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head',
@@ -2103,6 +2326,7 @@
           gazeDbg: motion.__debug(),
           // touch/pose seams for the capture harness (docs/TOUCH.md)
           parts: computeParts(), hipsYpx: hipsPxY(), feetYpx: feetPxY(),
+          danceQA: danceQALive(),
           tickerQA: tickerCaptureQA(),
           pose: pose.debug(), touchMode,
           leftHandPx: worldPx(bones.leftHand),
@@ -3195,6 +3419,8 @@
       else status.classList.remove('show');
       // she looks at you while she's with you: camera-lock on the social states
       motion.setGazeMode(state === 'listening' || state === 'hearing' || state === 'speaking' ? 'camera' : 'free');
+      // the groove softens while she's with you (docs/DANCE.md precedence)
+      danceSetStatus(danceSt, state, T());
     }
 
     // ── Text input ──
@@ -3565,6 +3791,7 @@
       if (DESKTOP && vrm && !(ROAM && director.walk)) deskTouchHousekeeping(T());
       feedVowel();
       motion.update(dt);
+      danceFrame();   // the groove composes on top of the layers (DANCE.md D1)
       pose.apply(dt, { viewH: viewH() });   // pose layer on TOP of the life layer
       // Expression-sequence QA (?exprseq): every preset the FILE registers is
       // pinned to 0 except the one under test (weight 1), written AFTER the

@@ -18,6 +18,7 @@ import time
 from typing import Callable, Optional
 
 from riko import appstate, asr, client_tools, hub_client, name_gate, tts, viewer
+from riko.music import dance as music_dance
 
 ECHO_TAIL_MS_DEFAULT = 200  # VAD stays paused this long after her voice ends
                             # (echo guard); override: desktop.always_listen.echo_tail_ms
@@ -98,6 +99,11 @@ class Session:
         # local Soloist listener; hub events matching it within the
         # reconcile window are confirmations, not new states (no flicker).
         self._music_fast = None
+        # dance gate (docs/DANCE.md D1): last 'dance:state' page command, so
+        # a re-broadcast of the same music snapshot never re-tells the page
+        self._dance_cmd = None      # None = not emitted since boot
+        self._music_state = None    # latest reconciled snapshot (the dance
+                                    # seed answers questions about THIS song)
         self._timer_lock = threading.Lock()
         self._timer_played = collections.deque(maxlen=512)   # message_ids already queued to speak
         self._timer_noticed = collections.deque(maxlen=512)  # message_ids already sent to the tray
@@ -441,9 +447,71 @@ class Session:
                    "duration_ms", "position_ms", "device", "context_uri")
 
     def _emit_music_state(self, snap):
+        # remember the verdict's source: a later dance_seed (page ready,
+        # tray toggle) must answer about the CURRENT song, not nothing
+        if isinstance(snap, dict):
+            self._music_state = snap
         payload = {k: snap.get(k) for k in self._MUSIC_KEYS if k in snap}
         viewer.emit("command", cmd="music:state " + json.dumps(
             payload, ensure_ascii=False))
+        # the groove follows the SAME reconciled snapshot the ticker paints
+        # (docs/DANCE.md D1) — ticker and dance can never disagree about
+        # what is playing. Every music:state path lands here: hub events,
+        # the Soloist fast path and the late-client seed.
+        try:
+            self._emit_dance_state(snap)
+        except Exception as e:  # noqa: BLE001
+            print(f"[dance] state emit failed: {e}", flush=True)
+
+    def _dance_settings(self):
+        """(enabled, bpm) from desktop.music. YAML parses on/off/yes/no as
+        booleans, but a hand-edited file can also hold strings — both spell
+        the same verdict here. dance_bpm is CLAMPED here: it is the groove's
+        only tempo source, and the page may use the number as-is
+        (docs/DANCE.md D1)."""
+        m = (self.cfg.get("desktop") or {}).get("music") or {}
+        raw = m.get("dance", True)
+        if isinstance(raw, str):
+            enabled = raw.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            enabled = bool(raw)
+        try:
+            bpm = int(float(m.get("dance_bpm", 112)))
+        except (TypeError, ValueError):
+            bpm = 112
+        return enabled, min(160, max(70, bpm))
+
+    def _music_dance(self, snap):
+        """(on, bpm) for a dance:state command. The player rule (music is
+        actually playing on HER OWN player, never a phone speaker or
+        another app) lives once in riko/music/dance.py; this adds only the
+        owner's toggle and the fixed tempo."""
+        m = (self.cfg.get("desktop") or {}).get("music") or {}
+        enabled, bpm = self._dance_settings()
+        return music_dance.should_dance(
+            snap, enabled, str(m.get("device_name") or "Riko")), bpm
+
+    def _emit_dance_state(self, snap):
+        """'dance:state {"on":bool,"bpm":int}' whenever the verdict for
+        this snapshot differs from the last one the page was told
+        (docs/DANCE.md D1: every change re-evaluates)."""
+        on, bpm = self._music_dance(snap)
+        cmd = "dance:state " + json.dumps({"on": on, "bpm": bpm})
+        if cmd != self._dance_cmd:
+            self._dance_cmd = cmd
+            viewer.emit("command", cmd=cmd)
+
+    def dance_seed(self, snap=None):
+        """Push the verdict once, dedup-free: the page just reported
+        ready by asking for its music seed, or the tray dance checkbox
+        flipped (docs/DANCE.md D1). Uses the latest reconciled snapshot
+        when the caller has none fresher."""
+        if not isinstance(snap, dict):
+            snap = getattr(self, "_music_state", None)
+        on, bpm = self._music_dance(snap)
+        cmd = "dance:state " + json.dumps({"on": on, "bpm": bpm})
+        self._dance_cmd = cmd
+        viewer.emit("command", cmd=cmd)
         # MPRIS export (riko/music/mpris.py): the SAME reconciled state goes
         # to the session-bus player. Best-effort like viewer.emit — a broken
         # hook must never break the ticker path.

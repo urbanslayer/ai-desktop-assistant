@@ -556,3 +556,78 @@ test('custom keyframe animations registered by setCustomAnimations are director-
   }
   assert.deepEqual(warns, [], 'no unknown-action warning for a registered custom');
 });
+
+// ── dancing to music (docs/DANCE.md round D1) ────────────────────────────
+import { WalkDirector } from './walk.js';
+
+function madeWalker(every = [10, 12], random = seq(0.5)) {
+  const w = new WalkDirector({ random, every });
+  w.configure({ height: 1.5, bounds: { min: -2.0, max: 2.0 } });
+  return w;
+}
+
+test('while dancing: autonomous idle gestures never start', () => {
+  const d = new Director({ random: seq(0.5) });   // idle gap = 60 + 0.5*120 = 120 s
+  d.start(0);                                     // wave 0..2.4
+  d.setDancing(3, true);
+  d.nextIdleAt = 5;                               // would fire every 120 s otherwise
+  for (let t = 5; t < 300; t += 0.25) {
+    const acts = d.tick(t);
+    assert.deepEqual(names(acts), [], `idle gesture ${JSON.stringify(names(acts))} at t=${t}`);
+  }
+});
+
+test('while dancing: roam walk starts are suppressed, asked-for waves still play', () => {
+  const w = madeWalker();                         // roam window 10..12 s after armIdle
+  const d = new Director({ random: seq(0.5), walk: w });
+  d.start(0);                                     // arms the idle walk window
+  d.setDancing(3, true);
+  let acts = [];
+  for (let t = 3; t < 300; t += 0.25) acts.push(...d.tick(t));
+  assert.equal(acts.find((a) => a.type === 'walk_start'), undefined, 'roam started while dancing');
+  assert.equal(w.walking, false);
+  // the W shortcut is FORCED: it plays mid-dance, exactly as today
+  const wave = d.requestWave(300);
+  assert.deepEqual(names(wave), ['wave']);
+  // asked-for reply actions play too
+  d.gesture = null; d.pending = null;            // retire the test wave first
+  const nod = d.say(301, { seconds: 1, actions: [{ name: 'nod', at: 0, asked: true }] });
+  assert.deepEqual(names(nod), ['nod']);
+});
+
+test('dance OFF resumes the normal idle rhythm: gesture and roam return', () => {
+  const w = madeWalker();
+  const d = new Director({ random: seq(0.5), walk: w });
+  d.start(0);
+  d.setDancing(3, true);
+  d.nextIdleAt = 5;
+  for (let t = 5; t < 60; t += 0.25) d.tick(t);
+  d.setDancing(60, false);
+  let acts = [];
+  for (let t = 60; t < 400; t += 0.25) acts.push(...d.tick(t));
+  assert.ok(acts.some((a) => a.type === 'gesture'
+            && ['stretch', 'look_around', 'fidget', 'hair_touch'].includes(a.name)),
+    'no idle gesture after the dance ended');
+  assert.ok(acts.some((a) => a.type === 'walk_start'), 'no roam start after the dance ended');
+});
+
+test('a walk already in progress keeps running while the dance flag is on', () => {
+  const w = madeWalker();
+  const d = new Director({ random: seq(0.5), walk: w });
+  d.start(0);
+  d.gesture = null;                               // skip the greeting wave bookkeeping
+  d.tick(3);
+  feed_walk(d, 3);
+  d.setDancing(3.1, true);                        // music starts mid-walk
+  const x0 = w.x;
+  for (let t = 3.2; t < 6; t += 0.05) d.tick(t);
+  assert.equal(w.walking, true, 'the walk must not stop because the dance flag went up');
+  assert.notEqual(w.x, x0, 'root motion must keep running (walk.tick is still driven)');
+});
+
+function feed_walk(d, now) {
+  // start a walk through the same seam the page uses (forced roamNow)
+  const w = d.walk;
+  w.roamNow(now, { dir: 1, seconds: 60 });
+}
+

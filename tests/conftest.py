@@ -54,7 +54,11 @@ os.environ.setdefault("XDG_CONFIG_HOME", os.path.join(_TEST_STATE_ROOT, "xdg"))
 import riko.config as _riko_config  # noqa: E402,F401 — triggers load_dotenv here
 for _secret_env in ("ASR_API_KEY", "RIKO_HUB_KEY", "LLM_API_KEY",
                     "RIKO_LLM_API_KEY", "TTS_API_KEY", "GROQ_API_KEY",
-                    "FISH_API_KEY", "RIKO_HA_URL", "RIKO_HA_TOKEN"):
+                    "FISH_API_KEY", "RIKO_HA_URL", "RIKO_HA_TOKEN",
+                    # the persisted dance toggle's env override (appstate.
+                    # load_music_dance): the owner's export must not decide
+                    # what a test sees; tests set it explicitly.
+                    "RIKO_MUSIC_DANCE_START"):
     os.environ.pop(_secret_env, None)
 del _secret_env
 

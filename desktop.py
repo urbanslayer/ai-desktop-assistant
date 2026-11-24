@@ -1093,6 +1093,19 @@ def handle_bbox_post(win, roamc, args: dict) -> dict:
     return {"ok": True}
 
 
+_music_seed_hook = None  # run() sets this to session.dance_seed (docs/DANCE.md D1)
+
+
+def set_music_seed_hook(fn):
+    """run() registers the session's dance_seed here. The page's opening
+    '/control/music-state' fetch is its ready report AND its song seed —
+    the desktop answers the current dance:state alongside it, so a page
+    that opens mid-song starts dancing in the same paint (D1). Module-level
+    like the other control plumbing: these handlers take no session."""
+    global _music_seed_hook
+    _music_seed_hook = fn
+
+
 def music_control_cmd(cmd: str, args: dict) -> dict:
     """The /control/music-control + /control/music-state branch (song
     ticker, docs/SPOTIFY_NOTES.md). The page's transport button (toggle/
@@ -1119,6 +1132,14 @@ def music_control_cmd(cmd: str, args: dict) -> dict:
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     if cmd == "music-state":
+        # the groove state rides along with the song seed (D1): this fetch
+        # is the page reporting ready. Best-effort — a dance hiccup must
+        # never break the ticker's seed.
+        if _music_seed_hook is not None:
+            try:
+                _music_seed_hook(out if isinstance(out, dict) else None)
+            except Exception:  # noqa: BLE001
+                pass
         return {"ok": True, "now_playing": out}
     return {"ok": True, "action": out.get("action"),
             "now_playing": out.get("now_playing")}
@@ -1434,7 +1455,8 @@ def build_stop_typing_action(menu, typing_svc, command_pack=None):
 
 
 def build_music_menu(menu, player, listener=None, notify=None,
-                     ticker=None, push_cmd=None, mpris=None):
+                     ticker=None, push_cmd=None, mpris=None,
+                     dance=None, on_dance=None):
     """Music submenu (music phase 1 + docs/SOLOIST.md): Start/Stop the
     desktop player (Soloist by default, spotifyd on legacy configs), its
     status, Connect Spotify (the local loopback OAuth listener catches the
@@ -1566,6 +1588,24 @@ def build_music_menu(menu, player, listener=None, notify=None,
                 pass
         mpris_action.toggled.connect(_mpris)
         music_menu.addAction(mpris_action)
+
+    # Dance to music (docs/DANCE.md round D1): the owner's wish, persisted
+    # like the ticker checkbox. WHICH songs she may dance to (playing AND
+    # her own player) is decided riko/music/dance.py-side on the session;
+    # this box flips the wish and asks the session to re-push the verdict
+    # for the CURRENT song — unchecking stops her mid-song, re-checking
+    # resumes the groove without waiting for a new music event.
+    if dance is not None:
+        dance_action = QAction("Dance to music", music_menu)
+        dance_action.setCheckable(True)
+        dance_action.setChecked(bool(dance))
+        dance_action.setToolTip(
+            "Groove while a track plays on her own player\n"
+            "(desktop.music.dance; tempo: desktop.music.dance_bpm)")
+        dance_action.toggled.connect(
+            lambda _checked=False, _a=dance_action, cb=on_dance:
+            cb is not None and cb(bool(_a.isChecked())))
+        music_menu.addAction(dance_action)
 
     def _refresh():
         st = player.status()
@@ -1909,10 +1949,13 @@ def main():
             # blocks on the hub here.
             viewer.emit("command", cmd=cmd)
             win.js(f"window.riko && riko.onCommand && riko.onCommand({json.dumps(cmd)})")
-        elif cmd.startswith("music:"):  # tray ▸ Show song ticker (and any
-            # music:* page command). Live bug 2026-11-12: these were emitted
-            # onto this bridge but no branch forwarded them — the command
-            # fell off the end of on_command and the page never hid the bar.
+        elif cmd.startswith(("music:", "dance:")):  # tray ▸ Show song
+            # ticker, any music:* — and the dance:state / dance:toggle page
+            # commands (docs/DANCE.md D1) — any music:*/dance:* command
+            # crosses this bridge to the page. Live bug 2026-11-12: these
+            # were emitted onto this bridge but no branch forwarded them —
+            # the command fell off the end of on_command and the page never
+            # hid the bar.
             viewer.emit("command", cmd=cmd)
             win.js(f"window.riko && riko.onCommand && riko.onCommand({json.dumps(cmd)})")
 
@@ -2531,10 +2574,29 @@ def main():
     ticker_on = appstate.load_music_ticker()
     if ticker_on is None:
         ticker_on = bool(music_cfg.get("ticker", True))
+    # Dance to music (docs/DANCE.md round D1): the persisted wish wins over
+    # the config default (bool OR string — YAML on/off parse as bools). The
+    # per-song verdict is the session's (rule in riko/music/dance.py); the
+    # page learns it with the music seed / every verdict change.
+    dance_on = appstate.load_music_dance()
+    if dance_on is None:
+        _dance_raw = music_cfg.get("dance", True)
+        dance_on = (_dance_raw.strip().lower() in ("1", "true", "yes", "on")
+                    if isinstance(_dance_raw, str) else bool(_dance_raw))
+
+    def _dance_toggle(checked):
+        appstate.save_music_dance(bool(checked))
+        music_cfg["dance"] = bool(checked)
+        try:
+            session.dance_seed()  # re-push the verdict for the CURRENT song
+        except Exception as e:  # noqa: BLE001
+            print(f"[dance] toggle re-push failed: {e}", flush=True)
+    set_music_seed_hook(session.dance_seed)  # dance:state with the seed (D1)
     build_music_menu(menu, music_player, music_listener,
                      notify=lambda title, body: tray.showMessage(title, body),
                      ticker=ticker_on,
                      mpris=mpris_export,
+                     dance=dance_on, on_dance=_dance_toggle,
                      push_cmd=lambda cmd: bridge.command.emit(cmd))
     bridge.command.emit(f"music:ticker:{1 if ticker_on else 0}")
     app.aboutToQuit.connect(music_player.stop)

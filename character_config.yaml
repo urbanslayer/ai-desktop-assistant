@@ -244,6 +244,16 @@ desktop:
     # device_name: ""    # Spotify Connect name; default "Riko" — the SAME
                          # name the hub's Settings > Spotify and her prompt
                          # use (persona names confuse which device is hers)
+    dance: true          # dance to music (docs/DANCE.md round D1): she
+                         # grooves ONLY while a track plays on the device
+                         # above — a phone or another app never starts it.
+                         # The tray's Music ▸ "Dance to music" checkbox
+                         # overrides this once clicked (persisted in the
+                         # appstate like the other tray toggles).
+    dance_bpm: 112       # fixed groove tempo: the moves are timing
+                         # templates, not beat detection, and until a real
+                         # BPM source exists this is the tempo's one and
+                         # only source (clamped to 70..160)
     soloist:             # Spotify's official headless Connect player
       cache_size_mb: 500 # download cache cap (-z; 0 = unlimited, else >= 100)
       auto_update: true  # check Spotify's official CDN at start + every 6 h

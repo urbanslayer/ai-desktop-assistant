@@ -148,6 +148,7 @@ export class Director {
     this.nextTalkAt = Infinity;
     this.lastTalk = null;
     this._personaKey = null;      // last persona id+version the page was told about
+    this.dancing = false;         // music plays on her player (docs/DANCE.md D1)
     this.gestures = GESTURES;   // the playable library; library() adds VRMA drop-ins
     this.scheduled = [];        // reply actions: {name, at, forced} / {stop, at}
     this.lastUserText = '';     // your words this turn (asked-for detection)
@@ -193,6 +194,19 @@ export class Director {
     // the wave beats the walk: stop first, like every forced gesture
     const acts = this.walk ? this.walk.stopWalk(now, 'forced') : [];
     return acts.concat(this.#play('wave', now, { priority: PRIO_PERSONA, noCooldown: true }));
+  }
+
+  /**
+   * The page reports the groove state (docs/DANCE.md "Precedence"): while
+   * she dances, the groove IS her idle activity — autonomous idle gestures
+   * (stretch / look_around / fidget / hair_touch) and roam walk STARTS are
+   * suppressed. Everything asked for (W wave, reply actions, persona wave)
+   * plays exactly as before, and a walk already in progress keeps running
+   * (the dance itself fades out under it). Pure: only flips a flag.
+   */
+  setDancing(now, on) {
+    this.dancing = !!on;
+    return [];
   }
 
   heard(now, text = '') {
@@ -419,19 +433,32 @@ export class Director {
     // runs in the walk tick below)
     if (this.state === 'idle' && !this.gesture && !this.returnWave
         && !(this.walk && this.walk.walking) && now >= this.nextIdleAt) {
-      const choices = IDLE_GESTURES.filter((g) => this.#ready(g, now));
-      if (choices.length) {
-        acts.push(...this.#play(choices[Math.floor(this.random() * choices.length)],
-                                now, { priority: PRIO_IDLE }));
+      if (this.dancing) {
+        // docs/DANCE.md: dancing IS her idle activity — no stretch /
+        // look_around / fidget / hair_touch while the groove runs. The gap
+        // re-arms so the next one lands a normal 1-3 min after she stops.
+        this.nextIdleAt = now + this._idleGap();
+      } else {
+        const choices = IDLE_GESTURES.filter((g) => this.#ready(g, now));
+        if (choices.length) {
+          acts.push(...this.#play(choices[Math.floor(this.random() * choices.length)],
+                                  now, { priority: PRIO_IDLE }));
+        }
+        this.nextIdleAt = now + this._idleGap();
       }
-      this.nextIdleAt = now + this._idleGap();
     }
     // 10+ minutes of nothing: arm the welcome-back wave
     if (this.state === 'idle' && !this.returnWave && now - this.lastActivity >= RETURN_AFTER_IDLE) {
       this.returnWave = true;
     }
-    // roam schedule + root motion (walk.js); a no-op without a WalkDirector
-    if (this.walk) acts.push(...this.walk.tick(now, dt));
+    // roam schedule + root motion (walk.js); a no-op without a WalkDirector.
+    // While dancing (docs/DANCE.md "Precedence"): no NEW roam walks start —
+    // the scheduler is not ticked, so its idle window simply waits; a walk
+    // already in progress keeps its schedule and root motion (the dance
+    // fades to 0 under it instead).
+    if (this.walk && !(this.dancing && !this.walk.walking)) {
+      acts.push(...this.walk.tick(now, dt));
+    }
     return acts;
   }
 
