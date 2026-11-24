@@ -117,6 +117,8 @@ Relative to the rest pose, every frame, both intensities:
 
 ## Round D2: livelier arms, more sway, one-knee bends (owner feedback 2026-11-24)
 
+Status: **D2 DONE 2026-11-24** (merged fb4dd7b; owner live test pending). Accepted deviations: hand lateral distance is per-rig (up to ~2.6 head-widths on long-armed rigs, judged visually); Jahoda toe drift 1.59 cm vs 1.5 cm; `arm_wave` dropped (second whole-arm move = backlog).
+
 Owner, after the first live test (she dances): "her arms are too static; she should move her arms slightly
 as well and move side to side more instead of just up and down, and occasionally only bend one knee. Arm
 move can be slow up and down of her lower arms, or larger movements occasionally with her whole arm. Open
