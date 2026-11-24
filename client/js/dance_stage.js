@@ -47,16 +47,30 @@ const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
  */
 export const ARM_MODE_TARGETS = {
   hands_up_sway: {
-    betaDeg: 95, latHw: 1.45, latMinHw: 1.10, latMaxHw: 1.85,
-    // big on-beat hand sink/raise: it is the world elbow-travel margin over
-    // gentle (vertical, so it never touches the 1-2 head-width lat gate)
-    yHead: -0.38, fwdHead: 0.34, swayHw: 0.32, wigYHw: 0.8,
-    pole: [1.0, -0.35, -0.15],
+    betaDeg: 105, latHw: 1.72, latMinHw: 1.30, latMaxHw: 1.93,
+    // The reference look (hands beside the head, forearms UP) is what the
+    // closed-form vertical-forearm placement in applyDanceArms solves for:
+    // LAT and FORWARD come from this spec, the HEIGHT falls out of the
+    // rig's own chord. wigY stays small — the flex drive (0.30 rad) is the
+    // >= 0.25 rad/bar world elbow travel, a big vertical ride would tilt
+    // the forearm past its 30 deg gate.
+    upForearm: true,
+    yHead: -0.38, fwdHead: 0.30,    fwdMaxHw: 0.45, swayHw: 0.16, wigYHw: 0.25, flexLeanComp: 0.13,
+    pole: [0.5, -0.15, -0.25],
   },
   arm_wave: {
-    betaDeg: 100, latHw: 1.45, latMinHw: 1.10, latMaxHw: 1.85,
-    yHead: -1.25, fwdHead: 0.25, swayHw: 0.22, wigYHw: 0.50,
-    pole: [0.35, -0.40, -0.80],
+    // docs D2: "arms out to the sides at shoulder-to-head height, slow
+    // wave" — anchored to the SHOULDER (not the head: the torso lean drags
+    // a head-anchored target inside the midline gate, t=80.96 left hand
+    // sat 1.20hw from the midline instead of out past the shoulder tip).
+    // 0.55 head-lengths outside the shoulder joint at 1.55 above it puts
+    // the hand past shoulder-tip + 0.5 head-widths from the midline with
+    // a natural ~90 deg elbow; barely in front of the body (the reviewer
+    // caught hands parked IN the chest). Direct chord placement.
+    betaDeg: 100, latFrom: 'shoulder', latShHw: 0.70, latMinShHw: 0.62,
+    latMaxShHw: 0.90, yShHw: 1.55, fwdHead: 0.15, swayHw: 0.12, wigYHw: 0.25,
+    flexLeanComp: 0.13,
+    pole: [0.60, -0.35, -0.55],
   },
 };
 
@@ -147,6 +161,23 @@ export function danceArmTargets(rig, mode, p) {
     if (!arm) continue;
     const s = arm.sideSign ?? (side === 'left' ? 1 : -1);
     const wigY = spec.wigYHw * (mode === 'arm_wave' ? (side === 'left' ? p.armWig.y : -p.armWig.y) : p.armWig.y);
+    if (spec.latFrom === 'shoulder') {
+      // shoulder-anchored modes (arm_wave): lateral/height measured from
+      // the REST shoulder joint — the midline gate the reviewer set
+      // (hands out past the shoulder tip) is a BODY reference, and the
+      // torso lean would drag a head-anchored target back inside it.
+      const latS = clamp(spec.latShHw + (p.armSway || 0) * spec.swayHw,
+        spec.latMinShHw, spec.latMaxShHw);
+      const yS = (spec.yShHw + wigY) * hl;
+      let target = add(arm.shoulder, [0, yS, 0]);
+      target = add(target, mul(L, s * latS * hl));
+      target = add(target, mul(F, (spec.fwdHead || 0) * hl
+        + (p.armWig.z * 0.6) * hl));
+      const pole = add(add(mul(L, s * spec.pole[0]), [0, spec.pole[1], 0]),
+        mul(F, -spec.pole[2]));
+      out[side] = { target, pole };
+      continue;
+    }
     const y = rig.head[1] + (spec.yHead + wigY) * hl;
     const S = arm.shoulder;
     const beta = spec.betaDeg * DEG;
@@ -167,14 +198,20 @@ export function danceArmTargets(rig, mode, p) {
       lat = clamp(Math.sqrt(Math.max(0, chord * chord - dy * dy - fwdc * fwdc)),
         spec.latMinHw * hl, spec.latMaxHw * hl);
     }
+    // Upper depth bound (docs: hands "slightly forward", NEVER in front of
+    // the chest): a long-armed rig's chord otherwise puts the hand far in
+    // FRONT of the face (Jahoda's forearms foreshortened into the camera),
+    // so cap the depth and let the LATERAL absorb the chord instead.
+    const fwdMax = (spec.fwdMaxHw ?? 0.6) * hl;
+    if (fwdc > fwdMax) {
+      fwdc = fwdMax;
+      lat = clamp(Math.sqrt(Math.max(0, chord * chord - dy * dy - fwdc * fwdc)),
+        spec.latMinHw * hl, spec.latMaxHw * hl);
+    }
     fwdc += (p.armWig.z * 0.6) * hl;
-    // lateral measured from the HEAD CENTRE (the gate's own reference),
-    // the sway slides both hands together with the body. The SUM of base
-    // lat + sway is what the 1-2 head-width world gate measures, so clamp
-    // the sum into the band (in world-left units, per side): when the chord
-    // solve saturates lat at latMaxHw (long-armed rigs), the outward sway
-    // saturates too instead of pushing the hand out of the band at the sway
-    // extreme (t=34.83 failure: 1.85 + 0.32 = 2.17 hw).
+    // lateral measured from the HEAD CENTRE (the gate's own reference);
+    // the sway slides both hands together with the body, and the SUM is
+    // clamped into the band (outward sway saturates instead of leaving it).
     const latWorld = s * lat + (p.armSway || 0) * spec.swayHw;
     const lo = s > 0 ? spec.latMinHw : -spec.latMaxHw;
     const hi = s > 0 ? spec.latMaxHw : -spec.latMinHw;
@@ -249,6 +286,8 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
     }
   }
   const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
+  let headLive = rig.head ? [...rig.head] : null;
+  if (headN && rig.head) headLive = headN.getWorldPosition(new THREE.Vector3()).toArray();
   const solved = {};
   const wig = p.armWig || { y: 0, z: 0 };
   for (const side of ['right', 'left']) {
@@ -267,13 +306,63 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
       ? (side === 'left' ? wig.y : -wig.y) : wig.y);
     const finalT0 = add(add(t.target, [0, wigY * rig.headLen, 0]),
       mul(F, (wig.z || 0) * 0.6 * rig.headLen));
+    // docs D2 reference look, closed form (upForearm modes): choose the
+    // hand's HEIGHT per rig so the solved forearm comes out vertical. With
+    // the outward offset o (from the LIVE shoulder) and depth f given, the
+    // elbow interior at spec.betaDeg fixes the chord d0; the two-bone IK
+    // puts the elbow x1 along the chord + h perpendicular to it, and the
+    // forearm is exactly vertical when u = o*(d0-x1)/h. Combined with
+    // o^2 + u^2 + f^2 = d0^2 this is closed-form. The flex drive then folds
+    // the forearm forward by <=0.30 rad (its 30 deg land inside the gate),
+    // and o stays inside the 1-2 head-width band about the LIVE head.
+    const hl = rig.headLen;
+    const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
+    let raisedT0 = finalT0;
+    if (spec.upForearm) {
+      const Lh = mul(leftUnit(F), sgnS);            // outward unit, this side
+      const f = Math.max(0, dot(sub(finalT0, S), F));
+      const beta = spec.betaDeg * Math.PI / 180;
+      const d0 = Math.sqrt(Math.max(1e-6, arm.l1 * arm.l1 + arm.l2 * arm.l2
+        - 2 * arm.l1 * arm.l2 * Math.cos(beta)));
+      const x1 = (arm.l1 * arm.l1 - arm.l2 * arm.l2 + d0 * d0) / (2 * d0);
+      const h = Math.sqrt(Math.max(1e-6, arm.l1 * arm.l1 - x1 * x1));
+      const k = (d0 - x1) / h;
+      let oM = Math.sqrt(Math.max(0, (d0 * d0 - f * f) / (1 + k * k)));
+      // sway slides the (still-vertical) hand with the body: u = o*k is
+      // linear in o, so the forearm keeps its solved tilt.
+      oM += (p.armSway || 0) * spec.swayHw * hl * sgnS;
+      oM = Math.max(0.2 * hl, oM);
+      const latLS = dot(sub(S, headLive), leftUnit(F)); // shoulder lat, world-L
+      // the world lat gate is 1-2 head-widths (+0.1 tol) about the FINAL
+      // head; later stage steps (the groove eulers and the head sway that
+      // rides after arm placement) slide the hand up to ~0.15hw relative
+      // to the head, so place inside a 1.93hw sub-band and ride in band.
+      const latCap = Math.min(spec.latMaxHw, 1.93) * hl;
+      const limL = sgnS > 0 ? latCap : -latCap;
+      const oBand = (limL - latLS) / sgnS;
+      if (oM > oBand) {                              // band wins over tilt
+        oM = oBand;
+        raisedT0 = add(add(add(S, mul(Lh, oM)),
+          [0, Math.sqrt(Math.max((0.3 * hl) ** 2, d0 * d0 - oM * oM - f * f)), 0]),
+        mul(F, f));
+      } else {
+        raisedT0 = add(add(add(S, mul(Lh, oM)), [0, oM * k, 0]), mul(F, f));
+      }
+      // never above the eyes (docs: hand between shoulder and eye height)
+      const cap = (headLive[1] + 0.30 * hl) - S[1];
+      const rel = sub(raisedT0, S);
+      if (rel[1] > cap) {
+        const o2 = Math.sqrt(Math.max(0.05 * hl * hl,
+          d0 * d0 - cap * cap - f * f));
+        raisedT0 = add(add(add(S, mul(Lh, o2)), [0, cap, 0]), mul(F, f));
+      }
+    }
     // If the head-anchored target is out of THIS arm's span, pull it back
     // toward the head axis: solveTwoBoneIK ray-clamps unreachable targets,
     // which would leave the wrist laterally OUTSIDE the 1-2 head-width docs
     // band (the torso counter-bend puts the head a little past the
     // shoulder's reach cone on short-armed rigs). Pulling the target in
     // laterally instead keeps the IK landing exactly on it, inside the band.
-    const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
     const maxR = (arm.l1 + arm.l2) * 0.97;
     const pullToReach = (target) => {
       const v = sub(target, S);
@@ -283,39 +372,77 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
       const disc = c * c - (dot(v, v) - maxR * maxR);
       return disc >= 0 ? add(target, mul(pullH, -c - Math.sqrt(disc))) : target;
     };
-    const finalT = pullToReach(finalT0);
-    // scale the shoulder->target chord so the two-bone interior elbow angle
-    // (degrees) stays inside [loDeg, hiDeg]; exact for the IK final pose.
+    const flexR = Math.abs((p.elbowFlex || 0)[side] || 0);
+    // Beat flexion folds the forearm INWARD by up to the drive amplitude;
+    // bias the base pose a CONSTANT half-amplitude outward so the forearm
+    // straddles vertical (never leaning past the 30 deg docs gate) while
+    // the fold itself stays free to travel the world elbow angle. A
+    // per-frame compensation would open the IK base angle exactly as much
+    // as the fold closes it and kill the travel gate.
+    let finalT = pullToReach(raisedT0);
+    if (spec.flexLeanComp) {
+      finalT = add(finalT, mul(leftUnit(F),
+        sgnS * spec.flexLeanComp * arm.l2));
+    }
+    // Flexion happens AFTER the solve as a LowerArm rotation about the
+    // hinge (like the forearm ride), so clamp the BASE pose chord so the
+    // elbow interior angle stays inside [72 + flex, 118] deg BEFORE flex:
+    // the flex drive then lands the FINAL angle inside the docs 70-120 deg
+    // band. (The old flex-the-target-then-re-solve path ray-clamped and
+    // radially amplified the flexed chord: it drove the hand forward and
+    // out of the lat band — the Jahoda "forearms point forward" failure.)
     const chordClamp = (target) => {
       const v = sub(target, S);
       const d = Math.hypot(...v);
       if (d < 1e-6) return target;
       const cd = (deg) => Math.sqrt(Math.max(0, arm.l1 * arm.l1 + arm.l2 * arm.l2
         - 2 * arm.l1 * arm.l2 * Math.cos(deg * Math.PI / 180)));
-      const lo = cd(72);
+      const lo = cd(72 + flexR * 57.29577951308232 + 1);
       const hi = cd(118);
       return (d < lo || d > hi) ? add(S, mul(v, clamp(d, lo, hi) / d)) : target;
     };
-    const sol0 = solveTwoBoneIK(S, finalT, arm.l1, arm.l2, t.pole, { maxFlexDeg: 145 });
-    if (!sol0) continue;
-    // Flexing the target around the solved hinge swings it forward and can
-    // push it OUT of reach again; without the same pull-back the second IK
-    // ray-clamps outward and the hand leaves the 1-2 head-width lat band.
-    // The chord clamp then keeps the FINAL world elbow angle inside the
-    // docs 70-120 deg band (72/118 margin): the flex drive (up to 0.5 rad)
-    // plus the wig ride can otherwise fold the chord past the lower gate.
-    const flexed = chordClamp(pullToReach(flexTargetAroundHinge({ shoulder: S }, sol0.elbow, finalT,
-      (p.elbowFlex || 0)[side], F)));
-    const sol = solveTwoBoneIK(S, flexed, arm.l1, arm.l2, t.pole, { maxFlexDeg: 145 });
+    const sol = solveTwoBoneIK(S, chordClamp(finalT), arm.l1, arm.l2, t.pole, { maxFlexDeg: 145 });
     if (!sol) continue;
     solved[side] = sol;
     const qU = new THREE.Quaternion().setFromUnitVectors(
       new THREE.Vector3().fromArray(arm.restDirUpper),
       new THREE.Vector3().fromArray(sol.dirUpper));
+    const qWorldU = qU.multiply(new THREE.Quaternion().fromArray(arm.restWorldUpper));
+    // the beat flexion: REAL elbow flexion — rotate the forearm inside the
+    // shoulder-elbow-wrist plane so the world interior angle decreases by
+    // exactly the drive (>= 0.25 rad/bar travel gate). Folding "forward"
+    // instead is a first-order NO-OP for the interior angle when the arm
+    // is raised (u ≈ parallel to that hinge), and the sideways-sliding
+    // versions moved the wrist off the solved point through the lat gate.
+    // The fold side that decreases the interior angle is flexion on any
+    // rig's conventions; the wrist rides inward toward the head.
+    let dirLowerF = sol.dirLower;
+    if (flexR > 1e-4) {
+      const E = sol.elbow;
+      const u = norm(sub(S, E));
+      const v = norm(sub(sol.wrist, E));
+      const dUp = norm(sol.dirUpper);
+      const dLo = norm(sol.dirLower);
+      let axis = norm(cross(u, v));
+      if (len3(axis) < 0.2) {                    // straight-arm fallback
+        const pole = anatomicalPole(dUp, F, [0, 1, 0], 'elbow');
+        axis = norm(cross(dUp, pole));
+      }
+      if (len3(axis) > 1e-6) {
+        const rot = (sgn) => new THREE.Vector3().fromArray(v).applyQuaternion(
+          new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(axis[0], axis[1], axis[2]), sgn * flexR));
+        const p = rot(1).toArray(), m = rot(-1).toArray();
+        // flexion: the sign that DECREASES the interior angle (swings the
+        // wrist toward the upper arm) — keeps the elbow inside the docs
+        // 70-120 band from the 105 deg base and moves the world elbow
+        // angle by exactly the drive.
+        dirLowerF = norm(dot(p, u) >= dot(m, u) ? p : m);
+      }
+    }
     const qL = new THREE.Quaternion().setFromUnitVectors(
       new THREE.Vector3().fromArray(arm.restDirLower),
-      new THREE.Vector3().fromArray(sol.dirLower));
-    const qWorldU = qU.multiply(new THREE.Quaternion().fromArray(arm.restWorldUpper));
+      new THREE.Vector3().fromArray(dirLowerF));
     const qWorldL = qL.multiply(new THREE.Quaternion().fromArray(arm.restWorldLower));
     const parentQ = upN.parent
       ? upN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();

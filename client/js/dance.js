@@ -281,8 +281,8 @@ function handsUpSwayPose(b) {
     armWigY: 0.16 * Math.sin(TAU * b + 1.1), // wrist wiggle on the beat —
     armWigZ: 0.16 * Math.sin(TAU * b),       // keeps world elbow travel
                                              // >= 0.25 rad in EVERY bar
-    elbowL: 0.25 * (1 - Math.cos(TAU * b)),   // flex-ONLY alternating swing:
-    elbowR: 0.25 * (1 + Math.cos(TAU * b)),   // 0..0.5 rad, p2p 0.5/bar.
+    elbowL: 0.13 * (1 - Math.cos(TAU * b)),   // flex-ONLY alternating swing:
+    elbowR: 0.13 * (1 + Math.cos(TAU * b)),   // 0..0.26 rad, p2p .26/bar
                                               // Symmetric ±sin drove the arm
                                               // into EXTENSION below the
                                               // shoulder line on real rigs
@@ -309,7 +309,7 @@ function armWavePose(b) {
     armSway: 0.5 * s,
     armWigY: 0.5 * w,                        // alternating raise/sink (head units)
     armWigZ: 0.10 * Math.sin(TAU * b),
-    elbowL: 0.25 * (1 - w), elbowR: 0.25 * (1 + w),  // flex-only alternation
+    elbowL: 0.13 * (1 - w), elbowR: 0.13 * (1 + w),  // flex-only alternation
                                               // (extension sinks real-rig
                                               // hands below the shoulder)
     kneeL: kl, kneeR: kr,

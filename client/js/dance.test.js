@@ -352,8 +352,14 @@ export function makeRig() {
     mk(`${side}Toes`, foot, 0, -0.04, 0.075);  // planted-heel QA landmark
                                                // (human ankle->toe / leg ratio)
     const ua = mk(`${side}UpperArm`, chest, s * 0.18, 0.10, 0);
-    const la = mk(`${side}LowerArm`, ua, 0, -0.26, 0);
-    const hand = mk(`${side}Hand`, la, 0, -0.24, 0);
+    // D2: stylized-character arm proportions (2.3 head-lengths of reach,
+    // like the owner's reference rigs and the captures). A human-ratio
+    // 3.3-head-length arm cannot fold a chin-height hand into the docs'
+    // 70-120 deg elbow band with a <=30 deg forearm tilt at this fixture's
+    // head size — the gate set describes the reference body, so the
+    // fixture wears the reference body.
+    const la = mk(`${side}LowerArm`, ua, 0, -0.185, 0);
+    const hand = mk(`${side}Hand`, la, 0, -0.17, 0);
     // LEFT hand only gets finger bones (like sample_avatar's rig class on
     // one side): the null-guard path for missing chains rides along free.
     if (side === 'left') {
@@ -446,6 +452,21 @@ const handsUpGates = (rig, s, t) => {
     const ang = Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (u.length() * v.length())))) / D2R;
     assert.ok(ang >= GATE.elbowDeg[0] - 1 && ang <= GATE.elbowDeg[1] + 1,
       `${side} elbow ${ang.toFixed(1)} deg outside ${GATE.elbowDeg} at t=${t}`);
+    // D2 reviewer gate: the FOREARM must point UP — <=30 deg off vertical
+    // and its forward component <= 40 % of its length, in the rig's own
+    // frame (forward from the measured landmarks, up = world up). Catches
+    // the Jahoda failure where the hand sat IN FRONT of the elbow and the
+    // forearms foreshortened toward the camera.
+    const fl = v.length();
+    if (fl > 1e-6) {
+      const upDeg = Math.acos(Math.max(-1, Math.min(1, v.y / fl))) / D2R;
+      assert.ok(upDeg <= 32,
+        `${side} forearm ${upDeg.toFixed(1)} deg from vertical > 30 at t=${t}`);
+      const fh = Math.hypot(rig.fwd[0], rig.fwd[2]) || 1;
+      const fwdFrac = (v.x * rig.fwd[0] + v.z * rig.fwd[2]) / (fl * fh);
+      assert.ok(fwdFrac <= 0.42,
+        `${side} forearm forward fraction ${fwdFrac.toFixed(2)} > 0.4 at t=${t}`);
+    }
     assert.ok(ha.y >= shY - 0.005 && ha.y <= eyeY + 0.005,
       `${side} hand Y ${ha.y.toFixed(3)} outside shoulder/eyes at t=${t}` +
       ` [DBG shY ${shY.toFixed(3)} eyeY ${eyeY.toFixed(3)} w ${s.weight.toFixed(3)}` +
@@ -456,10 +477,45 @@ const handsUpGates = (rig, s, t) => {
     assert.ok(sgn * lat >= GATE.latHW[0] - 0.1 && sgn * lat <= GATE.latHW[1] + 0.1,
       `${side} lateral ${(sgn * lat).toFixed(2)} hw outside 1-2 band at t=${t}`
       + ` [armSway ${(s.armSway || 0).toFixed(3)} wigZ ${(s.armWig?.z || 0).toFixed(3)}`
-      + ` headDlat ${(((head.x - rg.head[0]) * lu[0] + (head.z - rg.head[2]) * lu[2]) / hl).toFixed(3)}]`);
+      + ` headDlat ${(((head.x - rg.head[0]) * lu[0] + (head.z - rg.head[2]) / 1) / hl).toFixed(3)}`
+      + ` Hw ${ha.x.toFixed(3)},${ha.y.toFixed(3)},${ha.z.toFixed(3)}`
+      + ` headw ${head.x.toFixed(3)},${head.y.toFixed(3)},${head.z.toFixed(3)}`
+      + ` ShL ${(((head.x - rg.head[0]) * lu[0] + (head.z - rg.head[2])) / hl).toFixed(3)}]`);
   }
   const gap = handsW.left.distanceTo(handsW.right) / hl;
   assert.ok(gap >= GATE.handGapHW - 0.05, `hand gap ${gap.toFixed(2)} hw < 1 at t=${t}`);
+};
+// arm_wave world gates (docs D2 + reviewer): hands OUT past the shoulder
+// half-width + 0.5 head-widths from the body midline at every raised frame,
+// between shoulder and eyes, and never parked in front of the chest.
+const armWaveGates = (rig, s, t) => {
+  const rg = rig.danceRig;
+  const hl = rg.headLen;
+  const lu = [rig.fwd[2], 0, -rig.fwd[0]];
+  const fh = Math.hypot(rig.fwd[0], rig.fwd[2]) || 1;
+  const Fh = [rig.fwd[0] / fh, 0, rig.fwd[2] / fh];
+  const shL = rig.nodes.leftUpperArm.getWorldPosition(new THREE.Vector3());
+  const shR = rig.nodes.rightUpperArm.getWorldPosition(new THREE.Vector3());
+  const mid = shL.clone().add(shR).multiplyScalar(0.5);
+  const shHalf = Math.abs(((shL.x - shR.x) * lu[0] + (shL.z - shR.z) * lu[2]) / 2);
+  const eyeY = Math.max(
+    rig.nodes.eyeLeft.getWorldPosition(new THREE.Vector3()).y,
+    rig.nodes.eyeRight.getWorldPosition(new THREE.Vector3()).y);
+  const shY = (shL.y + shR.y) / 2;
+  for (const side of ['left', 'right']) {
+    const ha = rig.nodes[`${side}Hand`].getWorldPosition(new THREE.Vector3());
+    const sgn = rg.arms[side].sideSign;
+    const latOut = sgn * (((ha.x - mid.x) * lu[0] + (ha.z - mid.z) * lu[2]) / hl);
+    assert.ok(latOut >= shHalf / hl + 0.5 - 0.05,
+      `${side} arm_wave lateral ${latOut.toFixed(2)}hw from midline < shoulder-half ` +
+      `${(shHalf / hl).toFixed(2)} + 0.5 at t=${t}`);
+    const fwdc = ((ha.x - mid.x) * Fh[0] + (ha.z - mid.z) * Fh[2]) / hl;
+    assert.ok(fwdc <= 0.55,
+      `${side} arm_wave hand ${fwdc.toFixed(2)}hw in front of the shoulder line (>0.55) at t=${t}`);
+    assert.ok(ha.y >= shY - 0.02 && ha.y <= eyeY + 0.02,
+      `${side} arm_wave hand Y ${ha.y.toFixed(3)} outside shoulder/eyes ` +
+      `(${shY.toFixed(3)}..${eyeY.toFixed(3)}) at t=${t}`);
+  }
 };
 const norm = (v) => {
   const l = Math.hypot(...v);
@@ -738,6 +794,8 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
         (rec.elbL ??= []).push(elb.left); (rec.elbR ??= []).push(elb.right);
         if (s.armMode === 'hands_up_sway' && s.armW > 0.99
             && t - modeSince > 0.8) handsUpGates(rig, s, t);
+        if (s.armMode === 'arm_wave' && s.armW > 0.99
+            && t - modeSince > 0.8) armWaveGates(rig, s, t);
       } else if (s.weight < 0.45 && Math.abs(st.intens.v - GENTLE) < 0.01) {
         // settled gentle only: the 0.5 s status easing passes the pose through
         // this band on its way down (that ease is gated by its own test);
