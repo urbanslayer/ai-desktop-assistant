@@ -2229,7 +2229,7 @@ def main():
         url += "&dancephase=" + args.dance_phase
         url += f"&dancedwell={args.dance_beats}"
     if args.orbit:
-        url += f"&camorbit={args.orbit}"
+        url += f"&camorbit={args.orbit}&noturn=1"
     if args.q:
         url += "&" + args.q.lstrip("&")
     maxsec = max(float(s) for s in args.secs.split(","))
