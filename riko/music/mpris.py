@@ -195,11 +195,19 @@ def album_art_url(item_or_snap: dict) -> str:
     return url if url.startswith("https://") else ""
 
 
-def qualifies(snap: dict, mode: str, device_name: str) -> bool:
+def qualifies(snap: dict, mode: str, device_name: str,
+              local_active=None) -> bool:
     """Does this snapshot make Riko's player the one to advertise?
     `any`: any real state qualifies. `riko`: only while Riko's own Connect
     device is the active playback device (the hub snapshot names it; the
-    Soloist WS fast path only fires while Soloist is active)."""
+    Soloist WS fast path only fires while Soloist is active).
+
+    `local_active` (live bug D1.1-desktop, docs/DANCE.md): the LOCAL
+    Soloist feed's is_active. Spotify's currently-playing endpoint has no
+    device object, so OUR player's snapshot legitimately arrives with
+    device "" — then the local feed is the witness. A snapshot that NAMES
+    another device never qualifies, even while the feed claims active
+    (same rule as riko/music/dance.should_dance)."""
     if mode not in ("riko", "any"):
         return False
     snap = snap or {}
@@ -208,7 +216,10 @@ def qualifies(snap: dict, mode: str, device_name: str) -> bool:
     if mode == "any":
         return True
     want = str(device_name or "").strip().lower()
-    return str(snap.get("device") or "").strip().lower() == want
+    have = str(snap.get("device") or "").strip().lower()
+    if have:
+        return have == want
+    return bool(local_active)
 
 
 def playback_status(snap: dict) -> str:
@@ -276,6 +287,8 @@ class RikoMprisPublisher:
         self._lock = threading.RLock()
         self._snap: dict = {}
         self._anchor = 0.0                 # clock() when _snap landed
+        self._local_active: bool | None = None  # local Soloist feed witness
+                                                # (D1.1-desktop; None = none)
         self._volume = 1.0
         self._vol_next = 0.0               # throttle for WS volume reads
         self._status = "Stopped"
@@ -389,6 +402,30 @@ class RikoMprisPublisher:
             raise RuntimeError(str(r.body[0] if r.body else "bus error"))
         raise TimeoutError("bus did not answer RequestName")
 
+    _MISSING = object()   # "use the current _local_active" sentinel
+
+    def set_local_active(self, active) -> None:
+        """The LOCAL Soloist feed's is_active (device_changed /
+        playback_state; live bug D1.1-desktop, docs/DANCE.md). Callable
+        from the feed thread, never raises. On a real change the CURRENT
+        snapshot is re-qualified (empty-device + active now shows the bar
+        instead of Stopped) and the resulting PropertiesChanged diff is
+        emitted; the position anchor is NOT reset (same song, same song
+        clock)."""
+        active = None if active is None else bool(active)
+        with self._lock:
+            if active == self._local_active:
+                return
+            old_active = self._local_active
+            self._local_active = active
+            signals = self._changes_locked(self._snap,
+                                           old_active=old_active)
+        for send in signals:
+            try:
+                send()
+            except Exception as e:
+                self._note("signal", f"PropertiesChanged failed: {e}")
+
     # -- state (ticker's reconciled snapshot) ---------------------------------
     def update(self, snap) -> None:
         """One reconciled now_playing snapshot (session.on_music_state).
@@ -421,22 +458,29 @@ class RikoMprisPublisher:
             return 0
         if base <= 0 and dur <= 0:
             return 0
-        if not snap.get("playing") or not qualifies(snap, self.mode,
-                                                    self.device_name):
+        if not snap.get("playing") or not qualifies(
+                snap, self.mode, self.device_name,
+                local_active=self._local_active):
             return max(base, 0)
         pos = base + int((self._clock() - self._anchor) * 1_000_000)
         return min(pos, dur) if dur > 0 else max(pos, 0)
 
-    def _effective_locked(self, snap: dict) -> tuple[str, dict]:
-        if qualifies(snap, self.mode, self.device_name):
+    def _effective_locked(self, snap: dict,
+                          local_active=_MISSING) -> tuple[str, dict]:
+        la = self._local_active if local_active is self._MISSING \
+            else local_active
+        if qualifies(snap, self.mode, self.device_name, local_active=la):
             return playback_status(snap), metadata(snap)
         return "Stopped", {}
 
-    def _changes_locked(self, old_snap: dict) -> list:
+    def _changes_locked(self, old_snap: dict, old_active=_MISSING) -> list:
         """Diff old -> new effective state; returns 0-2 signal emitters
-        (PropertiesChanged, then Seeked on track jumps)."""
+        (PropertiesChanged, then Seeked on track jumps). `old_active`
+        lets set_local_active compute the OLD side with the PREVIOUS
+        local-active value (same snapshot, flipped witness)."""
         new_status, new_meta = self._effective_locked(self._snap)
-        old_status, _ = self._effective_locked(old_snap)
+        old_status, _ = self._effective_locked(old_snap,
+                                               local_active=old_active)
         new_uri = str(self._snap.get("uri") or "") if new_status != "Stopped" \
             else ""
         old_uri = self._uri

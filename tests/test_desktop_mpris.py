@@ -118,6 +118,26 @@ def test_qualifies_device_gate():
     assert not qualifies({"playing": False, "uri": ""}, "any", "Riko")
 
 
+def test_qualifies_local_active_fallback():
+    """Live bug D1.1-desktop (docs/DANCE.md): Spotify's currently-playing
+    endpoint has no device object, so OUR player's hub snapshot arrives
+    with device "". The LOCAL Soloist feed's is_active is then the only
+    witness — but a snapshot that NAMES another device never qualifies,
+    even while the feed claims active."""
+    assert qualifies(snap(device=""), "riko", "Riko", local_active=True)
+    assert qualifies(snap(device="  "), "riko", "Riko", local_active=True)
+    assert not qualifies(snap(device=""), "riko", "Riko")   # no witness: no
+    assert not qualifies(snap(device=""), "riko", "Riko", local_active=None)
+    assert not qualifies(snap(device=""), "riko", "Riko", local_active=False)
+    assert not qualifies(snap(device="Pixel 9"), "riko", "Riko",
+                         local_active=True)                 # named: absolute
+    assert qualifies(snap(), "riko", "Riko", local_active=False)  # ours: owns
+    assert qualifies(snap(device="", playing=False), "riko", "Riko",
+                     local_active=True)                     # paused still in
+    assert not qualifies(snap(device="", playing=False, uri=""), "riko",
+                         "Riko", local_active=True)         # nothing at all
+
+
 def test_metadata_variant_types_and_filtering():
     meta = metadata(snap())
     assert meta["mpris:length"] == ("x", 210500000)          # int64 microseconds
@@ -205,6 +225,36 @@ def test_nonqualifying_state_reports_stopped():
     p2 = RikoMprisPublisher(mode="any", device_name="Riko")
     p2.update(snap(device="Phone"))
     assert p2._effective_locked(p2._snap)[0] == "Playing"
+
+
+def test_publisher_local_active_fallback_empty_device():
+    """Live bug D1.1-desktop: the hub's now-playing NEVER names the device
+    (Spotify's currently-playing has no device object), so mode "riko"
+    used to keep the bar Stopped while Soloist played right here. The
+    desktop feed's is_active (set_local_active) re-qualifies the CURRENT
+    snapshot — no new snapshot needed — and moving away re-Stops it."""
+    p = RikoMprisPublisher(mode="riko", device_name="Riko")
+    p.update(snap(device=""))                    # the live D1.1 shape
+    assert p._effective_locked(p._snap)[0] == "Stopped"   # no witness yet
+    rec = Recorder()
+    p._conn = rec
+    p.set_local_active(True)                     # feed: playback is HERE
+    pc = _signals(rec, "PropertiesChanged")
+    assert len(pc) == 1
+    assert pc[0][1]["PlaybackStatus"] == ("s", "Playing")
+    assert pc[0][1]["Metadata"][1]["xesam:title"] == ("s", "Test Song")
+    p.set_local_active(True)                     # same answer: silence
+    assert len(_signals(rec, "PropertiesChanged")) == 1
+    p.set_local_active(False)                    # moved to the phone
+    pc = _signals(rec, "PropertiesChanged")
+    assert len(pc) == 2
+    assert pc[1][1]["PlaybackStatus"] == ("s", "Stopped")
+    assert pc[1][1]["Metadata"] == ("a{sv}", {})
+    # a NAMED foreign device stays absolute even with an active feed
+    p2 = RikoMprisPublisher(mode="riko", device_name="Riko")
+    p2.set_local_active(True)
+    p2.update(snap(device="Kitchen Echo"))
+    assert p2._effective_locked(p2._snap)[0] == "Stopped"
 
 
 def test_default_publishers_mirror_phone_playback():

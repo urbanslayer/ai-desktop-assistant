@@ -2619,8 +2619,26 @@ def main():
             except Exception:
                 snap = local_snap
             session.music_local(snap)   # emits music:state + nudges the hub
+
+        def local_active_changed(active):
+            # live bug D1.1-desktop (docs/DANCE.md): the hub's now-playing
+            # snapshot carries NO device name, so the dance verdict and the
+            # MPRIS "riko" gate need this local witness — Soloist's own
+            # is_active, the same signal ducking reads. Feed thread, never
+            # Qt; both sinks re-evaluate the CURRENT song on a real change.
+            try:
+                session.set_music_local_active(active)
+            except Exception as e:  # noqa: BLE001
+                print(f"[dance] local-active update failed: {e}", flush=True)
+            if mpris_export is not None:
+                try:
+                    mpris_export.set_local_active(active)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[music] mpris local-active failed: {e}",
+                          flush=True)
         music_feed = music_soloist.SoloistFeed(
-            music_player.ws, playback_beat, log=print)
+            music_player.ws, playback_beat, log=print,
+            on_active=local_active_changed)
         music_feed.start()
         app.aboutToQuit.connect(music_feed.stop)
     if reading_svc is not None:  # flush the bookmark + stop narration cleanly
