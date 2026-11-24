@@ -160,6 +160,9 @@ import {
   danceState, setOn as danceSetOn, setStatus as danceSetStatus,
   setBusy as danceSetBusy, setMove as danceSetMove, sample as danceSample,
 } from './js/dance.js';
+import {
+  applyHipsDrop, applyDanceElbows, applyDanceArms, applyDanceFingers,
+} from './js/dance_stage.js';
 import { solveHopLegs } from './js/legs.js';
     import { AvatarMotion } from './js/motion.js';
     import {
@@ -625,11 +628,19 @@ import { solveHopLegs } from './js/legs.js';
       if (rig) {
         const durs = Object.fromEntries(Object.entries(IK_ARM_GESTURES).map(([n, g]) => [n, g.duration]));
         const env = gestureEnvelope(rig, IK_ARM_GESTURES, durs);
-        const yTop = Math.max(env.yTop, rig.bboxTop) + 0.03;
-        const yBot = Math.min(env.yBottom, rig.bboxBottom) - 0.03;
+        // DANCE.md D2: the raised-arm dance modes sweep hands near the
+        // chin, 1.9 head-widths out (sway extreme) — fold that sweep into
+        // the framing box so a dancing hand can never leave the canvas.
+        const dk = [{ t: 0, target: { ref: 'chin', unit: 'head', off: [1.9, 0.25, 0.35] } },
+          { t: 2, target: { ref: 'chin', unit: 'head', off: [1.9, 0.25, 0.35] } }];
+        const envD = gestureEnvelope(rig, {
+          dance_raise: { duration: 2, arms: { right: { keys: dk }, left: { keys: dk } } },
+        }, { dance_raise: 2 });
+        const yTop = Math.max(env.yTop, envD.yTop, rig.bboxTop) + 0.03;
+        const yBot = Math.min(env.yBottom, envD.yBottom, rig.bboxBottom) - 0.03;
         const halfFovY = Math.tan((camera.fov * Math.PI) / 360);
         const needH = (yTop - yBot) * 1.06;                    // +6% margin
-        const needW = env.xHalf * 2 * 1.06;
+        const needW = Math.max(env.xHalf, envD.xHalf) * 2 * 1.06;
         // Fit her body into the BODY part of the canvas: with the permanent
         // bubble band the window is taller but her frame is the OLD window,
         // so the horizontal envelope term uses the body-area aspect — the
@@ -2089,6 +2100,8 @@ import { solveHopLegs } from './js/legs.js';
     let danceLastSample = null; // for QA only
     let danceMoveRing = [];     // {t, m, x, y, z} head samples over one bar (travel QA)
     let danceFootRest = null;   // planted feet's world spots, taken pre-dance
+    let danceToeRest = null;    // ...same for the toe landmarks (heel-lift QA)
+    let danceKneeAngRest = null; // interior knee angle (deg) per side, at rest
     let danceKneeFwdRest = null; // knee-forward-of-line (m) per side, at rest
     let danceFwd = null, danceFwdSrc = null;
 
@@ -2105,13 +2118,20 @@ import { solveHopLegs } from './js/legs.js';
     function danceSnapshotFeet() {
       if (!vrm || danceFootRest) return;
       vrm.scene.updateMatrixWorld(true);
-      const m = {};
+      const m = {}, tm = {}, km = {};
       for (const side of ['left', 'right']) {
         const f = danceNode(side + 'Foot');
         if (f) m[side] = vrm.scene.worldToLocal(
           f.getWorldPosition(new THREE.Vector3())).toArray();
+        const t = danceNode(side + 'Toes');
+        if (t) tm[side] = vrm.scene.worldToLocal(
+          t.getWorldPosition(new THREE.Vector3())).toArray();
+        const kp = danceKneeAngleDeg(side);
+        if (kp != null) km[side] = kp;
       }
       danceFootRest = m;
+      danceToeRest = Object.keys(tm).length ? tm : null;
+      danceKneeAngRest = Object.keys(km).length ? km : null;
       // REST knee-forward-of-line (m along the landmark forward): the bend
       // gate is DELTA against this, so a rig born with straight or slightly
       // back knees grades its own bend, not an absolute offset.
@@ -2137,6 +2157,23 @@ import { solveHopLegs } from './js/legs.js';
       const dx = k.x - (h.x + a.x) / 2, dy = k.y - (h.y + a.y) / 2, dz = k.z - (h.z + a.z) / 2;
       return +(dx * fwd[0] + dy * fwd[1] + dz * fwd[2]).toFixed(4);
     }
+    /** Interior knee angle (deg) from live joint spots — the one-knee-bend
+     *  gate (docs/DANCE.md D2: bent 15-45 deg, other <= 8) is graded as a
+     *  delta against the rest snapshot, so a rig born with soft knees
+     *  measures its own bend. */
+    function danceKneeAngleDeg(side) {
+      const hip = danceNode(side + 'UpperLeg'), knee = danceNode(side + 'LowerLeg'),
+        ankle = danceNode(side + 'Foot');
+      if (!hip || !knee || !ankle) return null;
+      const h = hip.getWorldPosition(new THREE.Vector3());
+      const k = knee.getWorldPosition(new THREE.Vector3());
+      const a = ankle.getWorldPosition(new THREE.Vector3());
+      const u = h.clone().sub(k), v = a.clone().sub(k);
+      const nu = u.length(), nv = v.length();
+      if (nu < 1e-4 || nv < 1e-4) return null;
+      return +(Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (nu * nv))))
+        * 57.29577951308232).toFixed(2);
+    }
     function danceApplyState(on, bpm) {
       if (on && vrm && !danceLive) danceSnapshotFeet();
       danceSetOn(danceSt, !!on, Number(bpm) || 0, T());
@@ -2160,7 +2197,11 @@ import { solveHopLegs } from './js/legs.js';
       if (!danceSt.on && !danceLive) return;  // asleep: bones belong to motion
       const s = danceSample(danceSt, now);
       danceLastSample = s;
-      if (s.weight <= 1e-6 && Math.abs(s.hipsY) < 1e-5 && Math.abs(s.hipsX) < 1e-5) {
+      const kneeAct = s.kneeFlex.left > 1e-5 || s.kneeFlex.right > 1e-5
+                      || s.elbowFlex.left > 1e-5 || s.elbowFlex.right > 1e-5;
+      if (s.weight <= 1e-6 && Math.abs(s.hipsY) < 1e-5 && Math.abs(s.hipsX) < 1e-5
+          && Math.abs(s.hipsDrop) < 1e-5 && s.handOpen <= 1e-5 && !kneeAct
+          && !(s.armMode && s.armW > 1e-5)) {
         // faded to nothing: motion has ALREADY rewritten every bone it owns
         // to its own pose this frame — hand back the hips position (exact
         // rest, no drift) and sleep. The leg bones sit at rest too (they're
@@ -2168,12 +2209,21 @@ import { solveHopLegs } from './js/legs.js';
         if (danceLive) {
           const hips = danceNode('hips'), rp = motion._restPos;
           if (hips && rp && !motion.walkActive) hips.position.set(rp.x, rp.y, rp.z);
+          applyDanceFingers(THREE, danceNode, 0, danceStageSt);
+          danceStageSt.ema = null;
         }
         danceLive = false; danceLegLive = false; danceMoveRing = [];
         return;
       }
       if (!danceLive) danceSnapshotFeet();
       danceLive = true;
+      // 1a) D2 pelvis roll toward the free hip — WORLD rotation about the
+      // measured forward (js/dance_stage.js, no rig Euler sign), applied
+      // BEFORE the groove eulers so they compose on top of it.
+      if (Math.abs(s.hipsDrop) > 1e-4) {
+        vrm.scene.updateMatrixWorld(true);
+        applyHipsDrop(THREE, danceNode, danceForwardDir(), s.hipsDrop);
+      }
       // 1) groove rotations composed onto the rest pose motion just wrote.
       for (const [bone, rot] of Object.entries(s.offsets)) {
         const n = danceNode(bone);
@@ -2203,7 +2253,8 @@ import { solveHopLegs } from './js/legs.js';
       const legsBusy = !!(motion.walkActive || (pose && (pose.active || pose.sitState)));
       const legRest = pose._legRest;
       const danced = Math.abs(s.hipsY) > 1e-4 || Math.abs(s.hipsX) > 1e-4
-                     || !!s.offsets.hips;
+                     || !!s.offsets.hips || Math.abs(s.hipsDrop) > 1e-4
+                     || s.kneeFlex.left > 1e-4 || s.kneeFlex.right > 1e-4;
       if (danced && legRest && !legsBusy) {
         vrm.scene.updateMatrixWorld(true);
         const fwd = danceForwardDir();
@@ -2216,8 +2267,19 @@ import { solveHopLegs } from './js/legs.js';
           if (!leg || !hipN || !kneeN || !footN) continue;  // rig w/o the bone
           const p0 = hipN.getWorldPosition(new THREE.Vector3());
           plan.push({ side, leg, hipN, kneeN, footN, p0 });
+          // D2 one-knee bend: extra flexion about the anatomical hinge
+          // (solveHopLegs `extraFlexDeg`, planted-heel solve inside) and
+          // the TOE landmark so the heel can roll up with the toe planted.
+          let toeW = null;
+          const toeN = danceNode(side + 'Toes');
+          if (toeN) {
+            const tv = toeN.getWorldPosition(new THREE.Vector3());
+            toeW = [tv.x, tv.y, tv.z];
+          }
           legs[side] = { hip: leg.hip, knee: leg.knee, ankle: leg.ankle,
-                         hipLive: [p0.x, p0.y, p0.z] };  // root on the ACTUAL hip
+                         hipLive: [p0.x, p0.y, p0.z],  // root on the ACTUAL hip
+                         extraFlexDeg: (s.kneeFlex[side] || 0) * 57.29577951308232,
+                         toe: toeW };
         }
         const solved = solveHopLegs({ legs, forward: fwd,
                                       hipsY: Math.min(s.hipsY, -0.012) });
@@ -2255,11 +2317,63 @@ import { solveHopLegs } from './js/legs.js';
             .getWorldQuaternion(new THREE.Quaternion());
           hipN.quaternion.copy(parentW.invert().multiply(qH));
           kneeN.quaternion.copy(qH.clone().invert().multiply(qK));
+          if (sol.footArc && Math.abs(sol.footArc.angle) > 1e-4) {
+            // D2 planted heel lift / flat-plant roll: the foot rides the
+            // FRESH knee world (refresh matrices first), then rolls about
+            // the solved knee axis so the TOE landmark keeps its planted
+            // spot (legs.js sized the roll; heel stays <= 3 cm off floor).
+            vrm.scene.updateMatrixWorld(true);
+            const footW = footN.getWorldQuaternion(new THREE.Quaternion());
+            const qF = new THREE.Quaternion().setFromAxisAngle(
+              new THREE.Vector3().fromArray(sol.footArc.axis), sol.footArc.angle)
+              .multiply(footW);
+            footN.quaternion.copy(qK.clone().invert().multiply(qF));
+          }
+          // D2 world-space TOE PIN refinement: rotate the carried foot so
+          // the toe landmark lands back on its rest spot exactly (absorbs
+          // whatever out-of-plane twist the composed shin carried; the
+          // test harness runs the identical step).
+          if (sol.mode === 'planted' && danceToeRest) {
+            const toeN = danceNode(side + 'Toes');
+            const tr = danceToeRest[side];
+            if (toeN && tr) {
+              vrm.scene.updateMatrixWorld(true);
+              const ankleW2 = footN.getWorldPosition(new THREE.Vector3());
+              const vC = toeN.getWorldPosition(new THREE.Vector3()).sub(ankleW2);
+              const vT = vrm.scene.localToWorld(
+                new THREE.Vector3().fromArray(tr)).sub(ankleW2);
+              if (vC.angleTo(vT) > 1e-4) {
+                const qPin = new THREE.Quaternion()
+                  .setFromUnitVectors(vC.normalize(), vT.normalize());
+                const kneeW2 = kneeN.getWorldQuaternion(new THREE.Quaternion());
+                footN.quaternion.copy(kneeW2.invert()
+                  .multiply(qPin.multiply(
+                    footN.getWorldQuaternion(new THREE.Quaternion()))));
+              }
+            }
+          }
           wrote = true;
         }
         danceLegLive = wrote;
       } else if (danceLegLive) {
         danceLegLive = false;  // motion wrote exact rest for the legs already
+      }
+      // 3b) D2 arms + hands (js/dance_stage.js). The forearm ride runs on
+      // EVERY move at every intensity; the raised-arm IK mode only carries
+      // weight at full intensity (dance.js zeroes armW under gentle);
+      // fingers open/spread while any dance weight is alive. Directions
+      // are all measured — VRM 0.x mirrored rigs land the same poses.
+      if (motion.rig) {
+        vrm.scene.updateMatrixWorld(true);
+        const rigD = Object.assign({}, motion.rig, { fwd: danceForwardDir() });
+        applyDanceElbows(THREE, rigD, danceNode, s.elbowFlex);
+        if (s.armMode && s.armW > 1e-3) {
+          vrm.scene.updateMatrixWorld(true);
+          applyDanceArms(THREE, rigD, danceNode, s.armMode, s, danceStageSt);
+        } else {
+          danceStageSt.ema = null;
+        }
+        applyDanceFingers(THREE, danceNode, s.handOpen, danceStageSt);
       }
       // 4) head-travel sampler (capture QA): one bar of head history,
       // tagged with the move it was danced to. 3D peak-to-peak is the

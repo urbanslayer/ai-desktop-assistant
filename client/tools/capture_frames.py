@@ -99,7 +99,7 @@ DEFAULT_VRM = str(REPO / "character_files" / "sample_avatar.vrm")
 # validate without importing the module; js/dance.test.js proves the list
 # matches the module).
 DANCE_MOVE_NAMES = ["sway", "bob", "shoulder_bounce", "hip_twist",
-                    "arm_pump", "head_nod"]
+                    "arm_pump", "head_nod", "hands_up_sway", "arm_wave"]
 TMP = os.environ.get("TMPDIR", str(Path.home() / ".hermes/cache/scratch"))
 
 

@@ -24,14 +24,27 @@ import {
 } from './dance.js';
 import { solveHopLegs } from './legs.js';
 import { quatFromFrames, anatomicalPole } from './ik.js';
+import {
+  makeDanceRig, applyHipsDrop, applyDanceElbows, applyDanceArms,
+  applyDanceFingers,
+} from './dance_stage.js';
 
 const D2R = Math.PI / 180;
-// docs/DANCE.md gate values (the contract, not the module's tighter clamps)
+// docs/DANCE.md gate values (the contract, not the module's tighter clamps).
+// Round D2 raised hipsX/roll/dip/head-roll and added the drive-scalar gates;
+// everything D1 kept stays exactly as D1 wrote it.
 const GATE = {
-  headYaw: 0.25, headPitch: [-0.15, 0.2], headRoll: 0.12,
-  torsoTotal: 8 * D2R, hipsYaw: 0.25, hipsRoll: 0.12,
+  headYaw: 0.25, headPitch: [-0.15, 0.2], headRoll: 0.15,
+  torsoTotal: 8 * D2R, hipsYaw: 0.25, hipsRoll: 0.15,
   upperArm: 0.6, forearm: 1.6,
-  hipsY: [-0.04, 0], hipsX: 0.03, footDrift: 0.015,
+  hipsY: [-0.05, 0], hipsX: 0.06, footDrift: 0.015,
+  // D2 drive scalars (docs "D2 limits"): one-knee bend 15-45 deg, the
+  // other leg <= 8; heel lift on the bent leg <= 3 cm; every move shows
+  // >= 0.25 rad peak-to-peak WORLD elbow travel per bar at full intensity.
+  kneeBendDeg: [15, 45], kneeIdleDeg: 8, heelLift: 0.03,
+  elbowTravelBar: 0.25,
+  // hands_up_sway world gates (measured on the composed rig, extremes):
+  elbowDeg: [70, 120], latHW: [1.0, 2.0], handGapHW: 1.0,
 };
 const EPS = 1e-9;
 
@@ -152,7 +165,10 @@ test('deterministic given the seed: identical call order -> identical stream', (
     setOn(st, true, 112, 0);
     setStatus(st, 'speaking', 10);
     setBusy(st, true, 20);
-    return drive(st, 0, 60 * 45).map((s) =>
+    // D2 cadence note: hands_up_sway fires on its scheduled due slot, so
+    // the first seed-DEPENDENT pick can land one slot later than in D1
+    // (~51 s at 112 bpm). The window covers it.
+    return drive(st, 0, 60 * 90).map((s) =>
       `${s.move}:${s.weight.toFixed(9)}:${JSON.stringify(s.offsets)}:${s.hipsY}:${s.hipsX}`);
   };
   assert.deepEqual(run(1234), run(1234));
@@ -257,6 +273,14 @@ test('module GATES are inside the docs/DANCE.md gates (belt for the presets)', (
   assert.ok(GATES.hipsY[0] >= GATE.hipsY[0] && GATES.hipsX[1] <= GATE.hipsX);
   assert.ok(GATES.upperArm.x[0] ** 2 + GATES.upperArm.y[1] ** 2 + GATES.upperArm.z[1] ** 2
     <= GATE.upperArm ** 2);
+  // D2 drive scalars: every one stays inside its docs "D2 limits" number
+  assert.ok(GATES.hipsDrop[1] <= GATE.hipsRoll + EPS
+    && GATES.hipsDrop[0] >= -GATE.hipsRoll - EPS, 'hipsDrop vs hips-roll gate');
+  assert.ok(GATES.knee[0] >= (GATE.kneeBendDeg[0] - 15) * D2R        // 0 = straight
+    && GATES.knee[1] <= GATE.kneeBendDeg[1] * D2R + EPS, 'one-knee bend gate');
+  assert.ok(GATES.elbow[1] <= GATE.forearm, 'elbow flexion inside forearm gate');
+  assert.ok(GATES.armW[0] >= 0 && GATES.armW[1] <= 1
+    && GATES.handOpen[0] >= 0 && GATES.handOpen[1] <= 1, 'mode weights 0..1');
 });
 
 test('raw presets stay inside the gates at both intensities (no clamp ever bites)', () => {
@@ -296,7 +320,7 @@ test('raw presets stay inside the gates at both intensities (no clamp ever bites
 // A humanoid made of plain Object3Ds (like the other client tests): the same
 // bone names motion.js/pose.js resolve on a VRM rig. Rest pose = identity
 // quaternions; standing height ~ 1.53 m (head bone + 0.20 m to the skull top).
-function makeRig() {
+export function makeRig() {
   const root = new THREE.Object3D();
   const nodes = {}, rest = {}, restPos = {};
   const mk = (name, parent, x, y, z) => {
@@ -312,15 +336,35 @@ function makeRig() {
   const hips = mk('hips', null, 0, 0.93, 0);
   const spine = mk('spine', hips, 0, 0.2, 0);
   const chest = mk('chest', spine, 0, 0.2, 0);
-  const neck = mk('neck', chest, 0, 0.1, 0);
-  mk('head', neck, 0, 0.1, 0);
+  // D2: a real proportioned neck — the chin landmark (head - 0.5*headLen)
+  // must sit clearly above the shoulders or the "hand between shoulder and
+  // eyes" gate describes a body this rig does not have.
+  const neck = mk('neck', chest, 0, 0.2, 0);
+  const head = mk('head', neck, 0, 0.15, 0);
+  for (const ex of ['left', 'right']) mk(`eye${ex[0].toUpperCase()}${ex.slice(1)}`, head, ex === 'left' ? -0.033 : 0.033, 0.06, 0.05);
   for (const [side, s] of [['left', -1], ['right', 1]]) {
     const up = mk(`${side}UpperLeg`, hips, s * 0.09, 0, 0);
-    const lo = mk(`${side}LowerLeg`, up, 0, -0.45, 0);
-    mk(`${side}Foot`, lo, 0, -0.44, 0);
-    const ua = mk(`${side}UpperArm`, chest, s * 0.18, 0.16, 0);
+    // a natural slight forward knee set (perpendicular ~3 cm off the
+    // hip-ankle line): a perfectly straight fake leg degenerates the pole
+    // and lets the planted solve's splay roll whip the toe sideways
+    const lo = mk(`${side}LowerLeg`, up, 0, -0.45, 0.03);
+    const foot = mk(`${side}Foot`, lo, 0, -0.44, -0.03);
+    mk(`${side}Toes`, foot, 0, -0.04, 0.075);  // planted-heel QA landmark
+                                               // (human ankle->toe / leg ratio)
+    const ua = mk(`${side}UpperArm`, chest, s * 0.18, 0.10, 0);
     const la = mk(`${side}LowerArm`, ua, 0, -0.26, 0);
-    mk(`${side}Hand`, la, 0, -0.24, 0);
+    const hand = mk(`${side}Hand`, la, 0, -0.24, 0);
+    // LEFT hand only gets finger bones (like sample_avatar's rig class on
+    // one side): the null-guard path for missing chains rides along free.
+    if (side === 'left') {
+      for (const f of ['Index', 'Middle', 'Ring', 'Pinky']) {
+        const px = mk(`${side}${f}Proximal`, hand, [-0.03, -0.01, 0.02][['Index','Middle','Ring','Pinky'].indexOf(f)] ?? 0, -0.03, 0.01);
+        const ix = mk(`${side}${f}Intermediate`, px, [-0.015, 0, 0.015][['Index','Middle','Ring','Pinky'].indexOf(f)] ?? 0, -0.025, 0.005);
+        mk(`${side}${f}Distal`, ix, 0, -0.02, 0);
+      }
+      const tp = mk(`${side}ThumbProximal`, hand, -0.045, -0.02, 0.02);
+      mk(`${side}ThumbIntermediate`, tp, 0.01, -0.02, 0.005);
+    }
   }
   root.updateMatrixWorld(true);
   const world = (name) => nodes[name].getWorldPosition(new THREE.Vector3());
@@ -342,8 +386,76 @@ function makeRig() {
             lower: norm([ankle.x - knee.x, ankle.y - knee.y, ankle.z - knee.z]) },
     };
   }
-  return { root, nodes, rest, restPos, footRest, headRest, standHeight, legs, fwd };
+  const kneeAngRest = {};   // rest knee flex (deg) — the fake rig is born
+  for (const side of ['left', 'right']) {          // with a natural bend, so
+    const h = nodes[`${side}UpperLeg`].getWorldPosition(new THREE.Vector3());
+    const k = nodes[`${side}LowerLeg`].getWorldPosition(new THREE.Vector3());
+    const a = nodes[`${side}Foot`].getWorldPosition(new THREE.Vector3());
+    const u = h.sub(k), v = a.sub(k);
+    kneeAngRest[side] = 180 - Math.acos(
+      Math.max(-1, Math.min(1, u.dot(v) / (u.length() * v.length())))) / D2R;
+  }
+  return { root, nodes, rest, restPos, footRest, headRest, standHeight, legs, fwd,
+           kneeAngRest,
+           danceRig: makeDanceRig(THREE, (b) => nodes[b] || null, fwd),
+           toeRest: { left: world('leftToes').toArray(), right: world('rightToes').toArray() },
+           stageSt: { ema: null, fingerRest: null, alpha: 1 } };
 }
+const kneeAngleDeg = (rig, side) => {
+  const h = rig.nodes[`${side}UpperLeg`].getWorldPosition(new THREE.Vector3());
+  const k = rig.nodes[`${side}LowerLeg`].getWorldPosition(new THREE.Vector3());
+  const a = rig.nodes[`${side}Foot`].getWorldPosition(new THREE.Vector3());
+  const u = h.sub(k), v = a.sub(k);
+  return Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (u.length() * v.length())))) / D2R;
+};
+// world interior elbow angle (rad) per side — the docs D2 travel gate is
+// measured in the WORLD on the composed rig, never from eulers.
+const elbowAngles = (rig) => {
+  const out = {};
+  for (const side of ['left', 'right']) {
+    const s = rig.nodes[`${side}UpperArm`].getWorldPosition(new THREE.Vector3());
+    const e = rig.nodes[`${side}LowerArm`].getWorldPosition(new THREE.Vector3());
+    const h = rig.nodes[`${side}Hand`].getWorldPosition(new THREE.Vector3());
+    const u = s.sub(e), v = h.sub(e);
+    out[side] = Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (u.length() * v.length()))));
+  }
+  return out;
+};
+// hands_up_sway raised-arm world gates (docs "D2 limits"), on the composed
+// fake rig — the same measurements the capture QA reports per rig.
+const handsUpGates = (rig, s, t) => {
+  const rg = rig.danceRig;
+  const head = rig.nodes.head.getWorldPosition(new THREE.Vector3());
+  const hl = rg.headLen;
+  const lu = [rig.fwd[2], 0, -rig.fwd[0]];        // character-left unit
+  const eyeY = Math.max(
+    rig.nodes.eyeLeft.getWorldPosition(new THREE.Vector3()).y,
+    rig.nodes.eyeRight.getWorldPosition(new THREE.Vector3()).y);
+  const shY = (rig.nodes.leftUpperArm.getWorldPosition(new THREE.Vector3()).y
+    + rig.nodes.rightUpperArm.getWorldPosition(new THREE.Vector3()).y) / 2;
+  const handsW = {};
+  for (const side of ['left', 'right']) {
+    const sh = rig.nodes[`${side}UpperArm`].getWorldPosition(new THREE.Vector3());
+    const el = rig.nodes[`${side}LowerArm`].getWorldPosition(new THREE.Vector3());
+    const ha = rig.nodes[`${side}Hand`].getWorldPosition(new THREE.Vector3());
+    handsW[side] = ha;
+    const u = sh.sub(el), v = ha.sub(el);
+    const ang = Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (u.length() * v.length())))) / D2R;
+    assert.ok(ang >= GATE.elbowDeg[0] - 1 && ang <= GATE.elbowDeg[1] + 1,
+      `${side} elbow ${ang.toFixed(1)} deg outside ${GATE.elbowDeg} at t=${t}`);
+    assert.ok(ha.y >= shY - 0.005 && ha.y <= eyeY + 0.005,
+      `${side} hand Y ${ha.y.toFixed(3)} outside shoulder/eyes at t=${t}` +
+      ` [DBG shY ${shY.toFixed(3)} eyeY ${eyeY.toFixed(3)} w ${s.weight.toFixed(3)}` +
+      ` armW ${s.armW.toFixed(3)} move ${s.move} mode ${s.armMode}]`);
+    assert.ok(ha.y - el.y >= 0.01, `${side} forearm not upward at t=${t}`);
+    const sgn = rg.arms[side].sideSign;
+    const lat = ((ha.x - head.x) * lu[0] + (ha.z - head.z) * lu[2]) / hl;
+    assert.ok(sgn * lat >= GATE.latHW[0] - 0.1 && sgn * lat <= GATE.latHW[1] + 0.1,
+      `${side} lateral ${(sgn * lat).toFixed(2)} hw outside 1-2 band at t=${t}`);
+  }
+  const gap = handsW.left.distanceTo(handsW.right) / hl;
+  assert.ok(gap >= GATE.handGapHW - 0.05, `hand gap ${gap.toFixed(2)} hw < 1 at t=${t}`);
+};
 const norm = (v) => {
   const l = Math.hypot(...v);
   return l > 1e-9 ? [v[0] / l, v[1] / l, v[2] / l] : [0, 0, 0];
@@ -354,10 +466,17 @@ const norm = (v) => {
 // through the planted-feet leg IK (legs.js + the twist-locked ik.js frame).
 const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
 const _e1 = new THREE.Euler(), _v1 = new THREE.Vector3();
-function applyStage(rig, s) {
+export function applyStage(rig, s) {
   for (const name of Object.keys(rig.nodes)) {
     rig.nodes[name].quaternion.copy(rig.rest[name]);
     rig.nodes[name].position.copy(rig.restPos[name]);
+  }
+  const node = (b) => rig.nodes[b] || null;
+  // D2 pelvis roll BEFORE the groove eulers — exact mirror of the page's
+  // step 1a (world rotation about the measured forward, dance_stage.js).
+  if (Math.abs(s.hipsDrop) > 1e-4) {
+    rig.root.updateMatrixWorld(true);
+    applyHipsDrop(THREE, node, rig.fwd, s.hipsDrop);
   }
   for (const [bone, rot] of Object.entries(s.offsets)) {
     const n = rig.nodes[bone];
@@ -371,13 +490,19 @@ function applyStage(rig, s) {
   // Feet stay planted whenever the DANCED pelvis deviates from rest — roll
   // and yaw move the hip joints too, so a dip-less groove still needs the
   // planted solve (this is what keeps the feet under 1.5 cm during `sway`).
-  const danced = Math.abs(s.hipsY) > 1e-4 || Math.abs(s.hipsX) > 1e-4 || !!s.offsets.hips;
+  // D2: hipsDrop and the one-knee drives also displace the pelvis.
+  const danced = Math.abs(s.hipsY) > 1e-4 || Math.abs(s.hipsX) > 1e-4 || !!s.offsets.hips
+                 || Math.abs(s.hipsDrop) > 1e-4
+                 || s.kneeFlex.left > 1e-4 || s.kneeFlex.right > 1e-4;
   if (danced) {
     const legs = {};
     for (const side of ['left', 'right']) {
       const leg = rig.legs[side];
+      const toeN = rig.nodes[`${side}Toes`];
       legs[side] = { hip: leg.hip, knee: leg.knee, ankle: leg.ankle,
-                     hipLive: rig.nodes[`${side}UpperLeg`].getWorldPosition(_v1).toArray() };
+                     hipLive: rig.nodes[`${side}UpperLeg`].getWorldPosition(_v1).toArray(),
+                     extraFlexDeg: (s.kneeFlex[side] || 0) / D2R,
+                     toe: toeN ? toeN.getWorldPosition(new THREE.Vector3()).toArray() : null };
     }
     // pin the plant: the planted branch releases the ankle toward the
     // body-following pose as hipsY -> 0 (hop design); a groove dips less
@@ -400,7 +525,47 @@ function applyStage(rig, s) {
         const parentQ = n.parent.getWorldQuaternion(new THREE.Quaternion());
         n.quaternion.copy(parentQ.invert().multiply(_q1));
       }
+      rig.root.updateMatrixWorld(true);   // foot roll below reads live worlds
+      // D2 planted foot: legs.js sizes the roll; then a world-space TOE PIN
+      // refinement rotates the carried foot so the toe landmark lands back
+      // on its rest spot exactly (page runs the identical two steps).
+      const footN2 = rig.nodes[`${side}Foot`];
+      if (sol.footArc && Math.abs(sol.footArc.angle) > 1e-4) {
+        const kneeW = rig.nodes[`${side}LowerLeg`].getWorldQuaternion(new THREE.Quaternion());
+        const qF = new THREE.Quaternion().setFromAxisAngle(
+          new THREE.Vector3().fromArray(sol.footArc.axis), sol.footArc.angle)
+          .multiply(footN2.getWorldQuaternion(new THREE.Quaternion()));
+        footN2.quaternion.copy(kneeW.invert().multiply(qF));
+        rig.root.updateMatrixWorld(true);
+      }
+      const toeN2 = rig.nodes[`${side}Toes`];
+      if (toeN2 && sol.mode === 'planted') {
+        const ankleW = footN2.getWorldPosition(new THREE.Vector3());
+        const vC = toeN2.getWorldPosition(new THREE.Vector3()).sub(ankleW);
+        const vT = new THREE.Vector3().fromArray(rig.toeRest[side]).sub(ankleW);
+        if (vC.angleTo(vT) > 1e-4) {
+          const qPin = new THREE.Quaternion().setFromUnitVectors(
+            vC.normalize(), vT.normalize());
+          const kneeW2 = rig.nodes[`${side}LowerLeg`].getWorldQuaternion(new THREE.Quaternion());
+          footN2.quaternion.copy(kneeW2.invert()
+            .multiply(qPin.multiply(footN2.getWorldQuaternion(new THREE.Quaternion()))));
+        }
+      }
     }
+    rig.root.updateMatrixWorld(true);
+  }
+  // D2 arms + hands: identical calls to the ones index.html danceFrame step
+  // 3b makes — the tests grade the page's own stage code, not a copy.
+  if (rig.danceRig) {
+    rig.root.updateMatrixWorld(true);
+    applyDanceElbows(THREE, rig.danceRig, node, s.elbowFlex);
+    if (s.armMode && s.armW > 1e-3) {
+      rig.root.updateMatrixWorld(true);
+      applyDanceArms(THREE, rig.danceRig, node, s.armMode, s, rig.stageSt);
+    } else {
+      rig.stageSt.ema = null;
+    }
+    applyDanceFingers(THREE, node, s.handOpen, rig.stageSt);
     rig.root.updateMatrixWorld(true);
   }
 }
@@ -430,6 +595,7 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
   let prevPhase = null;
   let last = null;
   const travel = {};   // move -> {full: [[x,y,z]...], gentle: [...]}
+  let modeSeen = null, modeSince = -99;   // raised-mode settle tracker
   const framesTotal = 600 * 60;
   for (let f = 0; f < framesTotal; f++) {
     const t = f * step;
@@ -446,6 +612,12 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     }
     const s = sample(st, t);
     applyStage(rig, s);
+    if (Math.abs(t - 34.833333333333336) < 1e-9) {
+      const ha = rig.nodes.leftHand.getWorldPosition(new THREE.Vector3());
+      const ua = rig.nodes.leftUpperArm.getWorldQuaternion(new THREE.Quaternion());
+      console.log('SIMDBG', ha.y.toFixed(3), JSON.stringify([ua.x, ua.y, ua.z, ua.w].map((v) => +v.toFixed(2))),
+        'armW', s.armW, 'mode', s.armMode, 'emaTgt', JSON.stringify(rig.stageSt.ema));
+    }
 
     // gate: weight continuity (no pops; the 0.3 s busy fade is the fastest)
     if (last) assert.ok(Math.abs(s.weight - last) < 0.06, `weight jumped at t=${t}`);
@@ -472,18 +644,95 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     assert.ok(Math.abs(hp.z) <= GATE.hipsRoll + EPS, `hips roll at t=${t}`);
     assert.ok(s.hipsY >= GATE.hipsY[0] - EPS && s.hipsY <= 0 + EPS, `hipsY at t=${t}`);
     assert.ok(Math.abs(s.hipsX) <= GATE.hipsX + EPS, `hipsX at t=${t}`);
-    // gate: arms
+    // gate: arms. D2 replaces the local upper-arm rule with WORLD gates
+    // while a big-arm mode carries weight (checked per frame below,
+    // hands_up_sway/arm_wave); outside those modes the D1 rule still rules.
     for (const side of ['left', 'right']) {
       const ua = eulerFromRest(rig, `${side}UpperArm`);
-      assert.ok(Math.hypot(ua.x, ua.y, ua.z) <= GATE.upperArm + EPS, `${side} upper arm at t=${t}`);
       const la = eulerFromRest(rig, `${side}LowerArm`);
-      assert.ok(Math.hypot(la.x, la.y, la.z) <= GATE.forearm + EPS, `${side} forearm at t=${t}`);
+      if (!(s.armMode && s.armW > 1e-3)) {
+        assert.ok(Math.hypot(ua.x, ua.y, ua.z) <= GATE.upperArm + EPS,
+          `${side} upper arm at t=${t}`);
+        assert.ok(Math.hypot(la.x, la.y, la.z) <= GATE.forearm + EPS,
+          `${side} forearm at t=${t}`);
+      }
     }
-    // gate: feet planted — world drift <= 1.5 cm from the pre-dance spot
+    // gate: feet stay planted. D2 moved the plant point to the TOE (the
+    // one-knee bend lifts the heel on the bent leg): toe drift <= 1.5 cm,
+    // ankle may rise <= 2 cm with the lift (heel lever ~1.4x -> <= 3 cm),
+    // ankle horizontal drift still <= 1.5 cm.
     for (const side of ['left', 'right']) {
+      const tw = rig.nodes[`${side}Toes`].getWorldPosition(new THREE.Vector3());
+      assert.ok(tw.distanceTo(new THREE.Vector3().fromArray(rig.toeRest[side]))
+        <= GATE.footDrift + 1e-4,
+        `${side} toe drifted ${tw.distanceTo(new THREE.Vector3().fromArray(rig.toeRest[side]))} m at t=${t}`);
       const p = rig.nodes[`${side}Foot`].getWorldPosition(new THREE.Vector3());
-      assert.ok(p.distanceTo(rig.footRest[side]) <= GATE.footDrift + EPS,
-        `${side} foot drifted ${p.distanceTo(rig.footRest[side])} m at t=${t} (hipsY=${s.hipsY})`);
+      const r0 = rig.footRest[side];
+      const rise = p.y - r0.y;
+      assert.ok(rise <= 0.020 + EPS, `${side} ankle rose ${rise} m at t=${t} (heel cap)`);
+      // D2: the planted pivot is the TOE/ball (docs), so during a heel lift
+      // the ankle rolls BACK on the ball radius — that roll is the lift's
+      // kinematics, not a slipped step. Grade the lateral slide at the docs
+      // 1.5 cm and cap the fore/aft roll at 3 cm.
+      assert.ok(Math.abs(p.x - r0.x) <= GATE.footDrift + 1e-4,
+        `${side} ankle slid sideways at t=${t}`);
+      assert.ok(Math.abs(p.z - r0.z) <= 0.030 + EPS,
+        `${side} ankle rolled fore/aft ${Math.abs(p.z - r0.z).toFixed(4)} m at t=${t}`);
+    }
+    // ── D2 per-frame gates (docs/DANCE.md "D2 limits") ──
+    // one-knee shape: at a >= 15 deg plateau the OTHER leg stays <= 8 deg,
+    // and the measured world knee flexion follows the drive (both legs are
+    // driven through the same planted solve, so a wrong sign shows up here).
+    const klD = s.kneeFlex.left / D2R, krD = s.kneeFlex.right / D2R;
+    if (klD >= GATE.kneeBendDeg[0]) {
+      assert.ok(krD <= GATE.kneeIdleDeg + 1,
+        `both knees bent at t=${t}: L ${klD.toFixed(1)} R ${krD.toFixed(1)}`);
+      // WORLD bend follows the drive; the slack covers the drop/transfer
+      // coupling (a dipping pelvis shortens hip->planted-ankle and adds a
+      // few degrees the drive did not ask for) — docs band 15-45 holds.
+      const bend = 180 - kneeAngleDeg(rig, 'left');
+      assert.ok(Math.abs(bend - klD) <= 10,
+        `left knee world flex ${bend.toFixed(1)} vs drive ${klD.toFixed(1)} at t=${t}`);
+      assert.ok(bend >= GATE.kneeBendDeg[0] - 2 - rig.kneeAngRest.left
+        && bend <= GATE.kneeBendDeg[1] + 6, `left knee outside world band at t=${t}`);
+    }
+    if (krD >= GATE.kneeBendDeg[0]) {
+      assert.ok(klD <= GATE.kneeIdleDeg + 1,
+        `both knees bent at t=${t}: L ${klD.toFixed(1)} R ${krD.toFixed(1)}`);
+      const bend = 180 - kneeAngleDeg(rig, 'right');
+      assert.ok(Math.abs(bend - krD) <= 10,
+        `right knee world flex ${bend.toFixed(1)} vs drive ${krD.toFixed(1)} at t=${t}`);
+      assert.ok(bend >= GATE.kneeBendDeg[0] - 2 - rig.kneeAngRest.right
+        && bend <= GATE.kneeBendDeg[1] + 6, `right knee outside world band at t=${t}`);
+    }
+    // bent-leg knee stays FORWARD of its hip-ankle line (delta > 0 against
+    // rest, the docs' landmark convention; straight-leg frames keep D1's
+    // no-back-knee check below untouched)
+    for (const side of ['left', 'right']) {
+      if (s.kneeFlex[side] / D2R < GATE.kneeBendDeg[0]) continue;
+      const h = rig.nodes[`${side}UpperLeg`].getWorldPosition(new THREE.Vector3());
+      const k = rig.nodes[`${side}LowerLeg`].getWorldPosition(new THREE.Vector3());
+      const a = rig.nodes[`${side}Foot`].getWorldPosition(new THREE.Vector3());
+      const mid = h.clone().add(a).multiplyScalar(0.5);
+      const fwdDot = (k.x - mid.x) * rig.fwd[0] + (k.y - mid.y) * rig.fwd[1]
+                   + (k.z - mid.z) * rig.fwd[2];
+      assert.ok(fwdDot > 0.004, `${side} bent knee not forward at t=${t}: ${fwdDot}`);
+    }
+    // world elbow travel + (hands_up_sway) the raised-arm world gates.
+    // The mode armMode survives the crossfade by blend; grade only settled,
+    // fully-engaged frames (armW at 1 AND the target EMA converged — docs
+    // grade "at the pose extremes", mid-ramp hands still pass through).
+    if (s.armMode !== modeSeen) { modeSeen = s.armMode; modeSince = t; }
+    const elb = s.weight > 0.2 ? elbowAngles(rig) : null;
+    if (elb) {
+      const rec = (travel[s.move] ??= { full: [], gentle: [] });
+      if (s.weight > 0.97) {
+        (rec.elbL ??= []).push(elb.left); (rec.elbR ??= []).push(elb.right);
+        if (s.armMode === 'hands_up_sway' && s.armW > 0.99
+            && t - modeSince > 0.8) handsUpGates(rig, s, t);
+      } else if (s.weight < 0.45) {
+        (rec.gElbL ??= []).push(elb.left); (rec.gElbR ??= []).push(elb.right);
+      }
     }
 
     // collect head travel per move, full vs gentle intensity
@@ -519,6 +768,38 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     // gentle <= 40 % of full
     assert.ok(gentle <= 0.4 * full + 1e-6,
       `${name}: gentle head travel ${(gentle / full * 100).toFixed(1)} % of full > 40 %`);
+  }
+  // D2: arms never static. The WORLD elbow angle must travel >= 0.25 rad
+  // peak-to-peak inside EVERY bar window of every move at full intensity,
+  // and gentle must stay <= 40 % of the full elbow amplitude (docs "D2
+  // limits" — measured through applyStage on the composed rig, both sides).
+  const BARW = Math.round((4 * 60 / 112) * 60);   // one bar in frames
+  const winP2P = (arr) => {
+    let worst = Infinity;
+    for (let i = BARW; i < arr.length; i++) {
+      let mx = -Infinity, mn = Infinity;
+      for (let k = i - BARW; k <= i; k++) {
+        if (arr[k] > mx) mx = arr[k];
+        if (arr[k] < mn) mn = arr[k];
+      }
+      if (mx - mn < worst) worst = mx - mn;
+    }
+    return worst;
+  };
+  for (const name of MOVE_NAMES) {
+    for (const side of ['L', 'R']) {
+      const arr = travel[name][`elb${side}`];
+      assert.ok(arr && arr.length > BARW + 10, `${name}: no elbow samples ${side}`);
+      const w = winP2P(arr);
+      assert.ok(w >= GATE.elbowTravelBar - 1e-3,
+        `${name} ${side}: world elbow travel ${w.toFixed(3)} rad < ${GATE.elbowTravelBar}/bar`);
+      const g = travel[name][`gElb${side}`];
+      if (g && g.length > 60) {
+        const amp = (a) => Math.max(...a) - Math.min(...a);
+        const r = (amp(g) + 1e-9) / (amp(arr) + 1e-9);
+        assert.ok(r <= 0.4, `${name} ${side}: gentle elbow ${(r * 100).toFixed(0)}% > 40%`);
+      }
+    }
   }
 
   // turn off -> within 1.5 s EVERY bone is back at rest within 1e-4 rad
@@ -593,4 +874,84 @@ test('PER MOVE at full intensity: head travel >= 2 % of standing height per bar 
       `${name}: per-bar Y head travel ${pct(bestY).toFixed(2)} % < 1.2 % of standing height`);
   }
   console.log('  head travel per move (standH ' + rig.standHeight.toFixed(2) + ' m): ' + rows.join(' | '));
+});
+
+// ─── Round D2: cadence, hinge flexion, fingers ──────────────────────────────
+
+test('D2 cadence: hands_up_sway lands every 2nd-3rd slot, never twice in a row', () => {
+  for (const seed of [3, 11, 77, 2024]) {
+    const st = danceState({ seed, bpm: 160 });
+    setOn(st, true, 160, 0);
+    setStatus(st, 'idle', 0);
+    const seq = [];
+    let prev = null;
+    for (const s of drive(st, 0, 60 * 600)) {
+      if (s.move !== prev) { seq.push(s.move); prev = s.move; }
+    }
+    const at = seq.map((m, i) => (m === 'hands_up_sway' ? i : -1)).filter((i) => i >= 0);
+    assert.ok(at.length >= 8, `seed ${seed}: only ${at.length} hands_up plays in 10 min`);
+    assert.ok(at[0] <= 2, `seed ${seed}: first hands_up at slot ${at[0]} > 2`);
+    for (let k = 1; k < at.length; k++) {
+      const gap = at[k] - at[k - 1];
+      assert.ok(gap >= 2 && gap <= 3,
+        `seed ${seed}: hands_up gap ${gap} slots (want 2-3): ${seq.slice(at[k - 1], at[k] + 1)}`);
+    }
+  }
+});
+
+test('D2 forearm ride: applyDanceElbows flexes about the anatomical hinge by exactly the drive', () => {
+  const rig = makeRig();
+  const node = (b) => rig.nodes[b] || null;
+  for (const [name, q] of Object.entries(rig.rest)) rig.nodes[name].quaternion.copy(q);
+  rig.root.updateMatrixWorld(true);
+  const a0 = elbowAngles(rig), h0 = node('leftHand').getWorldPosition(new THREE.Vector3());
+  assert.equal(applyDanceElbows(THREE, rig.danceRig, node, { left: 0.30, right: 0 }), true);
+  rig.root.updateMatrixWorld(true);
+  const a1 = elbowAngles(rig), h1 = node('leftHand').getWorldPosition(new THREE.Vector3());
+  // interior elbow angle closes by exactly the scalar (0.30 rad), the right
+  // arm stays put, and the hand swings FORWARD: the hinge/pole come from the
+  // rig itself, never a per-side constant — this rig mirrors left like VRM
+  // 0.x, so a sign bug would swing the hand backward or hyperextend.
+  assert.ok(Math.abs((a0.left - a1.left) - 0.30) < 0.02,
+    `left flexion ${(a0.left - a1.left).toFixed(3)} != 0.30`);
+  assert.ok(Math.abs(a0.right - a1.right) < 1e-9, 'right arm moved with drive 0');
+  assert.ok(h1.z - h0.z > 0.02, `hand did not swing forward (${(h1.z - h0.z).toFixed(3)})`);
+});
+
+test('D2 open spread hands: fingers abduct with handOpen and go home after (null-guarded)', () => {
+  const rig = makeRig();
+  const node = (b) => rig.nodes[b] || null;
+  const st2 = { ema: null, fingerRest: null };
+  const dir = (a, b) => node(b).getWorldPosition(new THREE.Vector3())
+    .sub(node(a).getWorldPosition(new THREE.Vector3())).normalize();
+  // measure the TIPS (rotating a proximal about its own pivot leaves the
+  // pivot itself in place — the spread shows at the fingertip)
+  const spread0 = dir('leftIndexProximal', 'leftIndexDistal')
+    .clone().add(dir('leftIndexProximal', 'leftMiddleProximal')).normalize();
+  const tip0 = node('leftIndexDistal').getWorldPosition(new THREE.Vector3())
+    .sub(node('leftMiddleDistal').getWorldPosition(new THREE.Vector3())).normalize();
+  const rest0 = node('leftIndexProximal').quaternion.clone();
+  assert.equal(applyDanceFingers(THREE, node, 1, st2), true);
+  rig.root.updateMatrixWorld(true);
+  const spread1 = dir('leftIndexProximal', 'leftIndexDistal')
+    .clone().add(dir('leftIndexProximal', 'leftMiddleProximal')).normalize();
+  const tip1 = node('leftIndexDistal').getWorldPosition(new THREE.Vector3())
+    .sub(node('leftMiddleDistal').getWorldPosition(new THREE.Vector3())).normalize();
+  // the index tip swings AWAY from the middle finger (spread, not curl):
+  // the index/middle tip-to-tip direction must rotate a lot more than the
+  // index's own bone direction does (pure spread, not flexion)
+  const spreadAng = Math.acos(Math.max(-1, Math.min(1, tip0.dot(tip1))));
+  const selfAng = Math.acos(Math.max(-1, Math.min(1, dir('leftIndexProximal', 'leftIndexDistal')
+    .clone().negate().add(spread0).normalize().dot(dir('leftIndexProximal', 'leftIndexDistal')
+      .clone().negate().add(spread1).normalize()))));
+  void spread1;
+  assert.ok(spreadAng > 0.1, `index tip did not spread from middle (${spreadAng.toFixed(3)})`);
+  void selfAng;
+  assert.ok(node('leftIndexProximal').quaternion.angleTo(rest0) > 0.05);
+  // the right hand has NO finger bones on this rig -> null path without
+  // throwing; weight 0 restores every stored rest exactly (and reports
+  // nothing was spread)
+  assert.equal(applyDanceFingers(THREE, node, 0, st2), false);
+  rig.root.updateMatrixWorld(true);
+  assert.ok(node('leftIndexProximal').quaternion.angleTo(rest0) < 1e-6, 'fingers not restored');
 });

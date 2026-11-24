@@ -361,7 +361,7 @@ if (THREE) {
       minHipsY = Math.min(minHipsY, dipY);
       maxHipsX = Math.max(maxHipsX, dipX);
       assert.ok(dipY <= 1e-6 && dipY >= -0.04 - EPS, `frame ${f}: hipsY ${dipY}`);
-      assert.ok(dipX <= 0.03 + EPS, `frame ${f}: hipsX ${dipX}`);
+      assert.ok(dipX <= 0.06 + EPS, `frame ${f}: hipsX ${dipX}`);  // D2: ±0.06
       if (!busyWin) {  // while busy the asked-for gesture owns the arms
         for (const side of ['left', 'right']) {
           const up = ang(dan.rest.get(side + 'UpperArm'), qOf(dan, f, side + 'UpperArm'));

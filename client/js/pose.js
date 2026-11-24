@@ -780,6 +780,9 @@ export class PoseLayer {
       // foot: FLAT while planted (angle 0 -> bone untouched, stays flat);
       // airborne it rides the shin and points ~15 deg beyond it
       if (footN && sol.footArc && Math.abs(sol.footArc.angle) > 1e-4) {
+        // D2: the roll composes onto the foot world UNDER the just-written
+        // knee (refresh matrices so the carried-along world is live)
+        scene.updateMatrixWorld(true);
         const footW = footN.getWorldQuaternion(new T.Quaternion());
         const qF = new T.Quaternion()
           .setFromAxisAngle(new T.Vector3().fromArray(sol.footArc.axis), sol.footArc.angle)

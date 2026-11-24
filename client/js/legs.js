@@ -869,7 +869,9 @@ export function kneeBlendCurve(anim, limits = HOP_LEGS, rig = null,
 
 export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
                               tuckFlexDeg = null, blendW = null,
-                              hipLive = null, sideScale = 1, limits = HOP_LEGS }) {
+                              hipLive = null, sideScale = 1, limits = HOP_LEGS,
+                              extraFlexDeg = 0, toe = null,
+                              heelLiftCapM = 0.020 }) {
   if (!hip || !knee || !ankle || !Number.isFinite(hipsY)) return null;
   const l1 = dist(hip, knee), l2 = dist(knee, ankle);
   if (!(l1 > 0.05 && l2 > 0.05)) return null;
@@ -880,7 +882,7 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
   const H = hipLive ? [hipLive[0], hipLive[1], hipLive[2]] : H0;
   const sway = hipLive ? sub(H, H0) : [0, 0, 0];  // non-hips_y hip offset
   let mode, thighDir, shinDir, kneePos, anklePos, footArc, pole = null,
-      thighAngle = null, shinAngle = null;
+      thighAngle = null, shinAngle = null, heelLiftM = 0;
 
   const doTuck = () => {
     // ── airborne: ride + tuck (feet leave the ground WITH the body) ──
@@ -913,6 +915,7 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
   };
 
   const doPlanted = () => {
+    let liftM = 0;
     // ── crouch / landing: feet planted, hips sink, knees forward ──
     // planted target: rest ankle spot, softened toward the PASSIVE foot
     // (sway-following) as hips_y approaches 0 so the branch is exactly
@@ -922,7 +925,66 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     // target leans back 8 mm as the crouch sets in: +2-3 deg of knee flex
     // for an 8 mm xz shift (the contract drift gate is 2 cm).
     const pin = smoothstep(clamp(-hipsY / 0.010, 0, 1));
-    const baseT = add(add(ankle, mul(sway, 1 - pin)), mul(f, -0.008 * pin));
+    let baseT = add(add(ankle, mul(sway, 1 - pin)), mul(f, -0.008 * pin));
+    // D2 one-knee bend: the free knee folds while the foot stays planted,
+    // so the planted target rises — a real heel lift, capped at
+    // heelLiftCapM (docs/DANCE.md "heel lift <= 3 cm on the bent leg").
+    // The cap bounds the ANKLE rise: the heel levers off the planted toe
+    // at ~(toe+heel)/toe ≈ 1.4x, so 2 cm of ankle rise stays under the
+    // 3 cm heel number on real foot proportions.
+    // Closed form: |H - (baseT + up*L)| = chord(extraFlexDeg), first root.
+    if (extraFlexDeg > 1e-4) {
+      const phi = clamp(extraFlexDeg * DEG, 0, limits.kneeMaxDeg * DEG);
+      const dFlex = Math.sqrt(Math.max(0, l1 * l1 + l2 * l2 + 2 * l1 * l2 * Math.cos(phi)));
+      const v = sub(baseT, H);
+      const vy = v[1], d2 = dot(v, v);
+      const horiz2 = Math.max(0, d2 - vy * vy);
+      const disc = dFlex * dFlex - horiz2;
+      if (disc >= 0) {
+        const L = -vy - Math.sqrt(disc);
+        if (L > 0) {
+          liftM = Math.min(L, heelLiftCapM);
+          baseT = add(baseT, [0, liftM, 0]);
+        }
+      }
+    }
+    // D2 ball-of-foot radius: the TOE is the planted pivot, so a lifted
+    // ankle must also roll FORWARD along `f` keeping |toe - target| at the
+    // rest ball radius (heel-up drives the ankle up and over the ball —
+    // the ankle never stretches away from it). Without this the rigid foot
+    // levers the toe ~1.5 cm off its spot for every 2 cm of ankle rise.
+    if (toe && liftM > 1e-4) {
+      const w = sub(toe, baseT);
+      const dt = sub(toe, ankle);
+      const c = dot(w, w) - dot(dt, dt);
+      const b = -2 * dot(w, f);          // |w - f m|^2 = r^2, a = 1
+      const discB = b * b - 4 * c;
+      if (discB >= 0) {
+        const sq = Math.sqrt(discB);
+        const cand = [(-b + sq) / 2, (-b - sq) / 2]
+          .filter((m) => m >= -1e-4)
+          .sort((a2, b2) => Math.abs(a2) - Math.abs(b2));
+        if (cand.length) baseT = add(baseT, mul(f, Math.min(0.05, cand[0])));
+      }
+      // The roll-forward nudged |H - target| off the phi chord; re-solve
+      // the vertical rise so the REALIZED joint angle still equals phi
+      // (a 22 deg knee when the drive asked for 15 breaches the 15-45
+      // world band at the top of the range otherwise).
+      if (extraFlexDeg > 1e-4) {
+        const phi = clamp(extraFlexDeg * DEG, 0, limits.kneeMaxDeg * DEG);
+        const dFlex = Math.sqrt(Math.max(0, l1 * l1 + l2 * l2 + 2 * l1 * l2 * Math.cos(phi)));
+        const v2 = sub(baseT, H);
+        const hz2 = v2[0] * v2[0] + v2[2] * v2[2];
+        const sq2 = dFlex * dFlex - hz2;
+        if (sq2 >= 0) {
+          // keep |T - H| on the chord: final T.y = H.y - sqrt(dFlex^2 - hz^2)
+          const dY = Math.min((H[1] - Math.sqrt(sq2)) - baseT[1],
+            heelLiftCapM - liftM);   // total rise still respects the cap
+          baseT = add(baseT, [0, dY, 0]);
+          liftM += dY;
+        }
+      }
+    }
     const d = dist(H, baseT);
     // knee flex the geometry demands for hips->planted-ankle distance d
     const cosB = clamp((d * d - l1 * l1 - l2 * l2) / (2 * l1 * l2), -1, 1);
@@ -947,9 +1009,13 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     // (dot > poleFwdDot): a knock-kneed rest rig must NOT keep bending
     // its shins into an X (owner report: crossed shins in the crouch).
     // Straight rest legs have no perpendicular and always take the splay.
+    // D2: the perpendicular is extracted around the REST line — the live
+    // line shears with the swaying pelvis and a 1.3 cm hip slide would
+    // otherwise twist the shin ~10 deg and swing the planted toe sideways.
     const line = norm(sub(baseT, H));
+    const line0 = norm(sub(ankle, hip));
     const ko = sub(knee, hip);
-    const perp = sub(ko, mul(line, dot(ko, line)));
+    const perp = sub(ko, mul(line0, dot(ko, line0)));
     let pole = splayPole(f, axis, side, limits);
     if (len(perp) > Math.max(0.004, limits.poleRestMinFrac * l1)
         && dot(norm(perp), f) > limits.poleFwdDot) {
@@ -957,9 +1023,31 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     }
     const sol = solveTwoBoneIK(H, target, l1, l2, pole);
     if (!sol) return null;
+    // D2 toe plant: the foot must stay FLAT in the world while planted.
+    // The composed shin carries the foot bone through g (its rotation about
+    // the ankle's world side axis), so the planted foot counter-rotates by
+    // -g; with a heel lift and a known toe landmark, the exact angle that
+    // maps the carried toe vector back onto rest-toe-minus-ankle instead.
+    const g = Math.atan2(dot(cross(w0, sol.dirLower), axis), dot(w0, sol.dirLower));
+    let footAngle = -g * pin;   // pin-scaled: 0 at hips_y = 0 (branch is the
+                                // rest pose there — continuity contract holds)
+    let footArcAxis = axis;     // replaced by the exact 3D axis on heel lift
+    if (toe && liftM > 1e-4) {
+      const vCur = rotAxis(sub(toe, ankle), axis, g);
+      const vT = sub(toe, sol.wrist);
+      // EXACT 3D correction (not restricted to the knee axis): the minimal
+      // rotation vCur -> vT plants the toe to float precision even when a
+      // bent knee puts out-of-plane twist into the composed shin.
+      const cr = cross(vCur, vT);
+      const cl = len(cr);
+      const cang = Math.atan2(cl, dot(vCur, vT));
+      footArcAxis = cl > 1e-9 ? norm(cr) : axis;
+      footAngle = cang;
+    }
     return { mode: 'planted', thighDir: sol.dirUpper, shinDir: sol.dirLower,
       kneePos: sol.elbow, anklePos: sol.wrist, pole,
-      footArc: { axis, angle: 0 } };
+      heelLiftM: liftM,
+      footArc: { axis: footArcAxis, angle: footAngle } };
   };
 
   // Cross-fade: the planted branch owns the leg at or below the ground
@@ -980,6 +1068,7 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
     if (!part) return null;
     ({ mode, thighDir, shinDir, kneePos, anklePos, footArc, pole,
       thighAngle, shinAngle } = part);
+    heelLiftM = part.heelLiftM || 0;
   } else {
     if (!plantedPart) return null;               // degenerate IK
     mode = w >= 0.5 ? 'tuck' : 'planted';
@@ -1024,7 +1113,7 @@ export function solveHopLeg({ hip, knee, ankle, forward, hipsY, side = null,
 
   const angDeg = (a, b) => Math.acos(clamp(dot(a, b) / (len(a) * len(b)), -1, 1)) / DEG;
   return {
-    mode, thighDir, shinDir, kneePos, anklePos, footArc,
+    mode, thighDir, shinDir, kneePos, anklePos, footArc, heelLiftM,
     pole: pole || splayPole(f, axis, side, limits),
     kneeFlexDeg: angDeg(thighDir, shinDir),   // 0 = straight (matches the
     thighFlexDeg: angDeg(u0, thighDir),       // pose.debug legAngles gate)

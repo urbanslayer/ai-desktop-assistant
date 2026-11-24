@@ -45,16 +45,27 @@ export const BPM_MIN = 70, BPM_MAX = 160;
  * the docs/DANCE.md gates with a small inside margin (head gate 0.25 -> 0.22)
  * so the motion.js gaze/sway layers riding on top still land inside the
  * contract envelope. `neck` never appears in offsets at all.
+ * Round D2 (docs/DANCE.md "D2 limits"): hipsX ±0.06, hips roll 0.15, hipsY
+ * -0.05, head roll 0.15 — the module keeps its inside margin on every one.
  */
 export const GATES = {
-  head:   { x: [-0.15, 0.16], y: [-0.22, 0.22], z: [-0.11, 0.11] },
-  hips:   { y: [-0.24, 0.24], z: [-0.11, 0.11], x: [-0.05, 0.05] },
+  head:   { x: [-0.15, 0.16], y: [-0.22, 0.22], z: [-0.13, 0.13] },
+  hips:   { y: [-0.24, 0.24], z: [-0.13, 0.13], x: [-0.05, 0.05] },
   spine:  { x: [-0.07, 0.07], y: [-0.07, 0.07], z: [-0.07, 0.07] },
   chest:  { x: [-0.045, 0.045], y: [-0.045, 0.045], z: [-0.045, 0.045] },
   upperArm: { x: [-0.40, 0.40], y: [-0.28, 0.28], z: [-0.28, 0.28] },
   lowerArm: { x: [-1.0, 0.3], y: [-0.3, 0.3], z: [-0.3, 0.3] },
-  hipsY: [-0.04, 0],          // dip: never above rest
-  hipsX: [-0.03, 0.03],       // side shift
+  hipsY: [-0.05, 0],          // dip: never above rest
+  hipsX: [-0.06, 0.06],       // side shift (D2: ±0.06 is the main motion)
+  // D2 drive scalars (see the header): anatomical magnitudes, applied by the
+  // page in world space — no per-rig Euler sign is ever baked in here.
+  elbow: [-0.25, 0.9],        // elbow flexion (rad, + = fold)
+  knee:  [0, 0.785],          // one-knee bend target (rad, <= 45 deg)
+  hipsDrop: [-0.13, 0.13],    // pelvis roll toward the free hip (rad)
+  armW: [0, 1],               // raised-arm IK mode weight
+  armSway: [-1, 1],           // head-unit sway the raised hands ride along
+  armWig: [-0.6, 0.6],      // head-unit wrist wiggle on the beat
+  handOpen: [0, 1],           // open, spread fingers
 };
 
 const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
@@ -81,46 +92,114 @@ const dip = (beat) => 0.5 - 0.5 * Math.cos(TAU * beat);
 // normalized names — the bones motion.js exposes), plus hipsY (dip, metres,
 // <= 0) and hipsX (side shift). Amplitudes live well inside GATES: this is a
 // groove, not a show — feet planted, no travel, no jumps.
+//
+// Round D2 adds three FLAT SCALAR drives every move may set. They are
+// anatomical magnitudes with NO rig-relative sign baked in — the page
+// resolves each one in WORLD space against the measured rig (see
+// client/js/dance_stage.js), so VRM 0.x mirrored rigs need no special case:
+//   elbowL / elbowR  elbow flexion about the anatomical hinge (rad, + =
+//                    fold). Every move moves the forearms: >= 0.25 rad
+//                    peak-to-peak of WORLD elbow angle per bar.
+//   kneeL / kneeR    one-knee bend target (rad of knee flexion for the
+//                    planted leg; the page folds it with a capped heel
+//                    lift, see legs.js extraFlexDeg). At the bend plateau
+//                    (value >= 15 deg) the other knee must stay <= 8 deg —
+//                    guaranteed here because hipsY (which bends BOTH legs
+//                    through the planted solve) is suppressed while the
+//                    event ramps up.
+//   hipsDrop         pelvis roll toward the free hip (rad; + = the
+//                    character-RIGHT hip drops — the page rotates the hips
+//                    about the measured forward, so the sign is rig-safe).
+// And one IK mode per move: armMode ('hands_up_sway' | 'arm_wave') with
+// armW (mode weight), armSway (-1..1, the raised hands ride the body sway
+// together), armWigY/Z (head-unit wrist wiggle on the beat), handOpen
+// (open, spread fingers). Gentle mode zeroes armW/handOpen — big whole-arm
+// gestures are full-intensity-only and fall back to the forearm ride.
+
+/** One-knee bend plateau (rad, ~24 deg: inside the 15-45 deg doc window and
+ *  under the 3 cm heel-lift cap on real leg proportions). */
+const KNEE_BEND = 0.42;
+
+/** Ramp shape inside a knee-event window: up over `up` beats, hold until
+ *  `down`, ramp out over `up` more, 0 after. */
+const kneeShape = (u, up, down) => u < up ? smooth(u / up)
+  : u < down ? 1
+  : u < down + up ? smooth(1 - (u - down) / up) : 0;
+
+/**
+ * Sparse one-knee drive (every move except hands_up_sway): a bend event on
+ * every OTHER 2-beat window (~8 per 32-beat slot = "occasionally, several
+ * per move slot"), alternating sides window to window. Returns
+ * [kneeL, kneeR, shape].
+ */
+function kneeSparse(b) {
+  const j = Math.floor(b / 2);
+  if (j % 2 === 1) return [0, 0, 0];          // rest window between events
+  const bendRight = (j >> 1) % 2 === 0;       // alternate the bent side
+  const a = KNEE_BEND * kneeShape(b - j * 2, 0.35, 1.35);
+  return bendRight ? [0, a, kneeShape(b - j * 2, 0.35, 1.35)]
+    : [a, 0, kneeShape(b - j * 2, 0.35, 1.35)];
+}
+
+/** Dip suppression while a knee event is alive: the planted solve bends
+ *  BOTH legs for any hipsY dip, so the "other knee <= 8 deg" gate needs the
+ *  dip gone before the bent knee crosses 15 deg (shape 0.30). */
+const dipSuppress = (shape) => 1 - smooth(clamp(shape / 0.3, 0, 1));
 
 /** sway — weight shift side to side every two beats, opposite head tilt,
  *  with one knee dip per shift: DANCE.md's visibility gate (head moves
  *  >= 2 % of standing height peak-to-peak per bar at intensity 1.0) must
  *  hold for EVERY move, and a pure roll/shift tilts the column sideways —
- *  it barely moves the head in Y. The dip (inside the -0.04 m hipsY gate)
- *  is what makes even `sway` read as dancing from the front. */
+ *  it barely moves the head in Y. The dip is what makes even `sway` read as
+ *  dancing from the front. D2: bigger shift (the owner asked for side to
+ *  side, not just up and down), forearms riding slow alternated flexion,
+ *  and a one-knee bend every other shift. */
 function swayPose(b) {
   const s = Math.sin(TAU * b / 2);           // full cycle every 2 beats
+  const [kl, kr, ksh] = kneeSparse(b);
   return {
-    hips: { z: 0.10 * s }, hipsX: 0.022 * s,
+    hips: { z: 0.10 * s }, hipsX: 0.05 * s,
+    hipsDrop: 0.04 * s,                      // free hip easy with the shift
     spine: { z: 0.03 * s },
     head: { z: -0.06 * s, y: -0.04 * s },    // counter-tilt, eases into the shift
     leftUpperArm: { x: 0.04 * s }, rightUpperArm: { x: -0.04 * s },
-    hipsY: -0.034 * dip(b / 2),              // dip lands after each weight shift
+    elbowL: 0.30 * Math.max(0, s), elbowR: 0.30 * Math.max(0, -s),
+    kneeL: kl, kneeR: kr,
+    hipsY: -0.034 * dip(b / 2) * dipSuppress(ksh),
   };
 }
 
-/** bob — knees bounce on every beat (the page bends them via the leg IK). */
+/** bob — knees bounce on every beat (the page bends them via the leg IK),
+ *  forearms fold with each bounce. */
 function bobPose(b) {
   const d = dip(b);
+  const [kl, kr, ksh] = kneeSparse(b);
   return {
     hips: { x: 0.03 * d },                   // small forward lean with the knees
     spine: { x: 0.045 * d },
     chest: { x: -0.03 * d },                 // keep the head's horizon
     head: { x: -0.02 * d },
-    hipsY: -0.038 * d,
+    hipsX: 0.014 * Math.sin(TAU * b / 4),    // D2: drifts side to side too
+    elbowL: 0.30 * d, elbowR: 0.30 * d,      // forearms fold with the bounce
+    kneeL: kl, kneeR: kr,
+    hipsY: -0.038 * d * dipSuppress(ksh),
   };
 }
 
-/** shoulder_bounce — shoulders/upper arms pop alternately, hands loose. */
+/** shoulder_bounce — shoulders/upper arms pop alternately, hands loose,
+ *  forearms flick on the same alternation. */
 function shoulderBouncePose(b) {
   const s = Math.sin(TAU * b);               // alternates every beat
+  const [kl, kr, ksh] = kneeSparse(b);
   return {
     leftUpperArm: { z: -0.16 * Math.max(0, s), x: 0.05 * s },
     rightUpperArm: { z: -0.16 * Math.max(0, -s), x: -0.05 * s },
     spine: { z: 0.025 * s }, chest: { z: 0.025 * -s },
-    hips: { z: 0.04 * s },
+    hips: { z: 0.04 * s }, hipsX: 0.016 * s,
     head: { z: -0.03 * s, x: -0.03 * dip(b) },
-    hipsY: -0.035 * dip(b),                  // head travels >= 2% of height
+    elbowL: 0.30 * Math.max(0, s), elbowR: 0.30 * Math.max(0, -s),
+    kneeL: kl, kneeR: kr,
+    hipsY: -0.035 * dip(b) * dipSuppress(ksh), // head travels >= 2% of height
   };
 }
 
@@ -130,40 +209,107 @@ function shoulderBouncePose(b) {
  *  axis — visible face turn, almost no head movement). */
 function hipTwistPose(b) {
   const s = Math.sin(TAU * b / 2), c = Math.cos(TAU * b / 2);
+  const [kl, kr, ksh] = kneeSparse(b);
   return {
-    hips: { y: 0.20 * s, z: 0.07 * c }, hipsX: 0.018 * s,
+    hips: { y: 0.20 * s, z: 0.07 * c }, hipsX: 0.035 * s,
+    hipsDrop: 0.05 * s,
     spine: { y: -0.05 * s },
     head: { y: -0.08 * s, z: -0.04 * c },    // looks slightly against the twist
     leftUpperArm: { x: -0.10 * s }, rightUpperArm: { x: -0.10 * s },
-    hipsY: -0.030 * dip(b),                  // beat bounce (visibility gate)
+    elbowL: 0.30 * Math.max(0, s), elbowR: 0.30 * Math.max(0, -s),
+    kneeL: kl, kneeR: kr,
+    hipsY: -0.030 * dip(b) * dipSuppress(ksh), // beat bounce (visibility gate)
   };
 }
 
-/** arm_pump — bent forearms, small alternating pumps, light bob. */
+/** arm_pump — bent forearms, small alternating pumps, light bob. The D2
+ *  hinge flexion rides on top of the pump so the WORLD elbow angle swings
+ *  even where the euler pump alone is modest. */
 function armPumpPose(b) {
   const s = Math.sin(TAU * b);               // left on the beat, right between
+  const [kl, kr, ksh] = kneeSparse(b);
   return {
     leftUpperArm: { x: -0.12 - 0.08 * Math.max(0, s) },
     rightUpperArm: { x: -0.12 - 0.08 * Math.max(0, -s) },
     leftLowerArm: { x: -0.55 - 0.20 * Math.max(0, s) },
     rightLowerArm: { x: -0.55 - 0.20 * Math.max(0, -s) },
     spine: { x: -0.02 * s },
-    hips: { x: 0.02 * dip(b) },
+    hips: { x: 0.02 * dip(b) }, hipsX: 0.016 * Math.sin(TAU * b / 2),
     head: { x: -0.03 * dip(b), y: 0.04 * Math.sin(TAU * b / 4) },
-    hipsY: -0.035 * dip(b),                  // light bob (head >= 2% travel too)
+    elbowL: 0.30 * Math.max(0, s), elbowR: 0.30 * Math.max(0, -s),
+    kneeL: kl, kneeR: kr,
+    hipsY: -0.035 * dip(b) * dipSuppress(ksh), // light bob (head >= 2% travel too)
   };
 }
 
 /** head_nod — nods on the beat over a slow sway (the "gentle" vocabulary). */
 function headNodPose(b) {
   const s = Math.sin(TAU * b);
+  const [kl, kr, ksh] = kneeSparse(b);
   return {
     head: { x: 0.09 * s, y: 0.05 * Math.sin(TAU * b / 4) },
     hips: { z: 0.06 * Math.sin(TAU * b / 2) },
-    hipsX: 0.012 * Math.sin(TAU * b / 2),
+    hipsX: 0.030 * Math.sin(TAU * b / 2),
+    hipsDrop: 0.04 * Math.sin(TAU * b / 2),
     spine: { z: 0.02 * Math.sin(TAU * b / 2) },
     leftUpperArm: { x: 0.05 * s }, rightUpperArm: { x: -0.05 * s },
-    hipsY: -0.030 * dip(b),                  // knee bounce under the nod (visibility gate)
+    elbowL: 0.30 * Math.max(0, s), elbowR: 0.30 * Math.max(0, -s),
+    kneeL: kl, kneeR: kr,
+    hipsY: -0.030 * dip(b) * dipSuppress(ksh), // knee bounce under the nod (visibility gate)
+  };
+}
+
+/** hands_up_sway (D2, the owner's reference clip): both arms out with the
+ *  elbows folded ~90-100 deg, forearms up, OPEN SPREAD hands at chin height
+ *  1-1.5 head-widths beside the head — the page drives that through rig-
+ *  adaptive world IK (armMode). The body does the MAIN side-to-side sway:
+ *  one side per 2 beats (hipsX 0.05 m + a pelvis drop toward the free hip),
+ *  and the knee OPPOSITE the lean bends on every lean ("only one knee"),
+ *  hands and hips swaying together. Weight-transfer bounces between the
+ *  leans keep the head's Y travel above the visibility gate. */
+function handsUpSwayPose(b) {
+  const s = Math.sin(TAU * b / 4);           // lean: one side per 2 beats
+  const j = Math.floor(b / 2), u = b - j * 2;
+  const bendRight = j % 2 === 0;             // knee opposite the lean
+  const shape = kneeShape(u, 0.35, 1.65);    // bend through the whole lean
+  const knee = KNEE_BEND * shape;
+  const transfer = (1 - shape) * dipSuppress(shape);  // bounce while switching
+  return {
+    armMode: 'hands_up_sway', armW: 1, handOpen: 1,
+    armSway: s,                              // hands sway WITH the hips
+    armWigY: 0.10 * Math.sin(TAU * b + 1.1), // small wrist wiggle on the beat
+    armWigZ: 0.10 * Math.sin(TAU * b),
+    elbowL: 0.13 * Math.sin(TAU * b), elbowR: -0.13 * Math.sin(TAU * b),
+    kneeL: bendRight ? 0 : knee, kneeR: bendRight ? knee : 0,
+    hipsX: 0.058 * s,                         // full width the D2 gate allows
+    hips: { z: 0.04 * s },
+    hipsDrop: 0.10 * s,                      // free (bent-leg) hip drops
+    spine: { z: 0.03 * s },
+    head: { z: -0.05 * s, y: -0.03 * s },    // easy counter-lean into the shift
+    hipsY: -0.036 * transfer,                // transfer bounce (visibility)
+  };
+}
+
+/** arm_wave (D2): the other occasional whole-arm move — goalpost arms out
+ *  at shoulder-to-head height, one side rising while the other sinks on
+ *  the half-beat, open hands, over the same one-knee/lean vocabulary. */
+function armWavePose(b) {
+  const w = Math.sin(TAU * b / 2);           // one wave side per beat
+  const s = Math.sin(TAU * b / 4);           // slow body lean per bar
+  const [kl, kr, ksh] = kneeSparse(b);
+  return {
+    armMode: 'arm_wave', armW: 1, handOpen: 1,
+    armSway: 0.5 * s,
+    armWigY: 0.5 * w,                        // alternating raise/sink (head units)
+    armWigZ: 0.10 * Math.sin(TAU * b),
+    elbowL: 0.18 * w, elbowR: -0.18 * w,
+    kneeL: kl, kneeR: kr,
+    hipsX: 0.03 * s,
+    hips: { z: 0.05 * s },
+    hipsDrop: 0.05 * s,
+    spine: { z: 0.03 * s },
+    head: { z: -0.04 * s, y: 0.04 * Math.sin(TAU * b / 8) },
+    hipsY: -0.032 * dip(b) * dipSuppress(ksh),
   };
 }
 
@@ -175,14 +321,36 @@ export const MOVES = {
   hip_twist: hipTwistPose,
   arm_pump: armPumpPose,
   head_nod: headNodPose,
+  hands_up_sway: handsUpSwayPose,
+  arm_wave: armWavePose,
 };
 export const MOVE_NAMES = Object.keys(MOVES);
+/** Moves whose look is a full-intensity raised-arm IK gesture (docs/DANCE.md
+ *  D2: gentle mode falls back to the forearm ride). */
+export const ARM_MODE_MOVES = ['hands_up_sway', 'arm_wave'];
 
 // ── pose algebra (plain dicts; every bone optional, every axis optional) ──
+//
+// D2 scalar drives ride through the algebra exactly like hipsY/hipsX do
+// (they are anatomical magnitudes the page resolves in world space).
+// SCALARS get lerped/scaled/clamped; the one STRING key (armMode) survives
+// a crossfade by picking the side the blend has reached.
+
+/** Scalar drive keys in a pose dict (flat numbers next to the Euler bones). */
+export const DRIVE_SCALARS = ['hipsY', 'hipsX', 'elbowL', 'elbowR', 'kneeL',
+  'kneeR', 'hipsDrop', 'armW', 'armSway', 'armWigY', 'armWigZ', 'handOpen'];
+const SCALAR_GATES = {
+  hipsY: GATES.hipsY, hipsX: GATES.hipsX,
+  elbowL: GATES.elbow, elbowR: GATES.elbow,
+  kneeL: GATES.knee, kneeR: GATES.knee,
+  hipsDrop: GATES.hipsDrop, armW: GATES.armW, armSway: GATES.armSway,
+  armWigY: GATES.armWig, armWigZ: GATES.armWig, handOpen: GATES.handOpen,
+};
 
 function poseScale(p, k, armK = k) {
   const out = {};
   for (const [bone, rot] of Object.entries(p)) {
+    if (typeof rot === 'string') { out[bone] = rot; continue; }
     if (typeof rot !== 'object' || !rot) continue;
     const arm = /UpperArm|LowerArm/.test(bone);
     const kk = arm ? armK : k;
@@ -192,8 +360,9 @@ function poseScale(p, k, armK = k) {
     }
     out[bone] = o;
   }
-  if (Number.isFinite(p.hipsY)) out.hipsY = p.hipsY * k;
-  if (Number.isFinite(p.hipsX)) out.hipsX = p.hipsX * k;
+  for (const sk of DRIVE_SCALARS) {
+    if (Number.isFinite(p[sk])) out[sk] = p[sk] * k;
+  }
   return out;
 }
 
@@ -203,15 +372,21 @@ function poseLerp(a, b, t) {
   const out = {};
   const bones = new Set([...Object.keys(a), ...Object.keys(b)]);
   for (const bone of bones) {
-    if (bone === 'hipsY' || bone === 'hipsX') {
+    if (DRIVE_SCALARS.includes(bone)) {
       const av = a[bone] || 0, bv = b[bone] || 0;
       if (av || bv) out[bone] = lerp(av, bv, t);
       continue;
     }
-    const pa = a[bone] || {}, pb = b[bone] || {};
+    const pa = a[bone], pb = b[bone];
+    if (typeof pa === 'string' || typeof pb === 'string') {
+      const v = t < 0.5 ? pa : pb;
+      if (typeof v === 'string') out[bone] = v;
+      continue;
+    }
+    const oa = pa || {}, ob = pb || {};
     const o = {};
     for (const ax of ['x', 'y', 'z']) {
-      const v = lerp(pa[ax] || 0, pb[ax] || 0, t);
+      const v = lerp(oa[ax] || 0, ob[ax] || 0, t);
       if (v) o[ax] = v;
     }
     if (Object.keys(o).length) out[bone] = o;
@@ -223,8 +398,12 @@ function poseLerp(a, b, t) {
 function poseClamp(p) {
   const out = {};
   for (const [bone, rot] of Object.entries(p)) {
-    if (bone === 'hipsY') { out.hipsY = clamp(rot, GATES.hipsY[0], GATES.hipsY[1]); continue; }
-    if (bone === 'hipsX') { out.hipsX = clamp(rot, GATES.hipsX[0], GATES.hipsX[1]); continue; }
+    if (SCALAR_GATES[bone]) {
+      const lim = SCALAR_GATES[bone];
+      out[bone] = clamp(Number(rot) || 0, lim[0], lim[1]);
+      continue;
+    }
+    if (typeof rot === 'string') { out[bone] = rot; continue; }
     if (typeof rot !== 'object' || !rot) continue;
     const gate = bone === 'head' ? GATES.head
       : bone === 'hips' ? GATES.hips
@@ -246,12 +425,19 @@ function poseClamp(p) {
   return out;
 }
 
+/** Scalars the gentle variant keeps, scaled (<= 40 % of full per docs);
+ *  armW/handOpen are NOT in the list — whole-arm gestures are full-only. */
+const GENTLE_SCALED = ['elbowL', 'elbowR', 'kneeL', 'kneeR', 'hipsDrop',
+  'armSway', 'armWigY', 'armWigZ'];
+
 /**
  * The "gentle sway" version of the current groove (status listening/hearing/
  * thinking/speaking): same vocabulary at 0.35 amplitude and HALF the temporal
  * frequency (bounces read as slow sways), arms nearly still (x0.09). Pure
  * functions of the beat (every move is periodic), so there is never a phase
- * jump. Keeps gentle head travel <= 40 % of full mode by construction.
+ * jump. Keeps gentle head travel <= 40 % of full mode by construction. The
+ * raised-arm IK mode and open hands drop out entirely (the forearm flexion
+ * ride survives as the fallback, docs/DANCE.md D2).
  */
 function gentleScale(slow, full) {
   const out = {};
@@ -275,8 +461,9 @@ function gentleScale(slow, full) {
       out[bone] = o;
     }
   }
-  if (Number.isFinite(slow.hipsY)) out.hipsY = slow.hipsY * GENTLE;
-  if (Number.isFinite(slow.hipsX)) out.hipsX = slow.hipsX * GENTLE;
+  for (const sk of ['hipsY', 'hipsX', ...GENTLE_SCALED]) {
+    if (Number.isFinite(slow[sk])) out[sk] = slow[sk] * GENTLE;
+  }
   return out;
 }
 
@@ -316,6 +503,8 @@ export function danceState({ seed = 1, bpm = 112 } = {}) {
     move: 'sway',
     nextMove: 'bob',
     moveStart: 0,
+    slot: 0,                 // move slots played since this dance entered
+    handsUpDue: 2,           // slot the cadenced hands_up_sway fires on (D2)
     forceMove: null,       // harness/QA pin (setMove); null = normal rotation
     stopped: true,       // fully faded out: the next setOn(true) re-enters
   };
@@ -337,6 +526,8 @@ export function setOn(state, on, bpm, now) {
   if (on && state.stopped) {                   // fresh entry: sway or bob
     state.beat = 0;
     state.moveStart = 0;
+    state.slot = 0;
+    state.handsUpDue = 2;    // first hands_up_sway after two normal slots
     state.move = state.prng() < 0.5 ? 'sway' : 'bob';
     state.nextMove = pickNext(state, state.move);
     // a harness/QA pin (setMove) survives the on-ramp label roll
@@ -380,7 +571,15 @@ export function setBusy(state, busy, now) {
 }
 
 function pickNext(state, exclude) {
-  const names = MOVE_NAMES.filter((n) => n !== exclude);
+  let names = MOVE_NAMES.filter((n) => n !== exclude);
+  // D2 cadence: hands_up_sway is the signature move — it fires on a due
+  // slot ("every 2nd-3rd move slot"), never twice in a row (the due date
+  // always lands at least two slots ahead of the last play), and only via
+  // its due slot between dues — the shuffle can't water it down.
+  if (state.slot + 1 >= state.handsUpDue && names.includes('hands_up_sway')) {
+    return 'hands_up_sway';
+  }
+  names = names.filter((n) => n !== 'hands_up_sway');
   return names[Math.floor(state.prng() * names.length) % names.length];
 }
 
@@ -414,6 +613,10 @@ export function sample(state, now) {
   if (!forced && rel >= MOVE_BEATS) {         // crossfade finished: rotate
     state.move = state.nextMove;
     state.moveStart += MOVE_BEATS;
+    state.slot += 1;
+    if (state.move === 'hands_up_sway') {    // reschedule 2-3 slots ahead
+      state.handsUpDue = state.slot + 2 + (state.prng() < 0.5 ? 0 : 1);
+    }
     state.nextMove = pickNext(state, state.move);
   }
   const relNow = state.beat - state.moveStart;
@@ -435,7 +638,10 @@ export function sample(state, now) {
   }
 
   if (wOn <= 1e-6) {
-    return { weight: 0, move: state.move, beat: state.beat, offsets: {}, hipsY: 0, hipsX: 0 };
+    return { weight: 0, move: state.move, beat: state.beat, offsets: {},
+      hipsY: 0, hipsX: 0, elbowFlex: { left: 0, right: 0 },
+      kneeFlex: { left: 0, right: 0 }, hipsDrop: 0, armMode: null, armW: 0,
+      armSway: 0, armWig: { y: 0, z: 0 }, handOpen: 0 };
   }
   pose = poseClamp(pose);
   // reported weight = the effective amplitude scale actually worn this frame
@@ -444,7 +650,7 @@ export function sample(state, now) {
   const weight = wOn * ((1 - gentleMix) + GENTLE * gentleMix);
   const offsets = {};
   for (const [bone, rot] of Object.entries(pose)) {
-    if (bone === 'hipsY' || bone === 'hipsX') continue;
+    if (DRIVE_SCALARS.includes(bone) || typeof rot === 'string') continue;
     const o = {};
     for (const ax of ['x', 'y', 'z']) {
       if (Number.isFinite(rot[ax])) o[ax] = rot[ax] * wOn;
@@ -458,5 +664,15 @@ export function sample(state, now) {
     offsets,
     hipsY: (pose.hipsY || 0) * wOn,
     hipsX: (pose.hipsX || 0) * wOn,
+    // D2 world-space drives (see the moves comment): the page resolves
+    // every one of them against the MEASURED rig, never a rig Euler sign.
+    elbowFlex: { left: (pose.elbowL || 0) * wOn, right: (pose.elbowR || 0) * wOn },
+    kneeFlex: { left: (pose.kneeL || 0) * wOn, right: (pose.kneeR || 0) * wOn },
+    hipsDrop: (pose.hipsDrop || 0) * wOn,
+    armMode: ARM_MODE_MOVES.includes(pose.armMode) ? pose.armMode : null,
+    armW: (pose.armW || 0) * wOn,
+    armSway: (pose.armSway || 0) * wOn,
+    armWig: { y: (pose.armWigY || 0) * wOn, z: (pose.armWigZ || 0) * wOn },
+    handOpen: (pose.handOpen || 0) * wOn,
   };
 }

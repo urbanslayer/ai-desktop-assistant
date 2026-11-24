@@ -157,12 +157,14 @@ if (THREE) {
     at(motion, pose, 0.25);         // inside the -0.08 crouch hold
     const m = legMetrics(motion);
     const dbg = pose.debug();
-    // planted feet are LEFT FLAT (foot bones untouched); autoLegs writes the
-    // 4 leg bones and _autoTorso adds the crouch body language (spine lean +
+    // planted feet stay FLAT: autoLegs writes the 4 leg bones, and since D2
+    // the planted solve counter-rolls the FOOT by -g so a deep crouch keeps
+    // the sole level (docs "feet stay planted" — the toe must not swing with
+    // the shin). _autoTorso adds the crouch body language (spine lean +
     // unkeyed upper arms) — the doc's keyed bones still always win.
     assert.deepEqual([...dbg.autoLegs].sort(),
-      ['leftLowerLeg', 'leftUpperArm', 'leftUpperLeg',
-        'rightLowerLeg', 'rightUpperArm', 'rightUpperLeg', 'spine']);
+      ['leftFoot', 'leftLowerLeg', 'leftUpperArm', 'leftUpperLeg',
+        'rightFoot', 'rightLowerLeg', 'rightUpperArm', 'rightUpperLeg', 'spine']);
     assert.equal(dbg.autoLegSolve.left.mode, 'planted');
     assert.ok(dbg.anticipM > 0.02, `anticipation crouch not active (${dbg.anticipM})`);
     assert.ok(dbg.spinePitchFwdDeg > 0,
