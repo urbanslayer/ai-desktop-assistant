@@ -17,10 +17,10 @@
 //   applyDanceElbows(THREE, rig, node, flex)  forearm ride, every move
 //   applyDanceArms(THREE, rig, node, mode, p, st)  raised-arm IK mode
 //   applyDanceFingers(THREE, node, w, st)  open, spread fingers
-// `st` is a per-instance scratch object ({ fingerRest }) — create one per
-// rig; it only caches finger REST quaternions to bring them home on fade
-// out. The arm solve itself is stateless: no smoothing is carried across
-// frames (docs D2 design rule).
+// `st` is a per-instance scratch object ({ fingerRest, fingerGeo }) — create
+// one per rig; it caches finger REST quaternions (to bring them home on fade
+// out) and the measured hand geometry. The arm and finger solves themselves
+// are stateless: no smoothing is carried across frames (docs D2 design rule).
 
 import {
   solveTwoBoneIK, anatomicalPole, cross, dot, sub, add, mul, norm, dist,
@@ -59,6 +59,8 @@ export const ARM_MODE_TARGETS = {
     pole: [0.5, -0.15, -0.25],
   },
   arm_wave: {
+    // D2 backlog (unreachable): the move is out of the rotation (see
+    // js/dance.js armWavePose); this table stays for the backlog round.
     // docs D2: "arms out to the sides at shoulder-to-head height, slow
     // wave" — anchored to the SHOULDER (not the head: the torso lean drags
     // a head-anchored target inside the midline gate, t=80.96 left hand
@@ -568,15 +570,140 @@ export function applyDanceElbows(THREE, rig, node, flex) {
 }
 
 const FINGERS = ['Index', 'Middle', 'Ring', 'Pinky', 'Thumb'];
+/**
+ * VRM normalized names use Little for the pinky; older/MMD-derived maps use
+ * Pinky. Resolve whichever this rig actually exposes (fixture rigs included).
+ */
+const FINGER_NAMES = { Pinky: ['Pinky', 'Little'], Little: ['Little', 'Pinky'] };
+/**
+ * Nominal fan slot of each finger about the palm normal for the open-hand
+ * look (docs/DANCE.md D2 item 5, "open hands, fingers spread"): ~10 deg
+ * between neighbours, fanning out from the middle finger. The thumb sits on
+ * the index side of the palm, so it continues past the index and opens away
+ * from it.
+ */
+const FAN_SLOT = { Thumb: -2.5, Index: -1.5, Middle: -0.5, Ring: 0.5, Pinky: 1.5 };
+const FAN_STEP = 10 * DEG;
 
 /**
- * Open, spread fingers (docs/DANCE.md D2, "open hands, fingers spread"):
- * abduct every finger PROXIMAL bone away from the middle finger's own
- * world direction — all measured, every bone null-guarded (a rig without
- * finger bones simply keeps its rest hands; the capture QA reports which
- * rigs have them). Rest quaternions are cached on first touch and restored
- * when the dance fades out (finger bones are NOT part of motion.js's set,
- * so nothing else would bring them home).
+ * Measure one hand ONCE, in the HAND bone's own local frame: finger-bone
+ * positions are only ever written by applyDanceFingers, so hand-local rest
+ * geometry is invariant — every axis and angle below is derived from each
+ * rig's REST bone positions (no per-rig or VRM0/VRM1 sign constant), and
+ * the live frame is re-derived from the hand bone's world quaternion each
+ * frame so the spread rides the arm IK.
+ *
+ * Per complete chain (Proximal + Intermediate [+ Distal]) it caches:
+ *   d0/d1   rest segment directions (P->I, I->D), hand-local
+ *   t       the straighten target (whole chain aligned along it: rotating
+ *           each segment onto t removes the rig's rest curl)
+ *   q0      rest LOCAL quaternions (also cached into st.fingerRest for the
+ *           exact fade-out restore — nothing else owns these bones)
+ *   straightLocal  whether this rig's local rotations are pure joint
+ *           rotations (the Intermediate bone's rest relative frame equals
+ *           the world arc between the measured d0/d1): when it is, the
+ *           Distal bone's local identity is its un-curled frame and the
+ *           unmeasurable DIP curl can be dropped without guessing an axis;
+ *           when it is not, Distal just rides its parent's correction.
+ * Plus the palm normal (cross of indexRoot->littleRoot and wrist->middleRoot,
+ * sign flipped so it points OUT of the palm — a resting finger's curl
+ * deflects its next segment toward the palm, so the mean of (d1-d0) along the
+ * normal is negative once it faces away from the palm) and the fan sign that
+ * widens the angle between the outermost straighten directions.
+ */
+function measureHandFingers(THREE, node, side, st) {
+  const handN = node(`${side}Hand`);
+  if (!handN) return null;
+  const hw = handN.getWorldPosition(new THREE.Vector3());
+  const inv = handN.getWorldQuaternion(new THREE.Quaternion()).invert();
+  const lp = (b) => {
+    const n = node(`${side}${b}`);
+    if (!n) return null;
+    return n.getWorldPosition(new THREE.Vector3()).sub(hw).applyQuaternion(inv);
+  };
+  const wrist = new THREE.Vector3();
+  const roots = {};
+  const chains = [];
+  for (const f of FINGERS) {
+    const fname = (FINGER_NAMES[f] || [f]).find((c) => node(`${side}${c}Proximal`)) || f;
+    const P = lp(`${fname}Proximal`), I = lp(`${fname}Intermediate`), D = lp(`${fname}Distal`);
+    if (P) roots[f] = P;
+    if (!P || !I) continue;                 // chain too short to measure
+    const d0 = I.clone().sub(P);
+    if (d0.lengthSq() <= 1e-10) continue;
+    const d1 = D && D.clone().sub(I).lengthSq() > 1e-10 ? D.clone().sub(I) : null;
+    // straighten target = the finger's own KNUCKLE RAY (wrist -> proximal,
+    // the direction the hand naturally extends this finger along): rotating
+    // every segment onto it removes the rig's rest curl AND opens the
+    // chain out of the fist along the ray the spread gate measures.
+    const ray = P.clone().sub(wrist);
+    const t = ray.lengthSq() > 1e-8 ? ray.normalize() : d0.clone().normalize();
+    const q0 = {};
+    for (const b of ['Proximal', 'Intermediate', 'Distal']) {
+      const n = node(`${side}${fname}${b}`);
+      if (!n) continue;
+      q0[b] = n.quaternion.clone();
+      if (!st.fingerRest.has(`${side}${fname}${b}`)) {
+        st.fingerRest.set(`${side}${fname}${b}`, n.quaternion.clone());
+      }
+    }
+    // convention check (see header): rest relative frame vs measured arc
+    let straightLocal = false;
+    if (d1) {
+      const pN = node(`${side}${fname}Proximal`), iN = node(`${side}${fname}Intermediate`);
+      const rel = pN.getWorldQuaternion(new THREE.Quaternion()).invert()
+        .multiply(iN.getWorldQuaternion(new THREE.Quaternion()));
+      const obs = new THREE.Quaternion().setFromUnitVectors(
+        d0.clone().normalize(), d1.clone().normalize());
+      straightLocal = rel.angleTo(obs) < 25 * DEG;
+    }
+    chains.push({ finger: f, name: fname, d0, d1, t: t.normalize(), q0, straightLocal });
+  }
+  if (!chains.length) return null;
+  // palm normal (hand-local): cross(indexRoot->littleRoot, wrist->middleRoot)
+  const pickRoot = (want, alt) => roots[want] || roots[alt] || null;
+  const aR = pickRoot('Index', 'Middle');
+  const bR = pickRoot('Pinky', 'Ring');
+  const mR = roots.Middle || roots.Ring || roots.Index;
+  if (!aR || !bR || !mR || aR === bR) return null;
+  const normal = bR.clone().sub(aR).cross(mR.clone().sub(wrist));
+  if (normal.lengthSq() <= 1e-12) return null;
+  normal.normalize();
+  // sign so the normal points OUT OF THE PALM: an uncurling finger sweeps
+  // toward the palm side, so each chain's rest d0 sits displaced from its
+  // straight knuckle ray TOWARD the palm; the majority vote of (d0_hat -
+  // ray) over all chains fixes the sign (measured, no per-rig constant).
+  let vote = 0;
+  for (const c of chains) vote += Math.sign(c.d0.clone().normalize().sub(c.t).dot(normal));
+  if (vote < 0) normal.negate();
+  // fan sign: probe both directions on the outermost two chains' straighten
+  // dirs and keep the one that WIDENS their angle (fingers apart, not across)
+  let fanSign = 1;
+  if (chains.length >= 2) {
+    const bySlot = [...chains].sort((x, y) => FAN_SLOT[x.finger] - FAN_SLOT[y.finger]);
+    const lo = bySlot[0], hi = bySlot[bySlot.length - 1];
+    const rot = (v, slot, sgn) => v.clone().applyQuaternion(
+      new THREE.Quaternion().setFromAxisAngle(normal, sgn * slot * FAN_STEP));
+    const ang = (sgn) => rot(lo.t, FAN_SLOT[lo.finger], sgn)
+      .angleTo(rot(hi.t, FAN_SLOT[hi.finger], sgn));
+    fanSign = ang(1) >= ang(-1) ? 1 : -1;
+  }
+  return { chains, normal, fanSign };
+}
+
+/**
+ * Open, spread fingers during a raised-arm move (docs/DANCE.md D2, "open
+ * hands, fingers spread"): every existing finger bone — thumb/index/middle/
+ * ring/little, proximal/intermediate/distal, all null-guarded, a rig without
+ * finger bones simply keeps its rest hands — is driven to STRAIGHT (each
+ * measured segment rotated onto its chain's straighten direction, which
+ * removes the rig's own rest curl) plus the small palm-normal fan of
+ * measureHandFingers, everything blended by the arm weight `w` (= handOpen
+ * from dance.sample). Writes are ABSOLUTE functions of the cached rest
+ * geometry, so nothing accumulates, and w -> 0 restores the exact rest
+ * quaternions when the dance fades out (finger bones are NOT part of
+ * motion.js's set, so nothing else would bring them home). The caller must
+ * have updated the world matrices after the arm IK (vrm.scene.updateMatrixWorld).
  */
 export function applyDanceFingers(THREE, node, w, st) {
   const ww = clamp(w || 0, 0, 1);
@@ -588,66 +715,63 @@ export function applyDanceFingers(THREE, node, w, st) {
       }
       st.fingerRest = null;
     }
+    st.fingerGeo = null;
     return false;
   }
   if (!st.fingerRest) st.fingerRest = new Map();
   if (!st.fingerGeo) st.fingerGeo = new Map();
   let any = false;
   for (const side of ['right', 'left']) {
-    const midP = node(`${side}MiddleProximal`);
-    const midI = node(`${side}MiddleIntermediate`);
-    if (!midP || !midI) continue;           // rig without finger chains
-    for (const f of [...FINGERS, '']) {     // '' = the middle reference dir
-      const key = `${side}|${f}`;
-      if (st.fingerGeo.has(key)) continue;
-      const pN = f ? node(`${side}${f}Proximal`) : midP;
-      const iN = f ? node(`${side}${f}Intermediate`) : midI;
-      if (!pN || !iN) { st.fingerGeo.set(key, null); continue; }
-      const handN0 = node(`${side}Hand`);
-      if (!handN0) { st.fingerGeo.set(key, null); continue; }
-      const v = iN.getWorldPosition(new THREE.Vector3())
-        .sub(pN.getWorldPosition(new THREE.Vector3()));
-      if (v.lengthSq() <= 1e-8) { st.fingerGeo.set(key, null); continue; }
-      // cache in the HAND bone's world frame at measure time: the arm IK
-      // swings the whole hand, and the spread axes must ride with it.
-      v.normalize().applyQuaternion(handN0.getWorldQuaternion(new THREE.Quaternion())
-        .invert());
-      st.fingerGeo.set(key, v.toArray());
+    if (!st.fingerGeo.has(side)) {
+      st.fingerGeo.set(side, measureHandFingers(THREE, node, side, st));
     }
-    const md = st.fingerGeo.get(`${side}|`);
-    if (!md) continue;
+    const geo = st.fingerGeo.get(side);
     const handN = node(`${side}Hand`);
+    if (!geo || !handN) continue;
     const qh = handN.getWorldQuaternion(new THREE.Quaternion());
-    const m = new THREE.Vector3().fromArray(md).applyQuaternion(qh);
-    for (const f of FINGERS) {
-      const pN = node(`${side}${f}Proximal`);
-      if (!pN || f === 'Middle') continue;
-      const vArr = st.fingerGeo.get(`${side}|${f}`);
-      if (!vArr) continue;                  // bone exists but zero-length chain
-      const bName = `${side}${f}Proximal`;
-      if (!st.fingerRest.has(bName)) st.fingerRest.set(bName, pN.quaternion.clone());
-      const iv = new THREE.Vector3().fromArray(vArr).applyQuaternion(qh);
-      // the axis that OPENS the angle between this finger and the middle
-      // one at REST (their direction cross product). Rotating the proximal
-      // about it moves the tip directly away from the middle finger for
-      // any hand orientation and either mirrored side — no per-rig axis or
-      // sign guess. Measured on the rest geometry: recomputing it live
-      // each frame would be self-referential drift.
-      let axis = iv.clone().cross(m);
-      if (axis.lengthSq() < 1e-8) axis = iv.clone().cross(new THREE.Vector3(0, 1, 0));
-      if (axis.lengthSq() < 1e-8) continue;
-      axis.normalize();
-      // one test probe on the rest direction picks the AWAY-from-middle sign
-      let a = 0.28 * ww;
-      if (iv.clone().applyAxisAngle(axis, a).dot(m) > iv.dot(m)) a = -a;
-      const restW = pN.getWorldQuaternion(new THREE.Quaternion());
-      const worldQ = new THREE.Quaternion()
-        .setFromAxisAngle(axis, a)
-        .multiply(restW);
-      const parentQ = pN.parent
-        ? pN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
-      pN.quaternion.copy(parentQ.invert().multiply(worldQ));
+    const N = geo.normal.clone().applyQuaternion(qh);
+    const IDQ = new THREE.Quaternion();
+    for (const f of geo.chains) {
+      const t = f.t.clone().applyQuaternion(qh);
+      // proximal: straighten the chain onto t (measured rest dirs, live
+      // frame), then fan the whole — now straight — finger about the palm
+      // normal; both increments blend toward identity by the arm weight.
+      const d0 = f.d0.clone().normalize().applyQuaternion(qh);
+      const raw = new THREE.Quaternion().setFromUnitVectors(d0, t);
+      // the fan rides the knuckle only; a slot beyond ±15 deg is clamped so
+      // the proximal->distal straightness the capture gate reads (<=20 deg)
+      // keeps headroom even for the thumb's outer slot.
+      raw.premultiply(new THREE.Quaternion().setFromAxisAngle(N, clamp(
+        FAN_SLOT[f.finger] * geo.fanSign * FAN_STEP * ww, -15 * DEG, 15 * DEG)));
+      let acc = IDQ.clone().slerp(raw, ww);
+      let parentW = qh;
+      const pN = node(`${side}${f.name}Proximal`);
+      if (!pN) continue;
+      let W = acc.clone().multiply(parentW).multiply(f.q0.Proximal);
+      pN.quaternion.copy(parentW.clone().invert().multiply(W));
+      parentW = W;
       any = true;
+      if (!f.d1 || !f.q0.Intermediate) continue;
+      // intermediate: rotate its carried rest direction onto t as well
+      const d1 = f.d1.clone().normalize().applyQuaternion(qh).applyQuaternion(acc);
+      const raw1 = new THREE.Quaternion().setFromUnitVectors(d1, t);
+      const Rw1 = IDQ.clone().slerp(raw1, ww);
+      const iN = node(`${side}${f.name}Intermediate`);
+      if (!iN) continue;
+      W = Rw1.multiply(parentW.clone()).multiply(f.q0.Intermediate);
+      iN.quaternion.copy(parentW.clone().invert().multiply(W));
+      parentW = W;
+      any = true;
+      // distal: no measurable child segment — where the rig's local rotations
+      // are pure joint rotations (see measureHandFingers) its un-curled frame
+      // is local identity; otherwise it rides the parent's correction.
+      const dN = node(`${side}${f.name}Distal`);
+      if (!dN || !f.q0.Distal) continue;
+      if (f.straightLocal) {
+        dN.quaternion.copy(f.q0.Distal.clone().slerp(IDQ, ww));
+      } else {
+        dN.quaternion.copy(f.q0.Distal);
+      }
     }
   }
   return any;

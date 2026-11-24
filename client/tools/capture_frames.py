@@ -99,7 +99,7 @@ DEFAULT_VRM = str(REPO / "character_files" / "sample_avatar.vrm")
 # validate without importing the module; js/dance.test.js proves the list
 # matches the module).
 DANCE_MOVE_NAMES = ["sway", "bob", "shoulder_bounce", "hip_twist",
-                    "arm_pump", "head_nod", "hands_up_sway", "arm_wave"]
+                    "arm_pump", "head_nod", "hands_up_sway"]
 TMP = os.environ.get("TMPDIR", str(Path.home() / ".hermes/cache/scratch"))
 
 
@@ -1018,6 +1018,12 @@ def evaluate_dance_gates(outdir, rig=None):
                                        f"{sp0:.1f}+15 (hand not open)")
                     if st is not None and st0 is not None and st < st0 - 10.0:
                         bad.append(f"{side}Finger-curl={st:.1f}deg vs rest {st0:.1f}")
+                    # task 1 gate: EVERY measurable chain straight (dev from
+                    # a straight line <= 20 deg) while the arm is raised
+                    sw = e.get("fingerStraightWorstDev")
+                    if sw is not None and sw > 20.5:
+                        bad.append(f"{side}Finger-straight worst dev={sw:.1f}deg "
+                                   "> 20 (chain still curled)")
                 ab = e.get("handAboveElbowM")
                 if ab is not None and ab < -0.005:
                     bad.append(f"{side}Hand-below-elbow({ab}m)")

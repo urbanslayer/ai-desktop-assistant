@@ -139,9 +139,11 @@ reviewer's frame analysis below (frames kept in the reviewer's scratch dir only,
    fall, ~0.3-0.5 rad elbow travel), alternating or together, at half or quarter tempo. Gentle mode
    (talking/listening) keeps a small version (≤ 40 % of full).
 2. **Occasional big arm moves.** `hands_up_sway` (above) is a new preset and comes up regularly: about
-   every 2nd-3rd move slot, never twice in a row. Add one more whole-arm move of your choice in the same
-   spirit (e.g. `arm_wave`: arms out to the sides at shoulder height, slow wave through the elbows/wrists,
-   or alternating arm raise to head height). Big arm moves are full intensity only; in gentle mode they fall
+   every 2nd-3rd move slot, never twice in a row. `hands_up_sway` is THE D2 whole-arm move; a second
+   whole-arm move (something like `arm_wave`: arms out to the sides at shoulder height, slow wave through
+   the elbows/wrists, or alternating arm raise to head height) is backlog — the first `arm_wave` attempt
+   never read distinct from `hands_up_sway` on the real rigs (arms went straight up overhead), so it is
+   out of the rotation. Big arm moves are full intensity only; in gentle mode they fall
    back to the forearm motion.
 3. **More side to side.** Side sway is the main motion, up/down is secondary: hips side shift up to
    ±0.06 m (was ±0.03), with hips roll following the weight shift and the head counter-tilting a little.

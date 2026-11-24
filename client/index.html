@@ -2148,8 +2148,9 @@ import { solveHopLegs } from './js/legs.js';
       // rigs without a mapped index chain (VRM 0.x rigs ship 3-4 finger
       // chains): fall back through finger PAIRS, never guess a bone.
       let spreadDeg = null, spreadPair = null;
-      for (const [a, b] of [['Index', 'Pinky'], ['Middle', 'Pinky'],
-        ['Ring', 'Pinky'], ['Index', 'Ring'], ['Middle', 'Ring']]) {
+      for (const [a, b] of [['Index', 'Little'], ['Index', 'Pinky'],
+        ['Middle', 'Little'], ['Middle', 'Pinky'], ['Ring', 'Little'],
+        ['Index', 'Ring'], ['Middle', 'Ring']]) {
         const ta = pick(`${a}Distal`, `${a}Intermediate`, `${a}Proximal`);
         const tb = pick(`${b}Distal`, `${b}Intermediate`, `${b}Proximal`);
         const v = (ta && tb) ? ang(ta, o, tb) : null;
@@ -2162,8 +2163,21 @@ import { solveHopLegs } from './js/legs.js';
         const v = (m1 && m2 && m3) ? ang(m1, m2, m3) : null;
         if (v != null) { straightDeg = v; break; }
       }
+      // worst deviation-from-straight over EVERY complete chain (0 = the
+      // chain is a straight line). The raised-move gate demands <= 20 deg
+      // per finger, not just the middle one (task 1).
+      let straightWorst = null;
+      for (const f of ['Index', 'Middle', 'Ring', 'Little', 'Pinky', 'Thumb']) {
+        const m1 = pick(`${f}Proximal`), m2 = pick(`${f}Intermediate`),
+              m3 = pick(`${f}Distal`);
+        if (!m1 || !m2 || !m3) continue;
+        const v = ang(m1, m2, m3);
+        if (v == null) continue;
+        const dev = Math.abs(180 - v);
+        if (straightWorst == null || dev > straightWorst) straightWorst = +dev.toFixed(2);
+      }
       return spreadDeg == null && straightDeg == null
-        ? null : { spreadDeg, straightDeg, spreadPair };
+        ? null : { spreadDeg, straightDeg, straightWorst, spreadPair };
     }
 
     function danceNode(b) {
@@ -2465,6 +2479,10 @@ import { solveHopLegs } from './js/legs.js';
           vrm.scene.updateMatrixWorld(true);
           applyDanceArms(THREE, rigD, danceNode, s.armMode, s, danceStageSt);
         }
+        // the finger solve reads the hand bone's LIVE world frame (measured
+        // rest geometry re-expressed in it), so it needs the matrices the
+        // elbow/arm writes above just dirtied
+        vrm.scene.updateMatrixWorld(true);
         applyDanceFingers(THREE, danceNode, s.handOpen, danceStageSt);
       }
       // 4) head-travel sampler (capture QA): one bar of head history,
@@ -2721,6 +2739,8 @@ import { solveHopLegs } from './js/legs.js';
               e.fingerSpreadRestDeg = fr ? fr.spreadDeg : null;
               e.fingerStraightDeg = fg.straightDeg;
               e.fingerStraightRestDeg = fr ? fr.straightDeg : null;
+              e.fingerStraightWorstDev = fg.straightWorst;
+              e.fingerStraightWorstRestDev = fr ? fr.straightWorst : null;
             }
             // QA breadcrumb: what the stage asked the IK for this frame
             const ask = danceStageSt.lastArm && danceStageSt.lastArm[side];

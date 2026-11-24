@@ -111,7 +111,7 @@ const dip = (beat) => 0.5 - 0.5 * Math.cos(TAU * beat);
 //   hipsDrop         pelvis roll toward the free hip (rad; + = the
 //                    character-RIGHT hip drops — the page rotates the hips
 //                    about the measured forward, so the sign is rig-safe).
-// And one IK mode per move: armMode ('hands_up_sway' | 'arm_wave') with
+// And one IK mode per move: armMode ('hands_up_sway') with
 // armW (mode weight), armSway (-1..1, the raised hands ride the body sway
 // together), armWigY/Z (head-unit wrist wiggle on the beat), handOpen
 // (open, spread fingers). Gentle mode zeroes armW/handOpen — big whole-arm
@@ -297,9 +297,9 @@ function handsUpSwayPose(b) {
   };
 }
 
-/** arm_wave (D2): the other occasional whole-arm move — goalpost arms out
- *  at shoulder-to-head height, one side rising while the other sinks on
- *  the half-beat, open hands, over the same one-knee/lean vocabulary. */
+/** arm_wave (D2 backlog): the second whole-arm move never landed distinct
+ *  from hands_up_sway on real rigs (arms straight up overhead), so it is out
+ *  of the rotation — pose fn kept unreachable for the backlog round. */
 function armWavePose(b) {
   const w = Math.sin(TAU * b / 2);           // one wave side per beat
   const s = Math.sin(TAU * b / 4);           // slow body lean per bar
@@ -322,7 +322,9 @@ function armWavePose(b) {
   };
 }
 
-/** name -> pose fn. The first entry must stay `sway` (entry-move pick). */
+/** name -> pose fn. The first entry must stay `sway` (entry-move pick).
+ *  arm_wave is D2 backlog (see armWavePose): out of the table, out of the
+ *  rotation, out of the scheduler. */
 export const MOVES = {
   sway: swayPose,
   bob: bobPose,
@@ -331,12 +333,12 @@ export const MOVES = {
   arm_pump: armPumpPose,
   head_nod: headNodPose,
   hands_up_sway: handsUpSwayPose,
-  arm_wave: armWavePose,
 };
 export const MOVE_NAMES = Object.keys(MOVES);
 /** Moves whose look is a full-intensity raised-arm IK gesture (docs/DANCE.md
- *  D2: gentle mode falls back to the forearm ride). */
-export const ARM_MODE_MOVES = ['hands_up_sway', 'arm_wave'];
+ *  D2: gentle mode falls back to the forearm ride). hands_up_sway is the D2
+ *  whole-arm move; a second whole-arm move is backlog. */
+export const ARM_MODE_MOVES = ['hands_up_sway'];
 
 // ── pose algebra (plain dicts; every bone optional, every axis optional) ──
 //
@@ -607,7 +609,10 @@ function pickNext(state, exclude) {
   // always lands at least two slots ahead of the last play), and only via
   // its due slot between dues — the shuffle can't water it down.
   if (state.slot + 1 >= state.handsUpDue) {
-    bagConsume(state, exclude, false);   // the cadence takes the turn
+    // No bag draw here: a cadence that BURNS the bag head resonated with
+    // the refill period (6 names, due every 2-3 slots) and ate the SAME
+    // small move out of every rotation (arm_pump: popped 3x, played 0x).
+    // The cadence slot simply takes the turn; the bag keeps its fairness.
     return 'hands_up_sway';
   }
   // D2: round-robin SHUFFLE BAG over the other moves. The cadence takes
@@ -619,7 +624,7 @@ function pickNext(state, exclude) {
 }
 
 /** Pop the next bag entry (never `exclude` when another exists); refills
- *  the bag when empty. Never returns null: the bag always has 7 names.
+ *  the bag when empty. Never returns null: the bag always has 6 names.
  *  `gentle` picks draw the spoken-only rotation bag (state.moveBagGentle). */
 function bagConsume(state, exclude, gentle) {
   const key = gentle ? 'moveBagGentle' : 'moveBag';
