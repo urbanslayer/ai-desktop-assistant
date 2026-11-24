@@ -454,7 +454,9 @@ const handsUpGates = (rig, s, t) => {
     const sgn = rg.arms[side].sideSign;
     const lat = ((ha.x - head.x) * lu[0] + (ha.z - head.z) * lu[2]) / hl;
     assert.ok(sgn * lat >= GATE.latHW[0] - 0.1 && sgn * lat <= GATE.latHW[1] + 0.1,
-      `${side} lateral ${(sgn * lat).toFixed(2)} hw outside 1-2 band at t=${t}`);
+      `${side} lateral ${(sgn * lat).toFixed(2)} hw outside 1-2 band at t=${t}`
+      + ` [armSway ${(s.armSway || 0).toFixed(3)} wigZ ${(s.armWig?.z || 0).toFixed(3)}`
+      + ` headDlat ${(((head.x - rg.head[0]) * lu[0] + (head.z - rg.head[2]) * lu[2]) / hl).toFixed(3)}]`);
   }
   const gap = handsW.left.distanceTo(handsW.right) / hl;
   assert.ok(gap >= GATE.handGapHW - 0.05, `hand gap ${gap.toFixed(2)} hw < 1 at t=${t}`);
@@ -836,7 +838,8 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
       if (g && g.length > 60) {
         const amp = (a) => Math.max(...a) - Math.min(...a);
         const r = (amp(g) + 1e-9) / (amp(arr) + 1e-9);
-        assert.ok(r <= 0.4, `${name} ${side}: gentle elbow ${(r * 100).toFixed(0)}% > 40%`);
+        assert.ok(r <= 0.4, `${name} ${side}: gentle elbow ${(r * 100).toFixed(0)}% `
+          + `(gentle amp ${amp(g).toFixed(3)} / full amp ${amp(arr).toFixed(3)}) > 40%`);
       }
     }
   }

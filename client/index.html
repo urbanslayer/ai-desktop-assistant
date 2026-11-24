@@ -631,8 +631,12 @@ import { solveHopLegs } from './js/legs.js';
         // DANCE.md D2: the raised-arm dance modes sweep hands near the
         // chin, 1.9 head-widths out (sway extreme) — fold that sweep into
         // the framing box so a dancing hand can never leave the canvas.
-        const dk = [{ t: 0, target: { ref: 'chin', unit: 'head', off: [1.9, 0.25, 0.35] } },
-          { t: 2, target: { ref: 'chin', unit: 'head', off: [1.9, 0.25, 0.35] } }];
+        const dk = [{ t: 0, target: { ref: 'chin', unit: 'head', off: [1.9, 0.25, 0.35] },
+          // elbow bends down/back — matches the raised-arm solve's pole; a
+          // pole-less key would sample with ik.js's neutral fallback.
+          pole: [0, -0.85, -0.35] },
+          { t: 2, target: { ref: 'chin', unit: 'head', off: [1.9, 0.25, 0.35] },
+            pole: [0, -0.85, -0.35] }];
         const envD = gestureEnvelope(rig, {
           dance_raise: { duration: 2, arms: { right: { keys: dk }, left: { keys: dk } } },
         }, { dance_raise: 2 });
@@ -1915,7 +1919,15 @@ import { solveHopLegs } from './js/legs.js';
     // The viewer 503s while the hub is still starting; keep asking until she's there.
     for (;;) {
       try { attach(await loadVRM('avatar.vrm')); break; }
-      catch { start.textContent = 'Waiting for her avatar...'; await new Promise((r) => setTimeout(r, 2000)); }
+      catch (e) {
+        // (attach() runs WHILE this module is still suspended at the await,
+        // so a bare `start.textContent` here TDZs on a startup throw and
+        // hides the real error: log it first, touch the DOM only if it is
+        // reachable already.)
+        if (CAPTURE) console.log('[load] avatar load failed:', (e && e.stack) || e);
+        try { start.textContent = 'Waiting for her avatar...'; } catch (_) { /* pre-init */ }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
     }
     feed(director.start(T()));
     loadCustomAnimations();   // custom keyframe list (docs/SELF_ANIMATION.md)
@@ -2107,6 +2119,8 @@ import { solveHopLegs } from './js/legs.js';
     let danceKneeAngRest = null; // interior knee angle (deg) per side, at rest
     let danceKneeFwdRest = null; // knee-forward-of-line (m) per side, at rest
     let danceFwd = null, danceFwdSrc = null;
+    const danceLegQA = { heelLiftM: { left: 0.0, right: 0.0 } };  // last frame
+    let danceHandLatRest = null;   // rest hand lateral (head widths, signed)
 
     function danceNode(b) {
       return motion._node(b) || (vrm && vrm.humanoid.getNormalizedBoneNode(b)) || null;
@@ -2135,6 +2149,27 @@ import { solveHopLegs } from './js/legs.js';
       danceFootRest = m;
       danceToeRest = Object.keys(tm).length ? tm : null;
       danceKneeAngRest = Object.keys(km).length ? km : null;
+      // rest hand lateral in head widths (signed): the raised-arm midline
+      // gate compares the live sign against this, so a rig whose arms hang
+      // slightly crossed grades its OWN side convention.
+      try {
+        const hl = (motion.rig && motion.rig.headLen) || 0.12;
+        const f0 = danceForwardDir();
+        const hd = danceNode('head');
+        if (f0 && hd) {
+          const hp = hd.getWorldPosition(new THREE.Vector3());
+          const rx = f0[2], rz = -f0[0];
+          const rl = Math.hypot(rx, rz) || 1;
+          const lm = {};
+          for (const side of ['left', 'right']) {
+            const hn = danceNode(side + 'Hand');
+            if (!hn) continue;
+            const p = hn.getWorldPosition(new THREE.Vector3()).sub(hp);
+            lm[side] = +((p.x * rx + p.z * rz) / rl / hl).toFixed(3);
+          }
+          if (Object.keys(lm).length) danceHandLatRest = lm;
+        }
+      } catch (e) { /* rig not ready — midline gate falls back to |lat| only */ }
       // REST knee-forward-of-line (m along the landmark forward): the bend
       // gate is DELTA against this, so a rig born with straight or slightly
       // back knees grades its own bend, not an absolute offset.
@@ -2289,6 +2324,8 @@ import { solveHopLegs } from './js/legs.js';
         for (const { side, leg, hipN, kneeN, footN, p0 } of plan) {
           const sol = solved[side];
           if (!sol) continue;
+          danceLegQA.heelLiftM[side] = sol.mode === 'planted'
+            ? +(sol.heelLiftM || 0).toFixed(4) : 0.0;
           // rest world directions read live BEFORE any write this frame
           const p1 = kneeN.getWorldPosition(new THREE.Vector3());
           const p2 = footN.getWorldPosition(new THREE.Vector3());
@@ -2546,6 +2583,78 @@ import { solveHopLegs } from './js/legs.js';
           faceInFront: faceBox ? (viewZ(w) > faceBox.faceViewZ ? 1 : 0) : null,
         };
       }
+      const d2 = (() => {
+        const hl = (motion.rig && motion.rig.headLen) || 0.12;
+        const rx = fwd[2], rz = -fwd[0];
+        const rl = Math.hypot(rx, rz) || 1;
+        const eye = [wp('eyeLeft'), wp('eyeRight')].filter(Boolean);
+        const sh = [wp('leftUpperArm'), wp('rightUpperArm')].filter(Boolean);
+        const eyeY = eye.length ? eye.reduce((a, p) => a + p[1], 0) / eye.length : null;
+        const shoulderY = sh.length ? sh.reduce((a, p) => a + p[1], 0) / sh.length : null;
+        const chestN = danceNode('chest') || danceNode('upperChest') || danceNode('hips');
+        const chestW = chestN ? chestN.getWorldPosition(new THREE.Vector3()) : null;
+        const o = {
+          raised: !!(s.armMode && s.armW > 0.99), armMode: s.armMode || null,
+          armW: +(s.armW || 0).toFixed(3),
+          headLenM: +hl.toFixed(4),
+          eyeY: eyeY == null ? null : +eyeY.toFixed(4),
+          shoulderY: shoulderY == null ? null : +shoulderY.toFixed(4),
+          handGapHeadW: handGapM != null ? +(handGapM / hl).toFixed(3) : null,
+          faceBoxWH: faceBox
+            ? [+(faceBox.x1 - faceBox.x0).toFixed(4), +(faceBox.y1 - faceBox.y0).toFixed(4)]
+            : null,
+          fingerBones: (() => {
+            let n = 0;
+            for (const s2 of ['left', 'right']) {
+              for (const f2 of ['Index', 'Middle', 'Ring', 'Pinky']) {
+                for (const p2 of ['Proximal', 'Intermediate', 'Distal']) {
+                  if (danceNode(`${s2}${f2}${p2}`)
+                      || (vrm.humanoid && vrm.humanoid.getNormalizedBoneNode
+                          && vrm.humanoid.getNormalizedBoneNode(
+                            `${s2}${f2}${p2}`))) n++;
+                }
+              }
+            }
+            return n;
+          })(),
+          sides: {},
+        };
+        if (!head) return o;
+        for (const side of ['left', 'right']) {
+          const e = {};
+          const w = handW[side];
+          if (w) {
+            const lat = ((w[0] - head[0]) * rx + (w[2] - head[2]) * rz) / rl / hl;
+            e.latHeadW = +lat.toFixed(3);
+            e.sideSignRest = danceHandLatRest ? (danceHandLatRest[side] || 0) : null;
+            const el = wp(side + 'LowerArm'), hp2 = wp(side + 'UpperArm');
+            e.handAboveElbowM = el ? +(w[1] - el[1]).toFixed(4) : null;
+            if (hp2 && el) {
+              const u = [hp2[0] - el[0], hp2[1] - el[1], hp2[2] - el[2]];
+              const v = [w[0] - el[0], w[1] - el[1], w[2] - el[2]];
+              const lu = Math.hypot(...u), lv = Math.hypot(...v);
+              e.elbowBendDeg = (lu > 1e-4 && lv > 1e-4)
+                ? +(Math.acos(Math.max(-1, Math.min(1,
+                    (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (lu * lv))))
+                  * 57.29577951308232).toFixed(2) : null;
+            }
+            e.behindTorsoM = chestW
+              ? +(((w[0] - chestW[0]) * fwd[0] + (w[1] - chestW[1]) * fwd[1]
+                  + (w[2] - chestW[2]) * fwd[2]) / hl).toFixed(3) : null;
+          }
+          const ka = danceKneeAngleDeg(side);
+          e.kneeBendDeg = ka == null ? null : +(180 - ka).toFixed(2);
+          e.kneeDriveDeg = +((s.kneeFlex[side] || 0) * 57.29577951308232).toFixed(2);
+          const toeN = danceNode(side + 'Toes'), tr = danceToeRest && danceToeRest[side];
+          e.toeDriftM = (toeN && tr)
+            ? +Math.hypot(...vrm.scene.worldToLocal(
+                toeN.getWorldPosition(new THREE.Vector3())).toArray()
+                .map((v, i) => v - tr[i])).toFixed(4) : null;
+          e.heelLiftM = danceLegQA.heelLiftM[side];
+          o.sides[side] = e;
+        }
+        return o;
+      })();
       return {
         on: danceSt.on, weight: +s.weight.toFixed(3),
         status: danceSt.status, busy: danceSt.busy,
@@ -2561,7 +2670,7 @@ import { solveHopLegs } from './js/legs.js';
           leftUpperLeg: dev('leftUpperLeg'), rightUpperLeg: dev('rightUpperLeg'),
           leftLowerLeg: dev('leftLowerLeg'), rightLowerLeg: dev('rightLowerLeg'),
         },
-        feet, knees, hands, handGapM,
+        feet, knees, hands, handGapM, d2,
         headTravelM: +p2p.toFixed(4),                       // 3D (visibility gate)
         headTravelPct: (head && standingM) ? +((p2p / standingM) * 100).toFixed(2) : null,
         headTravelYM: +p2pY.toFixed(4),

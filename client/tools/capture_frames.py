@@ -867,8 +867,18 @@ def evaluate_dance_gates(outdir, rig=None):
         nk = ax(a.get("neck"))
         full = (not busy) and w > 0.9 and bool(qa.get("on"))
         deep_dip = full and (qa.get("hipsY") or 0.0) <= -0.02
-        drift = max(((f or {}).get("driftM") or 0.0)
-                    for f in (qa.get("feet") or {}).values() or [{}])
+        # D2 metric: the TOE landmark drift (docs: "foot stays planted (toe
+        # drift <= 1.5 cm; heel lift up to 3 cm allowed)"). The foot BONE
+        # world spot legitimately travels with an allowed heel lift, so the
+        # gate uses the toe when the rig has the landmark, else D1 foot drift.
+        d2s0 = (qa.get("d2") or {}).get("sides") or {}
+
+        def _drift(side):
+            toe = (d2s0.get(side) or {}).get("toeDriftM")
+            if toe is not None:
+                return float(toe)
+            return float(((qa.get("feet") or {}).get(side) or {}).get("driftM") or 0.0)
+        drift = max(_drift(s_) for s_ in ("left", "right"))
         if full and drift > 0.015 + 1e-3:
             bad.append(f"footDrift={drift:.3f}m")
         nd = qa.get("ndcMarkers") or {}
@@ -919,6 +929,78 @@ def evaluate_dance_gates(outdir, rig=None):
                 if deep_dip and d < 0.005:
                     bad.append(f"{side}knee-no-forward-bend({d}m at dip)")
         up_max = lo_max = 0.0
+        # ── D2 world gates (docs/DANCE.md "Round D2"), from qa.d2 — the
+        # page's raised-arm / one-knee landmark numbers ──
+        d2 = qa.get("d2") or {}
+        d2s = d2.get("sides") or {}
+        raised = bool(d2.get("raised")) and full
+        d2_cols = {"latLo": 9.0, "latHi": 0.0, "bendLo": 999.0, "bendHi": 0.0,
+                   "toe": 0.0, "heel": 0.0, "gapHw": 9.0,
+                   "fingers": d2.get("fingerBones")}
+        for side in ("left", "right"):
+            e = d2s.get(side) or {}
+            if raised and e:
+                hw = (hands.get(side) or {}).get("world")
+                sy, ey = d2.get("shoulderY"), d2.get("eyeY")
+                if hw and sy is not None and hw[1] < sy - 0.02:
+                    bad.append(f"{side}Hand-below-shoulder(y={hw[1]:.3f}<{sy:.3f})")
+                if hw and ey is not None and hw[1] > ey + 0.02:
+                    bad.append(f"{side}Hand-above-eyes(y={hw[1]:.3f}>{ey:.3f})")
+                lat = e.get("latHeadW")
+                if lat is not None:
+                    a_l = abs(lat)
+                    d2_cols["latLo"] = min(d2_cols["latLo"], a_l)
+                    d2_cols["latHi"] = max(d2_cols["latHi"], a_l)
+                    if not 1.0 - 0.05 <= a_l <= 2.0 + 0.05:
+                        bad.append(f"{side}Hand-lat={lat:.2f}hw outside 1-2hw")
+                    sgn = e.get("sideSignRest")
+                    if sgn and lat * (1 if sgn > 0 else -1) < 0.05:
+                        bad.append(f"{side}Hand-midline-cross(lat={lat:.2f} rest={sgn})")
+                bd = e.get("elbowBendDeg")
+                if bd is not None:
+                    d2_cols["bendLo"] = min(d2_cols["bendLo"], bd)
+                    d2_cols["bendHi"] = max(d2_cols["bendHi"], bd)
+                    if not 70.0 - 2.0 <= bd <= 120.0 + 2.0:
+                        bad.append(f"{side}Elbow-bend={bd:.1f}deg outside 70-120")
+                ab = e.get("handAboveElbowM")
+                if ab is not None and ab < -0.005:
+                    bad.append(f"{side}Hand-below-elbow({ab}m)")
+                bt = e.get("behindTorsoM")
+                if bt is not None and bt < -0.5:
+                    bad.append(f"{side}Hand-behind-torso({bt}hw behind chest)")
+                hd2 = hands.get(side) or {}
+                wh = d2.get("faceBoxWH") or [0.12, 0.16]
+                need = 0.10 * 0.5 * (wh[0] + wh[1])
+                fc2 = hd2.get("faceClearNdc")
+                if (hd2.get("faceInside") and hd2.get("faceInFront")
+                        and (fc2 is None or fc2 < need)):
+                    bad.append(f"{side}Hand-in-face+10%(clear={fc2}<{need:.3f})")
+            kd, kb = e.get("kneeDriveDeg"), e.get("kneeBendDeg")
+            td, hl2 = e.get("toeDriftM"), e.get("heelLiftM") or 0.0
+            if full and not busy:
+                d2_cols["toe"] = max(d2_cols["toe"], td or 0.0)
+                d2_cols["heel"] = max(d2_cols["heel"], hl2)
+                if td is not None and td > 0.015 + 1e-3:
+                    bad.append(f"{side}Toe-drift={td:.3f}m>1.5cm")
+                if hl2 > 0.03 + 1e-3:
+                    bad.append(f"{side}Heel-lift={hl2:.3f}m>3cm")
+            if full and not busy and kb is not None and kd is not None:
+                if kd >= 15.0:
+                    if not 15.0 - 1.0 <= kb <= 45.0 + 1.0:
+                        bad.append(f"{side}Knee-bent={kb:.1f}deg (drive {kd:.1f}) "
+                                   f"outside 15-45")
+                elif kd < 2.0:
+                    oth = (d2s.get("right" if side == "left" else "left")
+                           or {}).get("kneeDriveDeg") or 0.0
+                    if oth >= 15.0 and kb > 9.0:
+                        bad.append(f"{side}Knee-quiet-side={kb:.1f}deg >8 "
+                                   f"(other side driven)")
+        if raised:
+            gph = d2.get("handGapHeadW")
+            if gph is not None:
+                d2_cols["gapHw"] = min(d2_cols["gapHw"], gph)
+                if gph < 1.0 - 0.05:
+                    bad.append(f"handGap={gph:.2f}hw<1hw")
         for side in ("left", "right"):
             for kind, key in (("upperArm", f"{side}UpperArm"), ("forearm", f"{side}LowerArm")):
                 v = math.sqrt(sum(x * x for x in ax(a.get(key))))
@@ -931,7 +1013,9 @@ def evaluate_dance_gates(outdir, rig=None):
             row = per_move.setdefault(mv, {
                 "frames": 0, "travel": 0.0, "travelY": 0.0, "hipsY": 0.0,
                 "up": 0.0, "lo": 0.0, "tor": None, "face": None, "gap": None,
-                "drift": 0.0, "ndc": 9.0, "kneeD": None})
+                "drift": 0.0, "ndc": 9.0, "kneeD": None,
+                "raised": 0, "lat": None, "bend": None, "toe": 0.0,
+                "heel": 0.0, "gapHw": None, "fingers": d2_cols["fingers"]})
             r = row
             r["frames"] += 1
             r["travel"] = max(r["travel"], travel or 0.0)
@@ -946,6 +1030,21 @@ def evaluate_dance_gates(outdir, rig=None):
                            ("kneeD", knee_min_delta)):
                 if v2 is not None:
                     r[k2] = v2 if r[k2] is None else min(r[k2], v2)
+            if raised:
+                r["raised"] += 1
+            if d2_cols["latLo"] < 9.0:
+                r["lat"] = ([d2_cols["latLo"], d2_cols["latHi"]] if r["lat"] is None
+                            else [min(r["lat"][0], d2_cols["latLo"]),
+                                  max(r["lat"][1], d2_cols["latHi"])])
+            if d2_cols["bendLo"] < 999.0:
+                r["bend"] = ([d2_cols["bendLo"], d2_cols["bendHi"]] if r["bend"] is None
+                             else [min(r["bend"][0], d2_cols["bendLo"]),
+                                   max(r["bend"][1], d2_cols["bendHi"])])
+            r["toe"] = max(r["toe"], d2_cols["toe"])
+            r["heel"] = max(r["heel"], d2_cols["heel"])
+            if d2_cols["gapHw"] < 9.0:
+                r["gapHw"] = (d2_cols["gapHw"] if r["gapHw"] is None
+                              else min(r["gapHw"], d2_cols["gapHw"]))
         fails += len(bad)
         print(f"[dance-gate] t={t:6.2f}s on={int(bool(qa.get('on')))} "
               f"w={w:.3f} st={qa.get('status')} busy={int(busy)} "
@@ -975,7 +1074,16 @@ def evaluate_dance_gates(outdir, rig=None):
               f"forearmMax={r['lo']:.3f} handTorsoClearMin={fmt(r['tor'])} "
               f"handFaceClearMinNdc={fmt(r['face'])} handGapMin={fmt(r['gap'])} "
               f"footDriftMax={r['drift'] * 100:.2f}cm kneeFwdDeltaMin={fmt(r['kneeD'])} "
-              f"ndcMarginMin={r['ndc']:.3f}")
+              f"ndcMarginMin={r['ndc']:.3f} "
+              f"raisedFrames={r['raised']} "
+              + (f"latHw=[{r['lat'][0]:.2f},{r['lat'][1]:.2f}]"
+                 if r["lat"] else "latHw=n/a"))
+        print(f"[dance-table2] rig={rig or '?'} move={mv} "
+              + (f"elbowBendDeg=[{r['bend'][0]:.1f},{r['bend'][1]:.1f}]"
+                 if r["bend"] else "elbowBendDeg=n/a"))
+        print(f"[dance-table2b] rig={rig or '?'} move={mv} "
+              f"toeDriftMax={r['toe'] * 100:.2f}cm heelLiftMax={r['heel'] * 100:.2f}cm "
+              f"handGapHwMin={fmt(r['gapHw'], 2)} fingerBones={r['fingers']}")
     return fails
 
 

@@ -391,7 +391,10 @@ export function sampleArm(side, track, t, rig, { loop = false, duration = Infini
   if (w < 1e-4) return { w: 0, target: null, pole: null, hand: null };
   const shape = a.target || b.target;
   const target = lerp3(a.target || shape, b.target || shape, u);
-  const pole = lerp3(norm(a.pole || b.pole), norm(b.pole || a.pole), u);
+  // pole fallback mirrors solveTwoBoneIK's own default: a track whose keys
+  // carry no pole (the D2 framing envelope sample) must not crash the page
+  const pole = lerp3(norm(a.pole || b.pole || [0, 0, -1]),
+                     norm(b.pole || a.pole || [0, 0, -1]), u);
   const hand = (a.hand || b.hand) ? lerp3(a.hand || b.hand, b.hand || a.hand, u) : null;
   const oscs = track.osc ? (Array.isArray(track.osc) ? track.osc : [track.osc]) : [];
   for (const o of oscs) {

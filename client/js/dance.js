@@ -281,7 +281,13 @@ function handsUpSwayPose(b) {
     armWigY: 0.16 * Math.sin(TAU * b + 1.1), // wrist wiggle on the beat —
     armWigZ: 0.16 * Math.sin(TAU * b),       // keeps world elbow travel
                                              // >= 0.25 rad in EVERY bar
-    elbowL: 0.35 * Math.sin(TAU * b), elbowR: -0.35 * Math.sin(TAU * b),
+    elbowL: 0.35 * Math.sin(TAU * b),  // offset keeps the whole swing
+    elbowR: -0.35 * Math.sin(TAU * b),  // inside the flex gate band;
+                                             // amplitude is the world elbow
+                                             // travel margin over gentle
+                                             // (hands now ride the head, so
+                                             // the swing must come from the
+                                             // elbow itself)
     kneeL: bendRight ? 0 : knee, kneeR: bendRight ? knee : 0,
     hipsX: 0.058 * s,                         // full width the D2 gate allows
     hips: { z: 0.04 * s },

@@ -48,7 +48,9 @@ const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 export const ARM_MODE_TARGETS = {
   hands_up_sway: {
     betaDeg: 95, latHw: 1.45, latMinHw: 1.10, latMaxHw: 1.85,
-    yHead: -0.38, fwdHead: 0.34, swayHw: 0.32, wigYHw: 0.10,
+    // big on-beat hand sink/raise: it is the world elbow-travel margin over
+    // gentle (vertical, so it never touches the 1-2 head-width lat gate)
+    yHead: -0.38, fwdHead: 0.34, swayHw: 0.32, wigYHw: 0.8,
     pole: [1.0, -0.35, -0.15],
   },
   arm_wave: {
@@ -223,6 +225,19 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
   if (w <= 1e-3) return false;
   const raw = danceArmTargets(rig, mode, { armSway: p.armSway || 0, armWig: { y: 0, z: 0 } });
   if (!raw) return false;
+  // Hands ride THIS frame's head, not the attach-time rest head: the
+  // groove's sway/yaw moves the head up to ±0.15 m and the docs lat gate
+  // ("1-2 head-widths from the head centre") is measured against the live
+  // head. The head position is a pure function of the same sample, so the
+  // solve stays stateless (docs D2 design rule — no cross-frame carry).
+  const headN = node('head');
+  if (headN && rig.head) {
+    const hp = headN.getWorldPosition(new THREE.Vector3()).toArray();
+    const hD = [hp[0] - rig.head[0], hp[1] - rig.head[1], hp[2] - rig.head[2]];
+    for (const side of ['right', 'left']) {
+      if (raw[side]) raw[side].target = add(raw[side].target, hD);
+    }
+  }
   const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
   const solved = {};
   const wig = p.armWig || { y: 0, z: 0 };

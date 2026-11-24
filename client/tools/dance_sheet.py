@@ -26,7 +26,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 PHASES = [0.0, 0.25, 0.5, 0.75]
-LABEL_H = 74
+LABEL_H = 96   # 3 D1 lines + 1 D2 line (blank when the frame predates D2 QA)
 
 
 def load_frames(d: Path):
@@ -90,6 +90,19 @@ def tile_for(f):
     ndc = min([1 - max(abs(v[0]), abs(v[1])) for v in nd.values() if v] or [float("nan")])
     d = ImageDraw.Draw(im)
     d.rectangle([0, 0, im.width, LABEL_H], fill=(12, 12, 18))
+    d2 = qa.get("d2") or {}
+    d2s = (d2.get("sides") or {})
+    d2ln = ""
+    if d2s:
+        def s2(side, k):
+            return (d2s.get(side) or {}).get(k)
+        d2ln = (f"D2 lat=({s2('left', 'latHeadW')},{s2('right', 'latHeadW')})hw "
+                f"elbow=({s2('left', 'elbowBendDeg')},{s2('right', 'elbowBendDeg')})° "
+                f"gap={d2.get('handGapHeadW')}hw "
+                f"knee=({s2('left', 'kneeBendDeg')},{s2('right', 'kneeBendDeg')})° "
+                f"heel=({s2('left', 'heelLiftM')},{s2('right', 'heelLiftM')})m "
+                f"toe=({s2('left', 'toeDriftM')},{s2('right', 'toeDriftM')})m "
+                f"fingers={d2.get('fingerBones')}")
     lines = [
         f"{png.name.split('-t')[1][:6] if '-t' in png.name else png.name}  "
         f"move={qa.get('move')}{'(pin)' if qa.get('forcedMove') else ''} "
@@ -99,6 +112,7 @@ def tile_for(f):
         f"torsoClr={min(tc) if tc else 'n/a'} faceClr={min(fc) if fc else 'n/a'} "
         f"gap={qa.get('handGapM')} arm=({mag('leftUpperArm'):.2f},"
         f"{mag('leftLowerArm'):.2f}) status={qa.get('status')}",
+        d2ln,
     ]
     for i, ln in enumerate(lines):
         d.text((6, 4 + i * 22), ln, fill=(120, 230, 160))
