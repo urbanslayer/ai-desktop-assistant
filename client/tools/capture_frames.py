@@ -962,6 +962,54 @@ def evaluate_dance_gates(outdir, rig=None):
                     d2_cols["bendHi"] = max(d2_cols["bendHi"], bd)
                     if not 70.0 - 2.0 <= bd <= 120.0 + 2.0:
                         bad.append(f"{side}Elbow-bend={bd:.1f}deg outside 70-120")
+                # D2 forearm DIRECTION (docs "Round D2"): on the raised-arm
+                # moves the elbow->hand vector must point UP — <=30 deg from
+                # vertical (2 deg margin) and its component along the rig's
+                # own forward <= 0.40 of the forearm length (0.42 margin).
+                # The numeric gates PASSED the Jahoda capture where the
+                # forearms pointed at the camera; this is the gate that
+                # catches it.
+                mode = d2.get("armMode")
+                if mode in ("hands_up_sway", "arm_wave"):
+                    fu = e.get("forearmUpDeg")
+                    if fu is not None:
+                        d2_cols["upDeg"] = max(d2_cols.get("upDeg", 0.0), fu)
+                        if fu > 32.0:
+                            bad.append(
+                                f"{side}Forearm-tilt={fu:.1f}deg>30 from vertical")
+                    ff = e.get("forearmFwdFrac")
+                    if ff is not None:
+                        d2_cols["fwdFrac"] = max(d2_cols.get("fwdFrac", -9.0), ff)
+                        if ff > 0.42:
+                            bad.append(
+                                f"{side}Forearm-forward={ff:.2f}>0.40 of length")
+                if mode == "arm_wave":
+                    # wave: hands OUT past shoulder-tip + 0.5 head-widths
+                    # from the body MIDLINE (head-relative lat hides an
+                    # in-chest hand under a torso lean), not in front.
+                    lmw = e.get("latMidHeadW")
+                    shalf = d2.get("shoulderHalfHeadW") or 0.9
+                    if lmw is not None:
+                        d2_cols["midLat"] = min(d2_cols.get("midLat", 99.0),
+                                                abs(lmw))
+                        if abs(lmw) < shalf + 0.5 - 0.05:
+                            bad.append(f"{side}Wave-lat={lmw:.2f}hw from midline "
+                                       f"< shoulder-half {shalf:.2f}+0.5")
+                # raised-move FINGERS: visible spread vs this rig's own
+                # rest (>= 15 deg wider) and no added curl (VRM 0.x finger
+                # axes are mirrored — measure the rig, never assume a sign)
+                if d2.get("fingerBones") and mode in ("hands_up_sway", "arm_wave"):
+                    sp, sp0 = e.get("fingerSpreadDeg"), e.get("fingerSpreadRestDeg")
+                    st, st0 = (e.get("fingerStraightDeg"),
+                               e.get("fingerStraightRestDeg"))
+                    if sp is not None and sp0 is not None:
+                        d2_cols["spread"] = min(d2_cols.get("spread", 999.0),
+                                                sp - sp0)
+                        if sp < sp0 + 14.0:
+                            bad.append(f"{side}Finger-spread={sp:.1f}deg < rest "
+                                       f"{sp0:.1f}+15 (hand not open)")
+                    if st is not None and st0 is not None and st < st0 - 10.0:
+                        bad.append(f"{side}Finger-curl={st:.1f}deg vs rest {st0:.1f}")
                 ab = e.get("handAboveElbowM")
                 if ab is not None and ab < -0.005:
                     bad.append(f"{side}Hand-below-elbow({ab}m)")
@@ -1019,7 +1067,9 @@ def evaluate_dance_gates(outdir, rig=None):
                 "up": 0.0, "lo": 0.0, "tor": None, "face": None, "gap": None,
                 "drift": 0.0, "ndc": 9.0, "kneeD": None,
                 "raised": 0, "lat": None, "bend": None, "toe": 0.0,
-                "heel": 0.0, "gapHw": None, "fingers": d2_cols["fingers"]})
+                "heel": 0.0, "gapHw": None, "fingers": d2_cols["fingers"],
+                "upDeg": None, "fwdFrac": None, "midLat": None,
+                "spread": None})
             r = row
             r["frames"] += 1
             r["travel"] = max(r["travel"], travel or 0.0)
@@ -1049,6 +1099,18 @@ def evaluate_dance_gates(outdir, rig=None):
             if d2_cols["gapHw"] < 9.0:
                 r["gapHw"] = (d2_cols["gapHw"] if r["gapHw"] is None
                               else min(r["gapHw"], d2_cols["gapHw"]))
+            if "upDeg" in d2_cols:
+                r["upDeg"] = (d2_cols["upDeg"] if r["upDeg"] is None
+                              else max(r["upDeg"], d2_cols["upDeg"]))
+            if "fwdFrac" in d2_cols:
+                r["fwdFrac"] = (d2_cols["fwdFrac"] if r["fwdFrac"] is None
+                                else max(r["fwdFrac"], d2_cols["fwdFrac"]))
+            if "midLat" in d2_cols:
+                r["midLat"] = (d2_cols["midLat"] if r["midLat"] is None
+                               else min(r["midLat"], d2_cols["midLat"]))
+            if "spread" in d2_cols:
+                r["spread"] = (d2_cols["spread"] if r["spread"] is None
+                               else min(r["spread"], d2_cols["spread"]))
         fails += len(bad)
         print(f"[dance-gate] t={t:6.2f}s on={int(bool(qa.get('on')))} "
               f"w={w:.3f} st={qa.get('status')} busy={int(busy)} "
@@ -1088,6 +1150,11 @@ def evaluate_dance_gates(outdir, rig=None):
         print(f"[dance-table2b] rig={rig or '?'} move={mv} "
               f"toeDriftMax={r['toe'] * 100:.2f}cm heelLiftMax={r['heel'] * 100:.2f}cm "
               f"handGapHwMin={fmt(r['gapHw'], 2)} fingerBones={r['fingers']}")
+        print(f"[dance-table2c] rig={rig or '?'} move={mv} "
+              f"forearmUpDegMax={fmt(r['upDeg'], 1)} "
+              f"forearmFwdFracMax={fmt(r['fwdFrac'], 2)} "
+              f"waveMidLatMin={fmt(r['midLat'], 2)} "
+              f"fingerSpreadAboveRestMin={fmt(r['spread'], 1)}")
     return fails
 
 

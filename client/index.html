@@ -2121,6 +2121,34 @@ import { solveHopLegs } from './js/legs.js';
     let danceFwd = null, danceFwdSrc = null;
     const danceLegQA = { heelLiftM: { left: 0.0, right: 0.0 } };  // last frame
     let danceHandLatRest = null;   // rest hand lateral (head widths, signed)
+    let danceFingerRest = null;    // rest finger spread/straightness per hand
+
+    function danceFingerQA(side) {
+      // index<->pinky tip spread about the wrist, and the middle-finger
+      // chain angle (180 = straight). VRM 0.x rigs expose the same
+      // normalized bone names, so this measures the RIG, not a convention.
+      const wrist = danceNode(side + 'Hand');
+      if (!wrist) return null;
+      const p = (b) => {
+        const n = danceNode(side + b);
+        return n ? n.getWorldPosition(new THREE.Vector3()) : null;
+      };
+      const o = wrist.getWorldPosition(new THREE.Vector3());
+      const ang = (a, v, c) => {
+        const u = a.clone().sub(v), w2 = c.clone().sub(v);
+        const lu = u.length(), lw = w2.length();
+        if (lu < 1e-4 || lw < 1e-4) return null;
+        return +(Math.acos(Math.max(-1, Math.min(1, u.dot(w2) / (lu * lw))))
+          * 57.29577951308232).toFixed(2);
+      };
+      const ti = p('IndexDistal'), tp = p('PinkyDistal');
+      const spreadDeg = (ti && tp) ? ang(ti, o, tp) : null;
+      const m1 = p('MiddleProximal'), m2 = p('MiddleIntermediate'),
+            m3 = p('MiddleDistal');
+      const straightDeg = (m1 && m2 && m3) ? ang(m1, m2, m3) : null;
+      return spreadDeg == null && straightDeg == null
+        ? null : { spreadDeg, straightDeg };
+    }
 
     function danceNode(b) {
       return motion._node(b) || (vrm && vrm.humanoid.getNormalizedBoneNode(b)) || null;
@@ -2170,6 +2198,17 @@ import { solveHopLegs } from './js/legs.js';
           if (Object.keys(lm).length) danceHandLatRest = lm;
         }
       } catch (e) { /* rig not ready — midline gate falls back to |lat| only */ }
+      // rest finger spread/straightness: the raised-move finger gates grade
+      // the DELTA against this rig's own rest, never an absolute pose.
+      try {
+        vrm.scene.updateMatrixWorld(true);
+        const fm = {};
+        for (const side of ['left', 'right']) {
+          const v = danceFingerQA(side);
+          if (v) fm[side] = v;
+        }
+        if (Object.keys(fm).length) danceFingerRest = fm;
+      } catch (e) { /* no fingers — finger gates skip */ }
       // REST knee-forward-of-line (m along the landmark forward): the bend
       // gate is DELTA against this, so a rig born with straight or slightly
       // back knees grades its own bend, not an absolute offset.
@@ -2600,6 +2639,9 @@ import { solveHopLegs } from './js/legs.js';
           eyeY: eyeY == null ? null : +eyeY.toFixed(4),
           shoulderY: shoulderY == null ? null : +shoulderY.toFixed(4),
           handGapHeadW: handGapM != null ? +(handGapM / hl).toFixed(3) : null,
+          shoulderHalfHeadW: sh.length === 2
+            ? +(Math.hypot(sh[0][0] - sh[1][0], sh[0][1] - sh[1][1],
+                           sh[0][2] - sh[1][2]) / 2 / hl).toFixed(3) : null,
           faceBoxWH: faceBox
             ? [+(faceBox.x1 - faceBox.x0).toFixed(4), +(faceBox.y1 - faceBox.y0).toFixed(4)]
             : null,
@@ -2629,6 +2671,35 @@ import { solveHopLegs } from './js/legs.js';
             e.sideSignRest = danceHandLatRest ? (danceHandLatRest[side] || 0) : null;
             const el = wp(side + 'LowerArm'), hp2 = wp(side + 'UpperArm');
             e.handAboveElbowM = el ? +(w[1] - el[1]).toFixed(4) : null;
+            // forearm DIRECTION gate (docs D2): the elbow->hand vector must
+            // point UP (angle from world vertical) and must not lean far
+            // FORWARD in the rig's own frame (the Jahoda failure: forearms
+            // pointed at the camera, hands at chin height).
+            if (el) {
+              const dv = [w[0] - el[0], w[1] - el[1], w[2] - el[2]];
+              const lv = Math.hypot(...dv);
+              if (lv > 1e-4) {
+                e.forearmUpDeg = +(Math.acos(Math.max(-1, Math.min(1,
+                  dv[1] / lv))) * 57.29577951308232).toFixed(2);
+                e.forearmFwdFrac = +((dv[0] * fwd[0] + dv[1] * fwd[1]
+                  + dv[2] * fwd[2]) / lv).toFixed(3);
+              }
+            }
+            // arm_wave lateral from the shoulder MIDLINE (not the head —
+            // a torso lean moves the head and hides an in-chest hand).
+            if (sh.length === 2) {
+              const mx = (sh[0][0] + sh[1][0]) / 2, mz = (sh[0][2] + sh[1][2]) / 2;
+              e.latMidHeadW = +(((w[0] - mx) * rx + (w[2] - mz) * rz) / rl / hl)
+                .toFixed(3);
+              e.handY = +w[1].toFixed(4);
+            }
+            const fg = danceFingerQA(side), fr = danceFingerRest && danceFingerRest[side];
+            if (fg) {
+              e.fingerSpreadDeg = fg.spreadDeg;
+              e.fingerSpreadRestDeg = fr ? fr.spreadDeg : null;
+              e.fingerStraightDeg = fg.straightDeg;
+              e.fingerStraightRestDeg = fr ? fr.straightDeg : null;
+            }
             if (hp2 && el) {
               const u = [hp2[0] - el[0], hp2[1] - el[1], hp2[2] - el[2]];
               const v = [w[0] - el[0], w[1] - el[1], w[2] - el[2]];
