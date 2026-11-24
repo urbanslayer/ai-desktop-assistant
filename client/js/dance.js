@@ -319,7 +319,9 @@ export function danceState({ seed = 1, bpm = 112 } = {}) {
  * fresh dance (fully stopped before) always re-enters on `sway` or `bob`.
  */
 export function setOn(state, on, bpm, now) {
-  if (Number.isFinite(+bpm)) state.bpm = clamp(+bpm, BPM_MIN, BPM_MAX);
+  // bpm <= 0 / junk = "no tempo in this command" (a bare tray toggle) —
+  // keep the current tempo; any REAL number is clamped, never trusted raw.
+  if (Number.isFinite(+bpm) && +bpm > 0) state.bpm = clamp(+bpm, BPM_MIN, BPM_MAX);
   on = !!on;
   if (on === state.on) return state;
   state.on = on;

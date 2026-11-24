@@ -154,7 +154,7 @@
     import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
     import { Director } from './js/director.js';
     import { GESTURES, vowelWeights, IK_ARM_GESTURES } from './js/gestures.js';
-    import { gestureEnvelope } from './js/ik.js';
+    import { gestureEnvelope, quatFromFrames } from './js/ik.js';
 // Groove engine (docs/DANCE.md D1) — pure; the page owns the stage below.
 import {
   danceState, setOn as danceSetOn, setStatus as danceSetStatus,
@@ -2106,7 +2106,8 @@ import { solveHopLegs } from './js/legs.js';
     function danceFrame() {
       if (!vrm) return;
       const now = T();
-      danceSetBusy(danceSt, danceBusyNow(), now);
+      const busyNow = danceBusyNow();
+      danceSetBusy(danceSt, busyNow, now);
       if (!danceSt.on && !danceLive) return;  // asleep: bones belong to motion
       const s = danceSample(danceSt, now);
       danceLastSample = s;
@@ -2140,35 +2141,72 @@ import { solveHopLegs } from './js/legs.js';
         if (!motion.walkActive) hips.position.y = rp.y + s.hipsY;
       }
       // 3) the dip bends the planted legs (docs/SELF_ANIMATION.md "Hops
-      // bend the legs"): the same solveHopLegs path as the props hop.
-      const legs = motion.rig && motion.rig.legs, legRest = pose._legRest;
-      if (s.hipsY < -1e-4 && legs && legRest) {
+      // bend the legs"): the exact solveHopLegs path pose.js's props hop
+      // uses — solve directions/pole from rest world spots + the live hip,
+      // write rest-relative, feet stay planted and flat.
+      // Feet stay planted whenever the DANCED pelvis deviates from rest —
+      // hips roll/yaw move the hip joints too, so a dip-less groove frame
+      // still needs the planted solve (same rule js/dance.test.js proves).
+      // Walk and pose (grab/sit) OWN the legs — release the plant to them.
+      // A mere busy GESTURE does not: the groove still tilts the pelvis for
+      // 0.3 s under the fade, and dropping the legs mid-fade would swing the
+      // planted feet on the hip arc.
+      const legsBusy = !!(motion.walkActive || (pose && (pose.active || pose.sitState)));
+      const legRest = pose._legRest;
+      const danced = Math.abs(s.hipsY) > 1e-4 || Math.abs(s.hipsX) > 1e-4
+                     || !!s.offsets.hips;
+      if (danced && legRest && !legsBusy) {
         vrm.scene.updateMatrixWorld(true);
         const fwd = danceForwardDir();
-        const map = {};
+        const legs = {}, plan = [];
         for (const side of ['left', 'right']) {
+          const leg = legRest[side];
           const hipN = danceNode(side + 'UpperLeg');
-          if (!hipN || !legRest[side]) continue;
-          map[side] = {
-            hip: legRest[side].hip, knee: legRest[side].knee,
-            ankle: legRest[side].ankle,
-            hipLive: hipN.getWorldPosition(_danceV).toArray(),
-          };
+          const kneeN = danceNode(side + 'LowerLeg');
+          const footN = danceNode(side + 'Foot');
+          if (!leg || !hipN || !kneeN || !footN) continue;  // rig w/o the bone
+          const p0 = hipN.getWorldPosition(new THREE.Vector3());
+          plan.push({ side, leg, hipN, kneeN, footN, p0 });
+          legs[side] = { hip: leg.hip, knee: leg.knee, ankle: leg.ankle,
+                         hipLive: [p0.x, p0.y, p0.z] };  // root on the ACTUAL hip
         }
-        const solved = solveHopLegs({ legs: map, forward: fwd,
+        const solved = solveHopLegs({ legs, forward: fwd,
                                       hipsY: Math.min(s.hipsY, -0.012) });
         let wrote = false;
-        for (const side of ['left', 'right']) {
+        for (const { side, leg, hipN, kneeN, footN, p0 } of plan) {
           const sol = solved[side];
           if (!sol) continue;
-          for (const [key, q] of Object.entries(sol)) {
-            const n = danceNode(side + key);
-            const rest = motion._rest.get(side + key);
-            if (!n || !rest) continue;
-            // twist-locked: solved from the rest chain, composed the same way
-            n.quaternion.copy(rest).multiply(_danceQ.set(q.x, q.y, q.z, q.w));
-            wrote = true;
+          // rest world directions read live BEFORE any write this frame
+          const p1 = kneeN.getWorldPosition(new THREE.Vector3());
+          const p2 = footN.getWorldPosition(new THREE.Vector3());
+          const u0 = p1.clone().sub(p0).normalize();
+          const w0 = p2.clone().sub(p1).normalize();
+          const hipW = hipN.getWorldQuaternion(new THREE.Quaternion());
+          const kneeW = kneeN.getWorldQuaternion(new THREE.Quaternion());
+          let qH, qK;
+          const fr = leg.frame;
+          if (fr && sol.pole) {
+            // twist-locked absolute orientation (ik.js quatFromFrames — the
+            // same rule as the hop/grabs; keeps the bend plane anatomical)
+            const rH = new THREE.Quaternion().fromArray(
+              quatFromFrames(fr.d0Thigh, fr.r0Thigh, sol.thighDir, sol.pole));
+            const rK = new THREE.Quaternion().fromArray(
+              quatFromFrames(fr.d0Shin, fr.r0Shin, sol.shinDir, sol.pole));
+            qH = rH.multiply(new THREE.Quaternion().fromArray(fr.q0ThighW));
+            qK = rK.multiply(new THREE.Quaternion().fromArray(fr.q0ShinW));
+          } else {
+            qH = new THREE.Quaternion()
+              .setFromUnitVectors(u0, new THREE.Vector3().fromArray(sol.thighDir))
+              .multiply(hipW);
+            qK = new THREE.Quaternion()
+              .setFromUnitVectors(w0, new THREE.Vector3().fromArray(sol.shinDir))
+              .multiply(kneeW);
           }
+          const parentW = (hipN.parent || vrm.scene)
+            .getWorldQuaternion(new THREE.Quaternion());
+          hipN.quaternion.copy(parentW.invert().multiply(qH));
+          kneeN.quaternion.copy(qH.clone().invert().multiply(qK));
+          wrote = true;
         }
         danceLegLive = wrote;
       } else if (danceLegLive) {

@@ -225,6 +225,11 @@ test('bpm clamped to 70..160; changing bpm only changes speed (phase survives)',
   const after = drive(st, 1 + step, 60)[59].beat;
   assert.ok(after > before + (140 / 60) * 0.8 && after < before + (140 / 60) * 1.3,
     `bpm change did not scale the clock: ${before} -> ${after}`);
+  // a command with NO tempo (bare tray toggle: bpm 0/absent) keeps the tempo
+  setOn(st, true, 112, 2);
+  setOn(st, false, 0, 3);
+  setOn(st, true, undefined, 4);
+  assert.equal(st.bpm, 112, 'bpm 0/undefined must mean "keep the tempo"');
 });
 
 test('module GATES are inside the docs/DANCE.md gates (belt for the presets)', () => {
