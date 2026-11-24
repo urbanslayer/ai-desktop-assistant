@@ -339,6 +339,10 @@ export function setOn(state, on, bpm, now) {
     state.moveStart = 0;
     state.move = state.prng() < 0.5 ? 'sway' : 'bob';
     state.nextMove = pickNext(state, state.move);
+    // a harness/QA pin (setMove) survives the on-ramp label roll
+    if (state.forceMove && MOVES[state.forceMove]) {
+      state.move = state.nextMove = state.forceMove;
+    }
   }
   void now;
   return state;

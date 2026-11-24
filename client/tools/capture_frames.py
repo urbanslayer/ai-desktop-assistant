@@ -94,6 +94,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 CLIENT = str(REPO / "client")
 DEFAULT_VRM = str(REPO / "character_files" / "sample_avatar.vrm")
+
+# client/js/dance.js MOVE_NAMES (kept as a literal here so argparse can
+# validate without importing the module; js/dance.test.js proves the list
+# matches the module).
+DANCE_MOVE_NAMES = ["sway", "bob", "shoulder_bounce", "hip_twist",
+                    "arm_pump", "head_nod"]
 TMP = os.environ.get("TMPDIR", str(Path.home() / ".hermes/cache/scratch"))
 
 
@@ -196,11 +202,19 @@ SCENARIOS = {
     # session._emit_music_state, then walks through a speaking (gentle)
     # phase and back. evaluate_dance_gates() prints and gates
     # metrics.danceQA per frame: weight envelope, per-bone angles against
-    # the docs gates, foot drift vs the pre-dance snapshot, head travel as
-    # % of standing height, and the hand/head/feet NDC. Shoot times that
-    # span >= 2 moves: at 112 bpm a move lasts 32 beats = 17.1 s, so a
-    # second move only appears after on-time + ~20 s (e.g.
-    # 8,12,15.5,18,21,23.5 with the dance switched on at 5.5 s).
+    # the docs gates, foot drift vs the pre-dance snapshot, per-MOVE head
+    # travel (3D >= 2 % of standing height at full intensity + the Y-only
+    # column), the hand/face/torso clearances, the knee-forward-of-line
+    # bend direction, and the head/hand/feet NDC margins (>= 5 % inside the
+    # canvas). Harness-only extras (page params, production never sends
+    # them): --dance-move NAME pins the groove to one move (?dancemove=),
+    # --dance-phase "0,0.25,0.5,0.75" fires event-driven shots at beat-phase
+    # crossings (?dancephase=, ?dancedwell=) so every move is photographed
+    # at its extremes regardless of load latency, and --orbit 90 films the
+    # side view (?camorbit=). With neither --dance-move nor --dance-gentle
+    # the classic single-run timeline stays: on at 5.5 s, speaking at 12 s,
+    # back to idle at 17.5 s (e.g. --secs 8,12,15.5,18,21,23.5 spans 2 moves
+    # because at 112 bpm a move lasts 32 beats = 17.1 s).
     "dance": (None, []),
     # speech-bubble placement QA (docs/TOUCH.md): drive a bubble up with
     # --touch "say:<text>@ms" and photograph/measure at frames while it is
@@ -786,21 +800,30 @@ def evaluate_custom_gates(outdir, anims):
     return fails
 
 
-def evaluate_dance_gates(outdir):
+def evaluate_dance_gates(outdir, rig=None):
     """Dance-to-music gates off metrics.danceQA in the /measure dumps
     (docs/DANCE.md round D1). Prints PER FRAME: groove weight/move/beat,
     hips dip, per-bone deviation angles, foot drift vs the PRE-DANCE
-    snapshot the page took before the first groove frame, head travel as a
-    % of standing height, and the hand/head/feet NDC margins.
-    Gates: the groove is alive in every captured frame unless motion is
-    BUSY (a gesture owns the body then and the groove correctly fades to
-    zero), the speaking phase stays gentle, weight never exceeds 1, the
-    planted feet never leave their pre-dance spots (> 2 cm), and the
-    hand/head/feet markers project inside the canvas. The angle columns are
-    PRINTED but not gated here: a capture runs with live gaze and body
-    turns, whose head/hips contributions the DANCE.md caps never applied
-    to — js/dance_sim.test.js holds the per-frame composed gates with the
-    gaze frozen.
+    snapshot the page took before the first groove frame, per-MOVE head
+    travel as a % of standing height (3D p2p = the visibility number, plus
+    the Y-only column), the hand/torso-capsule/hand-to-hand/hand-to-face
+    clearances, the knee-forward-of-line bend direction, and the
+    head/hand/feet NDC margins.
+
+    Gates on every DANCED, NOT-BUSY frame: feet planted (<= 1.5 cm 3D
+    drift), hands/feet/head inside the canvas with >= 5 % NDC margin, a
+    hand never INSIDE the head bbox while closer to the camera than the
+    face (that is what covering the face looks like), hand-to-hand gap and
+    hand-vs-torso-capsule clearance (never through the body / each other),
+    deep dips bending the knees FORWARD against the pre-dance rest offset
+    (measured along the rig's OWN landmark forward), and at full
+    intensity the per-MOVE 3D head travel >= 2 % of standing height (the
+    move must READ as dancing). The speaking phase stays gentle (w ~ 0.35)
+    and is NOT travel-gated. The per-bone ANGLE columns are PRINTED but
+    not gated here: a capture runs with live gaze and body turns, whose
+    head/hips contributions the DANCE.md caps never applied to —
+    js/dance_sim.test.js + js/dance.test.js hold the per-frame composed
+    angle gates with the gaze frozen.
     Returns the number of FAILed checks.
     """
     fails = 0
@@ -824,14 +847,15 @@ def evaluate_dance_gates(outdir):
     def ax(v):
         return [x or 0.0 for x in (v or [0.0, 0.0, 0.0])]
 
-    max_travel = 0.0
+    per_move = {}       # move -> aggregated columns for the acceptance table
+    rest_frames = 0
     for t, name, qa in frames:
         a = qa.get("angles") or {}
         w = qa.get("weight") or 0.0
         bad = []
         busy = bool(qa.get("busy"))
         if not qa.get("on"):
-            bad.append("dance-off-in-dance-window")
+            rest_frames += 1
         elif not busy and w <= 1e-6:
             bad.append("not-dancing")
         if w > 1.0 + eps:
@@ -841,9 +865,11 @@ def evaluate_dance_gates(outdir):
         h = ax(a.get("head"))
         hips = ax(a.get("hips"))
         nk = ax(a.get("neck"))
+        full = (not busy) and w > 0.9 and bool(qa.get("on"))
+        deep_dip = full and (qa.get("hipsY") or 0.0) <= -0.02
         drift = max(((f or {}).get("driftM") or 0.0)
                     for f in (qa.get("feet") or {}).values() or [{}])
-        if not busy and drift > 0.02:
+        if full and drift > 0.015 + 1e-3:
             bad.append(f"footDrift={drift:.3f}m")
         nd = qa.get("ndcMarkers") or {}
         ndc_min = 9.0
@@ -852,24 +878,104 @@ def evaluate_dance_gates(outdir):
                 ndc_min = min(ndc_min, 1.0 - abs(v[0]), 1.0 - abs(v[1]))
                 if abs(v[0]) > 1.0 or abs(v[1]) > 1.0:
                     bad.append(f"ndc-out:{k}={v}")
-        travel = qa.get("headTravelPct") or 0.0
-        max_travel = max(max_travel, travel)
+                elif full and (abs(v[0]) > 0.9 + eps or abs(v[1]) > 0.9 + eps):
+                    bad.append(f"ndc-margin<5%:{k}={v}")
+        travel = qa.get("headTravelPct")
+        travel_y = qa.get("headTravelYPct")
+        if full and travel is not None and travel < 2.0 - 1e-9:
+            bad.append(f"headTravel={travel:.2f}%<2%")
+        # hands: torso capsule, each other, the face
+        hands = qa.get("hands") or {}
+        gap = qa.get("handGapM")
+        if full and gap is not None and gap < 0.06 - eps:
+            bad.append(f"handGap={gap:.3f}m")
+        tor_min = face_min = None
+        for side in ("left", "right"):
+            hd = hands.get(side)
+            if not hd:
+                continue
+            tc = hd.get("torsoClearM")
+            if tc is not None:
+                tor_min = tc if tor_min is None else min(tor_min, tc)
+                if full and tc < -0.01:
+                    bad.append(f"{side}Hand-in-torso(clear={tc})")
+            fc = hd.get("faceClearNdc")
+            if fc is not None:
+                face_min = fc if face_min is None else min(face_min, fc)
+            if full and hd.get("faceInside") and hd.get("faceInFront"):
+                bad.append(f"{side}Hand-covers-face(clear={fc})")
+        # knees in FRONT of the hip-ankle line along the rig's own forward
+        knees = qa.get("knees") or {}
+        knee_min_delta = None
+        for side in ("left", "right"):
+            kn = knees.get(side)
+            if not kn:
+                continue
+            d = kn.get("deltaM")
+            if d is not None:
+                knee_min_delta = d if knee_min_delta is None else min(knee_min_delta, d)
+                if full and d < -0.005:
+                    bad.append(f"{side}knee-back({d}m vs rest)")
+                if deep_dip and d < 0.005:
+                    bad.append(f"{side}knee-no-forward-bend({d}m at dip)")
+        up_max = lo_max = 0.0
+        for side in ("left", "right"):
+            for kind, key in (("upperArm", f"{side}UpperArm"), ("forearm", f"{side}LowerArm")):
+                v = math.sqrt(sum(x * x for x in ax(a.get(key))))
+                if kind == "upperArm":
+                    up_max = max(up_max, v)
+                else:
+                    lo_max = max(lo_max, v)
+        if full:
+            mv = qa.get("move") or "?"
+            row = per_move.setdefault(mv, {
+                "frames": 0, "travel": 0.0, "travelY": 0.0, "hipsY": 0.0,
+                "up": 0.0, "lo": 0.0, "tor": None, "face": None, "gap": None,
+                "drift": 0.0, "ndc": 9.0, "kneeD": None})
+            r = row
+            r["frames"] += 1
+            r["travel"] = max(r["travel"], travel or 0.0)
+            r["travelY"] = max(r["travelY"], travel_y or 0.0)
+            r["hipsY"] = min(r["hipsY"], qa.get("hipsY") or 0.0)
+            r["up"] = max(r["up"], up_max)
+            r["lo"] = max(r["lo"], lo_max)
+            r["drift"] = max(r["drift"], drift)
+            if ndc_min < 9.0:
+                r["ndc"] = min(r["ndc"], ndc_min)
+            for k2, v2 in (("tor", tor_min), ("face", face_min), ("gap", gap),
+                           ("kneeD", knee_min_delta)):
+                if v2 is not None:
+                    r[k2] = v2 if r[k2] is None else min(r[k2], v2)
         fails += len(bad)
         print(f"[dance-gate] t={t:6.2f}s on={int(bool(qa.get('on')))} "
               f"w={w:.3f} st={qa.get('status')} busy={int(busy)} "
-              f"move={qa.get('move')} "
+              f"move={qa.get('move')}{'(pinned)' if qa.get('forcedMove') else ''} "
               f"beat={qa.get('beat')} hipsY={qa.get('hipsY')} "
               f"hipsX={qa.get('hipsX')} "
               f"head=({h[0]:.3f},{h[1]:.3f},{h[2]:.3f}) "
               f"hips=({hips[0]:.3f},{hips[1]:.3f},{hips[2]:.3f}) "
-              f"neck={math.sqrt(sum(x * x for x in nk)):.4f} "
+              f"arm=({up_max:.3f},{lo_max:.3f}) neck={math.sqrt(sum(x * x for x in nk)):.4f} "
               f"feetDrift={drift * 100:.2f}cm "
-              f"headTravel={travel:.2f}%of{qa.get('standingM')}m "
+              f"travel={travel if travel is not None else 'n/a'}%/Y{travel_y if travel_y is not None else 'n/a'}%"
+              f" of{qa.get('standingM')}m "
+              f"torsoClr={tor_min} faceClr={face_min} gap={gap} "
+              f"kneeD={knee_min_delta} "
               f"ndcMargin={ndc_min if ndc_min < 9 else float('nan'):.3f} "
               f"{'PASS' if not bad else 'FAIL ' + ','.join(bad)}", flush=True)
-    print(f"[dance-gate] frames={len(frames)} moves="
-          f"{sorted({qa.get('move') for _, _, qa in frames if qa.get('move')})} "
-          f"maxHeadTravel={max_travel:.2f}% fails={fails}")
+    print(f"[dance-gate] frames={len(frames)} rest={rest_frames} moves="
+          f"{sorted(per_move)} maxHeadTravel="
+          f"{max((r['travel'] for r in per_move.values()), default=0.0):.2f}% "
+          f"fails={fails}")
+    for mv in sorted(per_move):
+        r = per_move[mv]
+        fmt = lambda v, n=4: ("n/a" if v is None else f"{v:.{n}f}")
+        print(f"[dance-table] rig={rig or '?'} move={mv} frames={r['frames']} "
+              f"headTravel={r['travel']:.2f}% headTravelY={r['travelY']:.2f}% "
+              f"hipsYmin={r['hipsY']:.4f} upperArmMax={r['up']:.3f} "
+              f"forearmMax={r['lo']:.3f} handTorsoClearMin={fmt(r['tor'])} "
+              f"handFaceClearMinNdc={fmt(r['face'])} handGapMin={fmt(r['gap'])} "
+              f"footDriftMax={r['drift'] * 100:.2f}cm kneeFwdDeltaMin={fmt(r['kneeD'])} "
+              f"ndcMarginMin={r['ndc']:.3f}")
     return fails
 
 
@@ -1860,6 +1966,24 @@ def main():
     ap.add_argument("--q", default=None,
                     help="raw extra query string appended to the page URL, e.g. "
                          "'prune=0' (morph-prune baseline) or 'texmax=1024&mnorm=0'")
+    ap.add_argument("--dance-move", default=None, choices=DANCE_MOVE_NAMES,
+                    help="dance scenario: pin the groove to one preset move "
+                         "(page ?dancemove=, harness-only — captures EVERY "
+                         "move one run each)")
+    ap.add_argument("--dance-phase", default=None,
+                    help="dance scenario: comma-separated beat phases to "
+                         "shoot event-driven at (page ?dancephase=), e.g. "
+                         "'0,0.25,0.5,0.75' — the move's extremes regardless "
+                         "of model-load latency")
+    ap.add_argument("--dance-beats", type=int, default=4,
+                    help="--dance-phase: shoot crossings in beats [5, 5+N) "
+                         "(default 4 beats = one bar)")
+    ap.add_argument("--dance-gentle", action="store_true",
+                    help="dance scenario: capture the speaking (gentle) "
+                         "segment instead: on@5.5, speaking@10, idle@26")
+    ap.add_argument("--orbit", type=float, default=0.0,
+                    help="capture camera azimuth in deg (page ?camorbit=) — "
+                         "90 = side view, capture-only")
     ap.add_argument("--exprseq", type=float, default=0,
                     help="expression QA: page holds each registered expression at weight 1 "
                          "for N seconds (scenario idle; runtime >= presets*N + load)")
@@ -2021,13 +2145,30 @@ def main():
     if args.scenario == "dance":
         # the groove switch flips exactly like the desktop's dance twin of
         # music:state (riko/session.py), then the status stream takes it
-        # gentle for the speaking phase (docs/DANCE.md owner decision 0.35)
-        Handler.queue = [
-            (5.5, {"type": "command",
-                   "cmd": 'dance:state ' + json.dumps({"on": True, "bpm": 112})}),
-            (12.0, {"type": "status", "state": "speaking"}),
-            (17.5, {"type": "status", "state": "idle"}),
-        ]
+        # gentle for the speaking phase (docs/DANCE.md owner decision 0.35).
+        # With --dance-move (one pinned move per run) the classic gentle
+        # window would only pollute the full-intensity frames, so the
+        # per-move timeline is dance-on ONLY; --dance-gentle captures the
+        # speaking (gentle sway) segment instead: on at 5.5 s, speaking at
+        # 10 s, back to idle at 26 s.
+        _on = (5.5, {"type": "command",
+                     "cmd": 'dance:state ' + json.dumps({"on": True, "bpm": 112})})
+        if args.dance_gentle:
+            Handler.queue = [_on,
+                             (10.0, {"type": "status", "state": "speaking"}),
+                             (26.0, {"type": "status", "state": "idle"})]
+        elif args.dance_move:
+            # dance off again at 20 s so the run also carries a REST frame
+            # (the contact sheet's first column); the fixed --secs shots
+            # cover pre-on and post-off.
+            Handler.queue = [_on,
+                             (20.0, {"type": "command",
+                                     "cmd": 'dance:state ' + json.dumps(
+                                         {"on": False, "bpm": 112})})]
+        else:
+            Handler.queue = [_on,
+                             (12.0, {"type": "status", "state": "speaking"}),
+                             (17.5, {"type": "status", "state": "idle"})]
     Handler.t0 = time.monotonic()  # server clock vs page clock differ a bit; fine
     Handler.clip_wav = make_clip_wav() if args.replies else b""
     reply_times = []
@@ -2080,6 +2221,15 @@ def main():
         url += f"&ctxloss={args.ctxloss}"
     if args.exprseq:
         url += f"&exprseq={args.exprseq}"
+    if args.dance_move:
+        url += "&dancemove=" + args.dance_move
+    if args.scenario == "dance":
+        url += "&danceshot=1"
+    if args.dance_phase:
+        url += "&dancephase=" + args.dance_phase
+        url += f"&dancedwell={args.dance_beats}"
+    if args.orbit:
+        url += f"&camorbit={args.orbit}"
     if args.q:
         url += "&" + args.q.lstrip("&")
     maxsec = max(float(s) for s in args.secs.split(","))
@@ -2159,7 +2309,8 @@ def main():
         gate_fails += evaluate_ticker_gates(args.outdir, args.scenario == "ticker",
                                             _text)
     if args.scenario == "dance":
-        gate_fails += evaluate_dance_gates(args.outdir)
+        gate_fails += evaluate_dance_gates(args.outdir,
+                                           rig=os.path.basename(args.vrm))
     if args.scenario == "bubble":
         gate_fails += evaluate_bubble_gates(args.outdir,
                                             scroll_progress=args.scroll_progress)

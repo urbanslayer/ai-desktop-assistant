@@ -158,7 +158,7 @@
 // Groove engine (docs/DANCE.md D1) — pure; the page owns the stage below.
 import {
   danceState, setOn as danceSetOn, setStatus as danceSetStatus,
-  setBusy as danceSetBusy, sample as danceSample,
+  setBusy as danceSetBusy, setMove as danceSetMove, sample as danceSample,
 } from './js/dance.js';
 import { solveHopLegs } from './js/legs.js';
     import { AvatarMotion } from './js/motion.js';
@@ -280,6 +280,26 @@ import { solveHopLegs } from './js/legs.js';
     // Permanent speech-bubble band override for the harness (?headroom=N);
     // the real desktop gets the same number from settings.bubble_headroom.
     const HEADROOM_PARAM = new URLSearchParams(location.search).get('headroom');
+    // ── capture-only dance QA knobs (docs/DANCE.md round D1; production
+    // never sets any of them) ─────────────────────────────────────────────
+    // ?dancemove=<name>: pin the groove to one preset move (harness API
+    // dance.js setMove) so a capture run can photograph EVERY move.
+    const DANCE_MOVE_PARAM = new URLSearchParams(location.search).get('dancemove');
+    // ?dancephase=0,0.25,0.5,0.75: event-driven shots at groove-beat phase
+    // crossings (load latency slides fixed seconds off the beat grid — the
+    // kfwatch reason). ?dancedwell=N restricts them to beats [5, 5+N).
+    const DANCE_PHASE_SHOTS = String(new URLSearchParams(location.search).get('dancephase') || '')
+      .split(',').map(Number).filter((n) => n >= 0 && n < 1);
+    const DANCE_PHASE_BEATS = Math.max(1, +(new URLSearchParams(location.search).get('dancedwell') || 4) || 4);
+    // the harness (scenario=dance) flags itself on the URL: ?capture= holds
+    // the secs list, never the literal 'dance', so the QA hook needs its own
+    // switch to answer REST frames (dance off, contact-sheet column 1).
+    const DANCE_SHOT = !!new URLSearchParams(location.search).get('danceshot');
+    // ?camorbit=90: azimuth (deg) to orbit the capture camera around her —
+    // the side view the reviewer asked for (knee bend plane). Framing math
+    // unchanged: only the azimuth rotates.
+    const CAM_ORBIT_DEG = CAPTURE
+      ? (+((new URLSearchParams(location.search).get('camorbit') || '')) || 0) : 0;
     const viewW = () => (fakeWin ? fakeWin.w : innerWidth);
     const viewH = () => (fakeWin ? fakeWin.h : innerHeight);
     // In ?force= mode the director is silenced: only the forced items move her.
@@ -2058,14 +2078,16 @@ import { solveHopLegs } from './js/legs.js';
     // have no `chest`. The director gets setDancing() so the groove
     // replaces her autonomous idle gestures and roam walks (D1).
     const danceSt = danceState({ seed: (Date.now() ^ (Math.random() * 0xffffffff)) >>> 0 });
+    if (CAPTURE && DANCE_MOVE_PARAM) danceSetMove(danceSt, DANCE_MOVE_PARAM, 0);
     const _danceE = new THREE.Euler();
     const _danceQ = new THREE.Quaternion();
     const _danceV = new THREE.Vector3();
     let danceLive = false;      // the groove touched bones last frame
     let danceLegLive = false;   // ...including the planted-leg IK solve
     let danceLastSample = null; // for QA only
-    let danceHeadRing = [];     // {t, y} head samples over one bar (travel QA)
+    let danceMoveRing = [];     // {t, m, x, y, z} head samples over one bar (travel QA)
     let danceFootRest = null;   // planted feet's world spots, taken pre-dance
+    let danceKneeFwdRest = null; // knee-forward-of-line (m) per side, at rest
     let danceFwd = null, danceFwdSrc = null;
 
     function danceNode(b) {
@@ -2087,6 +2109,30 @@ import { solveHopLegs } from './js/legs.js';
         if (f) m[side] = f.getWorldPosition(new THREE.Vector3()).toArray();
       }
       danceFootRest = m;
+      // REST knee-forward-of-line (m along the landmark forward): the bend
+      // gate is DELTA against this, so a rig born with straight or slightly
+      // back knees grades its own bend, not an absolute offset.
+      try {
+        const kf = {};
+        for (const side of ['left', 'right']) {
+          const v = danceKneeFwdNow(danceForwardDir(), side);
+          if (v != null) kf[side] = v;
+        }
+        if (Object.keys(kf).length) danceKneeFwdRest = kf;
+      } catch (e) { /* rig not ready — gate falls back to the absolute sign */ }
+    }
+    /** Perpendicular offset of the knee from its hip-ankle line, ALONG the
+     *  measured landmark forward (docs/TOUCH.md convention: knee wants > 0). */
+    function danceKneeFwdNow(fwd, side) {
+      if (!fwd) return null;
+      const hip = danceNode(side + 'UpperLeg'), knee = danceNode(side + 'LowerLeg'),
+        ankle = danceNode(side + 'Foot');
+      if (!hip || !knee || !ankle) return null;
+      const h = hip.getWorldPosition(new THREE.Vector3());
+      const k = knee.getWorldPosition(new THREE.Vector3());
+      const a = ankle.getWorldPosition(new THREE.Vector3());
+      const dx = k.x - (h.x + a.x) / 2, dy = k.y - (h.y + a.y) / 2, dz = k.z - (h.z + a.z) / 2;
+      return +(dx * fwd[0] + dy * fwd[1] + dz * fwd[2]).toFixed(4);
     }
     function danceApplyState(on, bpm) {
       if (on && vrm && !danceLive) danceSnapshotFeet();
@@ -2120,7 +2166,7 @@ import { solveHopLegs } from './js/legs.js';
           const hips = danceNode('hips'), rp = motion._restPos;
           if (hips && rp && !motion.walkActive) hips.position.set(rp.x, rp.y, rp.z);
         }
-        danceLive = false; danceLegLive = false; danceHeadRing = [];
+        danceLive = false; danceLegLive = false; danceMoveRing = [];
         return;
       }
       if (!danceLive) danceSnapshotFeet();
@@ -2212,21 +2258,26 @@ import { solveHopLegs } from './js/legs.js';
       } else if (danceLegLive) {
         danceLegLive = false;  // motion wrote exact rest for the legs already
       }
-      // 4) head-travel sampler (capture QA): one bar of head-Y history
+      // 4) head-travel sampler (capture QA): one bar of head history,
+      // tagged with the move it was danced to. 3D peak-to-peak is the
+      // docs/DANCE.md visibility number ("the head MOVES >= 2 % of
+      // standing height peak-to-peak over a bar" — a move that only slides
+      // sideways still moves the head); Y-only is reported alongside so a
+      // purely lateral move stays visible in the table.
       if (CAPTURE) {
         const head = danceNode('head');
         if (head) {
           vrm.scene.updateMatrixWorld(true);
           head.getWorldPosition(_danceV);
-          danceHeadRing.push({ t: now, y: _danceV.y });
+          danceMoveRing.push({ t: now, m: s.move, x: _danceV.x, y: _danceV.y, z: _danceV.z });
           const bar = 60 / Math.max(40, danceSt.bpm) * 4;
-          while (danceHeadRing.length && danceHeadRing[0].t < now - bar) danceHeadRing.shift();
+          while (danceMoveRing.length && danceMoveRing[0].t < now - bar) danceMoveRing.shift();
         }
       }
     }
     function danceQALive() {
       if (!vrm) return null;
-      if (!(danceSt.on || danceLive || CAPTURE === 'dance')) return null;
+      if (!(danceSt.on || danceLive || DANCE_SHOT)) return null;
       const dev = (b) => {          // deviation from the rest pose (rad, euler XYZ)
         const n = danceNode(b), r = motion._rest.get(b);
         if (!n || !r) return null;
@@ -2244,14 +2295,42 @@ import { solveHopLegs } from './js/legs.js';
         const w = wp(side + 'Foot'), r0 = danceFootRest && danceFootRest[side];
         feet[side] = {
           world: w && w.map((v) => +v.toFixed(4)),
-          driftM: (w && r0) ? +Math.hypot(w[0] - r0[0], w[2] - r0[2]).toFixed(4) : null,
+          // 3D drift: the planted solve pins the ankle, but the DANCE.md
+          // gate says "world position drifts <= 1.5 cm" — measure all of it.
+          driftM: (w && r0) ? +Math.hypot(w[0] - r0[0], w[1] - r0[1], w[2] - r0[2]).toFixed(4) : null,
         };
       }
-      let p2p = 0;
-      if (danceHeadRing.length > 2) {
-        let lo = Infinity, hi = -Infinity;
-        for (const s of danceHeadRing) { if (s.y < lo) lo = s.y; if (s.y > hi) hi = s.y; }
-        p2p = hi - lo;
+      // knee bend direction (the dip must bend the knees FORWARD): live
+      // offset of the knee ahead of its hip-ankle line along the MEASURED
+      // landmark forward, and the delta against the pre-dance rest value.
+      const fwd = danceForwardDir();
+      const knees = {};
+      for (const side of ['left', 'right']) {
+        const nowV = danceKneeFwdNow(fwd, side);
+        const restV = danceKneeFwdRest && danceKneeFwdRest[side];
+        knees[side] = {
+          fwdM: nowV, restM: restV === undefined ? null : restV,
+          deltaM: (nowV != null && restV != null) ? +(nowV - restV).toFixed(4) : null,
+        };
+      }
+      // per-MOVE head travel over the current bar (the visibility number is
+      // 3D peak-to-peak; Y-only reported alongside so a purely lateral move
+      // stays visible). Ring entries carry the move they were danced to, so
+      // the crossfade frames of the previous move never flatter this one.
+      const s = danceLastSample || { weight: 0, move: null, beat: 0, hipsY: 0, hipsX: 0, offsets: {} };
+      let p2p = 0, p2pY = 0;
+      {
+        const ring = danceMoveRing.filter((e) => e.m === s.move);
+        if (ring.length > 2) {
+          let ax = 1e9, bx = -1e9, ay = 1e9, by = -1e9, az = 1e9, bz = -1e9;
+          for (const e of ring) {
+            if (e.x < ax) ax = e.x; if (e.x > bx) bx = e.x;
+            if (e.y < ay) ay = e.y; if (e.y > by) by = e.y;
+            if (e.z < az) az = e.z; if (e.z > bz) bz = e.z;
+          }
+          p2p = Math.hypot(bx - ax, by - ay, bz - az);
+          p2pY = by - ay;
+        }
       }
       const head = wp('head');
       const ankleY = pose._legRest
@@ -2262,12 +2341,95 @@ import { solveHopLegs } from './js/legs.js';
         _danceV.set(p[0], p[1], p[2]).project(camera);
         return [+_danceV.x.toFixed(3), +_danceV.y.toFixed(3)];
       };
-      const s = danceLastSample || { weight: 0, move: null, beat: 0, hipsY: 0, hipsX: 0, offsets: {} };
+      const viewZ = (p) => +_danceV.set(p[0], p[1], p[2])
+        .applyMatrix4(camera.matrixWorldInverse).z.toFixed(4);
+      // head "bbox" in NDC from five skull points (top/chin/back/cheeks, the
+      // rig's own headLen proportions — no hat), for the hand-covers-face gate
+      const faceBox = (() => {
+        if (!head) return null;
+        const L = (motion.rig && motion.rig.headLen) || 0.12;
+        const rx = fwd[2], rz = -fwd[0];        // horizontal perpendicular
+        const pts = [
+          [head[0], head[1] + 0.62 * L, head[2]],
+          head.map((v, i) => v + fwd[i] * 0.35 * L + (i === 1 ? -0.5 * L : 0)),
+          head.map((v, i) => v - fwd[i] * 0.4 * L),
+          head.map((v, i) => v + (i === 0 ? rx : i === 2 ? rz : 0) * 0.5 * L + (i === 1 ? 0.15 * L : 0)),
+          head.map((v, i) => v - (i === 0 ? rx : i === 2 ? rz : 0) * 0.5 * L + (i === 1 ? 0.15 * L : 0)),
+        ];
+        let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+        for (const p of pts) {
+          const n = ndcP(p);
+          if (!n) continue;
+          if (n[0] < x0) x0 = n[0]; if (n[0] > x1) x1 = n[0];
+          if (n[1] < y0) y0 = n[1]; if (n[1] > y1) y1 = n[1];
+        }
+        // the face plane: the chin point (already pushed forward of the head
+        // centre by the rig's own chin convention) in camera depth
+        const chinW = head.map((v, i) => v + fwd[i] * 0.35 * L + (i === 1 ? -0.5 * L : 0));
+        return { x0, x1, y0, y1, faceViewZ: viewZ(chinW) };
+      })();
+      const capClear = (p) => {  // signed clearance vs the LIVE torso line
+        // pose.js only refreshes pose.torso while a grab/sit/keyframe is
+        // active — during a dance run it stands at its defaults — so the
+        // capsule is rebuilt from the live hips->chest bone line with
+        // pose.js's own radius formula.
+        const Hn = danceNode('hips');
+        const Cn = danceNode('chest') || danceNode('upperChest')
+          || danceNode('spine');
+        if (!Hn || !Cn) return null;
+        const a = Hn.getWorldPosition(new THREE.Vector3()).toArray();
+        const b = Cn.getWorldPosition(new THREE.Vector3()).toArray();
+        const r = ((motion.rig && motion.rig.shoulderWidth) || 0.3) * 0.42
+                + ((motion.rig && motion.rig.headLen) || 0.12) * 0.25;
+        const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        const L2 = ab[0] ** 2 + ab[1] ** 2 + ab[2] ** 2;
+        const t = L2 > 1e-9
+          ? Math.max(0, Math.min(1, ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]
+                                     + (p[2] - a[2]) * ab[2]) / L2))
+          : 0;
+        const dx = p[0] - (a[0] + ab[0] * t), dy = p[1] - (a[1] + ab[1] * t),
+              dz = p[2] - (a[2] + ab[2] * t);
+        return +(Math.hypot(dx, dy, dz) - r).toFixed(4);
+      };
+      // hands: never through the torso (capsule), never through each other
+      // (gap), never covering the face (NDC bbox + camera-space depth)
+      const handW = { left: wp('leftHand'), right: wp('rightHand') };
+      const handGapM = handW.left && handW.right
+        ? +Math.hypot(handW.left[0] - handW.right[0], handW.left[1] - handW.right[1],
+                      handW.left[2] - handW.right[2]).toFixed(4) : null;
+      const hands = {};
+      for (const side of ['left', 'right']) {
+        const w = handW[side];
+        if (!w) { hands[side] = null; continue; }
+        const n = ndcP(w);
+        let clear = null, inside = 0;
+        if (n && faceBox) {
+          const inx = n[0] >= faceBox.x0 && n[0] <= faceBox.x1;
+          const iny = n[1] >= faceBox.y0 && n[1] <= faceBox.y1;
+          if (inx && iny) {
+            inside = 1;
+            clear = -Math.min(n[0] - faceBox.x0, faceBox.x1 - n[0],
+                              n[1] - faceBox.y0, faceBox.y1 - n[1]);
+          } else {
+            const dx = inx ? 0 : Math.min(Math.abs(n[0] - faceBox.x0), Math.abs(n[0] - faceBox.x1));
+            const dy = iny ? 0 : Math.min(Math.abs(n[1] - faceBox.y0), Math.abs(n[1] - faceBox.y1));
+            clear = Math.hypot(dx, dy);
+          }
+          clear = +clear.toFixed(4);
+        }
+        hands[side] = {
+          world: w.map((v) => +v.toFixed(4)), ndc: n,
+          torsoClearM: capClear(w),
+          faceClearNdc: clear, faceInside: inside,
+          faceInFront: faceBox ? (viewZ(w) > faceBox.faceViewZ ? 1 : 0) : null,
+        };
+      }
       return {
         on: danceSt.on, weight: +s.weight.toFixed(3),
         status: danceSt.status, busy: danceSt.busy,
         bpm: danceSt.bpm,
         move: s.move, beat: +s.beat.toFixed(2),
+        forcedMove: danceSt.forceMove || null,
         hipsY: +s.hipsY.toFixed(4), hipsX: +s.hipsX.toFixed(4),
         angles: {
           head: dev('head'), hips: dev('hips'), spine: dev('spine'),
@@ -2277,13 +2439,15 @@ import { solveHopLegs } from './js/legs.js';
           leftUpperLeg: dev('leftUpperLeg'), rightUpperLeg: dev('rightUpperLeg'),
           leftLowerLeg: dev('leftLowerLeg'), rightLowerLeg: dev('rightLowerLeg'),
         },
-        feet,
-        headTravelM: +p2p.toFixed(4),
+        feet, knees, hands, handGapM,
+        headTravelM: +p2p.toFixed(4),                       // 3D (visibility gate)
         headTravelPct: (head && standingM) ? +((p2p / standingM) * 100).toFixed(2) : null,
+        headTravelYM: +p2pY.toFixed(4),
+        headTravelYPct: (head && standingM) ? +((p2pY / standingM) * 100).toFixed(2) : null,
         standingM: standingM && +standingM.toFixed(3),
         ndcMarkers: {
           head: ndcP(head ? [head[0], (motion.rig && motion.rig.headTop) || head[1] + 0.09, head[2]] : null),
-          leftHand: ndcP(wp('leftHand')), rightHand: ndcP(wp('rightHand')),
+          leftHand: ndcP(handW.left), rightHand: ndcP(handW.right),
           leftFoot: ndcP(feet.left.world), rightFoot: ndcP(feet.right.world),
         },
       };
@@ -2854,6 +3018,40 @@ import { solveHopLegs } from './js/legs.js';
                 const key = `${kf.name}@${tv}`;
                 if (kf.t >= tv && !shots.has(key)) { shots.add(key); await postShot(); }
               }
+            } catch { /* harness gone */ }
+          }, 40);
+        }
+        // 'dancephase=0,0.25,0.5,0.75': shoot at GROOVE-BEAT phase crossings
+        // (move-qualified), event-driven for the same load-latency reason as
+        // kfwatch — a dance run's beat grid is anchored to the dance:state
+        // command, which lands some unknown seconds after wake. Beats [5,
+        // 5+dancedwell) only: beat 5 gives the 1 s on-fade AND the one-bar
+        // travel ring time to fill, and dwell bounds the shot count.
+        if (DANCE_PHASE_SHOTS.length) {
+          const shots = new Set();
+          let lastBeat = 0;
+          // the screenshot lands ~0.2 beat AFTER the poll that sees the
+          // crossing (postShot -> chromium grab latency), so fire early by
+          // that lead: the captured frame then sits on the requested phase.
+          const LEAD = 0.2;
+          setInterval(async () => {
+            try {
+              const b = danceLastSample && (danceSt.on || danceLive)
+                ? danceLastSample.beat : 0;
+              if (!(b > lastBeat + 1e-9)) { lastBeat = b; return; }
+              for (const f of DANCE_PHASE_SHOTS) {
+                for (let n = Math.max(5, Math.ceil(lastBeat - 1));
+                     n < Math.max(5, Math.ceil(b)) + 1 + DANCE_PHASE_BEATS; n++) {
+                  const at = n + f;
+                  if (at - LEAD <= lastBeat || at - LEAD > b || at > 5 + DANCE_PHASE_BEATS) continue;
+                  const key = `${danceLastSample.move}@${at.toFixed(3)}`;
+                  if (shots.has(key)) continue;
+                  shots.add(key);
+                  await postShot();
+                  break;                       // one shot per poll (ordering)
+                }
+              }
+              lastBeat = b;
             } catch { /* harness gone */ }
           }, 40);
         }
@@ -3844,6 +4042,20 @@ import { solveHopLegs } from './js/legs.js';
       }
       vrm.update(dt);
       controls.update();  // runs the glide
+      if (CAM_ORBIT_DEG) {
+        // capture-only side view (?camorbit=90): pin the azimuth around
+        // controls.target after the glide — same hand-move trick as
+        // specOrbitTo (the vendored OrbitControls has no setAzimuthalAngle),
+        // absolute (not incremental) so the base framing (theta=0, camera
+        // at +z) makes it idempotent. lookAt re-applies the orientation the
+        // one-frame-later update() would have computed.
+        _orbitOff.copy(camera.position).sub(controls.target);
+        _orbitSph.setFromVector3(_orbitOff);
+        _orbitSph.theta = CAM_ORBIT_DEG * Math.PI / 180;
+        _orbitSph.makeSafe();
+        camera.position.copy(controls.target).add(_orbitOff.setFromSpherical(_orbitSph));
+        camera.lookAt(controls.target);
+      }
       if (!ctxRenderSuspended) {   // context loss recovery: no frames while
         renderer.render(scene, camera);   // the scene is broken/rebuilding —
         framesRendered++;                 // three would re-upload the emptied

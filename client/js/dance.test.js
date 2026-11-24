@@ -59,6 +59,24 @@ test('sample of a fresh state is exact rest (zero offsets)', () => {
   assert.equal(s.hipsX, 0);
 });
 
+test('a setMove pin survives the on-ramp move roll (harness determinism)', () => {
+  const st = danceState({ seed: 3 });
+  setMove(st, 'arm_pump', 0);
+  setOn(st, true, 112, 0);
+  for (let t = 0; t < 30; t += 1 / 60) sample(st, 1 / 60, t);
+  assert.equal(st.move, 'arm_pump');
+  assert.equal(st.nextMove, 'arm_pump');
+});
+
+test('the capture harness DANCE_MOVE_NAMES matches MOVE_NAMES', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../tools/capture_frames.py', import.meta.url), 'utf8');
+  const m = src.match(/DANCE_MOVE_NAMES = \[([\s\S]*?)\]/);
+  assert.ok(m, 'DANCE_MOVE_NAMES not found in capture_frames.py');
+  const names = [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]);
+  assert.deepEqual(names, MOVE_NAMES);
+});
+
 test('>= 5 preset moves, every one is reachable, neck is never touched', () => {
   assert.ok(MOVE_NAMES.length >= 5, `only ${MOVE_NAMES.length} moves`);
   const st = danceState({ seed: 7 });
