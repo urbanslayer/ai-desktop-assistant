@@ -54,6 +54,36 @@ def test_should_dance_rule():
     assert not should_dance(ours, True, None)
 
 
+def test_should_dance_local_active_fallback():
+    """Live bug D1.1 (docs/DANCE.md): the hub's currently-playing endpoint
+    has no device object, so OUR player's snapshot arrives with device "".
+    Then the LOCAL Soloist feed (the same signal ducking uses) names the
+    device the hub cannot — but a snapshot that names ANOTHER device is
+    trusted absolutely, even while Soloist claims active."""
+    live = {"playing": True, "device": ""}
+    assert should_dance(live, True, local_active=True)
+    # no local witness (no feed, or the feed never spoke) => never guess
+    assert not should_dance(live, True)
+    assert not should_dance(live, True, local_active=None)
+    assert not should_dance(live, True, local_active=False)
+    # a paused local player still says no
+    assert not should_dance({**live, "playing": False}, True,
+                            local_active=True)
+    # the toggle outranks everything, local witness included
+    assert not should_dance(live, False, local_active=True)
+    # a NAMED device is trusted absolutely: ours dances regardless of the
+    # feed, another one never does — even with the feed claiming active
+    ours = {"playing": True, "device": "Riko"}
+    assert should_dance(ours, True, local_active=False)
+    assert should_dance(ours, True, local_active=None)
+    other = {"playing": True, "device": "Kitchen Echo"}
+    assert not should_dance(other, True, local_active=True)
+    assert not should_dance({**other, "device": " Kitchen Echo "}, True,
+                            local_active=True)
+    # an empty device_name still means "we don't know ours": no guessing
+    assert not should_dance(live, True, "", local_active=True)
+
+
 def test_shipped_config_enables_dance_at_default_tempo():
     import yaml
     cfg = yaml.safe_load((REPO / "character_config.yaml").read_text())
