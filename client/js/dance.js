@@ -82,7 +82,12 @@ const dip = (beat) => 0.5 - 0.5 * Math.cos(TAU * beat);
 // <= 0) and hipsX (side shift). Amplitudes live well inside GATES: this is a
 // groove, not a show — feet planted, no travel, no jumps.
 
-/** sway — weight shift side to side every two beats, opposite head tilt. */
+/** sway — weight shift side to side every two beats, opposite head tilt,
+ *  with one knee dip per shift: DANCE.md's visibility gate (head moves
+ *  >= 2 % of standing height peak-to-peak per bar at intensity 1.0) must
+ *  hold for EVERY move, and a pure roll/shift tilts the column sideways —
+ *  it barely moves the head in Y. The dip (inside the -0.04 m hipsY gate)
+ *  is what makes even `sway` read as dancing from the front. */
 function swayPose(b) {
   const s = Math.sin(TAU * b / 2);           // full cycle every 2 beats
   return {
@@ -90,6 +95,7 @@ function swayPose(b) {
     spine: { z: 0.03 * s },
     head: { z: -0.06 * s, y: -0.04 * s },    // counter-tilt, eases into the shift
     leftUpperArm: { x: 0.04 * s }, rightUpperArm: { x: -0.04 * s },
+    hipsY: -0.034 * dip(b / 2),              // dip lands after each weight shift
   };
 }
 
@@ -125,10 +131,11 @@ function shoulderBouncePose(b) {
 function hipTwistPose(b) {
   const s = Math.sin(TAU * b / 2), c = Math.cos(TAU * b / 2);
   return {
-    hips: { y: 0.20 * s, z: 0.05 * c }, hipsX: 0.014 * s,
+    hips: { y: 0.20 * s, z: 0.07 * c }, hipsX: 0.018 * s,
     spine: { y: -0.05 * s },
-    head: { y: -0.08 * s, z: -0.03 * c },    // looks slightly against the twist
+    head: { y: -0.08 * s, z: -0.04 * c },    // looks slightly against the twist
     leftUpperArm: { x: -0.10 * s }, rightUpperArm: { x: -0.10 * s },
+    hipsY: -0.030 * dip(b),                  // beat bounce (visibility gate)
   };
 }
 
@@ -156,7 +163,7 @@ function headNodPose(b) {
     hipsX: 0.012 * Math.sin(TAU * b / 2),
     spine: { z: 0.02 * Math.sin(TAU * b / 2) },
     leftUpperArm: { x: 0.05 * s }, rightUpperArm: { x: -0.05 * s },
-    hipsY: -0.015 * dip(b),
+    hipsY: -0.030 * dip(b),                  // knee bounce under the nod (visibility gate)
   };
 }
 
@@ -309,6 +316,7 @@ export function danceState({ seed = 1, bpm = 112 } = {}) {
     move: 'sway',
     nextMove: 'bob',
     moveStart: 0,
+    forceMove: null,       // harness/QA pin (setMove); null = normal rotation
     stopped: true,       // fully faded out: the next setOn(true) re-enters
   };
   return st;
@@ -340,6 +348,21 @@ export function setOn(state, on, bpm, now) {
 export function setStatus(state, status, now) {
   state.status = String(status || 'idle');
   state.intens.target = state.status === 'idle' ? 1 : GENTLE;
+  void now;
+  return state;
+}
+
+/**
+ * HARNESS/QA ONLY (capture `?dancemove=`): pin the groove to one move —
+ * no rotation, no crossfade, same envelopes. With `null` (or an unknown
+ * name) the normal shuffle resumes. Production never calls this.
+ */
+export function setMove(state, name, now) {
+  state.forceMove = MOVES[name] ? String(name) : null;
+  if (state.forceMove) {
+    state.move = state.forceMove;
+    state.nextMove = state.forceMove;
+  }
   void now;
   return state;
 }
@@ -382,18 +405,21 @@ export function sample(state, now) {
   // move schedule + one-beat crossfade. Every move pose is a pure function
   // of the (absolute) beat phase — all periods divide 32 — so evaluation is
   // continuous across rotations without any phase bookkeeping.
+  const forced = state.forceMove && MOVES[state.forceMove] ? state.forceMove : null;
   const rel = state.beat - state.moveStart;
-  if (rel >= MOVE_BEATS) {                     // crossfade finished: rotate
+  if (!forced && rel >= MOVE_BEATS) {         // crossfade finished: rotate
     state.move = state.nextMove;
     state.moveStart += MOVE_BEATS;
     state.nextMove = pickNext(state, state.move);
   }
   const relNow = state.beat - state.moveStart;
-  const fadeT = relNow >= MOVE_BEATS - XFAGE_BEATS
+  const fadeT = !forced && relNow >= MOVE_BEATS - XFAGE_BEATS
     ? smooth((relNow - (MOVE_BEATS - XFAGE_BEATS)) / XFAGE_BEATS) : 0;
-  const grooveAt = (bVal) => fadeT > 0
-    ? poseLerp(MOVES[state.move](bVal), MOVES[state.nextMove](bVal), fadeT)
-    : MOVES[state.move](bVal);
+  const grooveAt = (bVal) => forced
+    ? MOVES[forced](bVal)
+    : fadeT > 0
+      ? poseLerp(MOVES[state.move](bVal), MOVES[state.nextMove](bVal), fadeT)
+      : MOVES[state.move](bVal);
   let pose = grooveAt(state.beat);
 
   // intensity: blend the same groove toward its gentle sway (arms nearly

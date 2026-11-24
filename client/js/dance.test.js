@@ -18,7 +18,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import {
-  danceState, setOn, setStatus, setBusy, sample,
+  danceState, setOn, setStatus, setBusy, setMove, sample,
   MOVES, MOVE_NAMES, MOVE_BEATS, GENTLE, GATES, FADE_ONOFF, FADE_BUSY,
   BPM_MIN, BPM_MAX,
 } from './dance.js';
@@ -520,4 +520,59 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     const p = rig.nodes[`${side}Foot`].getWorldPosition(new THREE.Vector3());
     assert.ok(p.distanceTo(rig.footRest[side]) <= 1e-4, `${side} foot not back home`);
   }
+});
+
+// ── 3. visibility floor PER MOVE, on the composed pose ──────────────────
+// docs/DANCE.md: "at intensity 1.0 the head moves >= 2 % of standing height
+// peak-to-peak over a bar (it must READ as dancing)" — per move, not per
+// run. Every move is pinned with setMove (harness-only API; the capture
+// uses the same pin through ?dancemove=) and its head path is measured on
+// the COMPOSED rig (applyStage: rest composition + planted-feet leg IK),
+// in a sliding one-bar window so the number is the contract's, not an
+// accident of when the shuffle happened to play the move. 3D peak-to-peak
+// gates (the head must move, whichever way it reads the beat); the Y-only
+// travel is asserted at 1.2 % so a move can never be purely lateral again
+// — a head that only slides sideways 4 cm in a 680-px window is what the
+// reviewer caught (sample_avatar measured 1.24 % Y on sway + head_nod).
+test('PER MOVE at full intensity: head travel >= 2 % of standing height per bar (3D) and >= 1.2 % in Y', () => {
+  const rig = makeRig();
+  const BAR = 4 * 60 / 112;                   // one bar at 112 bpm (s)
+  const rows = [];
+  for (const name of MOVE_NAMES) {
+    const st = danceState({ seed: 99, bpm: 112 });
+    setOn(st, true, 112, 0);
+    setMove(st, name, 0);
+    setStatus(st, 'idle', 0);
+    const pts = [];
+    const DT = 1 / 60;
+    for (let t = 0; t < 8 * BAR + 12; t += DT) {
+      const s = sample(st, t);
+      assert.equal(s.move, name, `${name}: pin lost at t=${t}`);
+      applyStage(rig, s);
+      if (s.weight > 0.999) {                 // faded fully in
+        pts.push(rig.nodes.head.getWorldPosition(new THREE.Vector3()).toArray());
+      }
+    }
+    const W = Math.round(BAR / DT);
+    assert.ok(pts.length > 3 * W, `${name}: only ${pts.length} full-intensity frames`);
+    let best3 = 0, bestY = 0;
+    for (let i = W; i < pts.length; i++) {    // sliding one-bar window
+      let mx = -1e9, my = -1e9, mz = -1e9, nx = 1e9, ny = 1e9, nz = 1e9;
+      for (let k = i - W; k <= i; k++) {
+        const p = pts[k];
+        if (p[0] > mx) mx = p[0]; if (p[0] < nx) nx = p[0];
+        if (p[1] > my) my = p[1]; if (p[1] < ny) ny = p[1];
+        if (p[2] > mz) mz = p[2]; if (p[2] < nz) nz = p[2];
+      }
+      best3 = Math.max(best3, Math.hypot(mx - nx, my - ny, mz - nz));
+      bestY = Math.max(bestY, my - ny);
+    }
+    const pct = (v) => (v / rig.standHeight * 100);
+    rows.push(`${name}: 3D ${pct(best3).toFixed(2)}%  Y ${pct(bestY).toFixed(2)}%`);
+    assert.ok(best3 >= 0.02 * rig.standHeight - 1e-6,
+      `${name}: per-bar 3D head travel ${pct(best3).toFixed(2)} % < 2 % of standing height`);
+    assert.ok(bestY >= 0.012 * rig.standHeight - 1e-6,
+      `${name}: per-bar Y head travel ${pct(bestY).toFixed(2)} % < 1.2 % of standing height`);
+  }
+  console.log('  head travel per move (standH ' + rig.standHeight.toFixed(2) + ' m): ' + rows.join(' | '));
 });
