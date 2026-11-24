@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import {
   danceState, setOn, setStatus, setBusy, setMove, sample,
-  MOVES, MOVE_NAMES, MOVE_BEATS, GENTLE, GATES, FADE_ONOFF, FADE_BUSY,
+  MOVES, MOVE_NAMES, MOVE_BEATS, XFAGE_BEATS, GENTLE, GATES, FADE_ONOFF, FADE_BUSY,
   BPM_MIN, BPM_MAX,
 } from './dance.js';
 import { solveHopLegs } from './legs.js';
@@ -399,7 +399,7 @@ export function makeRig() {
            kneeAngRest,
            danceRig: makeDanceRig(THREE, (b) => nodes[b] || null, fwd),
            toeRest: { left: world('leftToes').toArray(), right: world('rightToes').toArray() },
-           stageSt: { ema: null, fingerRest: null, alpha: 1 } };
+           stageSt: { fingerRest: null } };
 }
 const kneeAngleDeg = (rig, side) => {
   const h = rig.nodes[`${side}UpperLeg`].getWorldPosition(new THREE.Vector3());
@@ -439,7 +439,10 @@ const handsUpGates = (rig, s, t) => {
     const el = rig.nodes[`${side}LowerArm`].getWorldPosition(new THREE.Vector3());
     const ha = rig.nodes[`${side}Hand`].getWorldPosition(new THREE.Vector3());
     handsW[side] = ha;
-    const u = sh.sub(el), v = ha.sub(el);
+    // clone: Vector3.sub MUTATES — the D2 sim's "hand Y 0.151" failure at
+    // t=34.833 was this line turning `ha` into hand-minus-elbow for every
+    // gate after the elbow-angle one, not a broken pose.
+    const u = sh.clone().sub(el), v = ha.clone().sub(el);
     const ang = Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (u.length() * v.length())))) / D2R;
     assert.ok(ang >= GATE.elbowDeg[0] - 1 && ang <= GATE.elbowDeg[1] + 1,
       `${side} elbow ${ang.toFixed(1)} deg outside ${GATE.elbowDeg} at t=${t}`);
@@ -562,8 +565,6 @@ export function applyStage(rig, s) {
     if (s.armMode && s.armW > 1e-3) {
       rig.root.updateMatrixWorld(true);
       applyDanceArms(THREE, rig.danceRig, node, s.armMode, s, rig.stageSt);
-    } else {
-      rig.stageSt.ema = null;
     }
     applyDanceFingers(THREE, node, s.handOpen, rig.stageSt);
     rig.root.updateMatrixWorld(true);
@@ -572,7 +573,10 @@ export function applyStage(rig, s) {
 
 const eulerFromRest = (rig, name) => {
   _q2.copy(rig.rest[name]).invert().multiply(rig.nodes[name].quaternion);
-  return _e1.setFromQuaternion(_q2.clone(), 'XYZ');
+  _e1.setFromQuaternion(_q2.clone(), 'XYZ');
+  // plain copy: _e1 is a shared temp — two reads in a row (upper+lower
+  // arm) would otherwise alias the SAME Euler object
+  return { x: _e1.x, y: _e1.y, z: _e1.z };
 };
 
 test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame', () => {
@@ -612,12 +616,6 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     }
     const s = sample(st, t);
     applyStage(rig, s);
-    if (Math.abs(t - 34.833333333333336) < 1e-9) {
-      const ha = rig.nodes.leftHand.getWorldPosition(new THREE.Vector3());
-      const ua = rig.nodes.leftUpperArm.getWorldQuaternion(new THREE.Quaternion());
-      console.log('SIMDBG', ha.y.toFixed(3), JSON.stringify([ua.x, ua.y, ua.z, ua.w].map((v) => +v.toFixed(2))),
-        'armW', s.armW, 'mode', s.armMode, 'emaTgt', JSON.stringify(rig.stageSt.ema));
-    }
 
     // gate: weight continuity (no pops; the 0.3 s busy fade is the fastest)
     if (last) assert.ok(Math.abs(s.weight - last) < 0.06, `weight jumped at t=${t}`);
@@ -720,28 +718,41 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     }
     // world elbow travel + (hands_up_sway) the raised-arm world gates.
     // The mode armMode survives the crossfade by blend; grade only settled,
-    // fully-engaged frames (armW at 1 AND the target EMA converged — docs
-    // grade "at the pose extremes", mid-ramp hands still pass through).
+    // fully-engaged frames (armW at 1 and the mode blend in — the solve
+    // itself is stateless per frame; docs grade "at the pose extremes",
+    // mid-ramp hands still pass through).
     if (s.armMode !== modeSeen) { modeSeen = s.armMode; modeSince = t; }
-    const elb = s.weight > 0.2 ? elbowAngles(rig) : null;
+    // Per-MOVE travel gates measure the move's OWN groove. During the last
+    // XFAGE_BEATS the pose already lerps toward the NEXT move (s.move keeps
+    // the old name until the rotation), so counting that tail scored the
+    // crossfade blend as travel of the outgoing move — it blew up the
+    // hands_up_sway gentle ratio at every slot boundary into a faster move.
+    // The dedicated per-move tests pin the move and never see the tail.
+    const ownGroove = st.beat - st.moveStart < MOVE_BEATS - XFAGE_BEATS;
+    const elb = (s.weight > 0.2 && ownGroove) ? elbowAngles(rig) : null;
     if (elb) {
       const rec = (travel[s.move] ??= { full: [], gentle: [] });
       if (s.weight > 0.97) {
         (rec.elbL ??= []).push(elb.left); (rec.elbR ??= []).push(elb.right);
         if (s.armMode === 'hands_up_sway' && s.armW > 0.99
             && t - modeSince > 0.8) handsUpGates(rig, s, t);
-      } else if (s.weight < 0.45) {
+      } else if (s.weight < 0.45 && Math.abs(st.intens.v - GENTLE) < 0.01) {
+        // settled gentle only: the 0.5 s status easing passes the pose through
+        // this band on its way down (that ease is gated by its own test);
+        // collecting it here measured the TRANSITION as "gentle mode".
         (rec.gElbL ??= []).push(elb.left); (rec.gElbR ??= []).push(elb.right);
       }
     }
 
     // collect head travel per move, full vs gentle intensity
-    if (s.weight > 0.97) {
+    if (s.weight > 0.97 && ownGroove) {
       (travel[s.move] ??= { full: [], gentle: [] }).full
-        .push(rig.nodes.head.getWorldPosition(new THREE.Vector3()).toArray());
-    } else if (st.status === 'speaking' && s.weight > 0.2 && s.weight < 0.45) {
+        .push([f, ...rig.nodes.head.getWorldPosition(new THREE.Vector3()).toArray()]);
+    } else if (st.status === 'speaking' && ownGroove
+               && s.weight > 0.2 && s.weight < 0.45
+               && Math.abs(st.intens.v - GENTLE) < 0.01) {
       (travel[s.move] ??= { full: [], gentle: [] }).gentle
-        .push(rig.nodes.head.getWorldPosition(new THREE.Vector3()).toArray());
+        .push([f, ...rig.nodes.head.getWorldPosition(new THREE.Vector3()).toArray()]);
     }
   }
 
@@ -750,18 +761,46 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     assert.ok(travel[name] && travel[name].full.length > 60, `${name}: no full-mode coverage`);
     assert.ok(travel[name].gentle.length > 60, `${name}: no gentle-mode coverage`);
   }
-  const p2p = (pts) => {
-    let m = 0;
-    const B = { min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9] };
-    for (const [x, y, z] of pts) {
-      B.min[0] = Math.min(B.min[0], x); B.max[0] = Math.max(B.max[0], x);
-      B.min[1] = Math.min(B.min[1], y); B.max[1] = Math.max(B.max[1], y);
-      B.min[2] = Math.min(B.min[2], z); B.max[2] = Math.max(B.max[2], z);
+  // Travel per move, full vs gentle — the docs metric is peak-to-peak
+  // PER BAR ("the head moves >= 2 % ... peak-to-peak over a bar", "gentle
+  // <= 40 % of full"), and both the elbow-travel gate below and the
+  // dedicated per-move test use a sliding one-bar window. A whole-run
+  // bounding box instead punished phase luck: the cadence's full hands_up
+  // slot gets truncated at every speaking boundary, so its FULL bucket
+  // sampled half a sway cycle while its gentle buckets sampled whole ones.
+  const BARH = Math.round((4 * 60 / 112) * 60);   // one bar in frames
+  const winP2P3 = (pts) => {
+    // pts entries are [frameIdx, x, y, z]; windows may only span CONSECUTIVE
+    // collected frames. A bucket stitches several slots and speaking cycles
+    // together, and a window across such a gap measured one bar's bounding
+    // box out of two unrelated groove phases — inflating the gentle figure.
+    let best = 0;
+    const scan = (start, end) => {
+      for (let i = start + BARH; i <= end; i++) {
+        const B = { min: [1e9, 1e9, 1e9], max: [-1e9, -1e9, -1e9] };
+        for (let k = i - BARH; k <= i; k++) {
+          const p = pts[k];
+          for (let a = 0; a < 3; a++) {
+            if (p[a + 1] > B.max[a]) B.max[a] = p[a + 1];
+            if (p[a + 1] < B.min[a]) B.min[a] = p[a + 1];
+          }
+        }
+        best = Math.max(best, Math.hypot(
+          B.max[0] - B.min[0], B.max[1] - B.min[1], B.max[2] - B.min[2]));
+      }
+    };
+    let runStart = 0;
+    for (let i = 1; i <= pts.length; i++) {
+      if (i === pts.length || pts[i][0] !== pts[i - 1][0] + 1) {
+        scan(runStart, i - 1);
+        runStart = i;
+      }
     }
-    return Math.hypot(B.max[0] - B.min[0], B.max[1] - B.min[1], B.max[2] - B.min[2]);
+    return best;
   };
   for (const name of MOVE_NAMES) {
-    const full = p2p(travel[name].full), gentle = p2p(travel[name].gentle);
+    const full = winP2P3(travel[name].full);
+    const gentle = winP2P3(travel[name].gentle);
     // visible but small: >= 2 % of standing height at intensity 1.0
     assert.ok(full >= 0.02 * rig.standHeight - 1e-6,
       `${name}: head travel ${(full / rig.standHeight * 100).toFixed(2)} % of standing height < 2 %`);
@@ -921,7 +960,7 @@ test('D2 forearm ride: applyDanceElbows flexes about the anatomical hinge by exa
 test('D2 open spread hands: fingers abduct with handOpen and go home after (null-guarded)', () => {
   const rig = makeRig();
   const node = (b) => rig.nodes[b] || null;
-  const st2 = { ema: null, fingerRest: null };
+  const st2 = { fingerRest: null };
   const dir = (a, b) => node(b).getWorldPosition(new THREE.Vector3())
     .sub(node(a).getWorldPosition(new THREE.Vector3())).normalize();
   // measure the TIPS (rotating a proximal about its own pivot leaves the
@@ -954,4 +993,58 @@ test('D2 open spread hands: fingers abduct with handOpen and go home after (null
   assert.equal(applyDanceFingers(THREE, node, 0, st2), false);
   rig.root.updateMatrixWorld(true);
   assert.ok(node('leftIndexProximal').quaternion.angleTo(rest0) < 1e-6, 'fingers not restored');
+});
+
+// ── D2 regression: the t=34.833 raised-hand frame ─────────────────────────
+// The 10-minute sim first failed its raised-arm world gate at t=34.833333
+// (reviewer WIP daaae17: "left hand Y 0.151 outside shoulder/eyes"). Replay
+// exactly that prefix on a fresh rig and grade the same helper the sim uses:
+// any drift, flip or solve collapse shows here in milliseconds, not 80 s.
+test('D2 regression t=34.833: raised-hand world gates hold on the exact failing frame', () => {
+  const T = 34.833333333333336;
+  const rig = makeRig();
+  const st = danceState({ seed: 7, bpm: 112 });
+  setOn(st, true, 112, 0);
+  let s = null;
+  for (let f = 0; f * step <= T + 1e-9; f++) {
+    s = sample(st, f * step);
+    applyStage(rig, s);
+  }
+  assert.equal(s.move, 'hands_up_sway');
+  assert.equal(s.armMode, 'hands_up_sway');
+  assert.ok(s.armW > 0.99, `armW ${s.armW} not engaged at t=${T}`);
+  handsUpGates(rig, s, T);   // throws with the reviewer's message if broken
+});
+
+// ── D2 stateless arms: the solve must not carry history ────────────────────
+// docs/DANCE.md D2 design rule: the raised-arm pose is a STATELESS function
+// of (rest rig, this frame's sample). Same final sample, two very different
+// pasts (dancing for 35 s vs dance only just switched on, with the PAGE's
+// smoothing config, not the sim's) -> every bone quaternion identical.
+test('D2 stateless arms: same (t, sample) after different histories -> identical quaternions (1e-6)', () => {
+  const T = 34.833333333333336;
+  const runTo = (onAt) => {
+    const rig = makeRig();
+    rig.stageSt = { fingerRest: null };    // the page's scratch object
+    const st = danceState({ seed: 7, bpm: 112 });
+    setOn(st, true, 112, onAt);
+    for (let f = Math.round(onAt * 60); f * step <= T + 1e-9; f++) {
+      applyStage(rig, sample(st, f * step));
+    }
+    return rig;
+  };
+  const long = runTo(0);      // danced since t=0, deep in hands_up_sway
+  const fresh = runTo(30);    // dance on at 30: never saw a raised-arm move
+  const stEnd = danceState({ seed: 7, bpm: 112 });
+  setOn(stEnd, true, 112, 0);
+  for (let f = 0; f * step <= T + 1e-9; f++) sample(stEnd, f * step);
+  const sEnd = sample(stEnd, T);            // deep in hands_up_sway (history A's timeline)
+  applyStage(long, sEnd);
+  applyStage(fresh, sEnd);
+  for (const name of Object.keys(long.nodes)) {
+    const a = long.nodes[name], b = fresh.nodes[name];
+    const ang = a.quaternion.angleTo(b.quaternion);
+    assert.ok(ang <= 1e-6, `${name} carries history: ${ang.toFixed(9)} rad apart at t=${T}`);
+    assert.ok(a.position.distanceTo(b.position) <= 1e-6, `${name} position carries history`);
+  }
 });

@@ -59,7 +59,8 @@ export const GATES = {
   hipsX: [-0.06, 0.06],       // side shift (D2: ±0.06 is the main motion)
   // D2 drive scalars (see the header): anatomical magnitudes, applied by the
   // page in world space — no per-rig Euler sign is ever baked in here.
-  elbow: [-0.25, 0.9],        // elbow flexion (rad, + = fold)
+  elbow: [-0.35, 0.9],        // elbow flexion (rad, + = fold; -0.35 = open side
+                              // stops at ~115 deg world bend, docs band is 70-120)
   knee:  [0, 0.785],          // one-knee bend target (rad, <= 45 deg)
   hipsDrop: [-0.13, 0.13],    // pelvis roll toward the free hip (rad)
   armW: [0, 1],               // raised-arm IK mode weight
@@ -277,9 +278,10 @@ function handsUpSwayPose(b) {
   return {
     armMode: 'hands_up_sway', armW: 1, handOpen: 1,
     armSway: s,                              // hands sway WITH the hips
-    armWigY: 0.10 * Math.sin(TAU * b + 1.1), // small wrist wiggle on the beat
-    armWigZ: 0.10 * Math.sin(TAU * b),
-    elbowL: 0.13 * Math.sin(TAU * b), elbowR: -0.13 * Math.sin(TAU * b),
+    armWigY: 0.16 * Math.sin(TAU * b + 1.1), // wrist wiggle on the beat —
+    armWigZ: 0.16 * Math.sin(TAU * b),       // keeps world elbow travel
+                                             // >= 0.25 rad in EVERY bar
+    elbowL: 0.35 * Math.sin(TAU * b), elbowR: -0.35 * Math.sin(TAU * b),
     kneeL: bendRight ? 0 : knee, kneeR: bendRight ? knee : 0,
     hipsX: 0.058 * s,                         // full width the D2 gate allows
     hips: { z: 0.04 * s },
@@ -302,7 +304,7 @@ function armWavePose(b) {
     armSway: 0.5 * s,
     armWigY: 0.5 * w,                        // alternating raise/sink (head units)
     armWigZ: 0.10 * Math.sin(TAU * b),
-    elbowL: 0.18 * w, elbowR: -0.18 * w,
+    elbowL: 0.30 * w, elbowR: -0.30 * w,
     kneeL: kl, kneeR: kr,
     hipsX: 0.03 * s,
     hips: { z: 0.05 * s },
@@ -505,6 +507,8 @@ export function danceState({ seed = 1, bpm = 112 } = {}) {
     moveStart: 0,
     slot: 0,                 // move slots played since this dance entered
     handsUpDue: 2,           // slot the cadenced hands_up_sway fires on (D2)
+    moveBag: null,           // D2 round-robin shuffle bag (pickNext refills)
+    moveBagGentle: null,     // ...and its spoken-slots-only twin
     forceMove: null,       // harness/QA pin (setMove); null = normal rotation
     stopped: true,       // fully faded out: the next setOn(true) re-enters
   };
@@ -528,6 +532,8 @@ export function setOn(state, on, bpm, now) {
     state.moveStart = 0;
     state.slot = 0;
     state.handsUpDue = 2;    // first hands_up_sway after two normal slots
+    state.moveBag = null;    // fresh shuffle bag per dance entry
+    state.moveBagGentle = null;
     state.move = state.prng() < 0.5 ? 'sway' : 'bob';
     state.nextMove = pickNext(state, state.move);
     // a harness/QA pin (setMove) survives the on-ramp label roll
@@ -571,16 +577,48 @@ export function setBusy(state, busy, now) {
 }
 
 function pickNext(state, exclude) {
-  let names = MOVE_NAMES.filter((n) => n !== exclude);
+  // D2: while she talks (gentle intensity) whole-arm moves are not offered
+  // at all — docs: big moves are "full intensity only" — the due date
+  // carries to the next full slot. Speaking slots then go entirely to the
+  // small-move rotation: only ~5 spoken slots fit a 10-min window, one per
+  // small move at most, and a cadence stealing them starved moves out of
+  // the sim's gentle-coverage gate ("every move at full AND at gentle").
+  // Gentle rotations draw a SEPARATE bag so they cover every small move in
+  // ≤7 spoken slots, independent of what the idle rotation consumed.
+  const gentle = state.status !== 'idle';
+  if (gentle) return bagConsume(state, exclude, true);
   // D2 cadence: hands_up_sway is the signature move — it fires on a due
   // slot ("every 2nd-3rd move slot"), never twice in a row (the due date
   // always lands at least two slots ahead of the last play), and only via
   // its due slot between dues — the shuffle can't water it down.
-  if (state.slot + 1 >= state.handsUpDue && names.includes('hands_up_sway')) {
+  if (state.slot + 1 >= state.handsUpDue) {
+    bagConsume(state, exclude, false);   // the cadence takes the turn
     return 'hands_up_sway';
   }
-  names = names.filter((n) => n !== 'hands_up_sway');
-  return names[Math.floor(state.prng() * names.length) % names.length];
+  // D2: round-robin SHUFFLE BAG over the other moves. The cadence takes
+  // every 2nd-3rd slot; iid picks over the rest systematically starved a
+  // whole move for long stretches (10-min sim coverage gate). A bag plays
+  // every move once per rotation before any repeats — immediate repeats
+  // are impossible.
+  return bagConsume(state, exclude, false);
+}
+
+/** Pop the next bag entry (never `exclude` when another exists); refills
+ *  the bag when empty. Never returns null: the bag always has 7 names.
+ *  `gentle` picks draw the spoken-only rotation bag (state.moveBagGentle). */
+function bagConsume(state, exclude, gentle) {
+  const key = gentle ? 'moveBagGentle' : 'moveBag';
+  if (!state[key] || state[key].length === 0) {
+    const bag = MOVE_NAMES.filter((n) => n !== 'hands_up_sway');
+    for (let i = bag.length - 1; i > 0; i--) {
+      const j = Math.floor(state.prng() * (i + 1));
+      const t = bag[i]; bag[i] = bag[j]; bag[j] = t;
+    }
+    state[key] = bag;
+  }
+  let k = state[key].findIndex((n) => n !== exclude);
+  if (k < 0) k = 0;
+  return state[key].splice(k, 1)[0];
 }
 
 /**

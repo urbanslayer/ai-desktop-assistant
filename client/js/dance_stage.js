@@ -17,8 +17,10 @@
 //   applyDanceElbows(THREE, rig, node, flex)  forearm ride, every move
 //   applyDanceArms(THREE, rig, node, mode, p, st)  raised-arm IK mode
 //   applyDanceFingers(THREE, node, w, st)  open, spread fingers
-// `st` is a per-instance scratch object ({ema, fingerRest}) — create one per
-// rig and keep it across frames (it caches smoothing + rest quaternions).
+// `st` is a per-instance scratch object ({ fingerRest }) — create one per
+// rig; it only caches finger REST quaternions to bring them home on fade
+// out. The arm solve itself is stateless: no smoothing is carried across
+// frames (docs D2 design rule).
 
 import {
   solveTwoBoneIK, anatomicalPole, cross, dot, sub, add, mul, norm, dist,
@@ -203,20 +205,22 @@ function flexTargetAroundHinge(arm, E, target, flexRad, F) {
 
 /**
  * Drive the raised-arm IK mode (hands_up_sway / arm_wave): resolve the
- * world wrist target for the mode frame, bake the beat's elbow flexion
- * around the solved hinge, solve shoulder->elbow->wrist, orient both bones
- * by the minimal arc from their REST directions pre-multiplied onto the
- * rest WORLD quaternions (the ik.js/gestures rule — VRM0/VRM1 axis
+ * world wrist target for the mode frame, bake the beat's elbow-flexion
+ * ride around the solved hinge, solve shoulder->elbow->wrist, orient both
+ * bones by the minimal arc from their REST directions pre-multiplied onto
+ * the rest WORLD quaternions (the ik.js/gestures rule — VRM0/VRM1 axis
  * conventions never enter), and slerp from the CURRENT pose (which still
  * carries the move's eulers and the forearm ride) by the mode weight.
- * A per-side EMA smooths mode switches and crossfades (target-space, ~5
- * frames): the two arm modes differ by tens of centimetres and a discrete
- * switch at fadeT = 0.5 would pop.
+ * Fully STATELESS per frame: the target is a pure function of the rest
+ * landmarks and this frame's sample (the scheduler fades armW through the
+ * crossfade, and big-arm modes never play back-to-back, so no target-side
+ * smoothing/filter is carried across frames — history in the target space
+ * is what made the raised pose depend on the past).
  */
 export function applyDanceArms(THREE, rig, node, mode, p, st) {
   const w = clamp(p.armW || 0, 0, 1);
-  if (!rig?.arms || (!st.ema && w > 1e-3)) st.ema = {};
-  if (w <= 1e-3) { st.ema = null; return false; }
+  if (!rig?.arms) return false;
+  if (w <= 1e-3) return false;
   const raw = danceArmTargets(rig, mode, { armSway: p.armSway || 0, armWig: { y: 0, z: 0 } });
   if (!raw) return false;
   const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
@@ -230,22 +234,14 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
     // the live shoulder, not the attach-time one: this frame's spine/hips
     // eulers and the pelvis roll already moved it (same rule as gestures)
     const S = upN.getWorldPosition(new THREE.Vector3()).toArray();
-    // the ON-BEAT wiggle and the elbow-flexion ride bypass the EMA (they
-    // ARE the beat signal — smoothing would eat the >= 0.25 rad/bar elbow
-    // travel the docs gate measures in the world). Only the slow sway
-    // target and the mode switch get smoothed.
+    // the ON-BEAT wiggle rides on top of the exact target (it IS the beat
+    // signal — smoothing would eat the >= 0.25 rad/bar elbow travel the
+    // docs gate measures in the world).
     const spec = ARM_MODE_TARGETS[mode];
     const wigY = spec.wigYHw * (mode === 'arm_wave'
       ? (side === 'left' ? wig.y : -wig.y) : wig.y);
-    const base = t.target;
-    const wiggled = add(add(base, [0, wigY * rig.headLen, 0]),
+    const finalT = add(add(t.target, [0, wigY * rig.headLen, 0]),
       mul(F, (wig.z || 0) * 0.6 * rig.headLen));
-    // smoothing: EMA in target space (one filter, both solves see it)
-    const alpha = st.alpha || 0.22;
-    const ema = st.ema[side];
-    const sm = ema ? add(mul(ema, 1 - alpha), mul(base, alpha)) : base;
-    st.ema[side] = sm;
-    const finalT = add(sm, sub(wiggled, base));
     const sol0 = solveTwoBoneIK(S, finalT, arm.l1, arm.l2, t.pole, { maxFlexDeg: 145 });
     if (!sol0) continue;
     const flexed = flexTargetAroundHinge({ shoulder: S }, sol0.elbow, finalT,

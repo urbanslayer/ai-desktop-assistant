@@ -2095,6 +2095,9 @@ import { solveHopLegs } from './js/legs.js';
     const _danceE = new THREE.Euler();
     const _danceQ = new THREE.Quaternion();
     const _danceV = new THREE.Vector3();
+    // scratch for js/dance_stage.js (finger rest cache only — the arm solve
+    // is stateless, nothing here carries across frames)
+    const danceStageSt = { fingerRest: null };
     let danceLive = false;      // the groove touched bones last frame
     let danceLegLive = false;   // ...including the planted-leg IK solve
     let danceLastSample = null; // for QA only
@@ -2210,7 +2213,6 @@ import { solveHopLegs } from './js/legs.js';
           const hips = danceNode('hips'), rp = motion._restPos;
           if (hips && rp && !motion.walkActive) hips.position.set(rp.x, rp.y, rp.z);
           applyDanceFingers(THREE, danceNode, 0, danceStageSt);
-          danceStageSt.ema = null;
         }
         danceLive = false; danceLegLive = false; danceMoveRing = [];
         return;
@@ -2370,8 +2372,6 @@ import { solveHopLegs } from './js/legs.js';
         if (s.armMode && s.armW > 1e-3) {
           vrm.scene.updateMatrixWorld(true);
           applyDanceArms(THREE, rigD, danceNode, s.armMode, s, danceStageSt);
-        } else {
-          danceStageSt.ema = null;
         }
         applyDanceFingers(THREE, danceNode, s.handOpen, danceStageSt);
       }
