@@ -1230,6 +1230,11 @@ curl -s -H "$AUTH" "$HUB/api/spotify/now-playing"
 #  "album":"…","duration_ms":354000,"position_ms":12345,"device":"Riko",
 #  "context_uri":"…","art_url":"https://i.scdn.co/image/…"}
 #                                  // 409 not connected, 429 inside quota back-off
+# device = the ACTIVE playback device's NAME: the hub's snapshot comes from
+# GET /me/player (Get Playback State), whose body carries the device object —
+# NOT /me/player/currently-playing, which has none, so device used to always
+# be "" (live bug D1.1, docs/DANCE.md). context_uri stays "" when playback
+# started from a bare URI list (no playlist/album context) — genuine, not a bug.
 # art_url = the item's largest https album-cover URL ("" when the item
 # carries none): the page ticker may ignore it; the desktop republishes it
 # as mpris:artUrl on its MPRIS2 export (docs/SOLOIST.md, "Desktop media
@@ -1289,7 +1294,7 @@ failed → immediately; its own `fallback_s` timer → anyway):
 curl -s -H "$AUTH" -X POST "$HUB/api/spotify/deferred/$TOKEN/start"
 # {"ok":true,"label":"Ironic - Alanis Morissette","error":""}
 # performs the REAL start: transfer-first + retry-once rules, then ONE
-# currently-playing check. ok:true with a non-empty `error` means Spotify
+# GET /me/player playback-state check. ok:true with a non-empty `error` means Spotify
 # accepted the start but the snapshot can't confirm it yet — do NOT
 # re-claim (the token is already consumed).
 # 404 unknown/expired token (plain message; nothing queued under it)
@@ -1336,7 +1341,10 @@ Spotify to allow playlists/liked songs" until the owner Disconnects + Connects
 once.
 
 `now_playing` event: published on the events long-poll ONLY on a real state
-change (uri/playing/device). While playing the hub polls ≤ every 5 s; while
+change (uri/playing/device). The snapshot comes from `GET /me/player` (Get
+Playback State), so `device` is the ACTIVE device's name — the old
+currently-playing source had no device object (live bug D1.1, docs/DANCE.md).
+While playing the hub polls ≤ every 5 s; while
 NOT playing it keeps the interest-gated SLOW watch (`spotify.idle_poll_s`,
 default 30 s) so a play started on the phone/another app still arrives
 within one idle period, and takes one immediate snapshot on hub start

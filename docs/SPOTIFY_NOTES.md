@@ -79,7 +79,7 @@ independent causes, both fixed in `riko/music/spotifyd.py`:
 - Search results: max 10 per call; pick the top hit rather than listing many.
 - "Add to library" uses `PUT /me/library` with a Spotify URI.
 - Keep a strict quota discipline: cache device lists, prefer MPRIS for now-playing, no aggressive
-  polling of `currently-playing`.
+  polling of the playback-state snapshot (`GET /me/player`).
 
 ## Owner playlists + Liked Songs (live-bug round, 2026-11-10)
 
@@ -187,7 +187,7 @@ state:
   from the phone (or already running across a hub restart) never produced
   an event and the ticker stayed hidden. Now:
   - *Hub idle watch:* while connected+enabled and NOT fast-polling, the
-    poller fetches currently-playing every `spotify.idle_poll_s`
+    poller fetches `GET /me/player` every `spotify.idle_poll_s`
     (default 30 s, floor 15 s, `0` disables) — but only while someone
     cares: a desktop client is online in `clients_hub` (wired as
     `interest_hook`) OR some client fetched `GET /api/spotify/now-playing`
@@ -195,6 +195,20 @@ state:
     always seeds itself, so "page is up" ≈ "page has been asking"; an
     unwatched hub burns zero calls). Never during a quota back-off. A
     noticed play hands over to the fast poll (wake).
+  - *Snapshot source (2026-11-24 live bug D1.1, docs/DANCE.md):* every
+    snapshot fetch is `GET /me/player` (Get Playback State), NOT
+    `GET /me/player/currently-playing` — the currently-playing body has no
+    `device` object, so `now_playing.device` was always `""` even while the
+    owner's Soloist played on "Riko" and DANCE's "her player is playing"
+    was never true. `/me/player` answers the same `is_playing`/`item`/
+    `progress_ms`/`context` fields PLUS `device {id, name, is_active, ...}`,
+    `shuffle_state` and `repeat_state`; 204/empty body = nothing playing.
+    Scope `user-read-playback-state` (already granted) covers it — no
+    reconnect; SCOPES keep `user-read-currently-playing` so existing
+    consents stay valid. One call per poll, unchanged (the call is
+    replaced, not added). The test fake serves the real shapes: device on
+    `/me/player` only. A `context_uri: ""` snapshot is genuine when the
+    play started from a bare URI list (no playlist/album context).
   - *Hub start snapshot:* `startup_snapshot()` — one immediate fetch when
     the poller thread starts (connected + no back-off), so state after a
     hub redeploy/restart is right without waiting for a wake or an idle
@@ -220,7 +234,7 @@ state:
     WS event → page ~0.3-1 s (nudge + one hub GET). Phone on another
     device / spotifyd builds: within one idle period, ≤ ~30 s.
     Already-playing across a hub restart: at hub start.
-  - *Extra Spotify budget:* idle watch ≤ 1 currently-playing GET per 30 s
+  - *Extra Spotify budget:* idle watch ≤ 1 `GET /me/player` per 30 s
     while idle+watched = ≤ 120 calls/h worst case (0 when nobody is
     online/asking, 0 when `idle_poll_s: 0`); +1 call per hub start; the
     fast path itself costs 1 extra GET per playback change (the nudge POST
