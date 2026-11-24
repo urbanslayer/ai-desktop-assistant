@@ -53,6 +53,23 @@ avatar should dance along; small movements are fine; a set of pre-created defaul
   `should_dance(snap, enabled, device_name) -> bool` = enabled AND `snap.playing` AND
   `snap.device` equals `device_name` (case-insensitive, trimmed). Reuse/mirror
   `riko/music/mpris.py qualifies(..., mode="riko", ...)` semantics; never compare persona names.
+- **Live bug D1.1 (2026-11-24, owner: "playing a track via Riko, she does nothing"):** the hub's
+  `now_playing` snapshot ALWAYS had `device: ""` — `track_snapshot()` reads `cp["device"]`, but
+  Spotify's `GET /me/player/currently-playing` has no `device` object (only `GET /me/player` does).
+  Live `GET /api/spotify/now-playing` while Soloist played on "Riko": `playing: true, device: ""`. So
+  `should_dance` was never true, and MPRIS mode `riko` has the same latent bug. Both suites were green
+  because every fake snapshot carried a device name the real API never sent. This contract rule was
+  written without checking the real payload; fixed rule:
+  - **Hub (D1.1-hub):** the snapshot comes from `GET /me/player` (same `is_playing`/`item`/
+    `progress_ms`/`context` fields PLUS `device {id, name, is_active, type, ...}`; 204/empty = nothing
+    playing), so `device` is the real active device name. Scope `user-read-playback-state` is already
+    granted. Fakes/fixtures use the `/me/player` shape, and a test asserts the snapshot's `device`
+    comes from it.
+  - **Desktop (D1.1-desktop):** "her player is playing" = snapshot `playing` AND (snapshot `device`
+    matches `device_name` OR, when the snapshot has no device, the LOCAL Soloist feed says Soloist is
+    the active device — the same signal ducking uses). A snapshot naming ANOTHER device never dances.
+    The Soloist feed's active-state changes also re-evaluate the verdict (playback moving to/from the
+    PC). MPRIS `qualifies(mode="riko")` gets the same local fallback.
 - **Desktop → page command:** `dance:state {"on": bool, "bpm": int}`, emitted
   - on every `_emit_music_state` (the reconciled snapshot, all paths: Soloist fast path, hub event,
     seed), only when the value changed;
