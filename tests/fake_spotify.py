@@ -34,9 +34,13 @@ HIDE = {"uri": "spotify:track:HIDE1", "name": "HIDE AND SEEK",
             {"url": "https://i.scdn.co/image/hide", "width": 640,
              "height": 640}]}}
 DEVICE_RIKO = {"id": "dev-riko", "name": "Riko", "type": "Speaker",
-               "is_active": True, "volume_percent": 40}
+               "is_active": True, "is_private_session": False,
+               "is_restricted": False, "supports_volume": True,
+               "volume_percent": 40}
 DEVICE_ECHO = {"id": "dev-echo", "name": "Echo Kitchen", "type": "Smartphone",
-               "is_active": False, "volume_percent": 60}
+               "is_active": False, "is_private_session": False,
+               "is_restricted": False, "supports_volume": True,
+               "volume_percent": 60}
 
 # GET /v1/search answers under PLURAL type keys — the real API shape
 # ({'tracks': {'items': [...]}}); the fake used the singular kind and hid
@@ -177,7 +181,7 @@ class FakeSpotify:
         # Tests fill these; None entries mimic Spotify's interleaved nulls.
         self.playlists = []                # [{uri, name, tracks:{total}}]
         self.saved = []                    # [{"track": {...}} | None]
-        self.now = None                    # currently-playing dict | None=204
+        self.now = None                    # GET /me/player dict | None=204
         self.devices = [dict(DEVICE_RIKO), dict(DEVICE_ECHO)]
         self.me = {"id": "owner", "display_name": "Owner Person"}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -274,10 +278,24 @@ class FakeSpotify:
         if method == "GET" and path == "/v1/me/tracks":
             limit = int(query.get("limit") or 50)
             return respond(200, {"items": self.saved[:limit]})
-        if method == "GET" and path == "/v1/me/player/currently-playing":
+        if method == "GET" and path == "/v1/me/player":
+            # Get Playback State (D1.1): the snapshot source. Same body as
+            # currently-playing PLUS device/shuffle_state/repeat_state;
+            # 204 = nothing playing.
             if self.now is None:
                 return respond(204, None)
             return respond(200, self.now)
+        if method == "GET" and path == "/v1/me/player/currently-playing":
+            # The REAL currently-playing body has NO device object (live
+            # bug D1.1: every fake carried one the API never sent, so both
+            # suites stayed green while device was always ""). Serve the
+            # /me/player state minus the fields only /me/player returns.
+            if self.now is None:
+                return respond(204, None)
+            state = dict(self.now or {})
+            return respond(200, {k: v for k, v in state.items()
+                                 if k not in ("device", "shuffle_state",
+                                              "repeat_state")})
         if method == "GET" and path == "/v1/me/player/devices":
             return respond(200, {"devices": self.devices})
         if path.startswith("/v1/me/player") or path == "/v1/me/library":
@@ -291,8 +309,12 @@ def entry_auth_ok(*a):
 
 def playing_snapshot(uri=TRACK["uri"], name=TRACK["name"], is_playing=True,
                      device=DEVICE_RIKO, progress_ms=1000):
-    """A currently-playing body shaped like Spotify's."""
+    """A GET /me/player (Get Playback State) body shaped like Spotify's:
+    is_playing/item/progress_ms/context PLUS the active device object,
+    shuffle_state and repeat_state (D1.1: currently-playing has no
+    device)."""
     return {"is_playing": bool(is_playing), "progress_ms": progress_ms,
             "item": dict(TRACK, uri=uri, name=name),
-            "device": dict(device),
+            "device": dict(device), "shuffle_state": False,
+            "repeat_state": "off",
             "context": {"uri": uri}}

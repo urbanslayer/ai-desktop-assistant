@@ -224,7 +224,7 @@ def test_expired_token_refreshes_and_rotates(hub_app, fake):
     snap = client.get("/api/spotify/now-playing").json()
     assert snap["track"] == TRACK["name"]
     assert fake.last("POST", "/api/token")["form"]["grant_type"] == "refresh_token"
-    assert fake.last("GET", "/v1/me/player/currently-playing")["auth"] == "Bearer ACCESS-REFRESHED"
+    assert fake.last("GET", "/v1/me/player")["auth"] == "Bearer ACCESS-REFRESHED"
     stored = app.state.store.get_json("spotify_tokens", {})
     assert stored["access_token"] == "ACCESS-REFRESHED"
     assert stored["refresh_token"] == "REFRESH-1"       # kept when Spotify omits it
@@ -543,6 +543,44 @@ def test_now_playing_route_for_late_clients(hub_app, fake):
     app.state.spotify._now_cache = None                   # bypass the fresh cache
     snap = client.get("/api/spotify/now-playing").json()
     assert snap["playing"] is False and snap["uri"] == ""
+
+
+def test_snapshot_device_is_the_active_device_from_me_player(hub_app, fake):
+    """live bug D1.1 (docs/DANCE.md): the snapshot came from
+    GET /me/player/currently-playing, whose body has NO device object —
+    `device` was always "" and 'her player is playing' was never true.
+    It now reads the device object of GET /me/player (same fields PLUS
+    device/shuffle_state/repeat_state), and the snapshot path replaces
+    the call, it does not add one: one GET /me/player per poll, never a
+    currently-playing fetch."""
+    app, client = hub_app
+    seed_tokens(app)
+    fake.now = playing_snapshot(device=DEVICE_ECHO)
+    snap = client.get("/api/spotify/now-playing").json()
+    assert snap["device"] == "Echo Kitchen"    # the /me/player device.name
+    assert fake.hits("GET", "/v1/me/player") == 1
+    assert fake.hits("GET", "/v1/me/player/currently-playing") == 0
+    hub = app.state.spotify
+    hub._now_cache = None
+    hub.wake()
+    hub.poll_tick()                            # one fast-poll cycle
+    assert fake.hits("GET", "/v1/me/player") == 2
+    assert fake.hits("GET", "/v1/me/player/currently-playing") == 0
+
+
+def test_me_player_204_is_the_idle_snapshot(hub_app, fake):
+    """204/empty body from GET /me/player = no active playback, not an
+    error: the route answers the idle snapshot."""
+    app, client = hub_app
+    seed_tokens(app)
+    hub = app.state.spotify
+    fake.now = None                            # the fake answers 204
+    hub._now_cache = None
+    snap = client.get("/api/spotify/now-playing").json()
+    assert snap == {"playing": False, "uri": "", "track": "", "artists": "",
+                    "album": "", "duration_ms": 0, "position_ms": 0,
+                    "device": "", "context_uri": "", "art_url": ""}
+    assert fake.hits("GET", "/v1/me/player") == 1
 
 
 def test_not_connected_gates(hub_app):
@@ -910,7 +948,7 @@ def test_idle_watch_silent_when_nobody_watches(hub_app, fake):
     assert r.status_code == 200
     assert hub.interested() is True                 # desktop online → watch
     assert hub.idle_tick() is not None
-    assert fake.hits("GET", "/v1/me/player/currently-playing") >= 1
+    assert fake.hits("GET", "/v1/me/player") >= 1
     client.delete("/api/clients/pc1")               # desktop goes away
     hub._np_requested = 0.0
     assert hub.interested() is False

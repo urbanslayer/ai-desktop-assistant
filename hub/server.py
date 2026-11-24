@@ -4159,7 +4159,7 @@ def create_app(data_dir, api_key: str | None = None,
         speech has finished (clip ended, or speech skipped/failed, or its
         own fallback_s timer fired). Performs the real start with the
         existing transfer-first + retry-once rules and verifies playback
-        with one currently-playing check: {ok:true, label, error:''} —
+        with one GET /me/player playback-state check: {ok:true, label, error:''} —
         ok:true with a non-empty `error` means Spotify accepted the start
         but the snapshot can't confirm it yet. Single-use token: second
         claim -> 409; unknown/expired -> 404; a Spotify failure answers
@@ -4590,7 +4590,7 @@ def create_app(data_dir, api_key: str | None = None,
         timer_scheduler.start()
 
     # ── spotify now_playing poller (music phase 1) ──────────────────────
-    # Daemon thread like the timer scheduler: FAST polls currently-playing
+    # Daemon thread like the timer scheduler: FAST polls GET /me/player
     # ≤ every 5 s WHILE PLAYING, keeps the slow interest-gated idle watch
     # (spotify.idle_poll_s, default 30 s) while NOT playing so external
     # play/resume is noticed, takes one snapshot at start (correct state

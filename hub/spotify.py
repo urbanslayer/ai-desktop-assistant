@@ -60,13 +60,17 @@ DEFAULT_ACCOUNTS_BASE = "https://accounts.spotify.com"
 DEFAULT_API_BASE = "https://api.spotify.com/v1"
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8911/callback"
 DEFAULT_DEVICE_NAME = "Riko"
-# scopes the tools need: player state + control, currently-playing for the
-# event/late clients, library writes for spotify_like_current, and (2026-11-10,
-# owner-playlist round) the owner's own playlists + saved tracks — catalogue
-# /search does NOT reliably surface the user's own (esp. private) playlists,
-# so 'play my X playlist' and 'my liked songs' need these. Changing SCOPES
-# means the owner must Disconnect + Connect once to re-consent (status
-# exposes missing_scopes; the card and tool errors say to reconnect).
+# scopes the tools need: player state + control (user-read-playback-state
+# covers the now_playing snapshot — GET /me/player, live bug D1.1), library
+# writes for spotify_like_current, and (2026-11-10, owner-playlist round) the
+# owner's own playlists + saved tracks — catalogue /search does NOT reliably
+# surface the user's own (esp. private) playlists, so 'play my X playlist'
+# and 'my liked songs' need these. Changing SCOPES means the owner must
+# Disconnect + Connect once to re-consent (status exposes missing_scopes; the
+# card and tool errors say to reconnect) — so the D1.1 endpoint switch does
+# NOT drop user-read-currently-playing: an existing consent already grants
+# everything /me/player needs and a scope edit would force a pointless
+# reconnect.
 SCOPES = ("user-read-playback-state user-modify-playback-state "
           "user-read-currently-playing user-library-modify "
           "playlist-read-private playlist-read-collaborative "
@@ -606,16 +610,25 @@ class SpotifyClient:
         return uris
 
     def current_playback(self) -> dict | None:
-        """GET /me/player/currently-playing → None when nothing plays."""
-        url = self.api_base.rstrip("/") + "/me/player/currently-playing"
+        """GET /me/player (Get Playback State) → None when nothing plays.
+
+        Live bug D1.1 (docs/DANCE.md): this used to call
+        /me/player/currently-playing, whose body carries NO `device`
+        object — so track_snapshot()'s `device` was always "" and the
+        dance verdict never saw "her player is playing". /me/player
+        returns the same is_playing/item/progress_ms/context fields PLUS
+        device {id, name, is_active, ...}, shuffle_state and
+        repeat_state. 204/empty body = no active playback. Covered by the
+        already-granted user-read-playback-state scope (no reconnect);
+        same name and contract for callers, same one call per poll."""
+        url = self.api_base.rstrip("/") + "/me/player"
         headers = {"Authorization": f"Bearer {self.access_token()}",
                    "User-Agent": USER_AGENT}
         r = self._send("GET", url, headers, None, None)
         if r.status_code == 204 or not r.content:
             return None
         if r.status_code != 200:
-            return self._result("GET", "/me/player/currently-playing",
-                                r, player=True)
+            return self._result("GET", "/me/player", r, player=True)
         return r.json()
 
     def player_devices(self) -> list[dict]:
@@ -700,10 +713,12 @@ def best_art_url(item: dict) -> str:
 
 
 def track_snapshot(cp: dict | None) -> dict:
-    """currently-playing payload → the compact now_playing shape clients get:
+    """GET /me/player payload → the compact now_playing shape clients get:
     {playing, uri, track, artists, album, duration_ms, position_ms, device,
     context_uri, art_url}. Nothing playing → {playing: False, uri: ''}.
-    art_url = largest https album art (MPRIS mpris:artUrl, docs/API.md)."""
+    device = name of the ACTIVE device from the /me/player payload (D1.1:
+    the old currently-playing body had no device object, so it was always
+    ''). art_url = largest https album art (MPRIS mpris:artUrl, docs/API.md)."""
     if not cp:
         return {"playing": False, "uri": "", "track": "", "artists": "",
                 "album": "", "duration_ms": 0, "position_ms": 0,
@@ -1410,8 +1425,8 @@ class SpotifyHub:
         """Run the real start for a deferred record: re-resolve the device
         by name (the desktop player may have restarted between her reply
         and the claim), apply the existing transfer-first + retry-once
-        rules, start, wake the poller, then verify with one
-        currently-playing fetch. The start itself failing raises; a start
+        rules, start, wake the poller, then verify with one GET /me/player
+        playback-state check. The start itself failing raises; a start
         Spotify accepted but the snapshot can't confirm returns
         ok:true with a plain `error` line (the music may be starting a
         beat later — the caller's claim must not double-start)."""
@@ -1620,7 +1635,7 @@ class SpotifyHub:
         """One SLOW-watch cycle (public so tests drive it directly): runs
         only while NOT fast-polling, the watch is enabled
         (idle_poll_s > 0), someone is interested, and no quota back-off is
-        cooling. One currently-playing fetch; publishes on change; a
+        cooling. One GET /me/player fetch; publishes on change; a
         play/resume noticed here hands over to the fast poll (wake). A
         fetch failure does NOT switch the watch off — the next period
         tries again (unlike the fast poll, the watch has no flag to lose)."""
