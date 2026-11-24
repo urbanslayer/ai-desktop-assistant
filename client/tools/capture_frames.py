@@ -191,6 +191,17 @@ SCENARIOS = {
     # exact text, marquee iff long title, bar above the feet rects.
     "ticker": (None, []),
     "ticker_short": (None, []),
+    # dance to music (docs/DANCE.md round D1): the page receives the exact
+    # 'dance:state {"on":true,"bpm":112}' command the desktop emits from
+    # session._emit_music_state, then walks through a speaking (gentle)
+    # phase and back. evaluate_dance_gates() prints and gates
+    # metrics.danceQA per frame: weight envelope, per-bone angles against
+    # the docs gates, foot drift vs the pre-dance snapshot, head travel as
+    # % of standing height, and the hand/head/feet NDC. Shoot times that
+    # span >= 2 moves: at 112 bpm a move lasts 32 beats = 17.1 s, so a
+    # second move only appears after on-time + ~20 s (e.g.
+    # 8,12,15.5,18,21,23.5 with the dance switched on at 5.5 s).
+    "dance": (None, []),
     # speech-bubble placement QA (docs/TOUCH.md): drive a bubble up with
     # --touch "say:<text>@ms" and photograph/measure at frames while it is
     # shown. evaluate_bubble_gates() gates metrics.bubbleQA per frame:
@@ -772,6 +783,103 @@ def evaluate_custom_gates(outdir, anims):
         print("[custom-gate] FAIL: no captured frame had an active custom "
               "animation — check the --touch custom:<name>@ms step and the "
               "capture times", flush=True)
+    return fails
+
+
+def evaluate_dance_gates(outdir):
+    """Dance-to-music gates off metrics.danceQA in the /measure dumps
+    (docs/DANCE.md round D1). Prints PER FRAME: groove weight/move/beat,
+    hips dip, per-bone deviation angles, foot drift vs the PRE-DANCE
+    snapshot the page took before the first groove frame, head travel as a
+    % of standing height, and the hand/head/feet NDC margins.
+    Gates: the groove is alive in every captured frame, the speaking phase
+    stays gentle, every DANCE.md angle limit holds, the planted feet never
+    leave their spots, and the markers stay inside the canvas.
+    Returns the number of FAILed checks.
+    """
+    fails = 0
+    eps = 5e-3          # a captured frame also carries motion's own sway
+    frames = []
+    for j in sorted(Path(outdir).glob("*.json")):
+        try:
+            met = json.loads(j.read_text()).get("metrics") or {}
+        except (json.JSONDecodeError, OSError):
+            continue
+        qa = met.get("danceQA")
+        if not qa:
+            continue
+        m = re.search(r"-t(\d+\.\d+)s-", j.name)
+        frames.append((float(m.group(1)) if m else -1.0, j.name, qa))
+    if not frames:
+        print("[dance-gate] FAIL: no captured frame carried danceQA — the "
+              "dance:state command or the CAPTURE=dance stage is dead")
+        return 1
+
+    def ax(v):
+        return [x or 0.0 for x in (v or [0.0, 0.0, 0.0])]
+
+    max_travel = 0.0
+    for t, name, qa in frames:
+        a = qa.get("angles") or {}
+        w = qa.get("weight") or 0.0
+        bad = []
+        if not qa.get("on") or w <= 1e-6:
+            bad.append(f"not-dancing(on={qa.get('on')},w={w})")
+        if qa.get("status") == "speaking" and w > 0.45 + eps:
+            bad.append(f"speaking-not-gentle(w={w})")
+        h = ax(a.get("head"))
+        if abs(h[1]) > 0.25 + eps:
+            bad.append(f"headYaw={h[1]:.3f}")
+        if not -0.15 - eps <= h[0] <= 0.2 + eps:
+            bad.append(f"headPitch={h[0]:.3f}")
+        if abs(h[2]) > 0.12 + eps:
+            bad.append(f"headRoll={h[2]:.3f}")
+        sp, ch = ax(a.get("spine")), ax(a.get("chest"))
+        for i, nm in enumerate("xyz"):
+            tot = abs(sp[i]) + abs(ch[i])
+            if tot > 8.0 * math.pi / 180.0 + eps:
+                bad.append(f"torso{nm}={tot:.3f}")
+        hips = ax(a.get("hips"))
+        if abs(hips[1]) > 0.25 + eps:
+            bad.append(f"hipsYaw={hips[1]:.3f}")
+        if abs(hips[2]) > 0.12 + eps:
+            bad.append(f"hipsRoll={hips[2]:.3f}")
+        for side in ("left", "right"):
+            ua, la = ax(a.get(f"{side}UpperArm")), ax(a.get(f"{side}LowerArm"))
+            if math.sqrt(sum(x * x for x in ua)) > 0.6 + eps:
+                bad.append(f"{side}UpperArm={math.sqrt(sum(x*x for x in ua)):.3f}")
+            if math.sqrt(sum(x * x for x in la)) > 1.6 + eps:
+                bad.append(f"{side}LowerArm={math.sqrt(sum(x*x for x in la)):.3f}")
+        nk = ax(a.get("neck"))
+        if math.sqrt(sum(x * x for x in nk)) > 0.05:
+            bad.append(f"neckMoved={nk}")
+        drift = max(((f or {}).get("driftM") or 0.0)
+                    for f in (qa.get("feet") or {}).values() or [{}])
+        if drift > 0.02:
+            bad.append(f"footDrift={drift:.3f}m")
+        nd = qa.get("ndcMarkers") or {}
+        ndc_min = 9.0
+        for k, v in nd.items():
+            if v:
+                ndc_min = min(ndc_min, 1.0 - abs(v[0]), 1.0 - abs(v[1]))
+                if abs(v[0]) > 1.0 or abs(v[1]) > 1.0:
+                    bad.append(f"ndc-out:{k}={v}")
+        travel = qa.get("headTravelPct") or 0.0
+        max_travel = max(max_travel, travel)
+        fails += len(bad)
+        print(f"[dance-gate] t={t:6.2f}s on={int(bool(qa.get('on')))} "
+              f"w={w:.3f} st={qa.get('status')} move={qa.get('move')} "
+              f"beat={qa.get('beat')} hipsY={qa.get('hipsY')} "
+              f"hipsX={qa.get('hipsX')} "
+              f"head=({h[0]:.3f},{h[1]:.3f},{h[2]:.3f}) "
+              f"hips=({hips[0]:.3f},{hips[1]:.3f},{hips[2]:.3f}) "
+              f"feetDrift={drift * 100:.2f}cm "
+              f"headTravel={travel:.2f}%of{qa.get('standingM')}m "
+              f"ndcMargin={ndc_min if ndc_min < 9 else float('nan'):.3f} "
+              f"{'PASS' if not bad else 'FAIL ' + ','.join(bad)}", flush=True)
+    print(f"[dance-gate] frames={len(frames)} moves="
+          f"{sorted({qa.get('move') for _, _, qa in frames if qa.get('move')})} "
+          f"maxHeadTravel={max_travel:.2f}% fails={fails}")
     return fails
 
 
@@ -1920,6 +2028,16 @@ def main():
         Handler.queue = [(6.0, {"type": "command",
                                 "cmd": "music:state "
                                        + json.dumps(_snap, ensure_ascii=False)})]
+    if args.scenario == "dance":
+        # the groove switch flips exactly like the desktop's dance twin of
+        # music:state (riko/session.py), then the status stream takes it
+        # gentle for the speaking phase (docs/DANCE.md owner decision 0.35)
+        Handler.queue = [
+            (5.5, {"type": "command",
+                   "cmd": 'dance:state ' + json.dumps({"on": True, "bpm": 112})}),
+            (12.0, {"type": "status", "state": "speaking"}),
+            (17.5, {"type": "status", "state": "idle"}),
+        ]
     Handler.t0 = time.monotonic()  # server clock vs page clock differ a bit; fine
     Handler.clip_wav = make_clip_wav() if args.replies else b""
     reply_times = []
@@ -2050,6 +2168,8 @@ def main():
     if args.scenario in ("ticker", "ticker_short"):
         gate_fails += evaluate_ticker_gates(args.outdir, args.scenario == "ticker",
                                             _text)
+    if args.scenario == "dance":
+        gate_fails += evaluate_dance_gates(args.outdir)
     if args.scenario == "bubble":
         gate_fails += evaluate_bubble_gates(args.outdir,
                                             scroll_progress=args.scroll_progress)

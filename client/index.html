@@ -2213,7 +2213,7 @@ import { solveHopLegs } from './js/legs.js';
         danceLegLive = false;  // motion wrote exact rest for the legs already
       }
       // 4) head-travel sampler (capture QA): one bar of head-Y history
-      if (CAPTURE === 'dance') {
+      if (CAPTURE) {
         const head = danceNode('head');
         if (head) {
           vrm.scene.updateMatrixWorld(true);
@@ -2230,7 +2230,7 @@ import { solveHopLegs } from './js/legs.js';
       const dev = (b) => {          // deviation from the rest pose (rad, euler XYZ)
         const n = danceNode(b), r = motion._rest.get(b);
         if (!n || !r) return null;
-        const q2 = n.quaternion.clone().multiply(r.clone().invert());
+        const q2 = r.clone().invert().multiply(n.quaternion);
         const e2 = new THREE.Euler().setFromQuaternion(q2, 'XYZ');
         return [+e2.x.toFixed(4), +e2.y.toFixed(4), +e2.z.toFixed(4)];
       };
@@ -2264,9 +2264,9 @@ import { solveHopLegs } from './js/legs.js';
       };
       const s = danceLastSample || { weight: 0, move: null, beat: 0, hipsY: 0, hipsX: 0, offsets: {} };
       return {
-        on: danceSt.on, weight: +danceSt.lastWeight.toFixed(3),
-        target: danceSt.target, status: danceSt.status, busy: danceSt.busy,
-        bpm: danceSt.bpm, bpmSource: danceSt.bpmSource,
+        on: danceSt.on, weight: +s.weight.toFixed(3),
+        status: danceSt.status, busy: danceSt.busy,
+        bpm: danceSt.bpm,
         move: s.move, beat: +s.beat.toFixed(2),
         hipsY: +s.hipsY.toFixed(4), hipsX: +s.hipsX.toFixed(4),
         angles: {
