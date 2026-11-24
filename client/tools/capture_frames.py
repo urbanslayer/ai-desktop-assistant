@@ -984,7 +984,11 @@ def evaluate_dance_gates(outdir, rig=None):
                     bad.append(f"{side}Toe-drift={td:.3f}m>1.5cm")
                 if hl2 > 0.03 + 1e-3:
                     bad.append(f"{side}Heel-lift={hl2:.3f}m>3cm")
-            if full and not busy and kb is not None and kd is not None:
+            if (full and not busy and kb is not None and kd is not None
+                    # the docs one-knee pair rule ("bent 15-45, other <= 8")
+                    # belongs to the ALTERNATING one-knee move; bounce/transfer
+                    # frames of other moves bend both knees naturally (squat)
+                    and qa.get("move") == "hands_up_sway"):
                 if kd >= 15.0:
                     if not 15.0 - 1.0 <= kb <= 45.0 + 1.0:
                         bad.append(f"{side}Knee-bent={kb:.1f}deg (drive {kd:.1f}) "

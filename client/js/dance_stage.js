@@ -226,10 +226,13 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
   const raw = danceArmTargets(rig, mode, { armSway: p.armSway || 0, armWig: { y: 0, z: 0 } });
   if (!raw) return false;
   // Hands ride THIS frame's head, not the attach-time rest head: the
-  // groove's sway/yaw moves the head up to ±0.15 m and the docs lat gate
-  // ("1-2 head-widths from the head centre") is measured against the live
-  // head. The head position is a pure function of the same sample, so the
-  // solve stays stateless (docs D2 design rule — no cross-frame carry).
+  // groove's sway moves the head laterally and the docs lat gate ("1-2
+  // head-widths from the head centre") is measured against the live head.
+  // Pure function of the same sample => the solve stays stateless. The
+  // target is then capped at the LIVE shoulder's reach below: the torso is
+  // not rigid (hips shift, upper body counter-bends), so an uncapped
+  // head-anchored target can exceed what the arm spans — the IK would land
+  // the wrist SHORT of the target and outside the lat band again.
   const headN = node('head');
   if (headN && rig.head) {
     const hp = headN.getWorldPosition(new THREE.Vector3()).toArray();
@@ -255,8 +258,24 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
     const spec = ARM_MODE_TARGETS[mode];
     const wigY = spec.wigYHw * (mode === 'arm_wave'
       ? (side === 'left' ? wig.y : -wig.y) : wig.y);
-    const finalT = add(add(t.target, [0, wigY * rig.headLen, 0]),
+    const finalT0 = add(add(t.target, [0, wigY * rig.headLen, 0]),
       mul(F, (wig.z || 0) * 0.6 * rig.headLen));
+    // If the head-anchored target is out of THIS arm's span, pull it back
+    // toward the head axis: solveTwoBoneIK ray-clamps unreachable targets,
+    // which would leave the wrist laterally OUTSIDE the 1-2 head-width docs
+    // band (the torso counter-bend puts the head a little past the
+    // shoulder's reach cone on short-armed rigs). Pulling the target in
+    // laterally instead keeps the IK landing exactly on it, inside the band.
+    const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
+    const vR = sub(finalT0, S);
+    const maxR = (arm.l1 + arm.l2) * 0.97;
+    let finalT = finalT0;
+    if (Math.hypot(...vR) > maxR) {
+      const pullH = mul(leftUnit(F), -sgnS);      // toward the head axis
+      const c = dot(vR, pullH);
+      const disc = c * c - (dot(vR, vR) - maxR * maxR);
+      if (disc >= 0) finalT = add(finalT0, mul(pullH, -c - Math.sqrt(disc)));
+    }
     const sol0 = solveTwoBoneIK(S, finalT, arm.l1, arm.l2, t.pole, { maxFlexDeg: 145 });
     if (!sol0) continue;
     const flexed = flexTargetAroundHinge({ shoulder: S }, sol0.elbow, finalT,
