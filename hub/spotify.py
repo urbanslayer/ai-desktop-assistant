@@ -690,7 +690,7 @@ class SpotifyClient:
 # ── the hub-side orchestrator ───────────────────────────────────────────────
 
 def best_art_url(item: dict) -> str:
-    """Largest https album-art URL of a currently-playing item ('' when the
+    """Largest https album-art URL of the currently playing item ('' when the
     API gave nothing usable). The https filter is a downstream contract: the
     page ticker and the MPRIS artUrl hand the URL straight to a browser
     engine. Spotify sorts its images array largest-first but sizes aren't
