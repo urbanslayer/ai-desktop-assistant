@@ -104,6 +104,15 @@ class Session:
         self._dance_cmd = None      # None = not emitted since boot
         self._music_state = None    # latest reconciled snapshot (the dance
                                     # seed answers questions about THIS song)
+        # local Soloist active-device witness (docs/DANCE.md live bug
+        # D1.1-desktop): the hub's now-playing snapshot carries no device
+        # name (Spotify's currently-playing endpoint has no device object),
+        # so an empty-device verdict is decided ONLY by the desktop's local
+        # Soloist feed — the same is_active signal ducking reads. True /
+        # False = the feed's latest report; None = no local feed (never
+        # dance on a deviceless guess). Written from the feed thread.
+        self._local_active: Optional[bool] = None
+        self._local_active_lock = threading.Lock()
         self._timer_lock = threading.Lock()
         self._timer_played = collections.deque(maxlen=512)   # message_ids already queued to speak
         self._timer_noticed = collections.deque(maxlen=512)  # message_ids already sent to the tray
@@ -485,11 +494,47 @@ class Session:
         """(on, bpm) for a dance:state command. The player rule (music is
         actually playing on HER OWN player, never a phone speaker or
         another app) lives once in riko/music/dance.py; this adds only the
-        owner's toggle and the fixed tempo."""
+        owner's toggle and the fixed tempo. The local Soloist feed's
+        active-state rides along as the witness for snapshots whose device
+        the hub could not name (docs/DANCE.md live bug D1.1-desktop)."""
         m = (self.cfg.get("desktop") or {}).get("music") or {}
         enabled, bpm = self._dance_settings()
         return music_dance.should_dance(
-            snap, enabled, str(m.get("device_name") or "Riko")), bpm
+            snap, enabled, str(m.get("device_name") or "Riko"),
+            local_active=self._local_active), bpm
+
+    @property
+    def music_local_active(self):
+        """Latest is_active from the desktop's local Soloist feed
+        (None = no local witness). Thread-safe read."""
+        with self._local_active_lock:
+            return self._local_active
+
+    def set_music_local_active(self, active):
+        """The local Soloist feed's answer to 'is Soloist the active
+        Connect device?' (device_changed / playback_state, docs/DANCE.md
+        live bug D1.1-desktop). Called from the feed thread. Every change
+        re-evaluates the dance verdict for the CURRENT song, so moving
+        playback to or from the PC starts/stops the groove without waiting
+        for a hub event (the dedupe in _emit_dance_state keeps this quiet
+        when nothing about the verdict flips)."""
+        active = None if active is None else bool(active)
+        with self._local_active_lock:
+            if active == self._local_active:
+                return
+            self._local_active = active
+        try:
+            if isinstance(self._music_state, dict):
+                self._emit_dance_state(self._music_state)
+        except Exception as e:  # noqa: BLE001
+            print(f"[dance] local-active re-eval failed: {e}", flush=True)
+
+    def _dance_log(self, on, snap):
+        """Console trail for the owner: WHY the groove started/stopped
+        (docs/DANCE.md D1.1). Device names and a flag only — never keys."""
+        dev = str((snap or {}).get("device") or "")
+        print(f"[dance] {'on' if on else 'off'} (device={dev}, "
+              f"local_active={self.music_local_active})", flush=True)
 
     def _emit_dance_state(self, snap):
         """'dance:state {"on":bool,"bpm":int}' whenever the verdict for
@@ -499,6 +544,7 @@ class Session:
         cmd = "dance:state " + json.dumps({"on": on, "bpm": bpm})
         if cmd != self._dance_cmd:
             self._dance_cmd = cmd
+            self._dance_log(on, snap)
             viewer.emit("command", cmd=cmd)
 
     def dance_seed(self, snap=None):
@@ -511,6 +557,7 @@ class Session:
         on, bpm = self._music_dance(snap)
         cmd = "dance:state " + json.dumps({"on": on, "bpm": bpm})
         self._dance_cmd = cmd
+        self._dance_log(on, snap)
         viewer.emit("command", cmd=cmd)
         # MPRIS export (riko/music/mpris.py): the SAME reconciled state goes
         # to the session-bus player. Best-effort like viewer.emit — a broken

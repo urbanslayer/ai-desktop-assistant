@@ -309,12 +309,60 @@ def test_beat_paints_local_snapshot_when_hub_unreachable(ticker_env,
         s.close()
 
 
-# ── bugs C + E: the page's commands must actually be wired (2026-11-12) ──────
+# ── the local active-device witness (docs/DANCE.md live bug D1.1) ────────────
 
 import pathlib                                      # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 
+
+def test_feed_reports_active_state_changes():
+    """D1.1-desktop (docs/DANCE.md): the hub's now-playing snapshot carries
+    no device name, so the feed's is_active tracking (auth_state /
+    device_changed / playback_state — the same signal ducking reads) is
+    the dance verdict's and MPRIS 'riko' gate's only local witness. It
+    must fire on REAL changes only (dedupe keeps re-broadcasts quiet),
+    report the state the feed starts in, and a lost connection means no
+    witness (None -> callback False), never a stale 'active'."""
+    from riko.music.soloist import SoloistFeed
+
+    seen = []
+    f = SoloistFeed(None, lambda s: None, on_active=seen.append,
+                    log=lambda *a: None)
+    assert f.is_active is None               # never reported yet
+    f.feed({"type": "auth_state", "logged_in": True, "is_active": True,
+            "device_name": "Riko"})
+    assert seen == [True] and f.is_active is True      # learns its start state
+    f.feed({"type": "device_changed", "is_active": True,
+            "device_name": "Riko"})
+    assert seen == [True]                    # same answer: silence
+    f.feed({"type": "playback_state", "status": "playing", "item": None,
+            "is_active": True})
+    assert seen == [True]                    # still silence
+    f.feed({"type": "device_changed", "is_active": False,
+            "device_name": ""})
+    assert seen == [True, False] and f.is_active is False   # moved away
+    f.feed({"type": "playback_state", "status": "playing", "item": None,
+            "is_active": True})
+    assert seen == [True, False, True]       # came back to the PC
+    f.feed({"type": "volume_changed", "volume": 40})    # not an active signal
+    assert seen == [True, False, True]
+    f.reset()                                # connection lost: no witness
+    assert seen == [True, False, True, False] and f.is_active is None
+    # a broken callback never breaks the feed's state machine
+    boom = SoloistFeed(None, lambda s: None,
+                       on_active=lambda a: 1 / 0,
+                       log=lambda *a: None)
+    assert boom.feed({"type": "auth_state", "logged_in": True,
+                      "is_active": True}) is False
+    assert boom.is_active is True
+    # on_active stays optional (old callers keep working)
+    plain = SoloistFeed(None, lambda s: None, log=lambda *a: None)
+    plain.feed({"type": "auth_state", "logged_in": True, "is_active": True})
+    assert plain.is_active is True
+
+
+# ── bugs C + E: the page's commands must actually be wired (2026-11-12) ──────
 
 def _desktop_mod():
     import os

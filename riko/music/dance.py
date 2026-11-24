@@ -19,7 +19,7 @@ echoes it, so "where does the tempo come from" has one answer too.
 from __future__ import annotations
 
 
-def should_dance(snap, enabled, device_name="Riko"):
+def should_dance(snap, enabled, device_name="Riko", local_active=None):
     """True iff the dance toggle is on and `snap` is OUR player actually
     playing.
 
@@ -29,6 +29,16 @@ def should_dance(snap, enabled, device_name="Riko"):
     a different device (a phone's "Galaxy Buds", a room speaker) or a
     stopped player all say no. Device compare is case-insensitive and
     trimmed, like the hub's own device matching.
+
+    `local_active` (docs/DANCE.md live bug D1.1-desktop): the LOCAL Soloist
+    feed's answer to "is Soloist the active Connect device?" — the same
+    signal ducking uses (SoloistDuck._active_playing). The hub's
+    currently-playing endpoint has no ``device`` object at all, so a live
+    snapshot of OUR player can legitimately carry ``device: ""``; then the
+    local feed names the device the hub cannot. A snapshot that DOES name a
+    device is trusted absolutely: another device never dances, even when
+    the feed claims active. None (no local feed / never reported) falls
+    back to no — this module stays pure, the caller injects the signal.
     """
     if not enabled or not isinstance(snap, dict):
         return False
@@ -36,6 +46,10 @@ def should_dance(snap, enabled, device_name="Riko"):
     if not want:
         return False
     have = str(snap.get("device") or "").strip().lower()
-    if not have or have != want:
-        return False
+    if have:
+        if have != want:
+            return False       # a named foreign device: no local override
+    elif not local_active:
+        return False           # deviceless snapshot: only our live local
+                               # Soloist can vouch that it is OUR playback
     return bool(snap.get("playing"))

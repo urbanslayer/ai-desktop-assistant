@@ -452,15 +452,25 @@ class SoloistFeed:
     path is the truth and a local 'idle' would flicker the ticker. The
     caller (the desktop session) forwards to the page and nudges the hub.
 
+    `on_active(bool)` (docs/DANCE.md live bug D1.1-desktop) fires whenever
+    the feed's answer to "is Soloist the ACTIVE Connect device?" changes
+    (auth_state / device_changed / playback_state carry is_active — the
+    same signal ducking's _active_playing reads). The hub's
+    currently-playing snapshot carries no device name, so the dance verdict
+    and the MPRIS "riko" gate use this as their local witness; a transfer
+    to or from the PC must re-evaluate even when no snapshot fires.
+    `is_active` exposes the latest tracked value (None = never reported).
+
     Daemon thread; `ws` is a SoloistWs (endpoint discovery + the
     injectable `connect` seam its tests feed). Everything is best-effort:
     no endpoint, dropped connection or protocol noise = silent retry,
     never fatal, never touches Qt."""
 
     def __init__(self, ws, on_snapshot, *, log=print, retry_s: float = 2.0,
-                 recv_timeout: float = 2.0):
+                 recv_timeout: float = 2.0, on_active=None):
         self.ws = ws
         self.on_snapshot = on_snapshot
+        self.on_active = on_active
         self.log = log
         self.retry_s = float(retry_s)
         self.recv_timeout = float(recv_timeout)
@@ -468,10 +478,40 @@ class SoloistFeed:
         self._thread: threading.Thread | None = None
         self._state: dict = {}
         self._sig: tuple | None = None
+        self._active_lock = threading.Lock()
+        self._active: bool | None = None
+
+    # -- active-device signal (thread-safe; readers are outside this thread) --
+    @property
+    def is_active(self) -> bool | None:
+        """Latest `is_active` the feed saw (None = the feed never reported)."""
+        with self._active_lock:
+            return self._active
+
+    def _report_active(self, active: bool | None) -> None:
+        """Track an is_active reading; notify `on_active` on a REAL change
+        (the initial None -> X report counts: the session must learn the
+        state it starts in). Callback errors are logged, never fatal."""
+        with self._active_lock:
+            if active == self._active:
+                return
+            self._active = active
+        cb = self.on_active
+        if cb is None:
+            return
+        try:
+            cb(bool(active))
+        except Exception as e:
+            try:
+                self.log(f"[music] soloist active-state callback failed: {e}")
+            except Exception:
+                pass
 
     # -- state machine (pure enough to drive straight from tests) ----------
     def reset(self) -> None:
         self._state = {}
+        self._report_active(None)   # disconnected: no local witness until
+                                    # the next auth_state/playback_state
 
     def feed(self, msg) -> bool:
         """One server message; True when on_snapshot fired. Public so
@@ -485,6 +525,7 @@ class SoloistFeed:
             st["is_active"] = bool(msg.get("is_active"))
             st["device_name"] = str(msg.get("device_name")
                                     or st.get("device_name") or "")
+            self._report_active(st["is_active"])
             if not st["logged_in"]:
                 st["status"] = "idle"
                 st["item"] = None
@@ -494,6 +535,7 @@ class SoloistFeed:
             st["is_active"] = bool(msg.get("is_active"))
             st["device_name"] = str(msg.get("device_name")
                                     or st.get("device_name") or "")
+            self._report_active(st["is_active"])
             return False     # transfers belong to the hub path; no local paint
         if kind == "playback_state":
             st["status"] = str(msg.get("status") or "idle")
@@ -502,6 +544,7 @@ class SoloistFeed:
             st["position"] = msg.get("position")
             if "is_active" in msg:
                 st["is_active"] = bool(msg.get("is_active"))
+                self._report_active(st["is_active"])
         elif kind == "track_changed":
             st["item"] = msg.get("item")
         elif kind == "playback_changed":
