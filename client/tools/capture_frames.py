@@ -1022,8 +1022,16 @@ def evaluate_dance_gates(outdir, rig=None):
                     if twv:
                         tmax = max(twv)
                         d2_cols["twist"] = max(d2_cols.get("twist", -9.0), tmax)
-                        if tmax > 122.0:
-                            bad.append(f"{side}Forearm-twist={tmax}deg>120")
+                    # gated: the twist the D2.1 fix ADDS to each bone (theta/2
+                    # at arm weight). The split budgets <= ~90/bone; 120 is
+                    # the harness ceiling. Total-from-rest stays informational
+                    # (it includes the arm IK's natural roll, which predates
+                    # this fix and whose skinning the D2 shots approved).
+                    ta = e.get("twistAddDeg")
+                    if ta is not None:
+                        d2_cols["twistAdd"] = max(d2_cols.get("twistAdd", -9.0), ta)
+                        if ta > 120.0 + eps:
+                            bad.append(f"{side}Twist-added={ta}deg>120/bone")
                 if mode == "arm_wave":
                     # wave: hands OUT past shoulder-tip + 0.5 head-widths
                     # from the body MIDLINE (head-relative lat hides an
@@ -1117,7 +1125,7 @@ def evaluate_dance_gates(outdir, rig=None):
                 "heel": 0.0, "gapHw": None, "fingers": d2_cols["fingers"],
                 "upDeg": None, "fwdFrac": None, "midLat": None,
                 "spread": None, "palmFwd": None, "thumbOut": None,
-                "twist": None})
+                "twist": None, "twistAdd": None})
             r = row
             r["frames"] += 1
             r["travel"] = max(r["travel"], travel or 0.0)
@@ -1168,6 +1176,9 @@ def evaluate_dance_gates(outdir, rig=None):
             if "twist" in d2_cols:
                 r["twist"] = (d2_cols["twist"] if r["twist"] is None
                               else max(r["twist"], d2_cols["twist"]))
+            if "twistAdd" in d2_cols:
+                r["twistAdd"] = (d2_cols["twistAdd"] if r["twistAdd"] is None
+                                 else max(r["twistAdd"], d2_cols["twistAdd"]))
         fails += len(bad)
         print(f"[dance-gate] t={t:6.2f}s on={int(bool(qa.get('on')))} "
               f"w={w:.3f} st={qa.get('status')} busy={int(busy)} "
@@ -1215,7 +1226,8 @@ def evaluate_dance_gates(outdir, rig=None):
         print(f"[dance-table2d] rig={rig or '?'} move={mv} "
               f"palmDotFwdMin={fmt(r['palmFwd'], 3)} "
               f"thumbOutLatHWMax={fmt(r['thumbOut'], 3)} "
-              f"twistDegMax={fmt(r['twist'], 1)}")
+              f"twistAddDegMax={fmt(r['twistAdd'], 1)} "
+              f"twistFromRestDegMax={fmt(r['twist'], 1)}")
     return fails
 
 

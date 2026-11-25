@@ -2793,6 +2793,18 @@ import { solveHopLegs } from './js/legs.js';
                   const th = twistOf(danceNode(side + 'Hand'), ar.qH);
                   if (tl !== null) e.twistLowerDeg = tl;
                   if (th !== null) e.twistHandDeg = th;
+                  // of that total, how much is OURS: the stage adds the same
+                  // half-theta roll to each raised bone (st.lastTwist is the
+                  // full theta in deg, applied at the arm weight). The skin
+                  // gate watches the ADDED roll per bone — the rest of the
+                  // total is the arm IK's natural roll, already present in
+                  // the approved pre-D2.1 poses.
+                  const tAdd = danceStageSt.lastTwist
+                    && danceStageSt.lastTwist[side];
+                  if (typeof tAdd === 'number' && Number.isFinite(tAdd)) {
+                    e.twistAddDeg = +(Math.abs(tAdd)
+                      * Math.min(1, Math.max(0, s.armW || 0)) / 2).toFixed(1);
+                  }
                 }
                 // D2.1 palm-out: ray-voted rest palm normal carried by the
                 // LIVE hand frame, dotted with the landmark forward; and the

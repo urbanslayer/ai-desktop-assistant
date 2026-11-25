@@ -732,6 +732,8 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     const arm = rig.arms[side];
     const loN = node(`${side}LowerArm`), handN = node(`${side}Hand`);
     if (!arm || !loN || !handN) continue;
+    if (!st.lastTwist) st.lastTwist = {};
+    st.lastTwist[side] = 0;                      // fresh per frame (QA reads)
     if (!st.fingerGeo.has(side)) {
       st.fingerGeo.set(side, measureHandFingers(THREE, node, side, st));
     }
