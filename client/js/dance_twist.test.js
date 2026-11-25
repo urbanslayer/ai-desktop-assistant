@@ -124,11 +124,19 @@ function palmWorld(nodes, side) {
   if (vote < 0) n.negate();
   return n;
 }
-// lateral offset (character-left component) of the thumb root from the
-// middle-finger root, signed so > 0 means the thumb leans OUTWARD.
+// lateral offset (character-left component) of the THUMB TIP from the
+// middle-finger TIP, signed so > 0 means the thumb leans OUTWARD. Tips,
+// not roots: real rigs (furina/jahoda capture) place the thumbProximal
+// bone head off the visible thumb.
 function thumbOutward(nodes, danceRig, side) {
   const wp = (b) => nodes[b].getWorldPosition(new THREE.Vector3());
-  const d = wp(`${side}ThumbProximal`).sub(wp(`${side}MiddleProximal`));
+  const endOf = (base) => {
+    for (const sfx of ['Distal', 'Intermediate', 'Proximal']) {
+      if (nodes[`${base}${sfx}`]) return wp(`${base}${sfx}`);
+    }
+    return null;
+  };
+  const d = endOf(`${side}Thumb`).sub(endOf(`${side}Middle`));
   return (danceRig.arms[side].sideSign ?? 1) * d.dot(new THREE.Vector3(...LEFT));
 }
 

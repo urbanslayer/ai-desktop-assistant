@@ -2832,18 +2832,34 @@ import { solveHopLegs } from './js/legs.js';
                   const pw = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh2);
                   e.palmDotFwd = +((pw.x * fwd[0] + pw.y * fwd[1] + pw.z * fwd[2])
                     / (pw.length() || 1)).toFixed(3);
-                  // thumb-vs-middle ROOT lateral offset read from the LIVE
-                  // bones (ground truth — independent of the cached hand-local
-                  // roots), signed so POSITIVE = thumb away from the midline.
-                  let tB = danceNode(side + 'ThumbProximal'), mB = null;
-                  for (const c of ['MiddleProximal', 'RingProximal', 'IndexProximal']) {
-                    mB = danceNode(side + c);
-                    if (mB) break;
-                  }
-                  if (tB && mB) {
-                    const dd = tB.getWorldPosition(new THREE.Vector3())
-                      .sub(mB.getWorldPosition(new THREE.Vector3()));
+                  // thumb-vs-middle TIP lateral offset read from the LIVE
+                  // bones (ground truth), signed so POSITIVE = thumb away
+                  // from the midline. TIP, not root: on the live PMX rigs
+                  // (furina/jahoda, capture pixels) the thumbProximal bone
+                  // head sits off the visible thumb — the digit's tip side
+                  // is what "thumb toward the head" describes.
+                  const endOf = (cands) => {
+                    for (const c of cands) {
+                      const n2 = danceNode(side + c);
+                      if (n2) return n2.getWorldPosition(new THREE.Vector3());
+                    }
+                    return null;
+                  };
+                  const tP = endOf(['ThumbDistal', 'ThumbIntermediate',
+                    'ThumbProximal']);
+                  const mP = endOf(['MiddleDistal', 'MiddleIntermediate',
+                    'MiddleProximal', 'RingProximal', 'IndexProximal']);
+                  if (tP && mP) {
+                    const dd = tP.sub(mP);
                     e.thumbOutLatHW = +(((dd.x * rx + dd.z * rz) / rl)
+                      * (e.sideSignRest > 0 ? 1 : -1) / hl).toFixed(3);
+                  }
+                  const tR2 = danceNode(side + 'ThumbProximal');
+                  const mR2 = danceNode(side + 'MiddleProximal');
+                  if (tR2 && mR2) {
+                    const dd = tR2.getWorldPosition(new THREE.Vector3())
+                      .sub(mR2.getWorldPosition(new THREE.Vector3()));
+                    e.thumbRootLatHW = +(((dd.x * rx + dd.z * rz) / rl)
                       * (e.sideSignRest > 0 ? 1 : -1) / hl).toFixed(3);
                   }
                 }
