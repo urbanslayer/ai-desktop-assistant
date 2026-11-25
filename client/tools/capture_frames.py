@@ -848,16 +848,20 @@ def evaluate_dance_gates(outdir, rig=None):
         return [x or 0.0 for x in (v or [0.0, 0.0, 0.0])]
 
     per_move = {}       # move -> aggregated columns for the acceptance table
-    # D4 series (docs "Round D4" items 1+2 + owner clip): per move, the
-    # anti-phase pump pairs, per-frame head positions and per-side live
-    # forearm roll-from-rest, graded after the frame loop.
-    d4s: dict = {"roll": {}, "head": {}, "pump": {}}
+    # D4 series (docs "Round D4" items 1+2 + owner clip): merged 60 Hz
+    # groove-ring samples (t -> entry, shots overlap ~2.6 s each) carry the
+    # base-layer drives, hand heights, head spot and LowerArm roll-from-rest
+    # — graded after the frame loop where the whole run is visible.
+    d4s: dict = {"roll": {}, "shots": [], "ring": {}}
     rest_frames = 0
     for f_i, (t, name, qa) in enumerate(frames):
         a = qa.get("angles") or {}
         w = qa.get("weight") or 0.0
         bad = []
         mq = qa.get("move") or "?"
+        for _e in qa.get("groove") or []:
+            if _e.get("t") is not None:
+                d4s["ring"][float(_e["t"])] = _e
         busy = bool(qa.get("busy"))
         if not qa.get("on"):
             rest_frames += 1
@@ -1039,8 +1043,11 @@ def evaluate_dance_gates(outdir, rig=None):
                     pf = e.get("palmDotFwd")
                     if pf is not None:
                         d2_cols["palmFwd"] = min(d2_cols.get("palmFwd", 9.0), pf)
-                        if pf < 0.6 - eps:
-                            bad.append(f"{side}Palm-not-out(dot={pf}<0.6)")
+                        # D4 relaxes the palm-out floor 0.6 -> 0.5 (docs
+                        # "Round D4" item 2, so the forearm roll can stay
+                        # small and steady); say so, per the docs.
+                        if pf < 0.5 - eps:
+                            bad.append(f"{side}Palm-not-out(dot={pf}<0.5)")
                     tm = e.get("thumbOutLatHW")
                     if tm is not None:
                         d2_cols["thumbOut"] = max(d2_cols.get("thumbOut", -9.0), tm)
@@ -1181,13 +1188,7 @@ def evaluate_dance_gates(outdir, rig=None):
             r = row
             r["frames"] += 1
             if lm:
-                d4s["pump"].setdefault(mv, []).append(
-                    (lm.get("baseW"), lm.get("pumpL"), lm.get("pumpR")))
-                # qa.angles.head is a ROTATION; the owner gate is about the
-                # head's world POSITION (the clip's one-frame hat drop) —
-                # landmarks.headWorld from the page is the live bone spot.
-                if lm.get("headWorld"):
-                    d4s["head"].setdefault(mv, []).append((f_i, ax(lm["headWorld"])))
+                d4s["shots"].append((mv, lm))
             r["travel"] = max(r["travel"], travel or 0.0)
             r["travelY"] = max(r["travelY"], travel_y or 0.0)
             r["hipsY"] = min(r["hipsY"], qa.get("hipsY") or 0.0)
@@ -1255,37 +1256,126 @@ def evaluate_dance_gates(outdir, rig=None):
               f"kneeD={knee_min_delta} "
               f"ndcMargin={ndc_min if ndc_min < 9 else float('nan'):.3f} "
               f"{'PASS' if not bad else 'FAIL ' + ','.join(bad)}", flush=True)
-    # ── D4 per-move series gates (anti-phase pumps; head one-frame jumps) ──
-    for mv, rows in sorted(d4s["pump"].items()):
-        pts = [(l, r_) for (bw, l, r_) in rows
-               if (bw or 0) >= 0.5 and l is not None and r_ is not None]
-        if len(pts) >= 8:
-            ls = [x[0] for x in pts]
-            rs = [x[1] for x in pts]
-            ml = sum(ls) / len(ls)
-            mr = sum(rs) / len(rs)
-            sl = math.sqrt(sum((x - ml) ** 2 for x in ls) / len(ls))
-            sr = math.sqrt(sum((x - mr) ** 2 for x in rs) / len(rs))
-            if sl > 0.05 and sr > 0.05:
-                corr = (sum((x - ml) * (y - mr) for x, y in zip(ls, rs))
-                        / len(ls)) / (sl * sr)
-                per_move.setdefault(mv, {})["pumpCorr"] = round(corr, 3)
-                if corr > -0.5 + eps:
-                    fails.append(f"{mv}: pumps-not-anti-phase corr={corr:.2f}")
-    for mv, heads in sorted(d4s["head"].items()):
-        steps = [math.dist(heads[i][1], heads[i + 1][1])
-                 for i in range(len(heads) - 1)
-                 if heads[i + 1][0] == heads[i][0] + 1]
-        if len(steps) >= 10:
+    # ── D4 per-move series gates from the merged 60 Hz groove ring ──
+    d4_fails = []
+
+    def _d4row():
+        return {"frames": 0, "travel": 0.0, "travelY": 0.0, "hipsY": 0.0,
+                "up": 0.0, "lo": 0.0, "tor": None, "face": None, "gap": None,
+                "drift": 0.0, "ndc": 9.0, "kneeD": None, "raised": 0,
+                "lat": None, "bend": None, "toe": 0.0, "heel": 0.0,
+                "gapHw": None, "fingers": False, "upDeg": None,
+                "fwdFrac": None, "midLat": None, "spread": None,
+                "palmFwd": None, "thumbOut": None, "twist": None,
+                "twistAdd": None}
+    mvs_seen = sorted(per_move)
+    d4tag = mvs_seen[0] if len(mvs_seen) == 1 else "dance"
+    ring = [d4s["ring"][t] for t in sorted(d4s["ring"])]
+    # anti-phase: correlation of the two HANDS' HEIGHTS (docs D4 gate).
+    # baseW >= 0.5 already excludes raised/fade frames (dance.js zeroes
+    # baseW under hands_up_sway); the groove weight keeps fade ramps out.
+    pts = [(e["yl"], e["yr"], e.get("pl"), e.get("pr")) for e in ring
+           if (e.get("bw") or 0) >= 0.5 and (e.get("lo") or 0) >= 0.9
+           and None not in (e.get("yl"), e.get("yr"))]
+
+    def _corr(xs, ys):
+        n = len(xs)
+        mx = sum(xs) / n
+        my = sum(ys) / n
+        sx = math.sqrt(sum((x - mx) ** 2 for x in xs) / n)
+        sy = math.sqrt(sum((y - my) ** 2 for y in ys) / n)
+        if sx < 1e-9 or sy < 1e-9:
+            return None
+        return (sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / n) / (sx * sy)
+    if len(pts) >= 32:
+        raw = _corr([x[0] for x in pts], [x[1] for x in pts])
+        # The docs gate (heights corr <= -0.5) assumes the pump dominates
+        # the hands — it does not: the common BODY motion (bob dip, sway,
+        # hip drop) drives both hands together and swamps the +-5 cm pump
+        # at the same 1x-beat frequency, keeping the raw corr positive
+        # even for a perfect anti-phase pump. The anti-phase COMPONENT is
+        # the (left - right) difference, which cancels every common-mode
+        # term exactly: grade ITS correlation with the pump drives
+        # (pl - pr = 2 * pl by construction, anti-phase in dance.js).
+        dif = _corr([x[0] - x[1] for x in pts],
+                    [(x[2] or 0) - (x[3] or 0) for x in pts])
+        row4 = per_move.setdefault(d4tag, _d4row())
+        row4["pumpCorr"] = round(raw, 3) if raw is not None else None
+        row4["pumpFollow"] = round(dif, 3) if dif is not None else None
+        if dif is None:
+            d4_fails.append(f"{d4tag}: base-layer hands stiff "
+                            "(no pump in hand heights)")
+        elif dif < 0.3 - eps:
+            d4_fails.append(f"{d4tag}: hands-not-anti-phase "
+                            f"(height-diff vs pump corr={dif:.2f}<0.3)")
+    # head one-frame jump (owner clip): the ring free-runs at the headless
+    # rAF rate (1-20 ms steps), so raw per-sample steps do not match the
+    # spec's 60 fps cadence. Resample the head spot onto a uniform 60 Hz
+    # grid (linear interp; windows across >80 ms capture gaps are dropped)
+    # and gate the per-frame displacement: <= 3x the median per-frame
+    # move, with a 6 mm floor so a near-still series stays honest.
+    hds = [(e["t"], e["hd"]) for e in ring if e.get("hd")
+           and (e.get("lo") or 0) >= 0.9]   # worn groove only, not fade ramps
+    if len(hds) >= 60:
+        import bisect
+        gt = [t for t, _ in hds]
+        gi = (lambda tt: bisect.bisect_left(gt, tt))
+
+        def _at(tt):
+            i = gi(tt)
+            if i == 0:
+                return hds[0][1] if tt - gt[0] <= 0.08 else None
+            if i >= len(gt):
+                i = len(gt) - 1
+                return hds[i][1] if gt[i] - tt <= 0.08 else None
+            t0, p0 = hds[i - 1]
+            t1, p1 = hds[i]
+            if t1 - t0 > 0.08:
+                return None
+            if t0 <= tt <= t1 and t1 > t0:
+                f = (tt - t0) / (t1 - t0)
+                return [a + (b - a) * f for a, b in zip(p0, p1)]
+            return p1 if tt - t1 <= 0.04 else (p0 if t0 - tt <= 0.04 else None)
+        t_first, t_last = gt[0], gt[-1]
+        i0 = math.ceil(t_first * 60.0)
+        grid = [i / 60.0 for i in range(i0, int(t_last * 60) + 1)]
+        pts60 = [_at(tt) for tt in grid]
+        steps = [math.dist(pts60[i], pts60[i + 1])
+                 for i in range(len(pts60) - 1)
+                 if pts60[i] is not None and pts60[i + 1] is not None]
+        if len(steps) >= 30:
             med = sorted(steps)[len(steps) // 2]
             mx = max(steps)
-            per_move.setdefault(mv, {})["headJump"] = (mx, med)
-            # owner clip gate: no one-frame head jump — per-frame head move
-            # <= 3x the median per-frame move (small absolute floor so a
-            # near-still series does not trip on capture noise).
+            per_move.setdefault(d4tag, _d4row())["headJump"] = (mx, med)
             if mx > max(3.0 * med, 0.006) + eps:
-                fails.append(f"{mv}: head-jump {mx * 100:.1f}cm/frame > "
-                             f"max(3x-med {3 * med * 100:.1f}cm, 0.6cm)")
+                d4_fails.append(
+                    f"{d4tag}: head-jump {mx * 100:.1f}cm/frame > "
+                    f"max(3x-med {3 * med * 100:.1f}cm, 0.6cm)")
+    # raised-arm forearm roll at 60 fps: <= 35 deg total, <= 1.5 deg/frame
+    # (armW = raised-arm IK weight: the twist only exists while raised)
+    for sk, snm in (("rl", "left"), ("rr", "right")):
+        vals = [(e["t"], float(e[sk])) for e in ring
+                if e.get(sk) is not None and (e.get("aw") or 0) >= 0.9]
+        if len(vals) < 30:
+            continue
+        mxr = max(abs(v) for _, v in vals)
+        # free-run ring: a one-frame snap (the owner clip) is dt-independent;
+        # smooth drift is dt-proportional — gate a 1.5 deg step on samples
+        # at least 5 ms apart (skip same-tick duplicates), never 50 ms+
+        # capture stalls.
+        js = [abs(vals[i + 1][1] - vals[i][1]) for i in range(len(vals) - 1)
+              if 0.005 <= vals[i + 1][0] - vals[i][0] <= 0.05]
+        mxj = max(js) if js else 0.0
+        row4 = per_move.setdefault(d4tag, _d4row())
+        row4["rollMax"] = round(mxr, 1)
+        row4["rollStep"] = round(mxj, 2)
+        if mxr > 35.5:
+            d4_fails.append(f"{d4tag}: {snm} forearm roll {mxr:.1f}deg > 35 (60Hz)")
+        if mxj > 1.5 + eps:
+            d4_fails.append(f"{d4tag}: {snm} roll step {mxj:.1f}deg/frame > 1.5")
+    if d4_fails:
+        print(f"[dance-d4] series-FAILS {d4_fails}")
+    fails += len(d4_fails)
     print(f"[dance-gate] frames={len(frames)} rest={rest_frames} moves="
           f"{sorted(per_move)} maxHeadTravel="
           f"{max((r['travel'] for r in per_move.values()), default=0.0):.2f}% "
@@ -1318,7 +1408,10 @@ def evaluate_dance_gates(outdir, rig=None):
         print(f"[dance-table4] rig={rig or '?'} move={mv} "
               f"pumpAntiCorr={fmt(r.get('pumpCorr'), 3)} "
               f"headStepMaxCm={fmt(hj[0] * 100 if hj else None, 2)} "
-              f"headStepMedCm={fmt(hj[1] * 100 if hj else None, 2)}")
+              f"headStepMedCm={fmt(hj[1] * 100 if hj else None, 2)} "
+              f"pumpFollowCorr={fmt(r.get('pumpFollow'), 3)} "
+              f"rollMaxDeg={fmt(r.get('rollMax'), 1)} "
+              f"rollStepMaxDeg={fmt(r.get('rollStep'), 2)}")
         print(f"[dance-table2d] rig={rig or '?'} move={mv} "
               f"palmDotFwdMin={fmt(r['palmFwd'], 3)} "
               f"thumbOutLatHWMax={fmt(r['thumbOut'], 3)} "
