@@ -179,6 +179,20 @@ reviewer's frame analysis below (frames kept in the reviewer's scratch dir only,
 `client/js/dance.js`, its tests, `client/index.html` (dance stage only), `client/tools/capture_frames.py` +
 `client/tools/dance_sheet.py`. No desktop or hub change.
 
+### D2.1 live fix: palms face out, thumbs toward the head (owner report 2026-11-24)
+Owner, live on Jahoda: "she does put her arms up, but they are the wrong way round, her thumbs should be
+facing in, towards her head, for her palms to be facing out." In `hands_up_sway` the hands are rotated about
+the forearm the wrong way: the backs of the hands face the viewer and the thumbs point away from the head.
+Target (as in the reference clip): palms face FORWARD (toward the viewer / character forward), fingers up,
+and each thumb points toward the head (medially).
+- Fix by twisting about the forearm axis (lowerArm roll and/or hand roll, split so no single bone twists
+  more than ~90 deg, with garment skinning in mind), derived from each rig's rest hand geometry (palm normal from
+  the finger roots, thumb side from the thumb root), never per-rig or VRM0/VRM1 sign constants.
+- Gates per raised frame on every rig: palm normal · character forward ≥ 0.6 (forward from toes/eyes
+  landmarks); the thumb root lies on the head side of the hand (its lateral offset from the middle-finger
+  root points toward the body midline); forearm twist from rest ≤ 120 deg per bone; existing D2 arm/finger
+  gates unchanged. Gentle mode blends the same twist by the arm weight.
+
 ## Not in D1 (backlog)
 
 - Tier 2: beat/tempo sync by listening to the player's own PipeWire stream (identify by Soloist's
