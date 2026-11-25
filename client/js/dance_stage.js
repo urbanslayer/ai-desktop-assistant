@@ -688,11 +688,39 @@ function measureHandFingers(THREE, node, side, st) {
       .angleTo(rot(hi.t, FAN_SLOT[hi.finger], sgn));
     fanSign = ang(1) >= ang(-1) ? 1 : -1;
   }
-  // roots + the ray-voted palm normal also feed applyDanceHandTwist (the
+  // D2.1 palm-SIDE normal from the finger CURL (docs/DANCE.md "D2.1 live
+  // fix"): fingers bend TOWARD the palm, so hingeAxis x EXTEND-axis points
+  // OUT of the palm by construction — hingeAxis from the measured d0->d1
+  // arc, EXTEND-axis from the chain's knuckle ray (the same straighten
+  // target the finger solve uses, which by design removes the rest curl).
+  // (ax x d0 would carry the rest curl angle itself — off the true palm
+  // normal by the curl, measured 54 deg on the test rig.) Unlike the
+  // ray-vote this survives flat-handed rigs (roots colinear: the raw cross
+  // points along the fingers, and with a hand origin sitting in the
+  // knuckle plane the vote ties 0 — jahoda — or votes confidently wrong —
+  // furina; both measured in capture). Kept SEPARATE from `normal`: the fan
+  // solve is tuned around `normal` and the approved D2 spread. Null when
+  // fewer than 2 chains show a real two-segment arc.
+  const curlNs = [];
+  for (const c of chains) {
+    if (!c.d1) continue;
+    const ax = c.d0.clone().normalize().cross(c.d1.clone().normalize());
+    if (ax.lengthSq() < 1e-8) continue;          // straight: no curl to read
+    ax.normalize();
+    const nC = ax.cross(c.t);                    // palm side of the hinge
+    if (nC.lengthSq() > 1e-6) curlNs.push(nC.normalize());
+  }
+  let curlPalm = null;
+  if (curlNs.length >= 2) {
+    curlPalm = curlNs.reduce((a, v) => a.add(v));
+    if (curlPalm.lengthSq() > 0.25) curlPalm.normalize();
+    else curlPalm = null;                        // chains disagree
+  }
+  // roots + the palm normals also feed applyDanceHandTwist (the
   // D2.1 palm-out twist). Proximal bones are children of the hand at FIXED
   // local offsets, so hand-local root positions are invariant under both the
   // hand rotation and the finger pose — safe to cache and read every frame.
-  return { chains, normal, fanSign, roots };
+  return { chains, normal, fanSign, roots, vote, curlPalm };
 }
 
 /**
@@ -746,9 +774,12 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     a.normalize();                               // live forearm axis (up)
     const qh = handN.getWorldQuaternion(new THREE.Quaternion());
     const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
+    // palm-side normal: the curl-derived one when the geometry supports it
+    // (robust on flat-handed rigs), else the ray-voted rest normal.
+    const palmN = geo.curlPalm || geo.normal;
     const perp = (v) => v.sub(a.clone().multiplyScalar(v.dot(a)));
-    // primary: roll the (ray-voted) palm normal onto the measured forward
-    let from = perp(geo.normal.clone().applyQuaternion(qh));
+    // primary: roll the (curl/ray-derived) palm normal onto the measured forward
+    let from = perp(palmN.clone().applyQuaternion(qh));
     let to = perp(new THREE.Vector3(F[0], F[1], F[2]));
     const mR = geo.roots?.Middle || geo.roots?.Ring || geo.roots?.Index;
     const tR = geo.roots?.Thumb || null;
@@ -761,6 +792,40 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     }
     if (from.lengthSq() < 1e-8 || to.lengthSq() < 1e-8) continue;
     from.normalize(); to.normalize();
+    // D2.1 DIAG (capture-time): is the ray-voted cached normal anatomically
+    // the PALM side? The triple product (wrist->thumbTip) .
+    // ((wrist->middleTip) x normal) has a fixed sign per handedness; compare
+    // it against the side's rest sideSign. vote = the measure-time ray-vote
+    // tally. Read back per raised frame through qa.d2.sides[side].twistDbg.
+    if (!st.twistDbg) st.twistDbg = {};
+    {
+      const chOf = (want, alts) => geo.chains.find((c) => c.finger === want)
+        || (alts || []).map((a) => geo.chains.find((c) => c.finger === a))
+          .find(Boolean) || null;
+      const tC = chOf('Thumb'), mC = chOf('Middle', ['Ring', 'Index']);
+      const hw2 = handN.getWorldPosition(new THREE.Vector3());
+      const inv2 = handN.getWorldQuaternion(new THREE.Quaternion()).invert();
+      const tipOf = (c) => {
+        if (!c) return null;
+        for (const sfx of ['Distal', 'Intermediate', 'Proximal']) {
+          const n2 = node(`${side}${c.name}${sfx}`);
+          if (n2) return n2.getWorldPosition(new THREE.Vector3()).sub(hw2)
+            .applyQuaternion(inv2);
+        }
+        return null;
+      };
+      const Tv = tipOf(tC), Fv = tipOf(mC);
+      st.twistDbg[side] = {
+        vote: geo.vote ?? 0,
+        src: geo.curlPalm ? 'curl' : 'ray',
+        sObs: Tv && Fv ? Math.sign(Tv.dot(Fv.clone().cross(palmN))) : 0,
+        sWant: -sgnS,
+        sgnS,
+        nWorldF: +palmN.clone().applyQuaternion(qh)
+          .dot(new THREE.Vector3(F[0], 0, F[2])).toFixed(3),
+        nLocal: palmN.toArray().map((v) => +v.toFixed(2)),
+      };
+    }
     // THREE cross MUTATES its receiver: take the dot first or atan2 sees a
     // perpendicular pair and locks onto +-90 deg.
     const theta = Math.atan2(from.clone().cross(to).dot(a), from.dot(to));

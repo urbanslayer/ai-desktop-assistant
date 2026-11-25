@@ -193,6 +193,47 @@ test('D2.1 RED proof: without the twist the bare raised solve flips a palm-forwa
     `without the twist palm . forward = ${n.dot(new THREE.Vector3(...FWD)).toFixed(3)} — the IK alone already fixes it?`);
 });
 
+test('D2.1 curl-palm normal: agrees with the palm-side physics at rest, and recovers when the cached ray-vote normal is garbage', () => {
+  for (const [label, opts] of VARIANTS) {
+    const t2 = makeTwistRig(opts);
+    const node = (b) => t2.nodes[b] || null;
+    t2.root.updateMatrixWorld(true);
+    applyDanceHandTwist(THREE, t2.danceRig, node, 1, t2.st);  // caches geo at rest
+    t2.root.updateMatrixWorld(true);
+    for (const side of ['left', 'right']) {
+      const geo = t2.st.fingerGeo.get(side);
+      assert.ok(geo && geo.curlPalm, `${label}/${side}: no curlPalm measured`);
+      const world = geo.curlPalm.clone().applyQuaternion(
+        t2.nodes[`${side}Hand`].getWorldQuaternion(new THREE.Quaternion()));
+      const pd = world.dot(palmWorld(t2.nodes, side));
+      assert.ok(pd > 0.9,
+        `${label}/${side}: curlPalm off the palm side at rest (dot=${pd.toFixed(3)})`);
+    }
+    // sabotage: the failure measured on the live rigs — a ray-vote normal
+    // pointing along the finger axis (flat-handed knuckle layout). The twist
+    // must ride curlPalm and still land palms forward, thumbs medial.
+    for (const side of ['left', 'right']) {
+      const geo = t2.st.fingerGeo.get(side);
+      geo.normal.set(0, 1, 0.09);            // furina's measured garbage axis
+      geo.vote = 4;
+    }
+    t2.root.updateMatrixWorld(true);
+    applyDanceArms(THREE, t2.danceRig, node, 'hands_up_sway', P_SAMPLE, t2.st);
+    t2.root.updateMatrixWorld(true);
+    applyDanceHandTwist(THREE, t2.danceRig, node, 1, t2.st);
+    t2.root.updateMatrixWorld(true);
+    for (const side of ['left', 'right']) {
+      const n = palmWorld(t2.nodes, side);
+      const pd = n.dot(new THREE.Vector3(...FWD));
+      assert.ok(pd >= 0.6,
+        `${label}/${side}: ray-vote sabotage, palm . forward = ${pd.toFixed(3)} < 0.6`);
+      const out = thumbOutward(t2.nodes, t2.danceRig, side);
+      assert.ok(out < 0,
+        `${label}/${side}: ray-vote sabotage, thumb outward=${out.toFixed(4)}`);
+    }
+  }
+});
+
 test('D2.1 twist blends by the arm weight and leaves exact rest at weight 0', () => {
   const measure = (w) => {
     const t2 = makeTwistRig({ back: true });

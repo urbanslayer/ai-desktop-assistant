@@ -2805,6 +2805,9 @@ import { solveHopLegs } from './js/legs.js';
                     e.twistAddDeg = +(Math.abs(tAdd)
                       * Math.min(1, Math.max(0, s.armW || 0)) / 2).toFixed(1);
                   }
+                  if (danceStageSt.twistDbg && danceStageSt.twistDbg[side]) {
+                    e.twistDbg = danceStageSt.twistDbg[side];
+                  }
                 }
                 // D2.1 palm-out: ray-voted rest palm normal carried by the
                 // LIVE hand frame, dotted with the landmark forward; and the
@@ -2815,14 +2818,20 @@ import { solveHopLegs } from './js/legs.js';
                 const handN2 = danceNode(side + 'Hand');
                 if (geo && handN2 && hl > 1e-6) {
                   const qh2 = handN2.getWorldQuaternion(new THREE.Quaternion());
-                  const pw = geo.normal.clone().applyQuaternion(qh2);
+                  const pw = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh2);
                   e.palmDotFwd = +((pw.x * fwd[0] + pw.y * fwd[1] + pw.z * fwd[2])
                     / (pw.length() || 1)).toFixed(3);
-                  const mR = geo.roots && (geo.roots.Middle || geo.roots.Ring
-                    || geo.roots.Index);
-                  const tR = geo.roots && geo.roots.Thumb;
-                  if (mR && tR) {
-                    const dd = tR.clone().sub(mR).applyQuaternion(qh2);
+                  // thumb-vs-middle ROOT lateral offset read from the LIVE
+                  // bones (ground truth — independent of the cached hand-local
+                  // roots), signed so POSITIVE = thumb away from the midline.
+                  let tB = danceNode(side + 'ThumbProximal'), mB = null;
+                  for (const c of ['MiddleProximal', 'RingProximal', 'IndexProximal']) {
+                    mB = danceNode(side + c);
+                    if (mB) break;
+                  }
+                  if (tB && mB) {
+                    const dd = tB.getWorldPosition(new THREE.Vector3())
+                      .sub(mB.getWorldPosition(new THREE.Vector3()));
                     e.thumbOutLatHW = +(((dd.x * rx + dd.z * rz) / rl)
                       * (e.sideSignRest > 0 ? 1 : -1) / hl).toFixed(3);
                   }
