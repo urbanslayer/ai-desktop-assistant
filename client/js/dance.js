@@ -800,6 +800,24 @@ export function sample(state, now) {
   // with 0.3 deg of travel). Union the full-phase bends at gentle level;
   // the knee-lift path normalizes GENTLE -> GENTLE_LOWER.
   const kneeFullL = pose.kneeL || 0, kneeFullR = pose.kneeR || 0;
+  // D3 (docs change 3, owner "her hips/legs should always move"): the LOWER
+  // half keeps the FULL-tempo groove while gentle — only the amplitude
+  // calms, to GENTLE_LOWER. The half-tempo b/2 groove was the harness gate
+  // failure: it doubles every sway period, so a 4-beat gate bar can sample
+  // only half a cycle and per-bar hip travel collapsed to the amplitude
+  // itself (measured 0.0284 m vs the 0.035 m floor on the speaking bars),
+  // while knee bends landed 4 real beats apart (unioned back above).
+  // Riding the whole LOWER set (pelvis/spine rotations + hipsY/hipsX/
+  // hipsDrop) at full tempo ALSO preserves each move's phase relationships
+  // — grading only hipsX separately made the gentle head swing 195 % of
+  // full in sway, because that move's net head travel comes from the hips
+  // roll and the root sway partially cancelling each other.
+  const lowerRot = (r) => (r && typeof r === 'object')
+    ? { x: r.x || 0, y: r.y || 0, z: r.z || 0 } : null;
+  const lowerFull = {
+    hips: lowerRot(pose.hips), spine: lowerRot(pose.spine),
+    hipsY: pose.hipsY || 0, hipsX: pose.hipsX || 0, hipsDrop: pose.hipsDrop || 0,
+  };
   if (gentleMix > 0) {
     const g = gentleScale(grooveAt(state.beat / 2), pose);
     // D3: the half-tempo gentle groove does NOT drive knees (its bends
@@ -813,6 +831,24 @@ export function sample(state, now) {
     // to this path — scale the union straight to the gentle lower level.
     pose.kneeL = Math.max(pose.kneeL || 0, kneeFullL * GENTLE_LOWER);
     pose.kneeR = Math.max(pose.kneeR || 0, kneeFullR * GENTLE_LOWER);
+    // The lower rotations/scalars ride the full-tempo groove at GENTLE_LOWER
+    // (replacing gentleScale's lifted half-tempo copies entirely).
+    const kL = (1 - gentleMix) + GENTLE_LOWER * gentleMix;
+    for (const key of ['hipsY', 'hipsX', 'hipsDrop']) {
+      pose[key] = lowerFull[key] * kL;
+    }
+    for (const bone of ['hips', 'spine']) {
+      const src = lowerFull[bone];
+      const o = {};
+      if (src) {
+        for (const ax of ['x', 'y', 'z']) {
+          if (Number.isFinite(src[ax]) && src[ax] !== 0) o[ax] = src[ax] * kL;
+        }
+      }
+      // Always overwrite: an empty object means "this move has no lower
+      // rotation here" and must not keep the half-tempo gentle copy.
+      pose[bone] = o;
+    }
   }
 
   if (Math.max(wBody, wArm) <= 1e-6) {
