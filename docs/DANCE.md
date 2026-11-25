@@ -194,6 +194,48 @@ and each thumb points toward the head (medially).
   root points toward the body midline); forearm twist from rest ≤ 120 deg per bone; existing D2 arm/finger
   gates unchanged. Gentle mode blends the same twist by the arm weight.
 
+## Round D3: constant, fluid movement (owner live report 2026-11-25)
+
+Owner, live on Jahoda after D2.1: "dancing is not as fluid. She brings her arms forwards occasionally but
+isn't moving anything else, so she just stops and then only slightly bends her knees, very little hip
+wriggle. It should be constant movement, just different moves, although her hips/legs should always move.
+She has so far not put her hands up at all."
+
+Reviewer's evidence: a headless unpinned 2-minute run on Jahoda (idle status, scheduler free) DOES show
+hands_up_sway at ~41 s and ~92 s with full weight and busy=0. So the live app differs from the harness:
+the live page is most likely sitting in gentle mode (status != idle, which excludes hands_up_sway and
+shrinks everything to 0.35) and/or flipping `busy` (which fades the whole dance to 0, "she just stops").
+The live page state can't be read from outside today.
+
+### Changes
+1. **Live diagnosis (first).** The page reports a compact dance summary on change (on/off, status,
+   intensity target, weight, move, and the busy REASON: gesture name / keyframe / vrma / grab / sit /
+   walk / touch reaction) to the desktop, which prints `[dance] page: ...` lines and keeps the latest one
+   readable at a loopback GET on the existing viewer server (e.g. `GET /dance-state` on 127.0.0.1:8080),
+   so the reviewer can read the live state. Find and fix whatever keeps the live page out of idle/full or
+   busy (e.g. a status that never returns to idle, a lingering pose keyframe/reaction keeping
+   `pose.active` true, director gestures flagged busy). Regression test for the cause.
+2. **Hips and legs never stop.** Every move, every intensity, and under every arm-only owner (talk/idle
+   gestures, emotion one-shots, asked-for actions that don't key the legs) keeps the lower-body groove:
+   hip side sway ≥ ±0.035 m and a knee bounce or one-knee bend every beat or two. Only owners that
+   really own the legs (walk, grab of a leg, sit, keyframe/VRMA clips that key hips or legs) fade the
+   lower body. Arm-only owners fade only the dance ARMS.
+3. **Gentle mode = calmer arms, not a stopped body.** While she talks/listens the arms drop to the gentle
+   ride and whole-arm moves pause, but hips/legs stay ≥ 70 % of full.
+4. **No dead spots between moves.** Crossfades blend two grooves that are both moving (no dip in hip
+   travel during a move change); measured: hip side travel per bar never drops below 60 % of the move's
+   own level, including across move changes.
+5. **Hands up shows up.** At idle, hands_up_sway appears within the first ~30 s of a song and then every
+   2nd-3rd move (unchanged cadence), and also gets offered after gentle periods end.
+
+### D3 gates
+- 10-minute sim through idle/speaking/listening/talk-gesture/idle-gesture/asked-for wave cycles: hip side
+  travel ≥ 0.035 m per bar in EVERY bar where music is on and no leg owner is active; knee flex varies
+  ≥ 8 deg per bar; arms-only owners leave the lower-body weight at 1 (idle) / ≥ 0.7 (gentle).
+- Unpinned headless capture on Jahoda for 2 minutes with a reply (speaking) at ~20 s and an idle gesture
+  forced at ~60 s: per-frame `[dance-gate]` shows lower-body motion every bar, and hands_up_sway within 30 s.
+- Existing D1/D2/D2.1 limits unchanged.
+
 ## Not in D1 (backlog)
 
 - Tier 2: beat/tempo sync by listening to the player's own PipeWire stream (identify by Soloist's
