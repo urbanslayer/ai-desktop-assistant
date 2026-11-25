@@ -238,6 +238,41 @@ The live page state can't be read from outside today.
   forced at ~60 s: per-frame `[dance-gate]` shows lower-body motion every bar, and hands_up_sway within 30 s.
 - Existing D1/D2/D2.1 limits unchanged.
 
+## Round D4: relaxed bent arms + no texture swim on raised arms (owner live report 2026-11-25)
+
+Owner, live on Jahoda after D3 ("dancing already seems better"); live `GET /dance-state` confirmed idle,
+full weight, busy empty, moves rotating and hands_up_sway twice a minute:
+1. "When she has her hands raised up beside her head, when she twists them slightly, the textures [on
+   her arms] move." Reviewer's reading: not a renderer bug but skinning. The D2.1 palm twist rolls the
+   lowerArm/hand bones up to ~90 deg each, and the roll changes frame to frame with the sway, so sleeve
+   and gauntlet vertices weighted to those bones slide and wring visibly.
+2. "When her hands aren't up it still feels stiff. They should be less straight all the time, more just
+   bent at her elbows, fists closed or just a partial fist and moving up and down slightly, but not in
+   sync: when her left is up, the right is down, but only a bit, so not above her chest and only just to
+   her waist."
+
+### Changes
+1. **Base arm layer for every move except hands_up_sway** (and in gentle mode): elbows always bent
+   (~70-100 deg flex), upper arms close to the body (slightly out and forward), forearms roughly
+   horizontal to angled up. Hands make a relaxed partial fist (finger curl ~50-70 % of a full fist,
+   thumb resting). Forearms pump up and down in ANTI-PHASE (left up while right down) on the beat or
+   half beat, small: the hand's height stays between the waist (top of the hips) and the lower chest,
+   never above the chest. The existing per-move arm extras (shoulder_bounce, arm_pump) ride on top of
+   this base within the same band. Transitions into and out of hands_up_sway blend from/to this pose
+   (no snap to straight arms).
+2. **No texture swim:** the palm-forward result stays, but the twist must be STEADY and small on the
+   forearm: put as much of the rotation as possible into the upper arm (humeral rotation) and the hand,
+   cap the lowerArm roll from rest at ~35 deg, use the rig's twist bones if it has any, and hold the twist
+   constant through a hands_up_sway segment (computed from the move's mean pose, not re-solved per frame
+   from the swaying arm). Gate: lowerArm roll from rest ≤ 35 deg and frame-to-frame roll change ≤ 1.5 deg
+   at 60 fps during hands_up_sway; palm·forward ≥ 0.5 (relaxed from 0.6 for this; say so).
+
+### D4 gates (all rigs: sample, Jahoda, Furina)
+- Non-raised moves: elbow flex 70-110 deg every frame; hand height between the hips' top and the
+  chest; L/R forearm motion anti-phase (correlation of the two hands' heights ≤ -0.5 per bar);
+  finger curl ≥ 40 % on every finger that exists.
+- hands_up_sway: D2/D2.1 position gates unchanged; the twist gates above.
+
 ## Not in D1 (backlog)
 
 - Tier 2: beat/tempo sync by listening to the player's own PipeWire stream (identify by Soloist's
