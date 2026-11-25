@@ -196,6 +196,8 @@ and each thumb points toward the head (medially).
 
 ## Round D3: constant, fluid movement (owner live report 2026-11-25)
 
+Status: **D3 merged 2026-11-25 (29bd8ea)**: lower/upper split, stuck one-shot gesture fix, live `GET /dance-state`. Open: the owner's live straight-arm T-pose + snap at persona scale 1.335 (not reproduced headless yet).
+
 Owner, live on Jahoda after D2.1: "dancing is not as fluid. She brings her arms forwards occasionally but
 isn't moving anything else, so she just stops and then only slightly bends her knees, very little hip
 wriggle. It should be constant movement, just different moves, although her hips/legs should always move.
