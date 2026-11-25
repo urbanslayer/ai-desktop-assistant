@@ -828,8 +828,48 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     }
     // THREE cross MUTATES its receiver: take the dot first or atan2 sees a
     // perpendicular pair and locks onto +-90 deg.
-    const theta = Math.atan2(from.clone().cross(to).dot(a), from.dot(to));
-    if (!Number.isFinite(theta) || Math.abs(theta) < 1e-4) continue;
+    const theta0 = Math.atan2(from.clone().cross(to).dot(a), from.dot(to));
+    if (!Number.isFinite(theta0) || Math.abs(theta0) < 1e-4) continue;
+    // D2.1: the palm normal's SIGN is ambiguous on flat-handed rigs (the
+    // ray-vote ties at 0, curl is unavailable when rest fingers are straight).
+    // Both candidates theta and theta+-180 rotate the palm normal exactly onto
+    // `to` (palm forward either way) but place the thumb 180 deg apart —
+    // keep the candidate whose rotated thumb-tip vector points toward the
+    // body midline. Stateless, per frame, no per-rig constants.
+    let theta = theta0;
+    {
+      const endOf = (base) => {
+        for (const sfx of ['Distal', 'Intermediate', 'Proximal']) {
+          const n2 = node(`${side}${base}${sfx}`);
+          if (n2) return n2.getWorldPosition(new THREE.Vector3());
+        }
+        return null;
+      };
+      const tTip = endOf('Thumb');
+      const mTip = endOf('Middle') || endOf('Ring') || endOf('Index');
+      const Lw = new THREE.Vector3(Lv[0], 0, Lv[2]);
+      if (tTip && mTip && Lw.lengthSq() > 1e-8) {
+        Lw.normalize();
+        // SAME quantity the capture gate reads: thumb-tip minus middle-tip,
+        // lateral component, outward-positive. Both tips ride the twist as a
+        // rigid rotation about the forearm axis, so each candidate's value is
+        // the perpendicular part rotated by theta.
+        const D = perp(tTip.sub(mTip));
+        if (D.lengthSq() > 1e-6) {
+          const outOf = (th) => sgnS * D.clone()
+            .applyAxisAngle(a, th).dot(Lw);      // > 0: thumb outward
+          const dOut = outOf(theta + Math.PI) - outOf(theta);
+          if (st.twistDbg[side]) {
+            st.twistDbg[side].thumbSel = +dOut.toFixed(3);
+          }
+          if (dOut < -1e-3) {                    // flipped candidate wins
+            theta += Math.PI;
+            if (theta > Math.PI) theta -= 2 * Math.PI;
+          }
+        }
+      }
+    }
+    if (Math.abs(theta) < 1e-4) continue;
     // D2.1 split: distribute theta across LowerArm/Hand roll so each bone's
     // TOTAL roll about the forearm from its REST frame stays as small as
     // possible (docs gate: <=120 deg per bone), each bone's ADDED roll stays
