@@ -3090,6 +3090,18 @@ import { solveHopLegs } from './js/legs.js';
             pumpL: +((s.basePump && s.basePump.left) || 0).toFixed(3),
             pumpR: +((s.basePump && s.basePump.right) || 0).toFixed(3),
           };
+          // D4 capture gates (owner): HAND world heights vs the hips/chest
+          // band, and the HEAD world spot — consecutive captured frames are
+          // differenced in capture_frames.py for the one-frame-jump gate
+          // (per-frame head move <= 3x the median per-frame move; the owner
+          // clip's head drop came out at ~5x on the 2-beat boundary).
+          const hp = (n) => {
+            const w = n && n.getWorldPosition(new THREE.Vector3());
+            return w ? [+w.x.toFixed(4), +w.y.toFixed(4), +w.z.toFixed(4)] : null;
+          };
+          o.landmarks.handYL = hp(danceNode('leftHand'))?.[1] ?? null;
+          o.landmarks.handYR = hp(danceNode('rightHand'))?.[1] ?? null;
+          o.landmarks.headWorld = hp(danceNode('head'));
         }
         return o;
       })();
