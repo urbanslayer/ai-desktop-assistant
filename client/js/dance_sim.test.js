@@ -508,44 +508,106 @@ if (THREE) {
     }
   });
 
-  test('gentle head travel: D3 ratio window (arms calmed, hips/legs stay >= 70%)', need, () => {
+  test('gentle D3 ratio window (arms calmed, hips/legs stay >= 70%)', need, () => {
     const barF = Math.round(4 * (60 / BPM) / DT);      // one bar of samples
-    const diff = new Float64Array(FRAMES);
-    for (let f = 0; f < FRAMES; f++) diff[f] = dan.headY[f] - ref.headY[f];
-    function maxP2P(lo, hi) {
+    // D2 graded this window on HEAD travel with a <= 40 % ceiling. D3
+    // change 3 (docs/DANCE.md, owner "her hips/legs should always move")
+    // redefines gentle: the LOWER body stays >= 70 % of full at FULL
+    // TEMPO, and the D3 knee cadence folds the planted root drop into the
+    // head — head travel is a lower-body carry now (measured ~80 % of
+    // full), so a head-based ceiling contradicts the contract. Measure the
+    // two halves the contract actually names, groove-isolated against the
+    // identical motion-only run:
+    //   UPPER: the dance\'s contribution to the four arm bones (angle vs
+    //          the motion-only frame per bar) — gentle <= 40 % of full.
+    //          Frames with a busy owner are EXCLUDED from UPPER: while a
+    //          gesture plays the gesture owns the arms (the think/wave IK
+    //          reads the live pelvis spot, which differs between the runs
+    //          ~1 frame late — that is gesture-vs-dance coupling, not the
+    //          dance arm output the contract grades).
+    //   LOWER: hip position travel per bar — gentle >= 70 % of full,
+    //          measured THROUGH the busy frames: an arm-only owner must
+    //          not stop the groove (D3 change 2).
+    // Full windows are every music-on idle stretch of the cycle (the move
+    // rotation is seed-ordered, so one window alone can miss the arm
+    // moves entirely — armPump landed outside the D2 head windows).
+    const ARM_BONES = ['leftUpperArm', 'leftLowerArm',
+      'rightUpperArm', 'rightLowerArm'];
+    // precomputed per-frame groove contribution (rad) — keeps the bar-
+    // window scans O(FRAMES) instead of O(FRAMES * barF) quaternion math
+    const armDev = ARM_BONES.map((b) => {
+      const a = new Float64Array(FRAMES);
+      for (let f = 0; f < FRAMES; f++) a[f] = ang(qOf(dan, f, b), qOf(ref, f, b));
+      return a;
+    });
+    const hipDev = new Float64Array(FRAMES);
+    for (let f = 0; f < FRAMES; f++) {
+      hipDev[f] = Math.hypot(
+        dan.hips[f * 3] - ref.hips[f * 3],
+        dan.hips[f * 3 + 1] - ref.hips[f * 3 + 1],
+        dan.hips[f * 3 + 2] - ref.hips[f * 3 + 2]);
+    }
+    const scanRuns = (runs, arr) => {
       let m = 0;
-      for (let f = lo; f <= hi; f++) {
-        let a = Infinity, b = -Infinity;
-        for (let k = Math.max(lo, f - barF); k <= f; k++) {
-          if (diff[k] < a) a = diff[k];
-          if (diff[k] > b) b = diff[k];
+      for (const [lo, hi] of runs) {
+        for (let f = lo + barF; f <= hi; f++) {
+          let a = Infinity, b = -Infinity;
+          for (let k = f - barF; k <= f; k++) {
+            if (arr[k] < a) a = arr[k];
+            if (arr[k] > b) b = arr[k];
+          }
+          if (b - a > m) m = b - a;
         }
-        if (b - a > m) m = b - a;
       }
       return m;
-    }
-    let full = 0, gentle = 0;
+    };
+    const runsWhere = (lo, hi, pred) => {
+      const runs = [];
+      let start = -1;
+      for (let f = lo; f <= hi; f++) {
+        if (pred(f)) { if (start < 0) start = f; }
+        else if (start >= 0) { runs.push([start, f - 1]); start = -1; }
+      }
+      if (start >= 0) runs.push([start, hi]);
+      return runs;
+    };
+    const isFull = (f) => !dan.busy[f] && dan.weight[f] > 0.97;
+    const isGentleSettled = (f) => !dan.busy[f] &&
+      dan.weight[f] > 0.2 && dan.weight[f] < 0.45;
+    const half = (wins, pred, arr) => {
+      let m = 0;
+      for (const [s0, s1] of wins) {
+        const lo = Math.round(s0 / DT), hi = Math.round(s1 / DT);
+        m = Math.max(m, scanRuns(runsWhere(lo, hi, (f) => pred(f)), arr));
+      }
+      return m;
+    };
+    const upperOf = (wins, pred) => Math.max(
+      ...armDev.map((a) => half(wins, pred, a)));
+    const lowerOf = (wins, pred) => half(wins, pred, hipDev);
+    const FULL_WIN = [[4, 19.5], [35, 40], [51.5, 59.5]];
+    const GENTLE_WIN = [[21.5, 33]];
+    // LOWER also grades the busy stretches of the gentle window (see above)
+    let fullU = 0, gentleU = 0, fullL = 0, gentleL = 0;
     for (let c = 0; c < CYCLES; c++) {
-      const b = c * CYCLE / DT;
-      full = Math.max(full, maxP2P(b + Math.round(4 / DT), b + Math.round(19.5 / DT)),
-        maxP2P(b + Math.round(51.5 / DT), b + Math.round(59.5 / DT)));
-      gentle = Math.max(gentle, maxP2P(b + Math.round(21.5 / DT), b + Math.round(33 / DT)));
+      const off = c * CYCLE;
+      const fw = FULL_WIN.map(([a, b]) => [a + off, b + off]);
+      const gw = GENTLE_WIN.map(([a, b]) => [a + off, b + off]);
+      fullU = Math.max(fullU, upperOf(fw, isFull));
+      fullL = Math.max(fullL, lowerOf(fw, () => true));
+      gentleU = Math.max(gentleU, upperOf(gw, isGentleSettled));
+      gentleL = Math.max(gentleL, lowerOf(gw, () => true));
     }
-    const standH = dan.headRestY + 0.24;  // skull top - sole (M1's convention)
-    // D2 asked gentle <= 40 % of full. D3 change 3 (docs/DANCE.md) redefines
-    // gentle: hips/legs stay >= 70 % of full and the head rides that carry,
-    // so the window became [50 %, 75 %]: the ceiling keeps the ARMS calm
-    // (their own <= 40 % elbow-travel gates hold in the other sim files),
-    // the floor is the D3 "the body never stops" requirement.
-    assert.ok(gentle <= 0.75 * full + 1e-5,
-      `gentle head travel ${(gentle * 100).toFixed(1)} cm vs full ${(full * 100).toFixed(1)} cm `
-      + '(> 75 % — D3 keeps >= 70 % of the lower body, not the whole pose)');
-    assert.ok(gentle >= 0.5 * full - 1e-5,
-      `gentle head travel ${(gentle * 100).toFixed(1)} cm vs full ${(full * 100).toFixed(1)} cm `
-      + '(< 50 % — D3: hips/legs stay alive while she talks)');
-    assert.ok(full >= 0.02 * standH,
-      `full dance too small to see: ${(full * 100).toFixed(1)} cm < 2% of ${(standH * 100).toFixed(0)} cm`);
-    globalThis.__danceTravel = { full, gentle, standH };
+    const standH = dan.headRestY + 0.24;  // skull top - sole (M1\'s convention)
+    assert.ok(gentleU <= 0.40 * fullU + 1e-4,
+      `gentle UPPER (arm) travel ${gentleU.toFixed(3)} rad vs full ${fullU.toFixed(3)} rad `
+      + `(${(100 * gentleU / fullU).toFixed(1)} % > 40 % — D3: the arms drop to the gentle ride)`);
+    assert.ok(gentleL >= 0.70 * fullL - 1e-4,
+      `gentle LOWER (hip) travel ${(gentleL * 100).toFixed(1)} cm vs full ${(fullL * 100).toFixed(1)} cm `
+      + `(${(100 * gentleL / fullL).toFixed(1)} % < 70 % — D3: hips/legs stay alive while she talks)`);
+    assert.ok(fullL >= 0.02 * standH,
+      `full dance lower body too small to see: ${(fullL * 100).toFixed(1)} cm < 2% of ${(standH * 100).toFixed(0)} cm`);
+    globalThis.__danceTravel = { fullU, gentleU, fullL, gentleL, standH };
   });
 
   // ── D3 gates (docs/DANCE.md "D3 gates") ──────────────────────────────

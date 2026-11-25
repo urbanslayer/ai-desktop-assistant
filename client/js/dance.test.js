@@ -419,6 +419,24 @@ const kneeAngleDeg = (rig, side) => {
   const u = h.sub(k), v = a.sub(k);
   return Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (u.length() * v.length())))) / D2R;
 };
+// D3: flexion the PLANTED geometry forces at this frame's pelvis spot —
+// the same closed form legs.js doPlanted calls "knee flex the geometry
+// demands" (angle from the live hip to the planted ankle over the rest
+// segment lengths). The solver realises a knee drive as max(drive, this):
+// extraFlex is a FLOOR reached by lifting the heel (2 cm cap), and a dip
+// that already folds the planted leg past the drive keeps the geometric
+// angle — no drive straightens a planted leg. Before D3 the gentle dip was
+// 0.35-scaled so the drive always dominated; the D3 full-tempo lower-body
+// carry makes the floor the binding value in gentle frames.
+function dipFlexDeg(rig, side) {
+  const leg = rig.legs[side];
+  const d3 = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  const l1 = d3(leg.hip, leg.knee), l2 = d3(leg.knee, leg.ankle);
+  const h = rig.nodes[`${side}UpperLeg`].getWorldPosition(new THREE.Vector3());
+  const d = Math.hypot(h.x - leg.ankle[0], h.y - leg.ankle[1], h.z - leg.ankle[2]);
+  return Math.acos(Math.max(-1, Math.min(1,
+    (d * d - l1 * l1 - l2 * l2) / (2 * l1 * l2)))) / D2R;
+}
 // world interior elbow angle (rad) per side — the docs D2 travel gate is
 // measured in the WORLD on the composed rig, never from eulers.
 const elbowAngles = (rig) => {
@@ -758,12 +776,16 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     if (klD >= GATE.kneeBendDeg[0]) {
       assert.ok(krD <= GATE.kneeIdleDeg + 1,
         `both knees bent at t=${t}: L ${klD.toFixed(1)} R ${krD.toFixed(1)}`);
-      // WORLD bend follows the drive; the slack covers the drop/transfer
-      // coupling (a dipping pelvis shortens hip->planted-ankle and adds a
-      // few degrees the drive did not ask for) — docs band 15-45 holds.
+      // WORLD bend follows the drive — where the drive is the binding
+      // value. The planted solve realises max(drive, dip-forced flexion)
+      // (see dipFlexDeg), so the expected value mirrors THAT, not the bare
+      // drive: the slack still covers the drop/transfer coupling the docs
+      // band 15-45 was written for.
       const bend = 180 - kneeAngleDeg(rig, 'left');
-      assert.ok(Math.abs(bend - klD) <= 10,
-        `left knee world flex ${bend.toFixed(1)} vs drive ${klD.toFixed(1)} at t=${t}`);
+      const expectL = Math.max(klD, dipFlexDeg(rig, 'left'));
+      assert.ok(Math.abs(bend - expectL) <= 10,
+        `left knee world flex ${bend.toFixed(1)} vs expected ${expectL.toFixed(1)}`
+        + ` (drive ${klD.toFixed(1)}) at t=${t}`);
       assert.ok(bend >= GATE.kneeBendDeg[0] - 2 - rig.kneeAngRest.left
         && bend <= GATE.kneeBendDeg[1] + 6, `left knee outside world band at t=${t}`);
     }
@@ -771,8 +793,10 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
       assert.ok(klD <= GATE.kneeIdleDeg + 1,
         `both knees bent at t=${t}: L ${klD.toFixed(1)} R ${krD.toFixed(1)}`);
       const bend = 180 - kneeAngleDeg(rig, 'right');
-      assert.ok(Math.abs(bend - krD) <= 10,
-        `right knee world flex ${bend.toFixed(1)} vs drive ${krD.toFixed(1)} at t=${t}`);
+      const expectR = Math.max(krD, dipFlexDeg(rig, 'right'));
+      assert.ok(Math.abs(bend - expectR) <= 10,
+        `right knee world flex ${bend.toFixed(1)} vs expected ${expectR.toFixed(1)}`
+        + ` (drive ${krD.toFixed(1)}) at t=${t}`);
       assert.ok(bend >= GATE.kneeBendDeg[0] - 2 - rig.kneeAngRest.right
         && bend <= GATE.kneeBendDeg[1] + 6, `right knee outside world band at t=${t}`);
     }
