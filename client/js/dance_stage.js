@@ -830,18 +830,78 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     // perpendicular pair and locks onto +-90 deg.
     const theta = Math.atan2(from.clone().cross(to).dot(a), from.dot(to));
     if (!Number.isFinite(theta) || Math.abs(theta) < 1e-4) continue;
-    // half the roll on each bone, about the forearm axis, blended by weight
-    const half = new THREE.Quaternion().setFromAxisAngle(a, theta / 2);
+    // D2.1 split: distribute theta across LowerArm/Hand roll so each bone's
+    // TOTAL roll about the forearm from its REST frame stays as small as
+    // possible (docs gate: <=120 deg per bone), each bone's ADDED roll stays
+    // <= ~90 (garment skinning budget), and the bones end up balanced. The
+    // arm IK's own natural forearm roll (eL/eH measured from the rest frame,
+    // present before this fix) is folded into the split — a blind half/half
+    // pushed the sample rig's LowerArm to 179 deg from rest. Rest world
+    // frames are snapshotted on the first twist call, which runs at
+    // arm-weight ~1e-3, i.e. the arm is still at rest (stateless after).
+    if (!st.armTwistRest) st.armTwistRest = {};
+    let arRef = st.armTwistRest[side];
+    if (!arRef) {
+      const ax0 = a.clone();
+      const qL0 = loN.getWorldQuaternion(new THREE.Quaternion());
+      const qH0 = handN.getWorldQuaternion(new THREE.Quaternion());
+      let bi = 0, bd = 1;
+      for (let i = 0; i < 3; i++) {
+        const v = new THREE.Vector3(i === 0 ? 1 : 0, i === 1 ? 1 : 0, i === 2 ? 1 : 0)
+          .applyQuaternion(qL0);
+        if (Math.abs(v.dot(ax0)) < bd) { bd = Math.abs(v.dot(ax0)); bi = i; }
+      }
+      arRef = st.armTwistRest[side] = {
+        a0: ax0.toArray(), qL: qL0.toArray(), qH: qH0.toArray(), ax: bi,
+      };
+    }
+    const rollOfRest = (restQ, bone) => {
+      const qt = new THREE.Quaternion().setFromUnitVectors(
+        new THREE.Vector3(...arRef.a0).normalize(), a);
+      const baxis = new THREE.Vector3(
+        arRef.ax === 0 ? 1 : 0, arRef.ax === 1 ? 1 : 0, arRef.ax === 2 ? 1 : 0);
+      const r0 = baxis.clone().applyQuaternion(
+        new THREE.Quaternion().fromArray(restQ)).applyQuaternion(qt);
+      const r1 = baxis.clone().applyQuaternion(
+        bone.getWorldQuaternion(new THREE.Quaternion()));
+      r0.addScaledVector(a, -r0.dot(a));
+      r1.addScaledVector(a, -r1.dot(a));
+      if (r0.lengthSq() < 1e-8 || r1.lengthSq() < 1e-8) return null;
+      return Math.atan2(r0.clone().cross(r1).dot(a), r0.dot(r1));
+    };
+    const eL0 = rollOfRest(arRef.qL, loN);
+    const eH0 = rollOfRest(arRef.qH, handN);
+    const D2 = 2.0 * DEG;                        // 120 deg in rad
+    const D90 = 90.0 * DEG;
+    let x;                                       // share added to LowerArm
+    {
+      const even = (theta + (eH0 ?? 0) - (eL0 ?? 0)) / 2;
+      let lo = Math.max(-D90, theta - D90);
+      let hi = Math.min(D90, theta + D90);
+      if (eL0 !== null && eH0 !== null) {
+        lo = Math.max(lo, -D2 - eL0, eH0 + theta - D2);
+        hi = Math.min(hi, D2 - eL0, eH0 + theta + D2);
+      }
+      x = lo <= hi ? Math.min(hi, Math.max(lo, even)) : Math.min(D90, Math.max(-D90, even));
+    }
+    const qLo = new THREE.Quaternion().setFromAxisAngle(a, x);
+    const qHi = new THREE.Quaternion().setFromAxisAngle(a, theta - x);
     const wL = loN.getWorldQuaternion(new THREE.Quaternion());
     const wH = handN.getWorldQuaternion(new THREE.Quaternion());
     const pL = loN.parent
       ? loN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
-    const locL = pL.clone().invert().multiply(half.clone().multiply(wL));
-    const locH = wL.clone().invert().multiply(half.multiply(wH));
+    const locL = pL.clone().invert().multiply(qLo.multiply(wL));
+    const locH = wL.clone().invert().multiply(qHi.multiply(wH));
     loN.quaternion.copy(loN.quaternion.clone().slerp(locL, ww));
     handN.quaternion.copy(handN.quaternion.clone().slerp(locH, ww));
     if (!st.lastTwist) st.lastTwist = {};
+    if (!st.lastTwistSplit) st.lastTwistSplit = {};
     st.lastTwist[side] = theta * 57.29577951308232;
+    st.lastTwistSplit[side] = {
+      lo: x * 57.29577951308232, hi: (theta - x) * 57.29577951308232,
+      eL: eL0 == null ? null : +(eL0 * 57.29577951308232).toFixed(1),
+      eH: eH0 == null ? null : +(eH0 * 57.29577951308232).toFixed(1),
+    };
     any = true;
   }
   return any;

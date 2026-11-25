@@ -1022,11 +1022,13 @@ def evaluate_dance_gates(outdir, rig=None):
                     if twv:
                         tmax = max(twv)
                         d2_cols["twist"] = max(d2_cols.get("twist", -9.0), tmax)
-                    # gated: the twist the D2.1 fix ADDS to each bone (theta/2
-                    # at arm weight). The split budgets <= ~90/bone; 120 is
-                    # the harness ceiling. Total-from-rest stays informational
-                    # (it includes the arm IK's natural roll, which predates
-                    # this fix and whose skinning the D2 shots approved).
+                        # docs gate: FOREARM TWIST FROM REST <= 120 deg per
+                        # bone (the split balances eL+share / eH+share).
+                        if tmax > 122.0:
+                            bad.append(f"{side}Forearm-twist={tmax}deg>120")
+                    # gated additionally on the twist the D2.1 fix ADDS to
+                    # each bone (the split budgets <= ~90/bone for gauntlet
+                    # skinning; 120 ceiling with margin).
                     ta = e.get("twistAddDeg")
                     if ta is not None:
                         d2_cols["twistAdd"] = max(d2_cols.get("twistAdd", -9.0), ta)

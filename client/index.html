@@ -2801,9 +2801,20 @@ import { solveHopLegs } from './js/legs.js';
                   // the approved pre-D2.1 poses.
                   const tAdd = danceStageSt.lastTwist
                     && danceStageSt.lastTwist[side];
-                  if (typeof tAdd === 'number' && Number.isFinite(tAdd)) {
-                    e.twistAddDeg = +(Math.abs(tAdd)
-                      * Math.min(1, Math.max(0, s.armW || 0)) / 2).toFixed(1);
+                  const spl = danceStageSt.lastTwistSplit
+                    && danceStageSt.lastTwistSplit[side];
+                  const wBlend = Math.min(1, Math.max(0, s.armW || 0));
+                  if (spl) {
+                    // per-bone ADDED roll at this frame's weight (the split
+                    // is uneven by design — the skin gate watches the busier
+                    // bone; the rest of the total-from-rest is the arm IK's
+                    // natural roll, present pre-D2.1 and visible in the
+                    // approved D2 shots).
+                    e.twistAddDeg = +(Math.max(Math.abs(spl.lo || 0),
+                      Math.abs(spl.hi || 0)) * wBlend).toFixed(1);
+                    e.twistSplit = spl;
+                  } else if (typeof tAdd === 'number' && Number.isFinite(tAdd)) {
+                    e.twistAddDeg = +(Math.abs(tAdd) * wBlend / 2).toFixed(1);
                   }
                   if (danceStageSt.twistDbg && danceStageSt.twistDbg[side]) {
                     e.twistDbg = danceStageSt.twistDbg[side];
