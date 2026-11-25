@@ -180,6 +180,7 @@ reviewer's frame analysis below (frames kept in the reviewer's scratch dir only,
 `client/tools/dance_sheet.py`. No desktop or hub change.
 
 ### D2.1 live fix: palms face out, thumbs toward the head (owner report 2026-11-24)
+Status: **DONE 2026-11-25** (merged 3762c5b; owner live test pending). Furina full-sway toe drift 1.7-1.8 cm in 3 frames, accepted.
 Owner, live on Jahoda: "she does put her arms up, but they are the wrong way round, her thumbs should be
 facing in, towards her head, for her palms to be facing out." In `hands_up_sway` the hands are rotated about
 the forearm the wrong way: the backs of the hands face the viewer and the thumbs point away from the head.
