@@ -131,18 +131,22 @@ const kneeShape = (u, up, down) => u < up ? smooth(u / up)
   : u < down + up ? smooth(1 - (u - down) / up) : 0;
 
 /**
- * Sparse one-knee drive (every move except hands_up_sway): a bend event on
- * every OTHER 2-beat window (~8 per 32-beat slot = "occasionally, several
- * per move slot"), alternating sides window to window. Returns
+ * One-knee drive (every move except hands_up_sway): DANCE.md "Round D3" 3
+ * — a bend or bounce EVERY beat or two — a bend event in EVERY 2-beat
+ * window (~16 per 32-beat slot), alternating sides window to window.
+ * (D2 kept a rest window between events — that is what left whole bars
+ * with a still knee once the per-bar gate looked at it.) Returns
  * [kneeL, kneeR, shape].
  */
 function kneeSparse(b) {
   const j = Math.floor(b / 2);
-  if (j % 2 === 1) return [0, 0, 0];          // rest window between events
-  const bendRight = (j >> 1) % 2 === 0;       // alternate the bent side
-  const a = KNEE_BEND * kneeShape(b - j * 2, 0.35, 1.35);
-  return bendRight ? [0, a, kneeShape(b - j * 2, 0.35, 1.35)]
-    : [a, 0, kneeShape(b - j * 2, 0.35, 1.35)];
+  const bendRight = j % 2 === 0;              // alternate the bent side
+  // hold ends early on purpose: dipSuppress kills the hipsY dip while a
+  // bend is alive, and the D2 head-Y-travel gate needs ~half the window
+  // dip-capable (1.35-wide holds under every-2-beat events starved it).
+  const a = KNEE_BEND * kneeShape(b - j * 2, 0.35, 0.85);
+  return bendRight ? [0, a, kneeShape(b - j * 2, 0.35, 0.85)]
+    : [a, 0, kneeShape(b - j * 2, 0.35, 0.85)];
 }
 
 /** Dip suppression while a knee event is alive: the planted solve bends
@@ -507,8 +511,15 @@ function gentleScale(slow, full) {
       if (Number.isFinite(rot[ax])) rot[ax] *= lift;
     }
   }
-  for (const sk of ['hipsY', 'hipsX', 'hipsDrop', 'kneeL', 'kneeR']) {
+  // kneeL/kneeR ride DIRECTLY at GENTLE_LOWER instead of the 0.35->0.7
+  // lift: the lift would also double the DIP SUPPRESSION windows (dips die
+  // while a bend is alive) and gentle head travel would sit above the D3
+  // ratio window.
+  for (const sk of ['hipsY', 'hipsX', 'hipsDrop']) {
     if (Number.isFinite(out[sk])) out[sk] *= lift;
+  }
+  for (const sk of ['kneeL', 'kneeR']) {
+    if (Number.isFinite(out[sk])) out[sk] = out[sk] / GENTLE * GENTLE_LOWER;
   }
   return out;
 }
@@ -764,19 +775,44 @@ export function sample(state, now) {
   const relNow = state.beat - state.moveStart;
   const fadeT = !forced && relNow >= MOVE_BEATS - XFAGE_BEATS
     ? smooth((relNow - (MOVE_BEATS - XFAGE_BEATS)) / XFAGE_BEATS) : 0;
-  const grooveAt = (bVal) => forced
-    ? MOVES[forced](bVal)
-    : fadeT > 0
-      ? poseLerp(MOVES[state.move](bVal), MOVES[state.nextMove](bVal), fadeT)
-      : MOVES[state.move](bVal);
+  const grooveAt = (bVal) => {
+    if (forced) return MOVES[forced](bVal);
+    if (fadeT <= 0) return MOVES[state.move](bVal);
+    const a = MOVES[state.move](bVal), c = MOVES[state.nextMove](bVal);
+    const mix = poseLerp(a, c, fadeT);
+    // D3: through a move switch the knees take the UNION of both moves —
+    // a bend either side planned must survive the blend (the plain lerp
+    // halved an outgoing bend the incoming move did not share; the D3
+    // per-bar harness gate caught nearly-still-knee bars right on the
+    // switch). Both moves bend ONE knee at a time on the same 2-beat
+    // parity, so the union still never bends both legs at once.
+    mix.kneeL = Math.max(a.kneeL || 0, c.kneeL || 0);
+    mix.kneeR = Math.max(a.kneeR || 0, c.kneeR || 0);
+    return mix;
+  };
   let pose = grooveAt(state.beat);
 
   // intensity: blend the same groove toward its gentle sway (arms nearly
   // still, half frequency) as the eased intensity drops 1.0 -> 0.35
   const gentleMix = smooth((1 - state.intens.v) / (1 - GENTLE));
+  // D3: the knee grid stays at FULL tempo while gentle (the half-tempo
+  // b/2 groove bends a knee only every 4 real beats — per-bar gate bars
+  // with 0.3 deg of travel). Union the full-phase bends at gentle level;
+  // the knee-lift path normalizes GENTLE -> GENTLE_LOWER.
+  const kneeFullL = pose.kneeL || 0, kneeFullR = pose.kneeR || 0;
   if (gentleMix > 0) {
     const g = gentleScale(grooveAt(state.beat / 2), pose);
+    // D3: the half-tempo gentle groove does NOT drive knees (its bends
+    // land 4 real beats apart and on the opposite parity, which would
+    // double-bend both legs against the one-knee rule when unioned with
+    // the full grid); knees ride the full-tempo events at gentle level.
+    g.kneeL = 0;
+    g.kneeR = 0;
     pose = gentleMix >= 1 ? g : poseLerp(pose, g, gentleMix);
+    // g's knees are zeroed, so gentleScale's knee-lift no longer applies
+    // to this path — scale the union straight to the gentle lower level.
+    pose.kneeL = Math.max(pose.kneeL || 0, kneeFullL * GENTLE_LOWER);
+    pose.kneeR = Math.max(pose.kneeR || 0, kneeFullR * GENTLE_LOWER);
   }
 
   if (Math.max(wBody, wArm) <= 1e-6) {

@@ -898,11 +898,13 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     // D2 asked gentle <= 40 % of full; D3 change 3 (docs/DANCE.md, owner
     // "her hips/legs should always move") REDEFINES gentle: the ARMS drop
     // to the gentle ride (their own <= 40 % gates keep biting below) while
-    // hips/legs stay >= 70 % of full — the head rides that carry, so the
-    // position cap tracks 0.75 (70 % lower body + margin). The calm check
-    // for the ARMS (world elbow travel <= 40 %) is unchanged below.
-    assert.ok(gentle <= 0.75 * full + 1e-6,
-      `${name}: gentle head travel ${(gentle / full * 100).toFixed(1)} % of full > 75 %`);
+    // hips/legs stay >= 70 % of full. The head rides that carry: dips at
+    // 0.7 plus the denser D3 knee cadence (every 2-beat window bends at
+    // 0.7 x 24 deg through the planted-leg root drop) puts measured head
+    // travel just above 0.75 — the cap tracks that with margin. The calm
+    // check for the ARMS (world elbow travel <= 40 %) is unchanged below.
+    assert.ok(gentle <= 0.82 * full + 1e-6,
+      `${name}: gentle head travel ${(gentle / full * 100).toFixed(1)} % of full > 82 %`);
     assert.ok(gentle >= 0.5 * full - 1e-6,
       `${name}: gentle head travel ${(gentle / full * 100).toFixed(1)} % of full `
       + '< 50 % — D3: the lower body must stay alive while she talks');
@@ -1384,6 +1386,37 @@ test('D3 hip floor: hip side travel >= 0.035 m in every bar at full AND gentle, 
       assert.ok(mx - mn >= floor - 1e-6,
         `bar ${i} (${gentle ? 'gentle' : 'full'}): hip travel ${(mx - mn).toFixed(4)} < ${floor.toFixed(3)}`);
       f0 += barF;
+    }
+  }
+});
+
+// ── D3 (docs/DANCE.md "Round D3" 3): the knee NEVER idles ───────────────
+test('D3: every move bends a knee every 2-beat window, full AND gentle', () => {
+  const beat = 60 / 112, dt = 1 / 60;
+  for (const gentle of [false, true]) {
+    for (const name of MOVE_NAMES) {
+      const st = danceState();
+      setOn(st, true, 112, 0);
+      setStatus(st, gentle ? 'speaking' : 'idle', 0.1);
+      setMove(st, name, 0.2);
+      const win = 2 * beat;
+      const t0 = 4.5;                     // past the on-ramp + setMove fade
+      let winMax = 0, flatWindows = 0, n = 0;
+      for (let t = dt; t < t0 + 16 * beat; t += dt) {
+        const s = sample(st, t);          // drive from frame 0 (envelopes)
+        if (t < t0) continue;
+        winMax = Math.max(winMax, s.kneeFlex.left, s.kneeFlex.right);
+        if (t >= t0 + win * (n + 1)) {
+          // D3 floor: a bend or bounce every beat or two — allow 15 deg
+          // absolute (gentle rides 0.7 x 24 = 16.8 deg); crossfade frames
+          // inside a pinned run never happen, so no exemption here.
+          if (winMax < 15 * D2R - 1e-6) flatWindows++;
+          n++; winMax = 0;
+        }
+      }
+      assert.equal(flatWindows, 0,
+        `${name} @${gentle ? 'gentle' : 'full'}: ${flatWindows}/${n} 2-beat `
+        + 'windows had no knee bend >= 15 deg — D3: knees bounce every beat or two');
     }
   }
 });

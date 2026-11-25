@@ -286,6 +286,45 @@ if (THREE) {
     } finally { restore(); }
   });
 
+  test('D3: a one-shot gesture ENDS by itself (no director stop) — busy releases',
+    need, () => {
+    // Owner D3 live bug: motion.gesture is only cleared by stopGesture, so
+    // a one-shot whose director stop never arrives (FORCE harness, missed
+    // event, persona swap mid-gesture) holds the final pose FOREVER —
+    // dance busy stays 1 and the groove fades to 0 while only the lower
+    // half (D3 split) keeps moving. A finished one-shot must self-expire.
+    const restore = seedRandom(13);
+    try {
+      const vrm = fakeVRM();
+      const camera = new THREE.PerspectiveCamera(30, 1.6, 0.1, 20);
+      camera.position.set(0, 1.55, 2.0);
+      const scene = new THREE.Scene();
+      scene.add(vrm.scene);
+      const motion = new AvatarMotion(THREE, { scene, camera });
+      motion.attach(vrm);
+      for (const name of ['hair_touch', 'stretch', 'nod', 'laugh']) {
+        assert.equal(GESTURES[name].loop, false, `${name} is not a one-shot`);
+        motion.playGesture(name);
+        const dur = GESTURES[name].duration;
+        // play it out + 1.5 s grace — the blend-out must complete on its own
+        for (let s = 0; s < dur + 1.5; s += 1 / 60) motion.update(1 / 60);
+        assert.equal(motion.gesture, null,
+          `${name}: still ${motion.gesture && motion.gesture.name} after `
+          + `${(dur + 1.5).toFixed(1)} s without stopGesture — busy never releases`);
+        assert.equal(motion._ghost, null,
+          `${name}: fade ghost still alive after it ended`);
+      }
+      // loops keep running until stopped (director-owned)
+      motion.playGesture('think');
+      for (let s = 0; s < 30; s += 1 / 60) motion.update(1 / 60);
+      assert.ok(motion.gesture && motion.gesture.name === 'think',
+        'a looping gesture must not self-expire');
+      motion.stopGesture('think');
+      for (let s = 0; s < 1.2; s += 1 / 60) motion.update(1 / 60);
+      assert.equal(motion.gesture, null);
+    } finally { restore(); }
+  });
+
   test('walk cycle on a real bone tree: 10 min bounded, knee one-sided, clean rest after', need, () => {
     const restore = seedRandom(777);
     try {

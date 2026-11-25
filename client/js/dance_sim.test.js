@@ -177,7 +177,13 @@ if (THREE) {
     for (let c = 0; c < CYCLES; c++) {
       const b = c * CYCLES ? c * CYCLE : 0;
       ev.push([b + 0, 'idle']);
+      ev.push([b + 10, 'listening']);     // D3 gate cycle: listening too
+      ev.push([b + 15, 'idle']);
       ev.push([b + 20, 'speaking']);
+      ev.push([b + 25, 'talk']);          // talk gesture (arms-only owner)
+      ev.push([b + 27, 'talk_stop']);
+      ev.push([b + 30, 'stretch']);       // idle gesture (forced-stretch path)
+      ev.push([b + 32.5, 'stretch_stop']);
       ev.push([b + 35, 'idle']);
       ev.push([b + 40, 'wave']);          // asked-for action: must still play
       ev.push([b + 42.5, 'wave_stop']);
@@ -248,13 +254,20 @@ if (THREE) {
         while (ei < ev.length && ev[ei][0] <= t) {
           const kind = ev[ei][1];
           if (kind === 'idle') motion.setGazeMode('free');
-          else if (kind === 'speaking') motion.setGazeMode('camera');
+          else if (kind === 'speaking' || kind === 'listening') {
+            motion.setGazeMode('camera');
+          }
           else if (kind === 'wave') motion.playGesture('wave');
           else if (kind === 'wave_stop') motion.stopGesture('wave');
+          else if (kind === 'talk') motion.playGesture('think');
+          else if (kind === 'talk_stop') motion.stopGesture('think');
+          else if (kind === 'stretch') motion.playGesture('stretch');
+          else if (kind === 'stretch_stop') motion.stopGesture('stretch');
           else if (kind === 'dance_off' && st) D.setOn(st, false, 0, t);
           else if (kind === 'dance_on' && st) D.setOn(st, true, BPM, t);
-          if (st && (kind === 'idle' || kind === 'speaking')) {
-            D.setStatus(st, kind === 'idle' ? 'idle' : 'speaking', t);
+          if (st && (kind === 'idle' || kind === 'speaking' ||
+                     kind === 'listening')) {
+            D.setStatus(st, kind === 'idle' ? 'idle' : kind, t);
           }
           ei++;
         }
@@ -350,7 +363,11 @@ if (THREE) {
         maxFoot = 0, maxFootAt = '', maxFootDiag = null;
     for (let f = Math.round(0.5 / DT); f < FRAMES; f++) {
       const t = f * DT, l = lt(f);
-      const busyWin = l >= 40 && l < 44.2;
+      // while busy the asked-for gesture owns the arms. D3: derived from
+      // the recorded owners (gesture + fade ghost, any frame) instead of a
+      // hard-coded wave window — the gate cycle now also runs talk/idle
+      // gestures whose keyframes exceed the groove's own arm bounds.
+      const busyWin = !!dan.busy[f];
       // neck: the groove adds NOTHING — composed must equal motion-only
       assert.ok(ang(qOf(dan, f, 'neck'), qOf(ref, f, 'neck')) <= 1e-6,
         `frame ${f} t=${t.toFixed(2)}: dance rotated the neck`);

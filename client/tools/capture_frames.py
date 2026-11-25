@@ -1241,6 +1241,104 @@ def evaluate_dance_gates(outdir, rig=None):
     return fails
 
 
+def evaluate_d3_gates(outdir):
+    """D3 gates (docs/DANCE.md "Round D3" 3+4), from the page's per-frame
+    groove RING (metrics.danceQA.groove: ~2.6 s of 60 Hz hip-sway / knee-
+    drive / split-weight samples per shot, near-continuous coverage):
+
+      bar-hip   every 4-beat bar the groove actually wears (all ring
+                samples lo >= 0.65 — fades, music-off and leg owners skip
+                the bar) shows hip side travel >= 0.035 m — crossfade
+                dips included, that is the 60 % floor's live form
+      bar-knee  the same bar bends a knee >= 8 deg of variation
+      hands_up  hands_up_sway engages within 30 s of the dance turning on
+                (pinned runs exempt: the move is forced)
+    Prints per-bar numbers so the reviewer can read them straight off.
+    Returns the number of FAILed checks.
+    """
+    samples = {}                      # t -> ring sample (dedupe overlap)
+    first_on = None
+    pinned = False
+    hands_up_at = None
+    bpm = 112.0
+    for j in sorted(Path(outdir).glob("*.json")):
+        try:
+            met = json.loads(j.read_text()).get("metrics") or {}
+        except (json.JSONDecodeError, OSError):
+            continue
+        qa = met.get("danceQA")
+        if not qa or not qa.get("on"):
+            continue
+        if qa.get("forcedMove"):
+            pinned = True
+        if first_on is None or (qa.get("tAt") or 0) < first_on:
+            first_on = qa.get("tAt")
+        if qa.get("bpm"):
+            bpm = float(qa["bpm"])
+        if qa.get("move") == "hands_up_sway":
+            t = qa.get("tAt")
+            if t is not None and (hands_up_at is None or t < hands_up_at):
+                hands_up_at = t
+        for e in qa.get("groove") or []:
+            if e.get("t") is not None:
+                samples[float(e["t"])] = e
+    fails = 0
+    if not samples:
+        print("[dance-d3] FAIL: no groove ring in any frame (D3 stage dead?)")
+        return 1
+    bar = 4.0 * 60.0 / max(40.0, bpm)
+    ts = sorted(samples)
+    t0 = ts[0]
+    bars = checked = 0
+    min_hip = float("inf")
+    min_knee = float("inf")
+    b0 = t0
+    while b0 + bar <= ts[-1]:
+        win = [samples[t] for t in ts if b0 <= t < b0 + bar]
+        bars += 1
+        los = [float(e.get("lo") or 0.0) for e in win]
+        worn = len(win) >= 8 and min(los) > 0.65
+        if worn:
+            checked += 1
+            hip = max(float(e.get("hx") or 0.0) for e in win) \
+                - min(float(e.get("hx") or 0.0) for e in win)
+            knee = max(max(float(e.get("kl") or 0.0), float(e.get("kr") or 0.0))
+                       for e in win) \
+                - min(min(float(e.get("kl") or 0.0), float(e.get("kr") or 0.0))
+                      for e in win)
+            min_hip = min(min_hip, hip)
+            min_knee = min(min_knee, knee)
+            ok = hip >= 0.035 - 1e-9 and knee >= 8.0 * math.pi / 180.0 - 1e-9
+            # a pinned (?dancemove=) run holds one move in a short window:
+            # the columns are printed for the reviewer, only live-timeline
+            # (unpinned) runs are gated on them
+            fails += 0 if (ok or pinned) else 1
+            print(f"[dance-d3] bar t={b0:6.2f}s hipP2P={hip:.4f}m "
+                  f"kneeVar={knee * 180 / math.pi:5.1f}deg lo={min(los):.2f} "
+                  f"{'PASS' if ok else 'FAIL'}", flush=True)
+        else:
+            print(f"[dance-d3] bar t={b0:6.2f}s skip "
+                  f"(n={len(win)} loMin={min(los) if los else 'n/a'})", flush=True)
+        b0 += bar
+    if checked < 10:
+        print(f"[dance-d3] FAIL: only {checked}/{bars} bars groove-worn")
+        fails += 1
+    print(f"[dance-d3] bars={bars} worn={checked} "
+          f"minHipP2P={min_hip if min_hip != float('inf') else 'n/a'}m "
+          f"minKneeVarDeg="
+          f"{min_knee * 180 / math.pi if min_knee != float('inf') else 'n/a'}")
+    if not pinned:
+        if hands_up_at is None or first_on is None \
+                or hands_up_at - first_on > 30.0:
+            print(f"[dance-d3] FAIL: hands_up_sway first at "
+                  f"{hands_up_at} (dance on {first_on}) — > 30 s or never")
+            fails += 1
+        else:
+            print(f"[dance-d3] hands_up_sway first at "
+                  f"{hands_up_at - first_on:.2f} s after dance-on (<= 30 s) PASS")
+    return fails
+
+
 def evaluate_ticker_gates(outdir, expect_marquee, expect_text):
     """Song-ticker gates off metrics.tickerQA in the /measure dumps (the
     page-side painter state, docs/SPOTIFY_NOTES.md):
@@ -2430,7 +2528,15 @@ def main():
         else:
             Handler.queue = [_on,
                              (12.0, {"type": "status", "state": "speaking"}),
-                             (17.5, {"type": "status", "state": "idle"})]
+                             (17.5, {"type": "status", "state": "idle"}),
+                             # D3: a reply like the owner's push-to-talk
+                             # exchanges: bubble text + the speaking status
+                             # the director answers with talk gestures
+                             (20.0, {"type": "say",
+                                      "text": "That song is good, right?",
+                                      "emotion": "happy", "seconds": 3}),
+                             (20.0, {"type": "status", "state": "speaking"}),
+                             (24.5, {"type": "status", "state": "idle"})]
     Handler.t0 = time.monotonic()  # server clock vs page clock differ a bit; fine
     Handler.clip_wav = make_clip_wav() if args.replies else b""
     reply_times = []
@@ -2573,6 +2679,7 @@ def main():
     if args.scenario == "dance":
         gate_fails += evaluate_dance_gates(args.outdir,
                                            rig=os.path.basename(args.vrm))
+        gate_fails += evaluate_d3_gates(args.outdir)
     if args.scenario == "bubble":
         gate_fails += evaluate_bubble_gates(args.outdir,
                                             scroll_progress=args.scroll_progress)

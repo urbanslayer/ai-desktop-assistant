@@ -2197,14 +2197,18 @@ import { solveHopLegs } from './js/legs.js';
       return motion._node(b) || (vrm && vrm.humanoid.getNormalizedBoneNode(b)) || null;
     }
     // D3: busy owners are NAMED and classified — an owner that keys the
-    // LEGS (walk, leg grab, sit, a clip that moves hips/legs, the touch
-    // freeze) fades the LOWER half of the groove; an arms-only owner
-    // (director gesture, talk gesture, emotion one-shot, upper-body touch
-    // react) fades only UPPER. The dance engine fades nothing silently:
-    // state.busyReason carries the '+'-joined names into the live summary.
-    const BUSY_LEG_BONE = /UpperLeg|LowerLeg|Foot|Toes|^hips$|Hips/;
+    // LEGS (walk, sit, leg grab, a keyframe/VRMA clip that keys hips/legs,
+    // the touch freeze) fades the LOWER half of the groove; an arms-only
+    // owner (director gesture, talk gesture, emotion one-shot, upper-body
+    // touch react) fades only UPPER. The dance engine fades nothing
+    // silently: state.busyReason carries the '+'-joined names into the
+    // live summary. (docs/DANCE.md "Round D3" 2.) Gestures are graded on
+    // LEG BONES ONLY: a look_around that grazes a hip yaw offset is still
+    // an arms/head owner and must not stop the knee bounce.
+    const BUSY_LEG = /UpperLeg|LowerLeg|Foot|Toes/;
+    const BUSY_CLIP_LEG = /UpperLeg|LowerLeg|Foot|Toes|^hips$|Hips/;
     function ownerKeysLegs(bones) {
-      return !!(bones && bones.some((b) => BUSY_LEG_BONE.test(b)));
+      return !!(bones && bones.some((b) => BUSY_LEG.test(b)));
     }
     function danceBusyOwners() {
       const list = [];
@@ -2219,7 +2223,8 @@ import { solveHopLegs } from './js/legs.js';
       if (motion.walkActive) list.push({ name: 'walk', legs: true });
       if (pose) {
         for (const limb of pose.grabs ? pose.grabs.keys() : []) {
-          list.push({ name: 'grab:' + limb, legs: BUSY_LEG_BONE.test(limb) });
+          // a leg grab owns the lower half; head/hand grabs are upper-only
+          list.push({ name: 'grab:' + limb, legs: limb === 'leg' });
         }
         for (const kind of pose.reacts ? pose.reacts.keys() : []) {
           list.push({ name: 'react:' + kind, legs: false });
@@ -2229,7 +2234,7 @@ import { solveHopLegs } from './js/legs.js';
           let legs = false;
           try {
             for (const key of pose.kf.anim.keys || []) {
-              if (Object.keys(key.bones || {}).some((b) => BUSY_LEG_BONE.test(b))) { legs = true; break; }
+              if (Object.keys(key.bones || {}).some((b) => BUSY_CLIP_LEG.test(b))) { legs = true; break; }
             }
           } catch (e) { legs = true; }   // unknown shape: own everything
           list.push({ name: 'kf:' + (pose.kf.anim.name || '?'), legs });
@@ -2242,14 +2247,44 @@ import { solveHopLegs } from './js/legs.js';
       if (!vrm || danceFootRest) return;
       vrm.scene.updateMatrixWorld(true);
       const m = {}, tm = {}, km = {};
+      // D3 owner-capture fix: the planted-feet rest reference comes from
+      // pose._legRest — the WORLD anchor the attach probe measured and the
+      // same spot the plant solve drives the ankle to — not from a live
+      // sample at the dance-on transition. On the owner's rig that sample
+      // caught a not-yet-settled (raised) foot, and the D2 1.5 cm drift
+      // gate then failed every frame on a poisoned reference while the
+      // actual feet were perfectly planted.
+      const lr = (pose && pose._legRest) || null;
       for (const side of ['left', 'right']) {
         const f = danceNode(side + 'Foot');
-        if (f) m[side] = vrm.scene.worldToLocal(
-          f.getWorldPosition(new THREE.Vector3())).toArray();
+        const anchor = lr && lr[side]
+          ? new THREE.Vector3(lr[side].ankle[0], lr[side].ankle[1], lr[side].ankle[2])
+          : (f ? f.getWorldPosition(new THREE.Vector3()) : null);
+        if (f && anchor) m[side] = vrm.scene.worldToLocal(anchor.clone()).toArray();
         const t = danceNode(side + 'Toes');
-        if (t) tm[side] = vrm.scene.worldToLocal(
-          t.getWorldPosition(new THREE.Vector3())).toArray();
-        const kp = danceKneeAngleDeg(side);
+        if (t) {
+          // toe rest = anchor + the live toe->ankle offset: robust to the
+          // foot being mid-flexion when the snapshot runs
+          const tv = vrm.scene.worldToLocal(
+            t.getWorldPosition(new THREE.Vector3())).toArray();
+          const av = m[side];
+          if (av && f) {
+            const fv = vrm.scene.worldToLocal(
+              f.getWorldPosition(new THREE.Vector3())).toArray();
+            tm[side] = [av[0] + (tv[0] - fv[0]), av[1] + (tv[1] - fv[1]),
+                        av[2] + (tv[2] - fv[2])];
+          } else tm[side] = tv;
+        }
+        const kp = lr && lr[side] ? (() => {
+          const [h, k, a] = [lr[side].hip, lr[side].knee, lr[side].ankle];
+          const u = [h[0] - k[0], h[1] - k[1], h[2] - k[2]];
+          const v = [a[0] - k[0], a[1] - k[1], a[2] - k[2]];
+          const nu = Math.hypot(...u), nv = Math.hypot(...v);
+          if (nu < 1e-4 || nv < 1e-4) return null;
+          return +(Math.acos(Math.max(-1, Math.min(1,
+            (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (nu * nv))))
+            * 57.29577951308232).toFixed(2);
+        })() : danceKneeAngleDeg(side);
         if (kp != null) km[side] = kp;
       }
       danceFootRest = m;
@@ -2370,6 +2405,7 @@ import { solveHopLegs } from './js/legs.js';
     }
     // D3 live summary: POST whenever the page's dance truth changes
     // (viewer stores it; GET /dance-state serves it; console mirrors it).
+    const danceGrooveRing = [];
     let danceRepPrev = null;
     function danceReport(s) {
       const rep = buildDanceReport(danceSt, s);
@@ -2389,6 +2425,17 @@ import { solveHopLegs } from './js/legs.js';
       const s = danceSample(danceSt, now);
       danceLastSample = s;
       danceReport(s);
+      // D3 harness feed: ~2.6 s of groove samples (hip sway, knee drive,
+      // the split weights) so the capture gate can measure EVERY bar,
+      // not just the shot instants.
+      danceGrooveRing.push({ t: +(now - qaT0 / 1000).toFixed(3), hx: +s.hipsX.toFixed(4),
+                             kl: +s.kneeFlex.left.toFixed(4),
+                             kr: +s.kneeFlex.right.toFixed(4),
+                             lo: +s.weightLower.toFixed(3),
+                             up: +s.weightUpper.toFixed(3) });
+      while (danceGrooveRing.length && danceGrooveRing[0].t < now - qaT0 / 1000 - 2.6) {
+        danceGrooveRing.shift();
+      }
       const kneeAct = s.kneeFlex.left > 1e-5 || s.kneeFlex.right > 1e-5
                       || s.elbowFlex.left > 1e-5 || s.elbowFlex.right > 1e-5;
       if (s.weight <= 1e-6 && Math.abs(s.hipsY) < 1e-5 && Math.abs(s.hipsX) < 1e-5
@@ -2404,6 +2451,7 @@ import { solveHopLegs } from './js/legs.js';
           applyDanceFingers(THREE, danceNode, 0, danceStageSt);
         }
         danceLive = false; danceLegLive = false; danceMoveRing = [];
+        danceGrooveRing.length = 0;
         return;
       }
       if (!danceLive) danceSnapshotFeet();
@@ -3002,6 +3050,8 @@ import { solveHopLegs } from './js/legs.js';
       })();
       return {
         on: danceSt.on, weight: +s.weight.toFixed(3),
+        lo: +(s.weightLower || 0).toFixed(3), up: +(s.weightUpper || 0).toFixed(3),
+        groove: danceGrooveRing.map((e) => ({ ...e })),   // D3 per-bar gate
         status: danceSt.status, busy: danceSt.busy,
         tAt: +((performance.now() - qaT0) / 1000).toFixed(3),
         statusAt: +qaStatusAt.toFixed(3),

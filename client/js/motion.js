@@ -435,6 +435,16 @@ export class AvatarMotion {
       g.t += dt;
       const d = GESTURES[g.name];
       const dur = d ? d.duration : Infinity;
+      // D3 owner live bug: a one-shot keyframe gesture must self-expire.
+      // Nothing else ever ends it — stopGesture only comes from the
+      // director's endsAt (skipped under ?force=, lost across a persona
+      // swap, dropped with a late event), and a stuck motion.gesture pins
+      // busy at 1 forever: the whole dance sat faded to 0 with only the
+      // D3 lower half moving. Loops keep running until stopped.
+      if (!g.ending && !g.loop && !vrma && d && Number.isFinite(dur)
+          && g.t >= dur + 0.05) {
+        this.stopGesture(g.name);
+      }
       // pose weight ramps (one-shots also self-ease via keyframes; loops need this)
       const rampIn = EASE(clamp(g.t / BLEND_IN, 0, 1));
       g.w = g.ending ? g.w : rampIn;
