@@ -102,6 +102,9 @@ class Session:
         # dance gate (docs/DANCE.md D1): last 'dance:state' page command, so
         # a re-broadcast of the same music snapshot never re-tells the page
         self._dance_cmd = None      # None = not emitted since boot
+        # D3 verdict heartbeat: last verdict line + last console print
+        self._verdict_line = None
+        self._verdict_printed = float("-inf")
         self._music_state = None    # latest reconciled snapshot (the dance
                                     # seed answers questions about THIS song)
         # local Soloist active-device witness (docs/DANCE.md live bug
@@ -546,6 +549,41 @@ class Session:
             self._dance_cmd = cmd
             self._dance_log(on, snap)
             viewer.emit("command", cmd=cmd)
+        # D3 diagnostic: the verdict side of GET /dance-state + the console
+        # heartbeat (startup and every music:state, rate-limited on change)
+        viewer.record_dance_state(verdict={
+            "on": bool(on), "bpm": int(bpm),
+            "device": str((snap or {}).get("device") or ""),
+            "local_active": self.music_local_active})
+        self._verdict_beat()
+
+    def _verdict_beat(self, force=False):
+        """One '[dance] verdict ...' console line (D3): always on startup
+        (force) and on every music:state — instantly when the verdict
+        changes, otherwise at most once per 30 s, so the owner's console
+        can always show what the DESKTOP believes about the music even
+        when the page side goes quiet."""
+        snap = self._music_state if isinstance(self._music_state, dict) else {}
+        on, bpm = self._music_dance(snap)
+        # the CHANGE that bypasses the 30 s window is the VERDICT itself
+        # (on/bpm); device and local_active are context printed alongside —
+        # a witness flag flipping under an unchanged verdict stays quiet,
+        # exactly like the page-command dedupe above.
+        key = (bool(on), int(bpm))
+        line = (f"on={1 if on else 0} bpm={bpm} "
+                f"device={snap.get('device') or '-'} "
+                f"local_active={self.music_local_active}")
+        now = time.monotonic()
+        if key != self._verdict_line:
+            self._verdict_line = key
+        elif not force and now - self._verdict_printed < 30.0:
+            return
+        self._verdict_printed = now
+        print(f"[dance] verdict {line}", flush=True)
+
+    def log_dance_verdict(self):
+        """Force one verdict line (desktop startup, D3)."""
+        self._verdict_beat(force=True)
 
     def dance_seed(self, snap=None):
         """Push the verdict once, dedup-free: the page just reported
@@ -559,6 +597,11 @@ class Session:
         self._dance_cmd = cmd
         self._dance_log(on, snap)
         viewer.emit("command", cmd=cmd)
+        viewer.record_dance_state(verdict={
+            "on": bool(on), "bpm": int(bpm),
+            "device": str((snap or {}).get("device") or ""),
+            "local_active": self.music_local_active})
+        self._verdict_beat(force=True)   # the page just asked: fresh line
         # MPRIS export (riko/music/mpris.py): the SAME reconciled state goes
         # to the session-bus player. Best-effort like viewer.emit — a broken
         # hook must never break the ticker path.

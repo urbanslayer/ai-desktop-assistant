@@ -1145,6 +1145,32 @@ def music_control_cmd(cmd: str, args: dict) -> dict:
             "now_playing": out.get("now_playing")}
 
 
+_dance_state_prev = None  # last page-summary line printed (D3 dedupe)
+
+
+def dance_state_fmt(p):
+    """One compact console line for a page dance summary (D3)."""
+    if not isinstance(p, dict):
+        return str(p)
+    return (f"on={1 if p.get('on') else 0} st={p.get('status')} "
+            f"it={p.get('it')} w={p.get('w')} lo={p.get('lo')} up={p.get('up')} "
+            f"move={p.get('move') or '-'} busy={p.get('busy') or '-'}")
+
+
+def dance_state_cmd(args):
+    """The page's /control/dance-state live summary (docs/DANCE.md D3). The
+    viewer already stored it for GET /dance-state; here it is mirrored to
+    the console when it CHANGES — the owner sees exactly what the page
+    believes (status, weights per half, move, busy reason) the moment the
+    groove does something."""
+    global _dance_state_prev
+    line = dance_state_fmt(args)
+    if line != _dance_state_prev:
+        _dance_state_prev = line
+        print(f"[dance] page: {line}", flush=True)
+    return {"ok": True}
+
+
 def _hyprland_rule(width, height):
     """Float + size + pin her through a runtime window rule (Hyprland 0.55+, Lua config).
 
@@ -2331,6 +2357,9 @@ def main():
             print(f"[touch] sit-state: {'sitting' if win.sit_state['sitting'] else 'standing'}",
                   flush=True)
             return {"ok": True}
+        elif cmd == "dance-state":
+            # D3 page diagnostic: store (viewer already did) + mirror on change
+            return dance_state_cmd(args)
         elif cmd in ("music-control", "music-state"):
             # song ticker: page's transport button / late-open seed. Module-
             # level music_control_cmd (unit-tested; bug E regression).
@@ -2571,6 +2600,7 @@ def main():
         if appstate.load_music_mpris() is not False:
             mpris_export.start()
         session.on_music_state = mpris_export.update
+        session.log_dance_verdict()  # D3: the console always starts with the verdict
         app.aboutToQuit.connect(mpris_export.stop)
     else:
         mpris_export = None

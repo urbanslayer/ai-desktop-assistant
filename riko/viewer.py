@@ -51,6 +51,29 @@ _page_ready_seen = float("-inf")  # when the page last asked /next?r=1 (audio ca
 _settings = {}                  # the desktop: section of the config, for the page
 _handlers = {"say": None, "control": None}  # set by on_say() / on_control()
 
+# ── dance-state diagnostic (docs/DANCE.md Round D3) ──────────────────────
+# The page POSTs a compact dance summary to /control/dance-state every time
+# it changes (on/status/intensity/weights/move/busy-reason); the desktop
+# prints it and we keep the latest here so `curl 127.0.0.1:8080/dance-state`
+# answers "what does the PAGE actually believe right now" — the live-vs-
+# harness question that no console scrollback could answer before.
+_dance_state: dict = {"updated": None, "page": None, "verdict": None}
+
+
+def record_dance_state(page=None, verdict=None):
+    """Store one side of the dance diagnostic and return the whole snapshot."""
+    if page is not None:
+        _dance_state["page"] = page
+    if verdict is not None:
+        _dance_state["verdict"] = verdict
+    _dance_state["updated"] = round(time.time(), 3)
+    return dict(_dance_state)
+
+
+def get_dance_state():
+    return dict(_dance_state)
+
+
 
 def on_say(fn):
     """Register fn(text) for text typed into the page."""
@@ -181,6 +204,9 @@ class _Handler(SimpleHTTPRequestHandler):
             if data is None:
                 return self._send(b"{}", "application/json", status=404)
             return self._send(data, "model/gltf-binary")
+        if path == "/dance-state":
+            # loopback diagnostic (D3): latest page summary + desktop verdict
+            return self._send(json.dumps(get_dance_state()).encode(), "application/json")
         if path != "/next":
             return super().do_GET()  # the page and the voice clip, from client/
         _page_last_seen = time.monotonic()
@@ -223,6 +249,11 @@ class _Handler(SimpleHTTPRequestHandler):
                     _handlers["say"](text)
                 return self._send(b'{"ok": true}', "application/json")
             if self.path.startswith("/control/"):
+                if self.path == "/control/dance-state":
+                    # D3 page diagnostic: keep the latest here so GET
+                    # /dance-state answers even if no control handler is
+                    # wired; the desktop twin below prints it on change.
+                    record_dance_state(page=body)
                 if not _handlers["control"]:
                     return self._send(b'{"error": "nothing is listening"}', "application/json", 503)
                 result = _handlers["control"](self.path.removeprefix("/control/"), body)

@@ -517,3 +517,62 @@ def test_dance_checkbox_env_override(monkeypatch, tmp_path):
     assert appstate.load_music_dance() is True
     monkeypatch.delenv("RIKO_MUSIC_DANCE_START")
     assert appstate.load_music_dance() is None         # nothing persisted yet
+
+
+def test_dance_state_diagnostic_both_sides(dance_env, qapp, capsys):
+    """D3 live diagnostic, real handlers. (a) The session records its verdict
+    into the viewer store and prints '[dance] verdict ...' on startup/emit —
+    immediately on change, rate-limited (<= 1 per 30 s) while unchanged.
+    (b) The desktop's control branch mirrors the page summary on change only.
+    (c) GET /dance-state carries BOTH sides — the question 'what does the
+    page believe vs what does the desktop believe' gets one curl answer."""
+    import desktop
+    cfg, url = dance_env
+    viewer._dance_state.update({"updated": None, "page": None, "verdict": None})
+    desktop._dance_state_prev = None
+    s = session.Session(cfg, source="desktop")
+    try:
+        capsys.readouterr()
+        s.log_dance_verdict()                        # startup line, forced
+        out = capsys.readouterr().out
+        assert "[dance] verdict on=0" in out         # no music yet: off, said once
+        s.set_music_local_active(True)
+        s._emit_music_state(dict(LIVE_SNAP))         # music on HER player
+        dance_cmds(url)                              # drain the page queue
+        out = capsys.readouterr().out
+        assert "[dance] verdict on=1" in out         # change prints at once
+        # same verdict again twice within 30 s: no repeat lines
+        s._emit_music_state(dict(LIVE_SNAP))
+        s._emit_music_state(dict(LIVE_SNAP))
+        assert "[dance] verdict" not in capsys.readouterr().out
+        # the page's POST route stores it even before any control handler
+        page = {"on": True, "status": "speaking", "it": 0.35, "w": 0.35,
+                "lo": 0.7, "up": 0.35, "move": "sway", "arm": None,
+                "busy": "gesture:talk"}
+        r = requests.post(f"{url}/control/dance-state", json=page, timeout=5)
+        assert r.status_code == 503        # nothing wired here — still stored
+        assert viewer.get_dance_state()["page"] == page
+        # the real desktop control branch: page summary prints on change
+        assert desktop.dance_state_cmd(page) == {"ok": True}
+        out = capsys.readouterr().out
+        assert "[dance] page:" in out and "busy=gesture:talk" in out \
+            and "lo=0.7" in out and "up=0.35" in out
+        desktop.dance_state_cmd(dict(page))          # unchanged: silent
+        assert "[dance] page" not in capsys.readouterr().out
+        desktop.dance_state_cmd(dict(page, busy=""))  # busy cleared: prints
+        assert "busy=-" in capsys.readouterr().out
+        requests.post(f"{url}/control/dance-state", json=dict(page, busy=""),
+                      timeout=5)
+        # verdict flips: prints immediately regardless of the 30 s window
+        s.set_music_local_active(False)
+        dance_cmds(url)
+        assert "[dance] verdict on=0" in capsys.readouterr().out
+        got = requests.get(f"{url}/dance-state", timeout=5).json()
+        assert set(got) == {"updated", "page", "verdict"}
+        assert got["page"] == dict(page, busy="")    # last POST won
+        assert got["verdict"] == {"on": False, "bpm": 112,
+                                  "device": "", "local_active": False}
+    finally:
+        s.close()
+        viewer._dance_state.update({"updated": None, "page": None, "verdict": None})
+        desktop._dance_state_prev = None

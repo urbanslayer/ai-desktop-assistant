@@ -199,6 +199,35 @@ def test_control_dispatch_and_unknown(base_url):
         viewer.on_control(None)
 
 
+def test_dance_state_roundtrip(base_url):
+    """D3 diagnostic: the page POSTs its summary to /control/dance-state and
+    GET /dance-state serves the latest (page + verdict + updated). The store
+    lives in viewer itself, so a stored page survives even without the
+    desktop control handler (the 503 there only means 'nobody printed')."""
+    viewer._dance_state.update({"updated": None, "page": None, "verdict": None})
+    page = {"on": True, "status": "idle", "it": 1, "w": 1, "lo": 1, "up": 0.35,
+            "move": "sway", "arm": None, "busy": "gesture:wave"}
+    r = requests.post(f"{base_url}/control/dance-state", json=page, timeout=5)
+    assert r.status_code == 503          # no control handler wired yet...
+    assert viewer.get_dance_state()["page"] == page  # ...but it was stored
+    calls = []
+    viewer.on_control(lambda cmd, args: calls.append((cmd, args)) or None)
+    try:
+        r = requests.post(f"{base_url}/control/dance-state", json=page, timeout=5)
+        assert r.status_code == 200 and r.json() == {"ok": True}
+        assert calls == [("dance-state", page)]
+    finally:
+        viewer.on_control(None)
+    viewer.record_dance_state(verdict={"on": True, "bpm": 112,
+                                       "device": "Riko", "local_active": True})
+    got = requests.get(f"{base_url}/dance-state", timeout=5).json()
+    assert got["page"] == page
+    assert got["verdict"]["device"] == "Riko"
+    assert got["updated"] is not None and got["updated"] > 0
+    assert set(got) == {"updated", "page", "verdict"}
+    viewer._dance_state.update({"updated": None, "page": None, "verdict": None})
+
+
 def test_control_persona_passes_the_body(base_url):
     calls = []
     viewer.on_control(lambda cmd, args: calls.append((cmd, args)) or None)
