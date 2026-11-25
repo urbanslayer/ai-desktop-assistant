@@ -581,11 +581,12 @@ export function applyDanceBaseArms(THREE, rig, node, p, st) {
     const beta = (81 + 8 * pump) * DEG;
     const chord = Math.min(arm.len * 0.97, Math.sqrt(Math.max(1e-6,
       arm.l1 * arm.l1 + arm.l2 * arm.l2 - 2 * arm.l1 * arm.l2 * Math.cos(beta))));
-    // height SECONDARY: yMid +- pump inside the body band, clamped to what
-    // this frame's chord actually spans below the live shoulder (a rig with
-    // long arms relative to its torso rides the clamp; the elbow band, not
-    // the height, gives way — docs order).
-    let yW = clamp(yMid + A * pump, Math.max(yLo, S[1] - 0.96 * chord),
+    // height SECONDARY: yMid -+ pump inside the body band (pump +1 = the
+    // hand is UP = smaller y; anti-phase with the other side's pump),
+    // clamped to what this frame's chord actually spans below the live
+    // shoulder (a rig with long arms relative to its torso rides the clamp;
+    // the elbow band, not the height, gives way — docs order).
+    let yW = clamp(yMid - A * pump, Math.max(yLo, S[1] - 0.96 * chord),
       Math.min(yHi, S[1] - 0.30 * chord));
     if (yW < yLo) yW = yLo;
     if (yW > yHi) yW = yHi;
@@ -1081,7 +1082,15 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     const HAND_CAP = 175.0 * DEG;               // hand may carry the remainder
     let x;                                       // share added to LowerArm
     if (lock) {
-      x = lock.x;
+      // lock.x is the TOTAL LowerArm roll from rest held for the segment;
+      // the arm IK's natural roll eL still drifts a little with the sway,
+      // so re-cancel it every frame — the BONE's world roll stays constant
+      // (that is what the sleeve skin feels), and the cancel is smooth
+      // because eL is smooth.
+      // NO clamp: any saturation would re-introduce exactly the per-frame
+      // leak the lock removes (|x| stays bounded by lock.x(<=35) + the IK's
+      // own roll, so fade-in slerp magnitudes remain sane).
+      x = lock.x - (eL0 ?? 0);
     } else {
       const eL = eL0 ?? 0;
       // balance |eL+x|/LO_TOTAL against |theta-x|/HAND_CAP (equal-load point),
@@ -1099,8 +1108,13 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
         // vertical — the hands_up pose signature; dance_twist.test.js drives
         // this function at weight 1 on RESTING arms to cache geometry, and
         // a lock there would freeze the rest-pose solve) with a REAL twist
-        // engaged: lock for the segment.
-        st.twistLock[side] = { theta, x };
+        // engaged: lock the TOTAL rolls (LowerArm eL0+x, Hand eH0+theta-x)
+        // for the segment; both are re-cancelled against the drifting IK roll
+        // every frame so NEITHER bone's world roll moves while the arms sway.
+        st.twistLock[side] = {
+          theta, x: (eL0 ?? 0) + x,
+          h: eH0 === null ? null : (eH0 + theta),
+        };
       }
     }
     const qLo = new THREE.Quaternion().setFromAxisAngle(a, x);
@@ -1110,31 +1124,45 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
       ? loN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
     const newWLo = qLo.multiply(wL);
     let locL = pL.clone().invert().multiply(newWLo);
-    const rem = theta - x;
-    const dRoll = clamp(0.3 * rem, -30.0 * DEG, 30.0 * DEG);
+    // (D4) hand increment about the forearm, applied on the hand's LIVE
+    // pre-twist world (locH below cancels the parent chain, so the hand's
+    // world roll from rest is exactly eH + handInc): unlocked = the full
+    // theta brings the live palm onto the target; locked = hold the
+    // segment's TOTAL hand roll (lock.h = eH0 + theta at lock time) against
+    // the drifting IK roll — the same cancel LowerArm gets, so the gauntlet
+    // decal does not ride the sway (owner clip). NO clamp when locked: a
+    // saturation clamp re-introduces exactly the per-frame leak the lock
+    // exists to remove.
+    const handInc = (lock && lock.h !== null && eH0 !== null)
+      ? lock.h - eH0
+      : theta;
+    const rem = handInc;                         // total hand roll applied
+    // Humeral share is CONSTANT for the segment (taken from the lock, never
+    // from the per-frame rem): a live 0.3*rem would ride the IK roll drift
+    // and every cancel clamp of the forearm/hand (the swim D4 removes).
+    const dRoll = clamp((lock ? lock.theta : rem) * 0.3, -30.0 * DEG, 30.0 * DEG);
     if (!st.twistBones) st.twistBones = {};
     if (!(side in st.twistBones)) st.twistBones[side] = findArmTwistBones(node, side);
     const tb = st.twistBones[side];
     let newWHandParent = newWLo;
     let midDeg = 0;
     if (tb?.wrist) {
-      // the rig HAS a wrist twist bone: half the remainder rolls the sleeve
-      // through it (capped 40 deg) instead of twisting the hand fully rigid
-      midDeg = clamp(0.5 * rem, -40.0 * DEG, 40.0 * DEG);
+      // the rig HAS a wrist twist bone: the sleeve rolls through it (the
+      // hand's world is parent-independent above, so the palm holds while
+      // the sleeve shares the twist instead of wringing under it)
+      midDeg = clamp(0.5 * handInc, -40.0 * DEG, 40.0 * DEG);
       const wM = tb.wrist.getWorldQuaternion(new THREE.Quaternion());
       const newWM = new THREE.Quaternion().setFromAxisAngle(a, midDeg).multiply(wM);
       tb.wrist.quaternion.copy(tb.wrist.quaternion.clone().slerp(
         newWLo.clone().invert().multiply(newWM), ww));
       newWHandParent = newWM;
     }
-    const handRoll = rem - midDeg;
-    // The HAND's final world must carry the FULL roll R(theta) about the
-    // forearm (palm forward!). Written as a local it reads
-    //   locH = (parent's final world)^-1 * R(theta) * wH_pre
-    // with parent = loN's rolled world (x applies on top) or the rolled
-    // twist bone's (mid applies on top) — so palm rotation = x + handRoll
-    // (no bone) or mid + (theta - mid) = theta (twist bone), exactly.
-    const newWHand = new THREE.Quaternion().setFromAxisAngle(a, theta).multiply(wH);
+    const handRoll = handInc;
+    // The HAND's final world must carry the increment R(handInc) about the
+    // forearm on top of its live pre-twist frame (palm forward when
+    // unlocked; constant total when locked). Written as a local:
+    //   locH = (parent's final world)^-1 * R(handInc) * wH_pre
+    const newWHand = new THREE.Quaternion().setFromAxisAngle(a, handInc).multiply(wH);
     const locH = newWHandParent.clone().invert().multiply(newWHand);
     const upMain = node(`${side}UpperArm`);
     const upperN = tb?.upper || upMain;
@@ -1152,7 +1180,16 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
           ? upperN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
         const newWU = new THREE.Quaternion().setFromAxisAngle(u, upperDeg).multiply(wU);
         upperN.quaternion.copy(upperN.quaternion.clone().slerp(pU.invert().multiply(newWU), ww));
-        if (upperN === upMain) locL = newWU.clone().invert().multiply(newWLo);
+        // The roll written on the MAIN UpperArm sits on top of the IK's own
+        // rest-relative upper roll uRestLive, and that parent roll travels
+        // into the LowerArm world. The LowerArm cancel (x) only subtracted
+        // the forearm's own drift — so undo the WHOLE parent rest-relative
+        // roll (natural + cosmetic) in the local target: otherwise the bone
+        // world roll rides ~30% of the sway every frame (the sleeve swim the
+        // owner clip shows). No-op when a separate twist bone carries dRoll.
+        if (upperN === upMain) {
+          locL = newWU.clone().invert().multiply(newWLo);
+        }
       }
     }
     loN.quaternion.copy(loN.quaternion.clone().slerp(locL, ww));
