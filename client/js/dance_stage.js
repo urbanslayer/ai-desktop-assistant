@@ -937,14 +937,23 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     const D90 = 90.0 * DEG;
     let x;                                       // share added to LowerArm
     {
-      const even = (theta + (eH0 ?? 0) - (eL0 ?? 0)) / 2;
+      // Goal: the LOWER ARM bone's total roll about the forearm from rest
+      // (its natural IK roll eL plus the added share) stays small — the docs
+      // gate it at <=120 from rest — while neither bone RECEIVES more than
+      // ~90 (docs split rule). Cancelling the IK's natural roll is legal:
+      // roll spins about the elbow->wrist axis, so the approved D2 arm
+      // POSITION (height, lateral, forearm-up) is untouched.
       let lo = Math.max(-D90, theta - D90);
       let hi = Math.min(D90, theta + D90);
-      if (eL0 !== null && eH0 !== null) {
-        lo = Math.max(lo, -D2 - eL0, eH0 + theta - D2);
-        hi = Math.min(hi, D2 - eL0, eH0 + theta + D2);
+      if (eL0 !== null) {
+        // drive |eL + x| toward 0; fall back to the even point only when the
+        // share caps make that impossible.
+        const want = Math.max(lo, Math.min(hi, -eL0));
+        const even = (theta + (eH0 ?? 0) - eL0) / 2;
+        x = Math.abs(want + eL0) <= D2 ? want : Math.min(hi, Math.max(lo, even));
+      } else {
+        x = Math.min(hi, Math.max(lo, theta / 2));
       }
-      x = lo <= hi ? Math.min(hi, Math.max(lo, even)) : Math.min(D90, Math.max(-D90, even));
     }
     const qLo = new THREE.Quaternion().setFromAxisAngle(a, x);
     const qHi = new THREE.Quaternion().setFromAxisAngle(a, theta - x);

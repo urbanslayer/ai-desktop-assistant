@@ -249,13 +249,18 @@ test('D2.1 twist blends by the arm weight and leaves exact rest at weight 0', ()
     t2.root.updateMatrixWorld(true);
     applyDanceArms(THREE, t2.danceRig, node, 'hands_up_sway', P_SAMPLE, t2.st);
     t2.root.updateMatrixWorld(true);
-    const before = t2.nodes.leftLowerArm.quaternion.clone();
+    // The split may legally cancel the IK's natural lowerArm roll (roll is
+    // about the elbow->wrist axis; the approved arm position is untouched),
+    // so the blend is measured on what the fix is FOR: the palm normal.
+    const before = palmWorld(t2.nodes, 'left');
     const r0 = {};
     for (const b of Object.keys(t2.nodes)) r0[b] = t2.nodes[b].quaternion.clone();
     applyDanceHandTwist(THREE, t2.danceRig, node, w, t2.st);
     t2.root.updateMatrixWorld(true);
+    const after = palmWorld(t2.nodes, 'left');
+    const d = Math.max(-1, Math.min(1, before.dot(after)));
     return {
-      twist: t2.nodes.leftLowerArm.quaternion.angleTo(before) * DEG,
+      twist: Math.acos(d) * 57.29577951308232,
       t2, node, r0,
     };
   };
@@ -275,7 +280,9 @@ test('D2.1 twist blends by the arm weight and leaves exact rest at weight 0', ()
   }
   const half = measure(0.5);
   const full = measure(1);
-  assert.ok(zero.twist < 1e-6, `weight-0 twist ${zero.twist.toFixed(2)} deg != 0`);
+  // the palm normal is recomputed by ray-vote twice; fp noise there is
+  // ~1e-6 deg even with zero motion (exact node rest is asserted below).
+  assert.ok(zero.twist < 1e-4, `weight-0 twist ${zero.twist.toFixed(12)} deg != 0`);
   assert.ok(full.twist > 30, `full twist only ${full.twist.toFixed(1)} deg — nothing to blend`);
   assert.ok(half.twist > 5 && half.twist <= full.twist * 0.62,
     `blend broken: half ${half.twist.toFixed(1)} vs full ${full.twist.toFixed(1)} deg`);
