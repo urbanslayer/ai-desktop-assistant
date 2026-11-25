@@ -2871,6 +2871,10 @@ import { solveHopLegs } from './js/legs.js';
                   const mP = endOf(['MiddleDistal', 'MiddleIntermediate',
                     'MiddleProximal', 'RingProximal', 'IndexProximal']);
                   if (tP && mP) {
+                    // screen-space backup of the same comparison (ndc x =
+                    // screen right) — immune to lateral-axis conventions.
+                    e.tipNdc = { t: ndcP([tP.x, tP.y, tP.z]),
+                      m: ndcP([mP.x, mP.y, mP.z]) };
                     const dd = tP.sub(mP);
                     e.thumbOutLatHW = +(((dd.x * rx + dd.z * rz) / rl)
                       * (e.sideSignRest > 0 ? 1 : -1) / hl).toFixed(3);
@@ -2968,7 +2972,7 @@ import { solveHopLegs } from './js/legs.js';
           head: ndcP(head ? [head[0], (motion.rig && motion.rig.headTop) || head[1] + 0.09, head[2]] : null),
           leftHand: ndcP(handW.left), rightHand: ndcP(handW.right),
           leftFoot: ndcP(feet.left.world), rightFoot: ndcP(feet.right.world),
-        },
+          },
       };
     }
 
