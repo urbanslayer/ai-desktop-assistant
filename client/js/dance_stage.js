@@ -776,7 +776,29 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
     // palm-side normal: the curl-derived one when the geometry supports it
     // (robust on flat-handed rigs), else the ray-voted rest normal.
-    const palmN = geo.curlPalm || geo.normal;
+    const palmN0 = geo.curlPalm || geo.normal;
+    let palmN = palmN0;
+    if (!geo.curlPalm && !(geo.vote ?? 0)) {
+      // Ray-vote tied at 0 and no curl: the normal's SIGN is unknown. A real
+      // hand satisfies palmN . (thumbVec x fingerVec) with sign -sideSign
+      // (left hand -1, right +1 — the mirror flips it), so the thumb/finger
+      // tips fix the side without any per-rig constant.
+      const endOfT = (base) => {
+        for (const sfx of ['Distal', 'Intermediate', 'Proximal']) {
+          const n2 = node(`${side}${base}${sfx}`);
+          if (n2) return n2.getWorldPosition(new THREE.Vector3()).sub(W);
+        }
+        return null;
+      };
+      const tV = endOfT('Thumb');
+      const fV = endOfT('Middle') || endOfT('Ring') || endOfT('Index');
+      if (tV && fV) {
+        const nw = palmN0.clone().applyQuaternion(qh);
+        const tri = tV.clone().cross(fV).dot(nw);
+        // world-frame invariant for real hands: sign = -sideSign.
+        if (Math.abs(tri) > 1e-6 && Math.sign(tri) === sgnS) palmN = palmN0.clone().negate();
+      }
+    }
     const perp = (v) => v.sub(a.clone().multiplyScalar(v.dot(a)));
     // primary: roll the (curl/ray-derived) palm normal onto the measured forward
     let from = perp(palmN.clone().applyQuaternion(qh));
