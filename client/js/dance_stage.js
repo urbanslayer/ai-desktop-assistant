@@ -582,8 +582,13 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
 export function applyDanceBaseArms(THREE, rig, node, p, st) {
   const w = clamp(p.baseW || 0, 0, 1);
   if (!rig?.arms || !rig.hips || !rig.chest || w <= 1e-3) return false;
+  // Body band guard: rigs place the hips/chest BONES very differently —
+  // Jahoda's hips bone sits only 6.2 cm under her chest bone (placement,
+  // not size; her arms and torso are normal), and a win that small is
+  // still a usable waist..lower-chest band. Only reject true measurement
+  // junk (0.04 m).
   const win = rig.chest[1] - rig.hips[1];
-  if (!(win > 0.12)) return false;            // no usable body band
+  if (!(win > 0.04)) return false;            // no usable body band
   const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
   const L = leftUnit(F);
   const yLo = rig.hips[1] + 0.18 * win;       // hips TOP
@@ -611,6 +616,17 @@ export function applyDanceBaseArms(THREE, rig, node, p, st) {
     // the elbow band, not the height, gives way — docs order).
     let yW = clamp(yMid - A * pump, Math.max(yLo, S[1] - 0.96 * chord),
       Math.min(yHi, S[1] - 0.30 * chord));
+    if (Math.max(yLo, S[1] - 0.96 * chord) > Math.min(yHi, S[1] - 0.30 * chord)) {
+      // Degenerate clamp: on a rig whose body band sits ABOVE what the
+      // chord ceiling allows below the live shoulder (narrow hips..chest
+      // bone spacing — Jahoda), the raw clamp would collapse to one
+      // point and pin BOTH hands to the same height, killing the
+      // anti-phase pump. Docs order says the elbow band gives way, not
+      // the height: keep the body band and the pump span.
+      const lo = yLo;
+      const hi = Math.max(yHi, lo + 2 * A);
+      yW = clamp(yMid - A * pump, lo, hi);
+    }
     if (yW < yLo) yW = yLo;
     if (yW > yHi) yW = yHi;
     const dy = yW - S[1];

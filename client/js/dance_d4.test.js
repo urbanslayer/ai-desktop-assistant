@@ -514,3 +514,40 @@ test('D4 page wiring: motion.js-measured rig (no hips) still renders the base la
       `${b} y=${y?.toFixed(3)} outside hips-top ${yLo.toFixed(3)}..chest ${yHi.toFixed(3)}`);
   }
 });
+
+// Jahoda's live rig (owner clip, 2026-11-25): the hips bone sits only
+// ~6.2 cm under the chest bone (bone PLACEMENT, not body size — her arms
+// and torso are normal), so the old win>0.12 "no usable body band" bail
+// killed the base layer on her too, and the chord clamps around yMid can
+// cross (band floor above the chord ceiling) and pin both hands to one
+// height. The layer must survive both: pump reaches the hands inside the
+// (narrow) body band.
+test('D4 base layer: narrow body band (Jahoda-like hips/chest bone spacing) still pumps anti-phase', () => {
+  const t2 = makeD4Rig();
+  const node = (b) => t2.nodes[b] || null;
+  // push the landmarks to Jahoda's measured spacing; her shoulder line
+  // lands right about her chest bone, so move the arm roots with it —
+  // otherwise the band is below the fake rig's straight-arm reach and the
+  // test measures an unreachable target, not the clamp behaviour.
+  t2.nodes.hips.position.set(0, 0.9902, 0);
+  t2.nodes.chest.position.set(0, 1.0518, 0);
+  t2.nodes.rightUpperArm.position.set(-0.115, 1.06, 0);
+  t2.nodes.leftUpperArm.position.set(0.115, 1.06, 0);
+  t2.root.updateMatrixWorld(true);
+  const rig2 = makeDanceRig(THREE, node, FWD);
+  resetRig(t2);
+  const pump = { baseW: 1, curlW: 1, basePump: { left: 1, right: -1 } };
+  assert.equal(applyDanceBaseArms(THREE, rig2, node, pump, t2.st), true,
+    'base layer bailed on the narrow-band rig');
+  t2.root.updateMatrixWorld(true);
+  const yL = wp(t2, 'leftHand').y, yR = wp(t2, 'rightHand').y;
+  assert.ok(yR - yL > 0.012,
+    `pump lost in the clamp (yL=${yL?.toFixed(3)} yR=${yR?.toFixed(3)}, want >= 2A=3cm)`);
+  const win = rig2.chest[1] - rig2.hips[1];
+  const yLo = rig2.hips[1] + 0.18 * win;
+  const yHi = rig2.chest[1] - 0.03 * win;
+  for (const [b, y] of [['leftHand', yL], ['rightHand', yR]]) {
+    assert.ok(y <= yHi + 0.03 && y >= yLo - 0.06,
+      `${b} y=${y?.toFixed(3)} outside hips-top ${yLo.toFixed(3)}..chest ${yHi.toFixed(3)}`);
+  }
+});
