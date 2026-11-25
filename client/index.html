@@ -164,6 +164,9 @@ import {
   applyHipsDrop, applyDanceElbows, applyDanceArms, applyDanceFingers,
   applyDanceHandTwist,
 } from './js/dance_stage.js';
+import {
+  buildDanceReport, danceReportChanged, danceReportLine,
+} from './js/dance_report.js';
 import { solveHopLegs } from './js/legs.js';
     import { AvatarMotion } from './js/motion.js';
     import {
@@ -1442,6 +1445,10 @@ import { solveHopLegs } from './js/legs.js';
           const p = JSON.parse(cmd.slice('dance:state '.length));
           danceApplyState(!!p.on, p.bpm);
         } catch { /* junk payload: keep the current groove state */ }
+      } else if (cmd === 'director:asked_for_wave') {
+        // D3 capture gate: an asked-for wave is the canonical ARMS-only
+        // busy owner — the groove's lower half must ride straight through.
+        try { director.requestWave(T()); } catch (e) { /* director not up */ }
       } else if (cmd.startsWith('dance:toggle:')) {
         danceApplyState(cmd.endsWith(':1'), 0);
       } else if (cmd.startsWith('music:state ')) {
@@ -2189,12 +2196,47 @@ import { solveHopLegs } from './js/legs.js';
     function danceNode(b) {
       return motion._node(b) || (vrm && vrm.humanoid.getNormalizedBoneNode(b)) || null;
     }
-    function danceBusyNow() {
-      // gesture / VRMA clip (gesture with clip), grab or sit (pose.active),
-      // a walk in progress (motion's walk layer owns the hips), and the
-      // touch-rig frame freeze (TOUCH_SPEC — she poses, she doesn't dance)
-      return !!(motion.gesture || motion._ghost || motion.walkActive
-                || (pose && (pose.active || pose.sitState)) || TOUCH_SPEC);
+    // D3: busy owners are NAMED and classified — an owner that keys the
+    // LEGS (walk, leg grab, sit, a clip that moves hips/legs, the touch
+    // freeze) fades the LOWER half of the groove; an arms-only owner
+    // (director gesture, talk gesture, emotion one-shot, upper-body touch
+    // react) fades only UPPER. The dance engine fades nothing silently:
+    // state.busyReason carries the '+'-joined names into the live summary.
+    const BUSY_LEG_BONE = /UpperLeg|LowerLeg|Foot|Toes|^hips$|Hips/;
+    function ownerKeysLegs(bones) {
+      return !!(bones && bones.some((b) => BUSY_LEG_BONE.test(b)));
+    }
+    function danceBusyOwners() {
+      const list = [];
+      if (motion.gesture) {
+        list.push({ name: 'gesture:' + (motion.gesture.name || '?'),
+                    legs: ownerKeysLegs(motion.gesture.bones) });
+      }
+      if (motion._ghost) {
+        list.push({ name: 'gesture_out:' + (motion._ghost.name || '?'),
+                    legs: ownerKeysLegs(motion._ghost.bones) });
+      }
+      if (motion.walkActive) list.push({ name: 'walk', legs: true });
+      if (pose) {
+        for (const limb of pose.grabs ? pose.grabs.keys() : []) {
+          list.push({ name: 'grab:' + limb, legs: BUSY_LEG_BONE.test(limb) });
+        }
+        for (const kind of pose.reacts ? pose.reacts.keys() : []) {
+          list.push({ name: 'react:' + kind, legs: false });
+        }
+        if (pose.sitState && pose.sitState.w > 0) list.push({ name: 'sit', legs: true });
+        if (pose.kf) {
+          let legs = false;
+          try {
+            for (const key of pose.kf.anim.keys || []) {
+              if (Object.keys(key.bones || {}).some((b) => BUSY_LEG_BONE.test(b))) { legs = true; break; }
+            }
+          } catch (e) { legs = true; }   // unknown shape: own everything
+          list.push({ name: 'kf:' + (pose.kf.anim.name || '?'), legs });
+        }
+      }
+      if (TOUCH_SPEC) list.push({ name: 'touch', legs: true });
+      return list;
     }
     function danceSnapshotFeet() {
       if (!vrm || danceFootRest) return;
@@ -2326,14 +2368,27 @@ import { solveHopLegs } from './js/legs.js';
       danceFwdSrc = pose._legRest;
       return danceFwd;
     }
+    // D3 live summary: POST whenever the page's dance truth changes
+    // (viewer stores it; GET /dance-state serves it; console mirrors it).
+    let danceRepPrev = null;
+    function danceReport(s) {
+      const rep = buildDanceReport(danceSt, s);
+      if (!danceReportChanged(danceRepPrev, rep)) return;
+      danceRepPrev = rep;
+      console.log('[dance] page:', danceReportLine(rep));
+      fetch('/control/dance-state', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(rep),
+      }).catch(() => { /* browser tab: nobody listens */ });
+    }
     function danceFrame() {
       if (!vrm) return;
       const now = T();
-      const busyNow = danceBusyNow();
-      danceSetBusy(danceSt, busyNow, now);
-      if (!danceSt.on && !danceLive) return;  // asleep: bones belong to motion
+      danceSetBusy(danceSt, danceBusyOwners(), now);
+      if (!danceSt.on && !danceLive) { danceReport(null); return; }  // asleep
       const s = danceSample(danceSt, now);
       danceLastSample = s;
+      danceReport(s);
       const kneeAct = s.kneeFlex.left > 1e-5 || s.kneeFlex.right > 1e-5
                       || s.elbowFlex.left > 1e-5 || s.elbowFlex.right > 1e-5;
       if (s.weight <= 1e-6 && Math.abs(s.hipsY) < 1e-5 && Math.abs(s.hipsX) < 1e-5
