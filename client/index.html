@@ -2126,6 +2126,8 @@ import { solveHopLegs } from './js/legs.js';
     const danceLegQA = { heelLiftM: { left: 0.0, right: 0.0 } };  // last frame
     let danceHandLatRest = null;   // rest hand lateral (head widths, signed)
     let danceFingerRest = null;    // rest finger spread/straightness per hand
+    let danceArmRest = null;       // rest forearm axis + LowerArm/Hand world
+                                   // quats (D2.1 twist-from-rest QA)
 
     function danceFingerQA(side) {
       // index<->pinky tip spread about the wrist, and the middle-finger
@@ -2243,6 +2245,30 @@ import { solveHopLegs } from './js/legs.js';
         }
         if (Object.keys(fm).length) danceFingerRest = fm;
       } catch (e) { /* no fingers — finger gates skip */ }
+      // D2.1: rest forearm reference frame per side for the twist-from-rest
+      // QA: the rest elbow->wrist axis and the LOWERARM/HAND rest WORLD
+      // quaternions, plus the local axis index least aligned with the
+      // forearm (the basis vector the twist angle is read off).
+      try {
+        vrm.scene.updateMatrixWorld(true);
+        const am = {};
+        for (const side of ['left', 'right']) {
+          const loN = danceNode(side + 'LowerArm'), handN = danceNode(side + 'Hand');
+          if (!loN || !handN) continue;
+          const ax0 = handN.getWorldPosition(new THREE.Vector3())
+            .sub(loN.getWorldPosition(new THREE.Vector3())).normalize();
+          const qL = loN.getWorldQuaternion(new THREE.Quaternion());
+          const qH = handN.getWorldQuaternion(new THREE.Quaternion());
+          let best = 0, bestDot = 1;
+          for (let i = 0; i < 3; i++) {
+            const v = new THREE.Vector3(i === 0 ? 1 : 0, i === 1 ? 1 : 0, i === 2 ? 1 : 0)
+              .applyQuaternion(qL);
+            if (Math.abs(v.dot(ax0)) < bestDot) { bestDot = Math.abs(v.dot(ax0)); best = i; }
+          }
+          am[side] = { axis0: ax0.toArray(), qL: qL.toArray(), qH: qH.toArray(), ax: best };
+        }
+        if (Object.keys(am).length) danceArmRest = am;
+      } catch (e) { /* rig not ready — twist gates skip */ }
       // REST knee-forward-of-line (m along the landmark forward): the bend
       // gate is DELTA against this, so a rig born with straight or slightly
       // back knees grades its own bend, not an absolute offset.
@@ -2739,6 +2765,56 @@ import { solveHopLegs } from './js/legs.js';
                   dv[1] / lv))) * 57.29577951308232).toFixed(2);
                 e.forearmFwdFrac = +((dv[0] * fwd[0] + dv[1] * fwd[1]
                   + dv[2] * fwd[2]) / lv).toFixed(3);
+                // D2.1 twist-from-rest per bone: the rest basis vector least
+                // aligned with the forearm (picked at snapshot), transported
+                // by the minimal arc rest-axis -> live-axis, and the signed
+                // angle about the LIVE forearm axis to the live bone's same
+                // vector. A pure minimal-arc arm solve measures ~0 here;
+                // only the roll we add (or a rig's own odd rest) shows up.
+                const ar = danceArmRest && danceArmRest[side];
+                if (ar) {
+                  const qa = new THREE.Vector3(dv[0] / lv, dv[1] / lv, dv[2] / lv);
+                  const qt = new THREE.Quaternion().setFromUnitVectors(
+                    new THREE.Vector3(...ar.axis0).normalize(), qa);
+                  const baxis = new THREE.Vector3(
+                    ar.ax === 0 ? 1 : 0, ar.ax === 1 ? 1 : 0, ar.ax === 2 ? 1 : 0);
+                  const twistOf = (bone, restQ) => {
+                    if (!bone || !restQ) return null;
+                    const r0 = baxis.clone().applyQuaternion(
+                      new THREE.Quaternion().fromArray(restQ)).applyQuaternion(qt);
+                    const r1 = baxis.clone().applyQuaternion(
+                      bone.getWorldQuaternion(new THREE.Quaternion()));
+                    for (const v of [r0, r1]) v.addScaledVector(qa, -v.dot(qa));
+                    if (r0.lengthSq() < 1e-8 || r1.lengthSq() < 1e-8) return null;
+                    return +(Math.atan2(r0.clone().cross(r1).dot(qa), r0.dot(r1))
+                      * 180 / Math.PI).toFixed(1);
+                  };
+                  const tl = twistOf(danceNode(side + 'LowerArm'), ar.qL);
+                  const th = twistOf(danceNode(side + 'Hand'), ar.qH);
+                  if (tl !== null) e.twistLowerDeg = tl;
+                  if (th !== null) e.twistHandDeg = th;
+                }
+                // D2.1 palm-out: ray-voted rest palm normal carried by the
+                // LIVE hand frame, dotted with the landmark forward; and the
+                // thumb root lateral relative to the middle root, signed so
+                // POSITIVE = thumb away from the head midline (gate <= 0).
+                const geo = danceStageSt.fingerGeo instanceof Map
+                  ? danceStageSt.fingerGeo.get(side) : null;
+                const handN2 = danceNode(side + 'Hand');
+                if (geo && handN2 && hl > 1e-6) {
+                  const qh2 = handN2.getWorldQuaternion(new THREE.Quaternion());
+                  const pw = geo.normal.clone().applyQuaternion(qh2);
+                  e.palmDotFwd = +((pw.x * fwd[0] + pw.y * fwd[1] + pw.z * fwd[2])
+                    / (pw.length() || 1)).toFixed(3);
+                  const mR = geo.roots && (geo.roots.Middle || geo.roots.Ring
+                    || geo.roots.Index);
+                  const tR = geo.roots && geo.roots.Thumb;
+                  if (mR && tR) {
+                    const dd = tR.clone().sub(mR).applyQuaternion(qh2);
+                    e.thumbOutLatHW = +(((dd.x * rx + dd.z * rz) / rl)
+                      * (e.sideSignRest > 0 ? 1 : -1) / hl).toFixed(3);
+                  }
+                }
               }
             }
             // arm_wave lateral from the shoulder MIDLINE (not the head —

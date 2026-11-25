@@ -1000,6 +1000,30 @@ def evaluate_dance_gates(outdir, rig=None):
                         if ff > 0.42:
                             bad.append(
                                 f"{side}Forearm-forward={ff:.2f}>0.40 of length")
+                    # D2.1 palm-out gates (docs/DANCE.md "D2.1 live fix"):
+                    # every raised frame must show the PALM toward the viewer
+                    # (ray-voted palm normal . landmark forward >= 0.6) and
+                    # the THUMB on the head side (thumb-root lateral rel. to
+                    # the middle root, signed outward-positive, must be <= 0;
+                    # small positive tolerance for lean noise). Twist about
+                    # the forearm axis per bone, measured from rest: <= 120.
+                    pf = e.get("palmDotFwd")
+                    if pf is not None:
+                        d2_cols["palmFwd"] = min(d2_cols.get("palmFwd", 9.0), pf)
+                        if pf < 0.6 - eps:
+                            bad.append(f"{side}Palm-not-out(dot={pf}<0.6)")
+                    tm = e.get("thumbOutLatHW")
+                    if tm is not None:
+                        d2_cols["thumbOut"] = max(d2_cols.get("thumbOut", -9.0), tm)
+                        if tm > 0.02 + eps:
+                            bad.append(f"{side}Thumb-outward({tm}hw>0.02)")
+                    twv = [abs(e[k]) for k in ("twistLowerDeg", "twistHandDeg")
+                           if isinstance(e.get(k), (int, float))]
+                    if twv:
+                        tmax = max(twv)
+                        d2_cols["twist"] = max(d2_cols.get("twist", -9.0), tmax)
+                        if tmax > 122.0:
+                            bad.append(f"{side}Forearm-twist={tmax}deg>120")
                 if mode == "arm_wave":
                     # wave: hands OUT past shoulder-tip + 0.5 head-widths
                     # from the body MIDLINE (head-relative lat hides an
@@ -1092,7 +1116,8 @@ def evaluate_dance_gates(outdir, rig=None):
                 "raised": 0, "lat": None, "bend": None, "toe": 0.0,
                 "heel": 0.0, "gapHw": None, "fingers": d2_cols["fingers"],
                 "upDeg": None, "fwdFrac": None, "midLat": None,
-                "spread": None})
+                "spread": None, "palmFwd": None, "thumbOut": None,
+                "twist": None})
             r = row
             r["frames"] += 1
             r["travel"] = max(r["travel"], travel or 0.0)
@@ -1134,6 +1159,15 @@ def evaluate_dance_gates(outdir, rig=None):
             if "spread" in d2_cols:
                 r["spread"] = (d2_cols["spread"] if r["spread"] is None
                                else min(r["spread"], d2_cols["spread"]))
+            if "palmFwd" in d2_cols:
+                r["palmFwd"] = (d2_cols["palmFwd"] if r["palmFwd"] is None
+                                else min(r["palmFwd"], d2_cols["palmFwd"]))
+            if "thumbOut" in d2_cols:
+                r["thumbOut"] = (d2_cols["thumbOut"] if r["thumbOut"] is None
+                                 else max(r["thumbOut"], d2_cols["thumbOut"]))
+            if "twist" in d2_cols:
+                r["twist"] = (d2_cols["twist"] if r["twist"] is None
+                              else max(r["twist"], d2_cols["twist"]))
         fails += len(bad)
         print(f"[dance-gate] t={t:6.2f}s on={int(bool(qa.get('on')))} "
               f"w={w:.3f} st={qa.get('status')} busy={int(busy)} "
@@ -1178,6 +1212,10 @@ def evaluate_dance_gates(outdir, rig=None):
               f"forearmFwdFracMax={fmt(r['fwdFrac'], 2)} "
               f"waveMidLatMin={fmt(r['midLat'], 2)} "
               f"fingerSpreadAboveRestMin={fmt(r['spread'], 1)}")
+        print(f"[dance-table2d] rig={rig or '?'} move={mv} "
+              f"palmDotFwdMin={fmt(r['palmFwd'], 3)} "
+              f"thumbOutLatHWMax={fmt(r['thumbOut'], 3)} "
+              f"twistDegMax={fmt(r['twist'], 1)}")
     return fails
 
 
