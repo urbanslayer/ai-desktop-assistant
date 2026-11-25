@@ -237,6 +237,9 @@ if (THREE) {
         headY: new Float64Array(FRAMES),
         busy: new Uint8Array(FRAMES),
         weight: new Float64Array(FRAMES),
+        weightLower: new Float64Array(FRAMES),
+        weightUpper: new Float64Array(FRAMES),
+        handsUp: new Uint8Array(FRAMES),                  // raised-arm mode live
         ident: [],                                        // composition-proof
       };
       const tmp = new THREE.Vector3();
@@ -257,10 +260,20 @@ if (THREE) {
         }
         if (f === 0 && st) D.setOn(st, true, BPM, 0);   // music started
         motion.update(DT);
-        const busyNow = !!(motion.gesture || motion._ghost || motion.walkActive);
+        // D3: name every live busy owner and whether it keys the LEGS. The
+        // asked-for wave (and the gesture fade ghost behind it) key arms
+        // only — the hips/legs groove must NOT fade under them; a walk
+        // owns the legs. (The page builds the same list in index.html.)
+        const owners = [];
+        if (motion.gesture) {
+          owners.push({ name: 'gesture:' + (motion.gesture.name || '?'), legs: false });
+        }
+        if (motion._ghost) owners.push({ name: 'gesture_out', legs: false });
+        if (motion.walkActive) owners.push({ name: 'walk', legs: true });
+        const busyNow = owners.length > 0;
         let s = null, baseQ = null;
         if (st) {
-          D.setBusy(st, busyNow, t);
+          D.setBusy(st, owners, t);
           s = D.sample(st, t);
           if (s.weight > 0.9 && f % 40 === 0) {   // composition proof frame
             baseQ = {};
@@ -289,6 +302,9 @@ if (THREE) {
         out.headY[f] = tmp.y;
         out.busy[f] = busyNow ? 1 : 0;
         out.weight[f] = s ? s.weight : 0;
+        out.weightLower[f] = s ? s.weightLower : 0;
+        out.weightUpper[f] = s ? s.weightUpper : 0;
+        out.handsUp[f] = (s && s.armMode === 'hands_up_sway' && s.armW > 0.5) ? 1 : 0;
         // base (motion-only pose, pre-stage) composed with the sampled
         // offsets must equal what the stage wrote — exactly, every frame
         if (baseQ) {
@@ -475,7 +491,7 @@ if (THREE) {
     }
   });
 
-  test('gentle head travel stays under 40% of full (per-bar p2p, dip isolated from breath)', need, () => {
+  test('gentle head travel: D3 ratio window (arms calmed, hips/legs stay >= 70%)', need, () => {
     const barF = Math.round(4 * (60 / BPM) / DT);      // one bar of samples
     const diff = new Float64Array(FRAMES);
     for (let f = 0; f < FRAMES; f++) diff[f] = dan.headY[f] - ref.headY[f];
@@ -499,10 +515,120 @@ if (THREE) {
       gentle = Math.max(gentle, maxP2P(b + Math.round(21.5 / DT), b + Math.round(33 / DT)));
     }
     const standH = dan.headRestY + 0.24;  // skull top - sole (M1's convention)
-    assert.ok(gentle <= 0.4 * full + 1e-5,
-      `gentle head travel ${(gentle * 100).toFixed(1)} cm vs full ${(full * 100).toFixed(1)} cm`);
+    // D2 asked gentle <= 40 % of full. D3 change 3 (docs/DANCE.md) redefines
+    // gentle: hips/legs stay >= 70 % of full and the head rides that carry,
+    // so the window became [50 %, 75 %]: the ceiling keeps the ARMS calm
+    // (their own <= 40 % elbow-travel gates hold in the other sim files),
+    // the floor is the D3 "the body never stops" requirement.
+    assert.ok(gentle <= 0.75 * full + 1e-5,
+      `gentle head travel ${(gentle * 100).toFixed(1)} cm vs full ${(full * 100).toFixed(1)} cm `
+      + '(> 75 % — D3 keeps >= 70 % of the lower body, not the whole pose)');
+    assert.ok(gentle >= 0.5 * full - 1e-5,
+      `gentle head travel ${(gentle * 100).toFixed(1)} cm vs full ${(full * 100).toFixed(1)} cm `
+      + '(< 50 % — D3: hips/legs stay alive while she talks)');
     assert.ok(full >= 0.02 * standH,
       `full dance too small to see: ${(full * 100).toFixed(1)} cm < 2% of ${(standH * 100).toFixed(0)} cm`);
     globalThis.__danceTravel = { full, gentle, standH };
+  });
+
+  // ── D3 gates (docs/DANCE.md "D3 gates") ──────────────────────────────
+  // Through the same idle/speaking/asked-for-wave/off-on cycles: hip side
+  // travel >= 0.035 m in EVERY music-on bar with no leg owner, knee flex
+  // varies >= 8 deg per bar, and an arms-only owner (the asked-for wave)
+  // leaves the LOWER-body weight at 1 (idle). Crossfades are inside these
+  // bars, so the 60 % "no dead spot" floor rides along.
+  test('D3: hips/legs never stop — per-bar hip travel + knee flex + split weights', need, () => {
+    const barF = Math.round(4 * (60 / BPM) / DT);
+    const DEG = 180 / Math.PI;
+    const kneeDegAt = (f) => {
+      // pure knee joint rotation: invert the (live) UpperLeg out of the
+      // (live) LowerLeg and grade the deviation from the rest joint pose —
+      // inherited hips roll/yaw from the pelvis drive cancels out
+      let worst = 0;
+      for (const side of ['left', 'right']) {
+        const ul = qOf(dan, f, side + 'UpperLeg'), ll = qOf(dan, f, side + 'LowerLeg');
+        const rel = ul.clone().invert().multiply(ll);
+        const rest = dan.rest.get(side + 'UpperLeg').clone().invert()
+          .multiply(dan.rest.get(side + 'LowerLeg'));
+        worst = Math.max(worst, ang(rel, rest) * DEG);
+      }
+      return worst;
+    };
+    let bars = 0;
+    const onTimes = [0];
+    for (let c = 0; c < CYCLES; c++) if (c * CYCLE + 50 + 30 < CYCLE * CYCLES) onTimes.push(c * CYCLE + 50);
+    let firstUp = Infinity;
+    for (let f0 = Math.round(1.5 / DT); f0 + barF < FRAMES; f0 += barF) {
+      // skip the music off/on window (45 s off, 50 s back on: 1 s fades)
+      let skip = false;
+      for (let k = 0; k <= barF; k += Math.max(1, barF >> 2)) {
+        if (lt(f0 + k) >= 44.5) skip = true;
+      }
+      if (skip) continue;
+      let mn = Infinity, mx = -Infinity, kMin = Infinity, kMax = -Infinity, wLo = Infinity;
+      for (let k = 0; k <= barF; k++) {
+        const f = f0 + k;
+        const x = dan.hips[f * 3] - dan.restPos.x;
+        if (x < mn) mn = x;
+        if (x > mx) mx = x;
+        const kd = kneeDegAt(f);
+        if (kd < kMin) kMin = kd;
+        if (kd > kMax) kMax = kd;
+        wLo = Math.min(wLo, dan.weightLower[f]);
+      }
+      const travel = mx - mn, kneeVar = kMax - kMin;
+      globalThis.__d3bars = (globalThis.__d3bars || []).concat(
+        [{ t: +(f0 * DT).toFixed(2), lt: +lt(f0).toFixed(2), travel: +travel.toFixed(4),
+           kneeVar: +kneeVar.toFixed(1), wLo: +wLo.toFixed(3), wUp: +dan.weightUpper[f0].toFixed(3),
+           busy: dan.busy[f0] }]);
+      // gate only bars the groove actually wears (weight floor 0.6 covers
+      // the entry fade; gentle bars keep >= 0.7 by contract)
+      if (wLo < 0.6) continue;
+      bars++;
+      assert.ok(travel >= 0.035 - 1e-6,
+        `bar @t=${(f0 * DT).toFixed(1)} (lt=${lt(f0).toFixed(1)}): hip travel `
+        + `${travel.toFixed(4)} m < 0.035 — D3: hips never stop`);
+      assert.ok(kneeVar >= 8 - 1e-3,
+        `bar @t=${(f0 * DT).toFixed(1)} (lt=${lt(f0).toFixed(1)}): knee flex varies `
+        + `${kneeVar.toFixed(1)} deg < 8 — D3: knees keep bouncing`);
+    }
+    assert.ok(bars > 180, `only ${bars} grooving bars checked`);
+    // arms-only owner: through the asked-for wave (idle) the legacy whole-
+    // dance weight fades to ~0 while the LOWER weight stays at 1
+    let sawWave = 0;
+    for (let f = 0; f < FRAMES; f++) {
+      const l = lt(f);
+      if (l >= 41.0 && l <= 42.4) {
+        assert.ok(dan.busy[f], `t=${(f * DT).toFixed(1)}: wave not flagged busy`);
+        assert.ok(dan.weight[f] < 0.2,
+          `t=${(f * DT).toFixed(1)}: legacy weight ${dan.weight[f]} — wave should fade the arms`);
+        assert.ok(dan.weightLower[f] > 0.9,
+          `t=${(f * DT).toFixed(1)}: lower weight ${dan.weightLower[f]} — an arms-only `
+          + 'owner must not fade the hips/legs');
+        sawWave++;
+      }
+    }
+    assert.ok(sawWave > 500, `wave window covered only ${sawWave} frames`);
+    // gentle period: lower >= 0.7 while the arms drop to the ride
+    for (let f = 0; f < FRAMES; f++) {
+      const l = lt(f);
+      if (l >= 23 && l <= 32) {
+        assert.ok(dan.weightUpper[f] <= 0.45,
+          `t=${(f * DT).toFixed(1)}: upper weight ${dan.weightUpper[f]} during speaking`);
+        assert.ok(dan.weightLower[f] >= 0.65,
+          `t=${(f * DT).toFixed(1)}: lower weight ${dan.weightLower[f]} < 0.7 while speaking`);
+      }
+    }
+    // hands_up shows up within 30 s of every fresh music entry (idle)
+    for (const tOn of onTimes) {
+      let found = -1;
+      for (let f = Math.round(tOn / DT); f * DT <= tOn + 30; f++) {
+        if (dan.handsUp[f]) { found = f * DT; break; }
+      }
+      assert.ok(found > 0,
+        `hands_up_sway never engaged within 30 s of music on at t=${tOn}`);
+      firstUp = Math.min(firstUp, found - tOn);
+    }
+    globalThis.__d3handsUp = { firstUp: +firstUp.toFixed(1), onTimes };
   });
 }

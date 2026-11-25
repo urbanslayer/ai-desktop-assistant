@@ -36,6 +36,9 @@ export const FADE_BUSY = 0.3;
 export const FADE_INTENSITY = 0.5;
 /** Full intensity while idle; ~0.35 ("gentle sway") while talking/listening. */
 export const GENTLE = 0.35;
+/** D3 (docs/DANCE.md "Round D3" 3): gentle mode calms the ARMS, not the
+ *  body — hips/legs keep >= 70 % of the full move amplitude. */
+export const GENTLE_LOWER = 0.7;
 
 /** Fixed-tempo config bounds (docs/DANCE.md "Fixed tempo"). */
 export const BPM_MIN = 70, BPM_MAX = 160;
@@ -180,7 +183,7 @@ function bobPose(b) {
     spine: { x: 0.045 * d },
     chest: { x: -0.03 * d },                 // keep the head's horizon
     head: { x: -0.02 * d },
-    hipsX: 0.014 * Math.sin(TAU * b / 4),    // D2: drifts side to side too
+    hipsX: 0.040 * Math.sin(TAU * b / 4),    // D3: real side sway (>= 0.035)
     elbowL: 0.30 * d, elbowR: 0.30 * d,      // forearms fold with the bounce
     kneeL: kl, kneeR: kr,
     hipsY: -0.038 * d * dipSuppress(ksh),
@@ -196,7 +199,8 @@ function shoulderBouncePose(b) {
     leftUpperArm: { z: -0.16 * Math.max(0, s), x: 0.05 * s },
     rightUpperArm: { z: -0.16 * Math.max(0, -s), x: -0.05 * s },
     spine: { z: 0.025 * s }, chest: { z: 0.025 * -s },
-    hips: { z: 0.04 * s }, hipsX: 0.016 * s,
+    hips: { z: 0.04 * s },
+    hipsX: 0.045 * Math.sin(TAU * b / 2),     // D3: side sway off the pop beat
     head: { z: -0.03 * s, x: -0.03 * dip(b) },
     elbowL: 0.30 * Math.max(0, s), elbowR: 0.30 * Math.max(0, -s),
     kneeL: kl, kneeR: kr,
@@ -212,7 +216,7 @@ function hipTwistPose(b) {
   const s = Math.sin(TAU * b / 2), c = Math.cos(TAU * b / 2);
   const [kl, kr, ksh] = kneeSparse(b);
   return {
-    hips: { y: 0.20 * s, z: 0.07 * c }, hipsX: 0.035 * s,
+    hips: { y: 0.20 * s, z: 0.07 * c }, hipsX: 0.040 * s,  // D3 sway floor
     hipsDrop: 0.05 * s,
     spine: { y: -0.05 * s },
     head: { y: -0.08 * s, z: -0.04 * c },    // looks slightly against the twist
@@ -235,7 +239,7 @@ function armPumpPose(b) {
     leftLowerArm: { x: -0.55 - 0.20 * Math.max(0, s) },
     rightLowerArm: { x: -0.55 - 0.20 * Math.max(0, -s) },
     spine: { x: -0.02 * s },
-    hips: { x: 0.02 * dip(b) }, hipsX: 0.016 * Math.sin(TAU * b / 2),
+    hips: { x: 0.02 * dip(b) }, hipsX: 0.045 * Math.sin(TAU * b / 2),  // D3
     head: { x: -0.03 * dip(b), y: 0.04 * Math.sin(TAU * b / 4) },
     elbowL: 0.30 * Math.max(0, s), elbowR: 0.30 * Math.max(0, -s),
     kneeL: kl, kneeR: kr,
@@ -250,7 +254,7 @@ function headNodPose(b) {
   return {
     head: { x: 0.09 * s, y: 0.05 * Math.sin(TAU * b / 4) },
     hips: { z: 0.06 * Math.sin(TAU * b / 2) },
-    hipsX: 0.030 * Math.sin(TAU * b / 2),
+    hipsX: 0.040 * Math.sin(TAU * b / 2),     // D3: side sway floor
     hipsDrop: 0.04 * Math.sin(TAU * b / 2),
     spine: { z: 0.02 * Math.sin(TAU * b / 2) },
     leftUpperArm: { x: 0.05 * s }, rightUpperArm: { x: -0.05 * s },
@@ -313,7 +317,7 @@ function armWavePose(b) {
                                               // (extension sinks real-rig
                                               // hands below the shoulder)
     kneeL: kl, kneeR: kr,
-    hipsX: 0.03 * s,
+    hipsX: 0.04 * s,
     hips: { z: 0.05 * s },
     hipsDrop: 0.05 * s,
     spine: { z: 0.03 * s },
@@ -441,6 +445,15 @@ function poseClamp(p) {
 const GENTLE_SCALED = ['elbowL', 'elbowR', 'kneeL', 'kneeR', 'hipsDrop',
   'armSway', 'armWigY', 'armWigZ'];
 
+/** D3 busy SPLIT (docs/DANCE.md change 2): which half of the groove each
+ *  output key belongs to. LOWER = hips/legs (only leg owners fade it);
+ *  UPPER = arms/hands/head extras (every owner fades it). */
+const LOWER_BONES = new Set(['hips', 'spine']);
+const UPPER_BONE_RE = /^(left|right)(UpperArm|LowerArm)$/;
+const LOWER_SCALARS = ['hipsY', 'hipsX', 'hipsDrop', 'kneeL', 'kneeR'];
+const UPPER_SCALARS = ['elbowL', 'elbowR', 'armW', 'armSway', 'armWigY',
+  'armWigZ', 'handOpen'];
+
 /**
  * The "gentle sway" version of the current groove (status listening/hearing/
  * thinking/speaking): same vocabulary at 0.35 amplitude and HALF the temporal
@@ -483,6 +496,20 @@ function gentleScale(slow, full) {
   for (const sk of ['elbowL', 'elbowR']) {
     if (Number.isFinite(slow[sk])) out[sk] = slow[sk] * GENTLE * 0.6;
   }
+  // D3 (docs/DANCE.md change 3): gentle calms the ARMS, not the body.
+  // Every LOWER key above landed at GENTLE (0.35); lift the hips/legs half
+  // back to GENTLE_LOWER (0.7) of full so talking never stops the groove.
+  const lift = GENTLE_LOWER / GENTLE;
+  for (const bone of ['hips', 'spine']) {
+    const rot = out[bone];
+    if (!rot) continue;
+    for (const ax of ['x', 'y', 'z']) {
+      if (Number.isFinite(rot[ax])) rot[ax] *= lift;
+    }
+  }
+  for (const sk of ['hipsY', 'hipsX', 'hipsDrop', 'kneeL', 'kneeR']) {
+    if (Number.isFinite(out[sk])) out[sk] *= lift;
+  }
   return out;
 }
 
@@ -512,10 +539,13 @@ export function danceState({ seed = 1, bpm = 112 } = {}) {
     prng: mulberry32((seed >>> 0) || 1),
     bpm: clamp(Number(bpm) || 112, BPM_MIN, BPM_MAX),
     on: false,
-    busy: false,
+    busy: false,             // any owner (legacy view: body OR arms)
+    busyReason: '',          // D3: '+'-joined names of the live owners
     status: 'idle',
     music: env(0, FADE_ONOFF),
-    busyEnv: env(1, FADE_BUSY),
+    busyEnv: env(1, FADE_BUSY),      // legacy combined view (min of the two)
+    busyBody: env(1, FADE_BUSY),     // D3: legs/hips owner (walk, sit, ...)
+    busyArms: env(1, FADE_BUSY),     // D3: arms-only owner (gesture, talk, ...)
     intens: env(1, FADE_INTENSITY),
     beat: 0,
     lastNow: null,
@@ -523,7 +553,8 @@ export function danceState({ seed = 1, bpm = 112 } = {}) {
     nextMove: 'bob',
     moveStart: 0,
     slot: 0,                 // move slots played since this dance entered
-    handsUpDue: 2,           // slot the cadenced hands_up_sway fires on (D2)
+    handsUpDue: 1,           // D3: fire within ~30 s of entering idle (1 slot)
+    lastHandsUpSlot: -2,     // slot the last hands_up_sway played on
     moveBag: null,           // D2 round-robin shuffle bag (pickNext refills)
     moveBagGentle: null,     // ...and its spoken-slots-only twin
     forceMove: null,       // harness/QA pin (setMove); null = normal rotation
@@ -548,7 +579,8 @@ export function setOn(state, on, bpm, now) {
     state.beat = 0;
     state.moveStart = 0;
     state.slot = 0;
-    state.handsUpDue = 2;    // first hands_up_sway after two normal slots
+    state.handsUpDue = 1;    // D3: first hands_up_sway within ~30 s (slot 1)
+    state.lastHandsUpSlot = -2;
     state.moveBag = null;    // fresh shuffle bag per dance entry
     state.moveBagGentle = null;
     state.move = state.prng() < 0.5 ? 'sway' : 'bob';
@@ -562,10 +594,20 @@ export function setOn(state, on, bpm, now) {
   return state;
 }
 
-/** `listening|hearing|thinking|speaking` -> gentle sway; `idle` -> full. */
+/** `listening|hearing|thinking|speaking` -> gentle sway; `idle` -> full.
+ *  D3 (docs/DANCE.md "Round D3" 5): when a gentle period ENDS, the
+ *  cadenced hands_up_sway gets pulled in — it must show up within ~30 s of
+ *  returning to idle (one slot), never wait out the old due date. The D2
+ *  no-immediate-repeat rule holds: the pull-in can never schedule hands_up
+ *  onto the slot right after a hands_up already played. */
 export function setStatus(state, status, now) {
+  const was = state.status;
   state.status = String(status || 'idle');
   state.intens.target = state.status === 'idle' ? 1 : GENTLE;
+  if (state.status === 'idle' && was !== 'idle' && state.on && !state.forceMove) {
+    state.handsUpDue = Math.min(state.handsUpDue,
+      Math.max(state.slot + 1, state.lastHandsUpSlot + 2));
+  }
   void now;
   return state;
 }
@@ -585,12 +627,47 @@ export function setMove(state, name, now) {
   return state;
 }
 
-/** A gesture/keyframe/VRMA clip/grab/sit/walk owns the body: fade to 0. */
-export function setBusy(state, busy, now) {
-  state.busy = !!busy;
-  state.busyEnv.target = state.busy ? 0 : 1;
+/**
+ * The busy REASON string for a live owner list (docs/DANCE.md "Round D3"
+ * 1): the page builds `[{name, legs}]` descriptors from its live layers
+ * (director gesture, keyframe/VRMA clip, grab, sit, walk, touch reaction)
+ * and this names every one that currently owns her body, so the report
+ * says WHY the dance is faded. Joined with '+' (never empty when owners).
+ */
+export function busyReason(owners) {
+  return (owners || []).map((o) => String((o && o.name) || 'owner')).join('+');
+}
+
+/**
+ * D3 SPLIT busy: report the live owners (or a plain boolean, pre-D3 style —
+ * a bare `true` owns the WHOLE body, exactly like pre-D3). Each owner says
+ * whether it keys the LEGS (`legs: true`: walk, sit, leg grab, keyframe or
+ * VRMA clip that keys hips/legs) — leg owners fade the LOWER body, every
+ * owner fades the ARMS (docs/DANCE.md "Round D3" 2: an arm-only owner must
+ * leave the hips/legs groove at full). `state.busyEnv` keeps the legacy
+ * combined view (0 while ANY owner lives) so `weight` behaves as before.
+ */
+export function setBusyOwners(state, owners, now) {
+  const list = Array.isArray(owners) ? owners : null;
+  const anyBody = list ? list.length > 0 : !!owners;
+  const legs = list ? list.some((o) => !!o && !!o.legs) : anyBody;
+  state.busy = anyBody;
+  state.busyReason = list && anyBody ? busyReason(list) : '';
+  state.busyEnv.target = anyBody ? 0 : 1;
+  state.busyBody.target = legs ? 0 : 1;
+  state.busyArms.target = anyBody ? 0 : 1;
   void now;
   return state;
+}
+
+/** A gesture/keyframe/VRMA clip/grab/sit/walk owns the body: fade to 0.
+ *  (boolean legacy form: owns EVERYTHING; pass an owners array for the
+ *  D3 arms-vs-legs split — see setBusyOwners.) */
+export function setBusy(state, busy, now, owners = undefined) {
+  if (Array.isArray(busy) || (owners !== undefined && busy !== null && typeof busy === 'object')) {
+    return setBusyOwners(state, Array.isArray(busy) ? busy : owners, now);
+  }
+  return setBusyOwners(state, !!busy, now);
 }
 
 function pickNext(state, exclude) {
@@ -651,6 +728,8 @@ function bagConsume(state, exclude, gentle) {
 export function sample(state, now) {
   envStep(state.music, now);
   envStep(state.busyEnv, now);
+  envStep(state.busyBody, now);
+  envStep(state.busyArms, now);
   envStep(state.intens, now);
 
   const moving = state.on || state.music.v > 0;
@@ -662,6 +741,10 @@ export function sample(state, now) {
   if (!state.on && state.music.v <= 0) state.stopped = true;
 
   const wOn = Math.max(0, state.music.v) * Math.max(0, state.busyEnv.v);
+  // D3: the two halves fade independently — the groove is alive while
+  // EITHER half still has weight (an arm-only owner never sleeps it).
+  const wBody = Math.max(0, state.music.v) * Math.max(0, state.busyBody.v);
+  const wArm = Math.max(0, state.music.v) * Math.max(0, state.busyArms.v);
 
   // move schedule + one-beat crossfade. Every move pose is a pure function
   // of the (absolute) beat phase — all periods divide 32 — so evaluation is
@@ -673,6 +756,7 @@ export function sample(state, now) {
     state.moveStart += MOVE_BEATS;
     state.slot += 1;
     if (state.move === 'hands_up_sway') {    // reschedule 2-3 slots ahead
+      state.lastHandsUpSlot = state.slot;
       state.handsUpDue = state.slot + 2 + (state.prng() < 0.5 ? 0 : 1);
     }
     state.nextMove = pickNext(state, state.move);
@@ -695,8 +779,9 @@ export function sample(state, now) {
     pose = gentleMix >= 1 ? g : poseLerp(pose, g, gentleMix);
   }
 
-  if (wOn <= 1e-6) {
-    return { weight: 0, move: state.move, beat: state.beat, offsets: {},
+  if (Math.max(wBody, wArm) <= 1e-6) {
+    return { weight: 0, weightLower: 0, weightUpper: 0, move: state.move,
+      beat: state.beat, offsets: {}, busyReason: state.busyReason,
       hipsY: 0, hipsX: 0, elbowFlex: { left: 0, right: 0 },
       kneeFlex: { left: 0, right: 0 }, hipsDrop: 0, armMode: null, armW: 0,
       armSway: 0, armWig: { y: 0, z: 0 }, handOpen: 0 };
@@ -706,31 +791,42 @@ export function sample(state, now) {
   // (on/off fade x busy fade x eased intensity — the intensity lives inside
   // the blended pose, this number keeps it visible for QA/tests)
   const weight = wOn * ((1 - gentleMix) + GENTLE * gentleMix);
+  // D3 split weights: each half rides its OWN busy owner (legs owners hit
+  // LOWER, any owner hits UPPER) and its own gentle term (arms -> gentle
+  // ride, hips/legs stay >= GENTLE_LOWER). wBody/wArm computed up top.
+  const weightLower = wBody * ((1 - gentleMix) + GENTLE_LOWER * gentleMix);
+  const weightUpper = wArm * ((1 - gentleMix) + GENTLE * gentleMix);
   const offsets = {};
   for (const [bone, rot] of Object.entries(pose)) {
     if (DRIVE_SCALARS.includes(bone) || typeof rot === 'string') continue;
+    const k = LOWER_BONES.has(bone) ? wBody
+      : (UPPER_BONE_RE.test(bone) || bone === 'head' || bone === 'chest')
+        ? wArm : wOn;
     const o = {};
     for (const ax of ['x', 'y', 'z']) {
-      if (Number.isFinite(rot[ax])) o[ax] = rot[ax] * wOn;
+      if (Number.isFinite(rot[ax])) o[ax] = rot[ax] * k;
     }
     if (Object.keys(o).length) offsets[bone] = o;
   }
   return {
     weight,
+    weightLower,
+    weightUpper,
+    busyReason: state.busyReason,
     move: state.move,
     beat: state.beat,
     offsets,
-    hipsY: (pose.hipsY || 0) * wOn,
-    hipsX: (pose.hipsX || 0) * wOn,
+    hipsY: (pose.hipsY || 0) * wBody,
+    hipsX: (pose.hipsX || 0) * wBody,
     // D2 world-space drives (see the moves comment): the page resolves
     // every one of them against the MEASURED rig, never a rig Euler sign.
-    elbowFlex: { left: (pose.elbowL || 0) * wOn, right: (pose.elbowR || 0) * wOn },
-    kneeFlex: { left: (pose.kneeL || 0) * wOn, right: (pose.kneeR || 0) * wOn },
-    hipsDrop: (pose.hipsDrop || 0) * wOn,
+    elbowFlex: { left: (pose.elbowL || 0) * wArm, right: (pose.elbowR || 0) * wArm },
+    kneeFlex: { left: (pose.kneeL || 0) * wBody, right: (pose.kneeR || 0) * wBody },
+    hipsDrop: (pose.hipsDrop || 0) * wBody,
     armMode: ARM_MODE_MOVES.includes(pose.armMode) ? pose.armMode : null,
-    armW: (pose.armW || 0) * wOn,
-    armSway: (pose.armSway || 0) * wOn,
-    armWig: { y: (pose.armWigY || 0) * wOn, z: (pose.armWigZ || 0) * wOn },
-    handOpen: (pose.handOpen || 0) * wOn,
+    armW: (pose.armW || 0) * wArm,
+    armSway: (pose.armSway || 0) * wArm,
+    armWig: { y: (pose.armWigY || 0) * wArm, z: (pose.armWigZ || 0) * wArm },
+    handOpen: (pose.handOpen || 0) * wArm,
   };
 }

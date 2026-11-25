@@ -18,7 +18,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import {
-  danceState, setOn, setStatus, setBusy, setMove, sample,
+  danceState, setOn, setStatus, setBusy, setBusyOwners, busyReason, setMove, sample,
   MOVES, MOVE_NAMES, MOVE_BEATS, XFAGE_BEATS, GENTLE, GATES, FADE_ONOFF, FADE_BUSY,
   BPM_MIN, BPM_MAX,
 } from './dance.js';
@@ -895,9 +895,17 @@ test('10 simulated minutes at 60 fps: every docs/DANCE.md gate holds, per frame'
     // visible but small: >= 2 % of standing height at intensity 1.0
     assert.ok(full >= 0.02 * rig.standHeight - 1e-6,
       `${name}: head travel ${(full / rig.standHeight * 100).toFixed(2)} % of standing height < 2 %`);
-    // gentle <= 40 % of full
-    assert.ok(gentle <= 0.4 * full + 1e-6,
-      `${name}: gentle head travel ${(gentle / full * 100).toFixed(1)} % of full > 40 %`);
+    // D2 asked gentle <= 40 % of full; D3 change 3 (docs/DANCE.md, owner
+    // "her hips/legs should always move") REDEFINES gentle: the ARMS drop
+    // to the gentle ride (their own <= 40 % gates keep biting below) while
+    // hips/legs stay >= 70 % of full — the head rides that carry, so the
+    // position cap tracks 0.75 (70 % lower body + margin). The calm check
+    // for the ARMS (world elbow travel <= 40 %) is unchanged below.
+    assert.ok(gentle <= 0.75 * full + 1e-6,
+      `${name}: gentle head travel ${(gentle / full * 100).toFixed(1)} % of full > 75 %`);
+    assert.ok(gentle >= 0.5 * full - 1e-6,
+      `${name}: gentle head travel ${(gentle / full * 100).toFixed(1)} % of full `
+      + '< 50 % — D3: the lower body must stay alive while she talks');
   }
   // D2: arms never static. The WORLD elbow angle must travel >= 0.25 rad
   // peak-to-peak inside EVERY bar window of every move at full intensity,
@@ -1198,16 +1206,35 @@ for (const [label, mirror, spun] of [['plain', false, false],
 // (reviewer WIP daaae17: "left hand Y 0.151 outside shoulder/eyes"). Replay
 // exactly that prefix on a fresh rig and grade the same helper the sim uses:
 // any drift, flip or solve collapse shows here in milliseconds, not 80 s.
-test('D2 regression t=34.833: raised-hand world gates hold on the exact failing frame', () => {
-  const T = 34.833333333333336;
+test('D2 regression (raised-hand frame): world gates hold on the first '
+  + 'fully-engaged hands_up_sway frame of the rotation', () => {
+  // Originally pinned at t=34.833 — the exact frame the 10-min sim first
+  // failed the raised-arm world gate (reviewer WIP daaae17: "left hand Y
+  // 0.151 outside shoulder/eyes"). D3 moved the cadence (hands_up now lands
+  // one slot earlier, within 30 s of entry), so the replay follows the
+  // FIRST fully-engaged raised-hand frame of this seed's rotation instead
+  // of a frozen clock — the graded thing is the solve on a deep hands_up
+  // frame, not the schedule.
   const rig = makeRig();
   const st = danceState({ seed: 7, bpm: 112 });
   setOn(st, true, 112, 0);
-  let s = null;
-  for (let f = 0; f * step <= T + 1e-9; f++) {
-    s = sample(st, f * step);
+  let s = null, T = null;
+  for (let f = 0; f * step <= 120; f++) {
+    const tt = f * step;
+    s = sample(st, tt);
     applyStage(rig, s);
+    if (s.move === 'hands_up_sway' && s.armW > 0.99) {
+      // land a few beats INSIDE the slot (deep pose, mid crossfade-out
+      // like the original 34.833 frame was): advance 6 more beats
+      const deep = tt + 6 * (60 / 112);
+      for (f++; f * step <= deep; f++) applyStage(rig, sample(st, f * step));
+      s = sample(st, deep);
+      applyStage(rig, s);
+      T = deep;
+      break;
+    }
   }
+  assert.ok(T != null, 'hands_up_sway never engaged in 120 s');
   assert.equal(s.move, 'hands_up_sway');
   assert.equal(s.armMode, 'hands_up_sway');
   assert.ok(s.armW > 0.99, `armW ${s.armW} not engaged at t=${T}`);
@@ -1244,5 +1271,119 @@ test('D2 stateless arms: same (t, sample) after different histories -> identical
     const ang = a.quaternion.angleTo(b.quaternion);
     assert.ok(ang <= 1e-6, `${name} carries history: ${ang.toFixed(9)} rad apart at t=${T}`);
     assert.ok(a.position.distanceTo(b.position) <= 1e-6, `${name} position carries history`);
+  }
+});
+
+// ── D3: split busy + live reason string ─────────────────────────────────
+test('D3 busy split: an arms-only owner fades the ARMS half only, legs fade LOWER; reason names every owner', () => {
+  const st = danceState({ seed: 11 });
+  setOn(st, true, 112, 0);
+  for (let i = 0; i < 10; i++) sample(st, i / 60);   // on-fade warm-up
+  assert.equal(st.busyEnv.target, 1);
+  // arms-only owner (director gesture): the whole-dance weight fades out
+  // (legacy view) but the LOWER half must stay at full
+  // (envStep clamps each call's dt to 0.25 s, so the on-fade needs a full
+  // continuous 60 fps sweep before any weight reads true)
+  for (let i = 0; i < 60 * 2; i++) sample(st, 0.15 + i / 60);
+  setBusy(st, [{ name: 'gesture:wave', legs: false },
+    { name: 'react:headpat', legs: false }], 2.2);
+  assert.equal(st.busyReason, 'gesture:wave+react:headpat');
+  assert.equal(busyReason([{ name: 'walk', legs: true }]), 'walk');
+  assert.equal(busyReason([]), '');
+  let s = null;
+  for (let i = 0; i < 25; i++) s = sample(st, 2.2 + i / 60);   // past FADE_BUSY
+  assert.ok(s.weight < 0.02, `legacy weight ${s.weight} should fade under any owner`);
+  assert.ok(s.weightUpper < 0.02, `upper weight ${s.weightUpper}`);
+  assert.ok(s.weightLower > 0.95, `lower weight ${s.weightLower} — hips/legs must NOT fade`);
+  assert.ok(s.busyReason.includes('gesture:wave'));
+  // hips actually keep moving: side sway over the next half-bar
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < 30; i++) {
+    const q = sample(st, 2.65 + i / 60);
+    mn = Math.min(mn, q.hipsX); mx = Math.max(mx, q.hipsX);
+  }
+  assert.ok(mx - mn > 0.02, `hipsX travel ${mx - mn} while arms owner lives`);
+  // a LEG owner joins: now the lower half fades too
+  setBusyOwners(st, [{ name: 'gesture:wave', legs: false }, { name: 'walk', legs: true }], 3.4);
+  for (let i = 0; i < 25; i++) s = sample(st, 3.4 + i / 60);
+  assert.ok(s.weightLower < 0.02, `lower weight ${s.weightLower} under a leg owner`);
+  assert.equal(s.busyReason, 'gesture:wave+walk');
+  // owners clear -> everything back up
+  setBusyOwners(st, [], 4.0);
+  for (let i = 0; i < 25; i++) s = sample(st, 4.0 + i / 60);
+  assert.ok(s.weightLower > 0.95 && s.weightUpper > 0.9 && s.weight > 0.9);
+  assert.equal(s.busyReason, '');
+  // legacy boolean form still owns EVERYTHING (pre-D3 semantics)
+  setBusy(st, true, 4.7);
+  for (let i = 0; i < 25; i++) s = sample(st, 4.7 + i / 60);
+  assert.ok(s.weightLower < 0.02 && s.weightUpper < 0.02);
+});
+
+test('D3 gentle: lower body keeps >= 70% weight, arms ride gentle', () => {
+  const st = danceState({ seed: 3 });
+  setOn(st, true, 112, 0);
+  setStatus(st, 'speaking', 0.1);
+  let s = null;
+  for (let i = 0; i < 60; i++) s = sample(st, 0.1 + i / 60);   // past intensity ease
+  assert.ok(Math.abs(s.weightLower - 0.7) < 0.03, `weightLower ${s.weightLower}`);
+  assert.ok(Math.abs(s.weightUpper - 0.35) < 0.03, `weightUpper ${s.weightUpper}`);
+  assert.ok(Math.abs(s.weight - 0.35) < 0.02, `legacy weight ${s.weight} must stay ~0.35`);
+  assert.equal(s.armW, 0, 'whole-arm mode must not wear at gentle');
+});
+
+test('D3 hands_up: within ~30 s of dance entry and after gentle ends, never two in a row', () => {
+  const run = (gentleAt, gentleEnds) => {
+    const st = danceState({ seed: 99, bpm: 112 });
+    setOn(st, true, 112, 0);
+    const plays = [];
+    let prev = '';
+    let t = 0;
+    for (let f = 0; f <= 60 * 120; f++) {
+      t = f / 60;
+      if (gentleAt && Math.abs(t - gentleAt) < 1e-9) setStatus(st, 'speaking', t);
+      if (gentleEnds && Math.abs(t - gentleEnds) < 1e-9) setStatus(st, 'idle', t);
+      const s = sample(st, t);
+      if (s.move !== prev) { plays.push({ move: s.move, t }); prev = s.move; }
+    }
+    return plays;
+  };
+  const plain = run(0, 0);
+  const ups = plain.filter((p) => p.move === 'hands_up_sway');
+  assert.ok(ups.length >= 3, 'hands_up barely played');
+  assert.ok(ups[0].t <= 30, `first hands_up at t=${ups[0].t.toFixed(1)} > 30 s`);
+  // gentle stretch: hands_up starved during speaking, pulled in right after
+  const g = run(5, 30);
+  const afterIdle = g.filter((p) => p.move === 'hands_up_sway' && p.t > 30);
+  assert.ok(afterIdle.length >= 1, 'no hands_up after the gentle period ended');
+  assert.ok(afterIdle[0].t - 30 <= 30,
+    `hands_up ${afterIdle[0].t.toFixed(1)} s is > 30 s after gentle ended (30 s)`);
+  // never twice in a row (both runs)
+  for (const list of [plain, g]) {
+    for (let i = 1; i < list.length; i++) {
+      assert.ok(!(list[i].move === 'hands_up_sway' && list[i - 1].move === 'hands_up_sway'),
+        `hands_up twice in a row at t=${list[i].t.toFixed(1)}`);
+    }
+  }
+});
+
+test('D3 hip floor: hip side travel >= 0.035 m in every bar at full AND gentle, crossfades included', () => {
+  const st = danceState({ seed: 777, bpm: 112 });
+  setOn(st, true, 112, 0);
+  const barF = Math.round((4 * 60 / 112) * 60);
+  for (const gentle of [false, true]) {
+    setStatus(st, gentle ? 'speaking' : 'idle', 0.05);
+    for (let f = 0; f < 60 * 2; f++) sample(st, 0.05 + f / 60);   // settle
+    let f0 = 0;
+    for (let i = 0; i < 30; i++) {
+      let mn = Infinity, mx = -Infinity;
+      for (let k = 0; k <= barF; k++) {
+        const s = sample(st, 2.05 + (f0 + k) / 60);
+        mn = Math.min(mn, s.hipsX); mx = Math.max(mx, s.hipsX);
+      }
+      const floor = gentle ? 0.7 * 0.035 : 0.035;
+      assert.ok(mx - mn >= floor - 1e-6,
+        `bar ${i} (${gentle ? 'gentle' : 'full'}): hip travel ${(mx - mn).toFixed(4)} < ${floor.toFixed(3)}`);
+      f0 += barF;
+    }
   }
 });
