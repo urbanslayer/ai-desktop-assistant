@@ -12,6 +12,17 @@
 // faces BACKWARD, and one whose palm faces INWARD. After the raised solve
 // the gates are the docs ones: palm normal · character forward >= 0.6 and
 // the thumb root medial of the middle-finger root.
+//
+// ROUND D4 UPDATE (docs/DANCE.md "Round D4" item 2, owner texture-blip
+// report): the D2 "split so no single bone twists ~90 deg" rule is
+// SUPERSEDED. The LowerArm's roll share is now capped at 35 deg from rest
+// (sleeve-skin budget), the Hand carries the rigid remainder, a constant
+// cosmetic humeral roll takes a third of the relative twist, optional
+// twist bones carry more, and the whole choice LOCKS once per
+// hands_up_sway segment so the stateless 180-deg candidate flip cannot
+// blip the sleeve on the beat. The capture gates (lowerArm roll <= 35,
+// frame-to-frame roll change <= 1.5 deg, palm . forward >= 0.5) grade the
+// live rigs; js/dance_d4.test.js grades the flip and continuity.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -175,9 +186,17 @@ test('D2.1 twist: after the raised solve every variant faces palms forward, thum
       const out = thumbOutward(t2.nodes, t2.danceRig, side);
       assert.ok(out < 0,
         `${label}/${side}: thumb root is NOT medial of the middle root (outward=${out.toFixed(4)})`);
-      for (const bone of [`${side}LowerArm`, `${side}Hand`]) {
-        const tw = t2.nodes[bone].quaternion.angleTo(before[bone]) * DEG;
-        assert.ok(tw <= 90.5, `${label}/${bone}: twist ${tw.toFixed(1)} deg > 90 (split cap)`);
+      // D4 allocation asserts (supersede the D2 <=90-per-bone angleTo cap:
+      // the Hand now CARRIES the rigid remainder by design)
+      const spl = t2.st.lastTwistSplit[side];
+      assert.ok(spl, `${label}/${side}: twist reported no split`);
+      assert.ok(Math.abs(spl.lo) <= 35.01,
+        `${label}/${side}: LowerArm roll share ${spl.lo.toFixed(1)} deg > 35 (D4 cap)`);
+      assert.equal(Math.abs(spl.upper) <= 30.01, true,
+        `${label}/${side}: humeral roll ${spl.upper.toFixed(1)} deg > 30 (D4 cap)`);
+      if (Math.abs(t2.st.lastTwist[side]) >= 25) {
+        assert.equal(spl.locked, 1,
+          `${label}/${side}: engaged twist not locked at full steady raised weight`);
       }
     }
   }

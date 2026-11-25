@@ -161,7 +161,8 @@ import {
   setBusy as danceSetBusy, setMove as danceSetMove, sample as danceSample,
 } from './js/dance.js';
 import {
-  applyHipsDrop, applyDanceElbows, applyDanceArms, applyDanceFingers,
+  applyHipsDrop, applyDanceElbows, applyDanceArms, applyDanceBaseArms,
+  applyDanceFingers,
   applyDanceHandTwist,
 } from './js/dance_stage.js';
 import {
@@ -2608,6 +2609,13 @@ import { solveHopLegs } from './js/legs.js';
         vrm.scene.updateMatrixWorld(true);
         const rigD = Object.assign({}, motion.rig, { fwd: danceForwardDir() });
         applyDanceElbows(THREE, rigD, danceNode, s.elbowFlex);
+        vrm.scene.updateMatrixWorld(true);   // live shoulders for the base IK
+        // D4 base arm layer (docs "Round D4" item 1): relaxed bent elbows,
+        // hands between hips-top and lower chest, small ANTI-PHASE forearm
+        // pumps. Runs under EVERY move; hands_up_sway raises baseW to 0 so
+        // the raised IK below owns the arms, and the crossfade slerps
+        // continuously between the two (no straight-arm snap).
+        applyDanceBaseArms(THREE, rigD, danceNode, s, danceStageSt);
         if (s.armMode && s.armW > 1e-3) {
           vrm.scene.updateMatrixWorld(true);
           applyDanceArms(THREE, rigD, danceNode, s.armMode, s, danceStageSt);
@@ -2624,7 +2632,7 @@ import { solveHopLegs } from './js/legs.js';
         // rest geometry re-expressed in it), so it needs the matrices the
         // elbow/arm writes above just dirtied
         vrm.scene.updateMatrixWorld(true);
-        applyDanceFingers(THREE, danceNode, s.handOpen, danceStageSt);
+        applyDanceFingers(THREE, danceNode, s.handOpen, danceStageSt, s.curlW);
       }
       // 4) head-travel sampler (capture QA): one bar of head history,
       // tagged with the move it was danced to. 3D peak-to-peak is the
@@ -3036,6 +3044,27 @@ import { solveHopLegs } from './js/legs.js';
                   + (w[2] - chestW[2]) * fwd[2]) / hl).toFixed(3) : null;
           }
           const ka = danceKneeAngleDeg(side);
+          // D4 base-layer QA: partial-fist curl — the middle Proximal->Distal
+          // ray deviating from the wrist->Proximal direction. ~0 deg for a
+          // straight finger, 40-80 deg for the relaxed 60 %-fist the base
+          // arm layer drives (docs "Round D4" gate: >= 40 when curlW > 0.5).
+          {
+            const hn = danceNode(side + 'Hand');
+            const pn = danceNode(side + 'MiddleProximal');
+            const dn = danceNode(side + 'MiddleDistal')
+              || danceNode(side + 'MiddleIntermediate');
+            if (hn && pn && dn) {
+              const H = hn.getWorldPosition(new THREE.Vector3());
+              const P = pn.getWorldPosition(new THREE.Vector3());
+              const D = dn.getWorldPosition(new THREE.Vector3());
+              const a1 = P.clone().sub(H), a2 = D.clone().sub(P);
+              if (a1.lengthSq() > 1e-8 && a2.lengthSq() > 1e-8) {
+                e.fingerCurlDeg = +(Math.acos(Math.max(-1, Math.min(1,
+                  a1.normalize().dot(a2.normalize())))) * 57.29577951308232)
+                  .toFixed(1);
+              }
+            }
+          }
           e.kneeBendDeg = ka == null ? null : +(180 - ka).toFixed(2);
           e.kneeDriveDeg = +((s.kneeFlex[side] || 0) * 57.29577951308232).toFixed(2);
           const toeN = danceNode(side + 'Toes'), tr = danceToeRest && danceToeRest[side];
@@ -3045,6 +3074,22 @@ import { solveHopLegs } from './js/legs.js';
                 .map((v, i) => v - tr[i])).toFixed(4) : null;
           e.heelLiftM = danceLegQA.heelLiftM[side];
           o.sides[side] = e;
+        }
+        // D4 base-layer QA: the world heights the hand band is graded
+        // against, plus this frame's base-layer drives (capture_frames.py
+        // gates handY between hipsY+0.18*win and chestY-0.03*win on the
+        // non-raised frames, and the L/R pump anti-correlation per bar).
+        {
+          const hipW0 = wp('hips') || wp('lowerBody') || wp('legs');
+          const chW0 = wp('chest') || wp('upperChest') || wp('spine');
+          o.landmarks = {
+            hipsY: hipW0 ? +hipW0[1].toFixed(4) : null,
+            chestY: chW0 ? +chW0[1].toFixed(4) : null,
+            baseW: +Math.min(1, Math.max(0, s.baseW || 0)).toFixed(3),
+            curlW: +Math.min(1, Math.max(0, s.curlW || 0)).toFixed(3),
+            pumpL: +((s.basePump && s.basePump.left) || 0).toFixed(3),
+            pumpR: +((s.basePump && s.basePump.right) || 0).toFixed(3),
+          };
         }
         return o;
       })();

@@ -70,6 +70,13 @@ export const GATES = {
   armSway: [-1, 1],           // head-unit sway the raised hands ride along
   armWig: [-0.6, 0.6],      // head-unit wrist wiggle on the beat
   handOpen: [0, 1],           // open, spread fingers
+  // D4 base arm layer (docs/DANCE.md "Round D4" item 1): the relaxed, always
+  // bent elbow pose every NON-raised move rides (baseW = mode weight), its
+  // anti-phase forearm pump (basePumpL/R, -1..1: left up while right down),
+  // and the relaxed partial-fist finger target (curlW).
+  baseW: [0, 1],
+  basePump: [-1, 1],
+  curlW: [0, 1],
 };
 
 const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
@@ -240,8 +247,12 @@ function armPumpPose(b) {
   return {
     leftUpperArm: { x: -0.12 - 0.08 * Math.max(0, s) },
     rightUpperArm: { x: -0.12 - 0.08 * Math.max(0, -s) },
-    leftLowerArm: { x: -0.55 - 0.20 * Math.max(0, s) },
-    rightLowerArm: { x: -0.55 - 0.20 * Math.max(0, -s) },
+    // D4: the base arm layer already folds the elbow ~73-89 deg and pumps
+    // the forearms anti-phase on the beat; these eulers are a SMALL extra
+    // ride on top (they were written against the straight rest hang in D1 —
+    // -0.55 base + the base fold would breach the D4 70-110 deg world band).
+    leftLowerArm: { x: -0.04 - 0.02 * Math.max(0, s) },
+    rightLowerArm: { x: -0.04 - 0.02 * Math.max(0, -s) },
     spine: { x: -0.02 * s },
     hips: { x: 0.02 * dip(b) }, hipsX: 0.045 * Math.sin(TAU * b / 2),  // D3
     head: { x: -0.03 * dip(b), y: 0.04 * Math.sin(TAU * b / 4) },
@@ -348,6 +359,28 @@ export const MOVE_NAMES = Object.keys(MOVES);
  *  whole-arm move; a second whole-arm move is backlog. */
 export const ARM_MODE_MOVES = ['hands_up_sway'];
 
+/**
+ * D4 (docs/DANCE.md "Round D4" item 1): decorate one move-pose with the
+ * RELAXED BENT-ARM BASE LAYER drives. Every move that does not own the arms
+ * (everything except hands_up_sway, and gentle mode via gentleScale) rides
+ * the page-side base arm pose: elbows folded ~73-89 deg, upper arms near
+ * the body, hands between hips-top and lower chest, forearms pumping
+ * up/down ANTI-PHASE on the beat (owner: "when her left is up, the right is
+ * down, but only a bit"), and a relaxed partial fist (curlW). Pure function
+ * of the beat like the moves themselves; hands_up_sway stays 0 so the
+ * scheduler crossfade blends straight between the two arm owners.
+ */
+function decorateArmBase(g, bVal) {
+  if (ARM_MODE_MOVES.includes(g.armMode)) {
+    g.baseW = 0; g.curlW = 0; g.basePumpL = 0; g.basePumpR = 0;
+  } else {
+    g.baseW = 1; g.curlW = 1;
+    g.basePumpL = Math.sin(TAU * bVal);
+    g.basePumpR = -Math.sin(TAU * bVal);
+  }
+  return g;
+}
+
 // ── pose algebra (plain dicts; every bone optional, every axis optional) ──
 //
 // D2 scalar drives ride through the algebra exactly like hipsY/hipsX do
@@ -357,13 +390,16 @@ export const ARM_MODE_MOVES = ['hands_up_sway'];
 
 /** Scalar drive keys in a pose dict (flat numbers next to the Euler bones). */
 export const DRIVE_SCALARS = ['hipsY', 'hipsX', 'elbowL', 'elbowR', 'kneeL',
-  'kneeR', 'hipsDrop', 'armW', 'armSway', 'armWigY', 'armWigZ', 'handOpen'];
+  'kneeR', 'hipsDrop', 'armW', 'armSway', 'armWigY', 'armWigZ', 'handOpen',
+  'baseW', 'basePumpL', 'basePumpR', 'curlW'];
 const SCALAR_GATES = {
   hipsY: GATES.hipsY, hipsX: GATES.hipsX,
   elbowL: GATES.elbow, elbowR: GATES.elbow,
   kneeL: GATES.knee, kneeR: GATES.knee,
   hipsDrop: GATES.hipsDrop, armW: GATES.armW, armSway: GATES.armSway,
   armWigY: GATES.armWig, armWigZ: GATES.armWig, handOpen: GATES.handOpen,
+  baseW: GATES.baseW, curlW: GATES.curlW,
+  basePumpL: GATES.basePump, basePumpR: GATES.basePump,
 };
 
 function poseScale(p, k, armK = k) {
@@ -521,6 +557,16 @@ function gentleScale(slow, full) {
   for (const sk of ['kneeL', 'kneeR']) {
     if (Number.isFinite(out[sk])) out[sk] = out[sk] / GENTLE * GENTLE_LOWER;
   }
+  // D4 (docs "Round D4" item 1): the relaxed bent-arm base layer IS the
+  // gentle fallback arm pose ("and in gentle mode" — owner: hands never
+  // straight). baseW/partial-fist are the pose, not an amplitude, so they
+  // stay at full; the pump is arm MOTION and calms to GENTLE (<= 40 %).
+  // On a raised move (armW drops out here) this is what the arms blend INTO
+  // as speaking intensity fades hands_up_sway down to the base layer.
+  out.baseW = 1;
+  out.curlW = 1;
+  out.basePumpL = (Number(slow.basePumpL) || 0) * GENTLE;
+  out.basePumpR = (Number(slow.basePumpR) || 0) * GENTLE;
   return out;
 }
 
@@ -776,9 +822,10 @@ export function sample(state, now) {
   const fadeT = !forced && relNow >= MOVE_BEATS - XFAGE_BEATS
     ? smooth((relNow - (MOVE_BEATS - XFAGE_BEATS)) / XFAGE_BEATS) : 0;
   const grooveAt = (bVal) => {
-    if (forced) return MOVES[forced](bVal);
-    if (fadeT <= 0) return MOVES[state.move](bVal);
-    const a = MOVES[state.move](bVal), c = MOVES[state.nextMove](bVal);
+    if (forced) return decorateArmBase(MOVES[forced](bVal), bVal);
+    if (fadeT <= 0) return decorateArmBase(MOVES[state.move](bVal), bVal);
+    const a = decorateArmBase(MOVES[state.move](bVal), bVal);
+    const c = decorateArmBase(MOVES[state.nextMove](bVal), bVal);
     const mix = poseLerp(a, c, fadeT);
     // D3: through a move switch the knees take the UNION of both moves —
     // a bend either side planned must survive the blend (the plain lerp
@@ -856,7 +903,8 @@ export function sample(state, now) {
       beat: state.beat, offsets: {}, busyReason: state.busyReason,
       hipsY: 0, hipsX: 0, elbowFlex: { left: 0, right: 0 },
       kneeFlex: { left: 0, right: 0 }, hipsDrop: 0, armMode: null, armW: 0,
-      armSway: 0, armWig: { y: 0, z: 0 }, handOpen: 0 };
+      armSway: 0, armWig: { y: 0, z: 0 }, handOpen: 0,
+      baseW: 0, basePump: { left: 0, right: 0 }, curlW: 0 };
   }
   pose = poseClamp(pose);
   // reported weight = the effective amplitude scale actually worn this frame
@@ -900,5 +948,12 @@ export function sample(state, now) {
     armSway: (pose.armSway || 0) * wArm,
     armWig: { y: (pose.armWigY || 0) * wArm, z: (pose.armWigZ || 0) * wArm },
     handOpen: (pose.handOpen || 0) * wArm,
+    // D4 base arm layer (see decorateArmBase): the page folds the elbows,
+    // bands the hands hips->lower-chest and pumps them anti-phase with
+    // these, and drives the partial-fist finger target from curlW.
+    baseW: (pose.baseW || 0) * wArm,
+    basePump: { left: (pose.basePumpL || 0) * wArm,
+      right: (pose.basePumpR || 0) * wArm },
+    curlW: (pose.curlW || 0) * wArm,
   };
 }

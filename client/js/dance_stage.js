@@ -138,6 +138,9 @@ export function makeDanceRig(THREE, node, fwd) {
     headTop: head[1] + 0.62 * headLen,
     chin: [head[0], head[1] - 0.5 * headLen, head[2] + 0.35 * headLen],
     chest: wp('chest') || wp('upperChest') || wp('spine'),
+    // D4 base arm layer band reference: pelvis height (hands live between
+    // hips-TOP and lower chest, docs "Round D4" item 1)
+    hips: wp('hips') || wp('lowerBody') || wp('legs'),
     shoulderWidth: Math.abs((sR?.[0] ?? 0) - (sL?.[0] ?? 0)) || 0.3,
   };
 }
@@ -528,6 +531,102 @@ export function applyDanceArms(THREE, rig, node, mode, p, st) {
 }
 
 /**
+ * D4 base arm layer (docs/DANCE.md "Round D4" item 1): the relaxed, ALWAYS
+ * BENT elbow pose every non-raised move rides (owner: "they should be less
+ * straight all the time, more just bent at her elbows ... moving up and
+ * down slightly, but not in sync"). Same rest-relative, rig-derived rule as
+ * the raised-arm IK — world wrist targets from measured landmarks, bones
+ * orientated by the minimal arc from their rest directions — so VRM0/VRM1
+ * axis conventions never enter and NOTHING is carried between frames:
+ *
+ *  - elbow flexion 73-89 deg at mid-pump, the pump riding +-8 deg: world
+ *    elbow travel ~0.28 rad/bar keeps the D2 >= 0.25 gate ALIVE through the
+ *    calm layer, and every per-move extra (<= ~15 deg of fold on top)
+ *    still lands inside the docs 70-110 band;
+ *  - hand height: yMid +- pump (A <= 5 cm — "up and down slightly"),
+ *    clamped between hips-top and lower chest (owner: "when her left is up,
+ *    the right is down ... not above her chest and only just to her waist");
+ *  - anti-phase: left target up while right down (dance.js emits basePump
+ *    L=+sin, R=-sin — the correlation the capture gate grades is <= -0.5);
+ *  - upper arms near the body: the wrist sits inside a narrow out/forward
+ *    cone off the rest hang direction, the pole sends the elbow out/back/
+ *    down like a relaxed arm does.
+ *
+ * Writes by SLERP from the current pose by `baseW`, so the move crossfade
+ * into and out of hands_up_sway is continuous (the raised IK rides on top
+ * with its own weight — no straight-arm snap anywhere).
+ */
+export function applyDanceBaseArms(THREE, rig, node, p, st) {
+  const w = clamp(p.baseW || 0, 0, 1);
+  if (!rig?.arms || !rig.hips || !rig.chest || w <= 1e-3) return false;
+  const win = rig.chest[1] - rig.hips[1];
+  if (!(win > 0.12)) return false;            // no usable body band
+  const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
+  const L = leftUnit(F);
+  const yLo = rig.hips[1] + 0.18 * win;       // hips TOP
+  const yHi = rig.chest[1] - 0.03 * win;      // lower chest
+  const yMid = 0.5 * (yLo + yHi);
+  const A = clamp(0.20 * win, 0.015, 0.05);   // pump reach (small, per owner)
+  let any = false;
+  for (const side of ['right', 'left']) {
+    const arm = rig.arms[side];
+    if (!arm?.restWorldUpper || !arm?.restWorldLower) continue;
+    const upN = node(`${side}UpperArm`), loN = node(`${side}LowerArm`);
+    if (!upN || !loN) continue;
+    const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
+    const S = upN.getWorldPosition(new THREE.Vector3()).toArray();
+    const pump = clamp(p.basePump?.[side] || 0, -1, 1);
+    // flexion PRIMARY (the docs band is an elbow gate): 73-89 deg, pump at
+    // the mid-phase -> 16 deg p2p of WORLD elbow angle per bar.
+    const beta = (81 + 8 * pump) * DEG;
+    const chord = Math.min(arm.len * 0.97, Math.sqrt(Math.max(1e-6,
+      arm.l1 * arm.l1 + arm.l2 * arm.l2 - 2 * arm.l1 * arm.l2 * Math.cos(beta))));
+    // height SECONDARY: yMid +- pump inside the body band, clamped to what
+    // this frame's chord actually spans below the live shoulder (a rig with
+    // long arms relative to its torso rides the clamp; the elbow band, not
+    // the height, gives way — docs order).
+    let yW = clamp(yMid + A * pump, Math.max(yLo, S[1] - 0.96 * chord),
+      Math.min(yHi, S[1] - 0.30 * chord));
+    if (yW < yLo) yW = yLo;
+    if (yW > yHi) yW = yHi;
+    const dy = yW - S[1];
+    let rH2 = chord * chord - dy * dy;
+    if (rH2 < 0) rH2 = 0;
+    const rH = Math.sqrt(rH2);
+    // out/forward split of the horizontal reach: mostly forward (hands in
+    // front of the waist, clear of the hips capsule), a touch out.
+    const out = Math.min(0.55 * rH, 0.55 * (rig.shoulderWidth || 0.3) + 0.02);
+    const fwdc = Math.sqrt(Math.max(0, rH2 - out * out));
+    let target = add(add(add(S, [0, dy, 0]), mul(L, sgnS * out)), mul(F, fwdc));
+    const pole = norm(add(add(mul(L, sgnS * 0.30), mul(F, -0.80)), [0, -0.45, 0]));
+    const sol = solveTwoBoneIK(S, target, arm.l1, arm.l2, pole, { maxFlexDeg: 140 });
+    if (!sol) continue;
+    // orient both bones by the minimal arc from their rest directions onto
+    // the solved ones (the gestures/IK rule; the raised path does the same)
+    const qU = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3().fromArray(arm.restDirUpper),
+      new THREE.Vector3().fromArray(sol.dirUpper));
+    const qWorldU = qU.multiply(new THREE.Quaternion().fromArray(arm.restWorldUpper));
+    const qL = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3().fromArray(arm.restDirLower),
+      new THREE.Vector3().fromArray(sol.dirLower));
+    const qWorldL = qL.multiply(new THREE.Quaternion().fromArray(arm.restWorldLower));
+    const parentQ = upN.parent
+      ? upN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
+    const localU = parentQ.invert().multiply(qWorldU);
+    const localL = qWorldU.clone().invert().multiply(qWorldL);
+    upN.quaternion.copy(upN.quaternion.clone().slerp(localU, w));
+    loN.quaternion.copy(loN.quaternion.clone().slerp(localL, w));
+    if (st) {
+      st.lastBaseArm = st.lastBaseArm || {};
+      st.lastBaseArm[side] = { S, W: sol.wrist, E: sol.elbow, flexDeg: sol.flexDeg };
+    }
+    any = true;
+  }
+  return any;
+}
+
+/**
  * The forearm ride for EVERY move (and the gentle-mode fallback when the
  * raised-arm mode drops out): rotate the LowerArm bone about its elbow's
  * anatomical hinge in world space. The fold direction is measured, not
@@ -740,17 +839,50 @@ function measureHandFingers(THREE, node, side, st) {
  *   (twist cannot observe it), the thumb side steers toward the body
  *   midline instead.
  *
- * The angle splits HALF onto the LowerArm roll and HALF onto the Hand roll
- * (so no single bone twists past ~90 deg — Jahoda's gauntlets and Furina's
- * sleeves skin across both joints), each blended from the current pose by
- * the arm weight `w`; at w -> 0 nothing is written (arm bones belong to the
- * arm solve / motion's exact-rest reset). The caller must have updated the
- * world matrices after applyDanceArms, and must call this BEFORE
- * applyDanceFingers so the ray-vote measures the rest hand.
+ * The angle is ALLOCATED (D4 item 2): the LowerArm total roll from rest is
+ * capped at 35 deg, the rest goes to the Hand, a constant cosmetic humeral
+ * roll, and dedicated twist bones when the rig has any; the whole choice is
+ * LOCKED once per hands_up_sway segment so it never re-solves mid-sway.
+ * Each part is blended from the current pose by the arm weight `w`; at
+ * w -> 0 the lock is released (arm bones belong to the arm solve / motion's
+ * exact-rest reset). The caller must have updated the world matrices after
+ * applyDanceArms, and must call this BEFORE applyDanceFingers so the
+ * ray-vote measures the rest hand.
  */
+/**
+ * D4 item 2: rigs that skin a dedicated TWIST/ROLL bone for the upper arm or
+ * the wrist can carry part of the palm-forward roll there — the sleeve mesh
+ * follows the twist bone while the main bone's skin stays put (this is what
+ * MMD rigs' ひねり/ねじり bones and common 'twist'/'roll'/'adjust' exports
+ * are for). Search is purely opportunistic and rig-derived: match children of
+ * the main bones by name, no per-rig tables. The QA report states per rig
+ * whether either slot was found (docs D4 asks for that report).
+ */
+function findArmTwistBones(node, side) {
+  const loN = node(`${side}LowerArm`), upN = node(`${side}UpperArm`);
+  if (!loN || !upN) return null;
+  const re = /twist|roll|adjust|ひね|ねじ|捩|調整|修正/i;
+  const out = { upper: null, wrist: null };
+  for (const o of loN.children || []) {
+    if (re.test(o.name || '')) { out.wrist = o; break; }
+  }
+  for (const o of upN.children || []) {
+    if (o !== loN && re.test(o.name || '')) { out.upper = o; break; }
+  }
+  return out.wrist || out.upper ? out : null;
+}
+
 export function applyDanceHandTwist(THREE, rig, node, w, st) {
   const ww = clamp(w || 0, 0, 1);
-  if (!rig?.arms || !st || ww <= 1e-3) return false;
+  if (!rig?.arms || !st) return false;
+  if (ww <= 1e-3) {
+    // D4 (docs "Round D4" item 2, owner clip 2026-11-25: the gauntlet decal
+    // BLIPPED once per 2 beats because the 180-deg candidate selection below
+    // re-solved from the swaying pose and flipped). Segment ended -> drop
+    // the lock so the NEXT hands_up_sway segment solves the twist fresh.
+    if (st.twistLock) st.twistLock = {};
+    return false;
+  }
   if (!st.fingerRest) st.fingerRest = new Map();
   if (!st.fingerGeo) st.fingerGeo = new Map();
   const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
@@ -850,16 +982,25 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     }
     // THREE cross MUTATES its receiver: take the dot first or atan2 sees a
     // perpendicular pair and locks onto +-90 deg.
+    if (!st.twistLock) st.twistLock = {};
+    const lock = st.twistLock[side] || null;
     const theta0 = Math.atan2(from.clone().cross(to).dot(a), from.dot(to));
-    if (!Number.isFinite(theta0) || Math.abs(theta0) < 1e-4) continue;
-    // D2.1: the palm normal's SIGN is ambiguous on flat-handed rigs (the
-    // ray-vote ties at 0, curl is unavailable when rest fingers are straight).
-    // Both candidates theta and theta+-180 rotate the palm normal exactly onto
-    // `to` (palm forward either way) but place the thumb 180 deg apart —
-    // keep the candidate whose rotated thumb-tip vector points toward the
-    // body midline. Stateless, per frame, no per-rig constants.
-    let theta = theta0;
-    {
+    if (st.twistDbg[side]) {
+      st.twistDbg[side].locked = lock ? 1 : 0;
+      st.twistDbg[side].theta0 = +(lock ? lock.theta : theta0).toFixed(3);
+    }
+    if (!Number.isFinite(theta0) || Math.abs(theta0) < 1e-4) {
+      if (!lock) continue;                       // nothing to do AND nothing locked
+    }
+    // D4 item 2 (owner clip 2026-11-25): the candidate chooser below is
+    // STATELESS — it re-decides from the swaying raised pose every frame, and
+    // when the thumb-vs-middle lateral crosses zero on the beat the 180 deg
+    // candidate flips and the gauntlet decal BLIPS one frame. Inside a
+    // hands_up_sway segment the twist is now chosen ONCE (locked at the first
+    // steady raised frame, released when the arms come down), so nothing can
+    // re-solve while the arms sway.
+    let theta = lock ? lock.theta : theta0;
+    if (!lock) {
       const endOf = (base) => {
         for (const sfx of ['Distal', 'Intermediate', 'Proximal']) {
           const n2 = node(`${side}${base}${sfx}`);
@@ -892,15 +1033,10 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
       }
     }
     if (Math.abs(theta) < 1e-4) continue;
-    // D2.1 split: distribute theta across LowerArm/Hand roll so each bone's
-    // TOTAL roll about the forearm from its REST frame stays as small as
-    // possible (docs gate: <=120 deg per bone), each bone's ADDED roll stays
-    // <= ~90 (garment skinning budget), and the bones end up balanced. The
-    // arm IK's own natural forearm roll (eL/eH measured from the rest frame,
-    // present before this fix) is folded into the split — a blind half/half
-    // pushed the sample rig's LowerArm to 179 deg from rest. Rest world
-    // frames are snapshotted on the first twist call, which runs at
-    // arm-weight ~1e-3, i.e. the arm is still at rest (stateless after).
+    // The arm IK's own natural forearm roll (eL/eH measured from the rest
+    // frame) feeds the allocation below. Rest world frames are snapshotted
+    // on the first twist call, which runs at arm-weight ~1e-3, i.e. the arm
+    // is still at rest (stateless after). (D2.1 machinery, kept for D4.)
     if (!st.armTwistRest) st.armTwistRest = {};
     let arRef = st.armTwistRest[side];
     if (!arRef) {
@@ -933,43 +1069,102 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     };
     const eL0 = rollOfRest(arRef.qL, loN);
     const eH0 = rollOfRest(arRef.qH, handN);
-    const D2 = 2.0 * DEG;                        // 120 deg in rad
-    const D90 = 90.0 * DEG;
+    // D4 allocation (docs "Round D4" item 2, replacing the D2/D2.1 D90/D2
+    // split): the owner clip showed sleeve-skin BLIPS from the FOREARM roll
+    // changing on the beat, so the forearm bone's total roll from REST is now
+    // hard-capped at 35 deg and the rotation budget moves to the Hand (a
+    // rolled gauntlet is rigid-visible only as the intended palm-forward
+    // hand), to a cosmetic constant humeral roll, and to real twist bones if
+    // the rig has any. Locked per segment below -> nothing re-solves per
+    // frame while the arms sway.
+    const LO_TOTAL = 35.0 * DEG;                // docs D4 gate: <=35 from rest
+    const HAND_CAP = 175.0 * DEG;               // hand may carry the remainder
     let x;                                       // share added to LowerArm
-    {
-      // Goal: the LOWER ARM bone's total roll about the forearm from rest
-      // (its natural IK roll eL plus the added share) stays small — the docs
-      // gate it at <=120 from rest — while neither bone RECEIVES more than
-      // ~90 (docs split rule). Cancelling the IK's natural roll is legal:
-      // roll spins about the elbow->wrist axis, so the approved D2 arm
-      // POSITION (height, lateral, forearm-up) is untouched.
-      let lo = Math.max(-D90, theta - D90);
-      let hi = Math.min(D90, theta + D90);
-      if (eL0 !== null) {
-        // drive |eL + x| toward 0; fall back to the even point only when the
-        // share caps make that impossible.
-        const want = Math.max(lo, Math.min(hi, -eL0));
-        const even = (theta + (eH0 ?? 0) - eL0) / 2;
-        x = Math.abs(want + eL0) <= D2 ? want : Math.min(hi, Math.max(lo, even));
-      } else {
-        x = Math.min(hi, Math.max(lo, theta / 2));
+    if (lock) {
+      x = lock.x;
+    } else {
+      const eL = eL0 ?? 0;
+      // balance |eL+x|/LO_TOTAL against |theta-x|/HAND_CAP (equal-load point),
+      // then clamp into the feasible window: loTotal <= 35 AND hand <= 175
+      // (the windows intersect empty only for |theta| > 210, impossible here,
+      // or a huge natural IK roll eL — then the forearm cap wins).
+      const want = (35.0 * theta - 120.0 * eL) / 155.0;
+      const loWin = Math.max(-LO_TOTAL - eL, theta - HAND_CAP);
+      const hiWin = Math.min(LO_TOTAL - eL, theta + HAND_CAP);
+      x = loWin <= hiWin ? clamp(want, loWin, hiWin)
+        : clamp(clamp(want, -LO_TOTAL - eL, LO_TOTAL - eL),
+          theta - HAND_CAP, theta + HAND_CAP);
+      if (ww >= 0.999 && Math.abs(theta) >= 25.0 * DEG && a.y >= 0.5) {
+        // STEADY RAISED frame (forearm elbow->wrist at least ~60 deg from
+        // vertical — the hands_up pose signature; dance_twist.test.js drives
+        // this function at weight 1 on RESTING arms to cache geometry, and
+        // a lock there would freeze the rest-pose solve) with a REAL twist
+        // engaged: lock for the segment.
+        st.twistLock[side] = { theta, x };
       }
     }
     const qLo = new THREE.Quaternion().setFromAxisAngle(a, x);
-    const qHi = new THREE.Quaternion().setFromAxisAngle(a, theta - x);
     const wL = loN.getWorldQuaternion(new THREE.Quaternion());
     const wH = handN.getWorldQuaternion(new THREE.Quaternion());
     const pL = loN.parent
       ? loN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
-    const locL = pL.clone().invert().multiply(qLo.multiply(wL));
-    const locH = wL.clone().invert().multiply(qHi.multiply(wH));
+    const newWLo = qLo.multiply(wL);
+    let locL = pL.clone().invert().multiply(newWLo);
+    const rem = theta - x;
+    const dRoll = clamp(0.3 * rem, -30.0 * DEG, 30.0 * DEG);
+    if (!st.twistBones) st.twistBones = {};
+    if (!(side in st.twistBones)) st.twistBones[side] = findArmTwistBones(node, side);
+    const tb = st.twistBones[side];
+    let newWHandParent = newWLo;
+    let midDeg = 0;
+    if (tb?.wrist) {
+      // the rig HAS a wrist twist bone: half the remainder rolls the sleeve
+      // through it (capped 40 deg) instead of twisting the hand fully rigid
+      midDeg = clamp(0.5 * rem, -40.0 * DEG, 40.0 * DEG);
+      const wM = tb.wrist.getWorldQuaternion(new THREE.Quaternion());
+      const newWM = new THREE.Quaternion().setFromAxisAngle(a, midDeg).multiply(wM);
+      tb.wrist.quaternion.copy(tb.wrist.quaternion.clone().slerp(
+        newWLo.clone().invert().multiply(newWM), ww));
+      newWHandParent = newWM;
+    }
+    const handRoll = rem - midDeg;
+    // The HAND's final world must carry the FULL roll R(theta) about the
+    // forearm (palm forward!). Written as a local it reads
+    //   locH = (parent's final world)^-1 * R(theta) * wH_pre
+    // with parent = loN's rolled world (x applies on top) or the rolled
+    // twist bone's (mid applies on top) — so palm rotation = x + handRoll
+    // (no bone) or mid + (theta - mid) = theta (twist bone), exactly.
+    const newWHand = new THREE.Quaternion().setFromAxisAngle(a, theta).multiply(wH);
+    const locH = newWHandParent.clone().invert().multiply(newWHand);
+    const upMain = node(`${side}UpperArm`);
+    const upperN = tb?.upper || upMain;
+    const upperDeg = dRoll;
+    if (upperN && Math.abs(upperDeg) > 1e-4 && E) {
+      // constant humeral roll about the shoulder->elbow axis: takes a third
+      // of the relative twist off the forearm seam. Constant within the
+      // segment (rem is locked), so it can never blip.
+      const S2 = upMain.getWorldPosition(new THREE.Vector3());
+      const u = E.clone().sub(S2);
+      if (u.lengthSq() > 1e-8) {
+        u.normalize();
+        const wU = upperN.getWorldQuaternion(new THREE.Quaternion());
+        const pU = upperN.parent
+          ? upperN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
+        const newWU = new THREE.Quaternion().setFromAxisAngle(u, upperDeg).multiply(wU);
+        upperN.quaternion.copy(upperN.quaternion.clone().slerp(pU.invert().multiply(newWU), ww));
+        if (upperN === upMain) locL = newWU.clone().invert().multiply(newWLo);
+      }
+    }
     loN.quaternion.copy(loN.quaternion.clone().slerp(locL, ww));
     handN.quaternion.copy(handN.quaternion.clone().slerp(locH, ww));
     if (!st.lastTwist) st.lastTwist = {};
     if (!st.lastTwistSplit) st.lastTwistSplit = {};
     st.lastTwist[side] = theta * 57.29577951308232;
     st.lastTwistSplit[side] = {
-      lo: x * 57.29577951308232, hi: (theta - x) * 57.29577951308232,
+      lo: x * 57.29577951308232, hi: handRoll * 57.29577951308232,
+      mid: midDeg * 57.29577951308232, upper: upperDeg * 57.29577951308232,
+      locked: (lock || st.twistLock[side]) ? 1 : 0,   // (locks land this frame)
+      tbW: tb?.wrist?.name || null, tbU: tb?.upper?.name || null,
       eL: eL0 == null ? null : +(eL0 * 57.29577951308232).toFixed(1),
       eH: eH0 == null ? null : +(eH0 * 57.29577951308232).toFixed(1),
     };
@@ -992,9 +1187,36 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
  * motion.js's set, so nothing else would bring them home). The caller must
  * have updated the world matrices after the arm IK (vrm.scene.updateMatrixWorld).
  */
-export function applyDanceFingers(THREE, node, w, st) {
-  const ww = clamp(w || 0, 0, 1);
-  if (ww <= 1e-3) {
+/**
+ * D4 relaxed partial-fist target (docs "Round D4" item 1): a full fist
+ * folds the measured chain by these flexions about the palm-side hinge;
+ * the dance fist rides 60 % of that ("fists closed OR just a partial fist",
+ * docs ask 50-70 %) — a loose, relaxed curl with the thumb resting across.
+ */
+const CURL_FLEX = { Proximal: 100 * DEG, Intermediate: 85 * DEG, Distal: 60 * DEG };
+const CURL_SHARE = 0.6;
+
+/**
+ * Finger poses during the dance (docs/DANCE.md D2 item 5 + Round D4 item 1).
+ * Two targets, blended from the SAME measured geometry:
+ *   OPEN (w / handOpen, raised moves): straighten each chain onto its
+ *     knuckle ray + the small palm-normal fan ("open hands, fingers spread");
+ *   CURL (curlW, the D4 base arm layer): a relaxed PARTIAL FIST — each
+ *     segment folded CURL_SHARE of a full fist about the palm-side hinge
+ *     (hinge = knuckle-ray x palm-normal, both measured — no sign
+ *     constants), thumb included so it rests across the fingers.
+ * The two weights blend per bone (during the hands_up_sway crossfade both
+ * are partial, and the blend is continuous); at total weight 0 every bone
+ * lands back on its EXACT rest quaternion (finger bones are not part of
+ * motion.js's set, so this restore is the only way home). Writes are
+ * ABSOLUTE functions of the cached rest geometry — nothing accumulates.
+ * The caller must have updated world matrices after the arm IK.
+ */
+export function applyDanceFingers(THREE, node, w, st, curlW = 0) {
+  const ho = clamp(w || 0, 0, 1);
+  const hc = clamp(curlW || 0, 0, 1);
+  const tot = ho + hc;
+  if (tot <= 1e-3) {
     if (st.fingerRest) {                    // faded out: put them home
       for (const [n, q] of st.fingerRest) {
         const o = node(n);
@@ -1005,6 +1227,8 @@ export function applyDanceFingers(THREE, node, w, st) {
     st.fingerGeo = null;
     return false;
   }
+  const mEff = Math.min(1, tot);            // blend-from-rest weight
+  const openMix = ho / tot;                 // 1 = open, 0 = fist, in between = blend
   if (!st.fingerRest) st.fingerRest = new Map();
   if (!st.fingerGeo) st.fingerGeo = new Map();
   let any = false;
@@ -1017,20 +1241,29 @@ export function applyDanceFingers(THREE, node, w, st) {
     if (!geo || !handN) continue;
     const qh = handN.getWorldQuaternion(new THREE.Quaternion());
     const N = geo.normal.clone().applyQuaternion(qh);
+    const palmSide = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh);
     const IDQ = new THREE.Quaternion();
     for (const f of geo.chains) {
       const t = f.t.clone().applyQuaternion(qh);
-      // proximal: straighten the chain onto t (measured rest dirs, live
-      // frame), then fan the whole — now straight — finger about the palm
-      // normal; both increments blend toward identity by the arm weight.
+      // palm-side fold hinge: rotating the ray about (t x palmNormal)
+      // carries the fingertip toward the palm (the velocity is +palmSide,
+      // see the sign derivation in measureHandFingers).
+      const hinge = t.clone().cross(palmSide);
+      if (hinge.lengthSq() < 1e-8) continue;
+      hinge.normalize();
+      const curlAt = (v, flex) => v.clone().applyAxisAngle(hinge, flex * CURL_SHARE);
       const d0 = f.d0.clone().normalize().applyQuaternion(qh);
-      const raw = new THREE.Quaternion().setFromUnitVectors(d0, t);
-      // the fan rides the knuckle only; a slot beyond ±15 deg is clamped so
-      // the proximal->distal straightness the capture gate reads (<=20 deg)
-      // keeps headroom even for the thumb's outer slot.
-      raw.premultiply(new THREE.Quaternion().setFromAxisAngle(N, clamp(
-        FAN_SLOT[f.finger] * geo.fanSign * FAN_STEP * ww, -15 * DEG, 15 * DEG)));
-      let acc = IDQ.clone().slerp(raw, ww);
+      // proximal: OPEN = straighten onto t + palm-normal fan; CURL = fold
+      // about the hinge. Both increments blend toward identity by mEff.
+      const rawO = new THREE.Quaternion().setFromUnitVectors(d0, t);
+      rawO.premultiply(new THREE.Quaternion().setFromAxisAngle(N, clamp(
+        FAN_SLOT[f.finger] * geo.fanSign * FAN_STEP * openMix * mEff,
+        -15 * DEG, 15 * DEG)));
+      const rawC = new THREE.Quaternion().setFromUnitVectors(d0,
+        curlAt(d0, CURL_FLEX.Proximal));
+      const raw = openMix >= 1 - 1e-9 ? rawO
+        : openMix <= 1e-9 ? rawC : rawO.slerp(rawC, 1 - openMix);
+      let acc = IDQ.clone().slerp(raw, mEff);
       let parentW = qh;
       const pN = node(`${side}${f.name}Proximal`);
       if (!pN) continue;
@@ -1039,10 +1272,14 @@ export function applyDanceFingers(THREE, node, w, st) {
       parentW = W;
       any = true;
       if (!f.d1 || !f.q0.Intermediate) continue;
-      // intermediate: rotate its carried rest direction onto t as well
+      // intermediate: same two targets on its carried rest direction
       const d1 = f.d1.clone().normalize().applyQuaternion(qh).applyQuaternion(acc);
-      const raw1 = new THREE.Quaternion().setFromUnitVectors(d1, t);
-      const Rw1 = IDQ.clone().slerp(raw1, ww);
+      const rawO1 = new THREE.Quaternion().setFromUnitVectors(d1, t);
+      const rawC1 = new THREE.Quaternion().setFromUnitVectors(d1,
+        curlAt(d1, CURL_FLEX.Intermediate));
+      const raw1 = openMix >= 1 - 1e-9 ? rawO1
+        : openMix <= 1e-9 ? rawC1 : rawO1.slerp(rawC1, 1 - openMix);
+      const Rw1 = IDQ.clone().slerp(raw1, mEff);
       const iN = node(`${side}${f.name}Intermediate`);
       if (!iN) continue;
       W = Rw1.multiply(parentW.clone()).multiply(f.q0.Intermediate);
@@ -1051,11 +1288,20 @@ export function applyDanceFingers(THREE, node, w, st) {
       any = true;
       // distal: no measurable child segment — where the rig's local rotations
       // are pure joint rotations (see measureHandFingers) its un-curled frame
-      // is local identity; otherwise it rides the parent's correction.
+      // is local identity (open) and the hinge fold is expressible in the
+      // parent's final frame (curl); otherwise it rides the parent.
       const dN = node(`${side}${f.name}Distal`);
       if (!dN || !f.q0.Distal) continue;
       if (f.straightLocal) {
-        dN.quaternion.copy(f.q0.Distal.clone().slerp(IDQ, ww));
+        const openT = IDQ;
+        const hingeP = parentW.clone().invert().multiply(hinge.clone());
+        const curlT = f.q0.Distal.clone().premultiply(
+          new THREE.Quaternion().setFromAxisAngle(hingeP.normalize(),
+            CURL_FLEX.Distal * CURL_SHARE));
+        const target = openMix >= 1 - 1e-9 ? openT
+          : openMix <= 1e-9 ? curlT
+            : openT.clone().slerp(curlT.clone(), 1 - openMix);
+        dN.quaternion.copy(f.q0.Distal.clone().slerp(target, mEff));
       } else {
         dN.quaternion.copy(f.q0.Distal);
       }
