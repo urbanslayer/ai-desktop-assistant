@@ -26,7 +26,7 @@ import { solveHopLegs } from './legs.js';
 import { quatFromFrames, anatomicalPole } from './ik.js';
 import {
   makeDanceRig, applyHipsDrop, applyDanceElbows, applyDanceArms,
-  applyDanceFingers,
+  applyDanceFingers, applyDanceHandTwist,
 } from './dance_stage.js';
 
 const D2R = Math.PI / 180;
@@ -598,6 +598,10 @@ export function applyStage(rig, s) {
     if (s.armMode && s.armW > 1e-3) {
       rig.root.updateMatrixWorld(true);
       applyDanceArms(THREE, rig.danceRig, node, s.armMode, s, rig.stageSt);
+      // D2.1 palm-out twist — identical call site to the page (index.html
+      // step 3b): after the arm IK, before the finger solve.
+      rig.root.updateMatrixWorld(true);
+      applyDanceHandTwist(THREE, rig.danceRig, node, s.armW, rig.stageSt);
     }
     rig.root.updateMatrixWorld(true);   // the finger solve reads live worlds
     applyDanceFingers(THREE, node, s.handOpen, rig.stageSt);

@@ -162,6 +162,7 @@ import {
 } from './js/dance.js';
 import {
   applyHipsDrop, applyDanceElbows, applyDanceArms, applyDanceFingers,
+  applyDanceHandTwist,
 } from './js/dance_stage.js';
 import { solveHopLegs } from './js/legs.js';
     import { AvatarMotion } from './js/motion.js';
@@ -2481,6 +2482,14 @@ import { solveHopLegs } from './js/legs.js';
         if (s.armMode && s.armW > 1e-3) {
           vrm.scene.updateMatrixWorld(true);
           applyDanceArms(THREE, rigD, danceNode, s.armMode, s, danceStageSt);
+          // D2.1 palm-out twist: the minimal-arc arm orientation leaves the
+          // forearm roll arbitrary (backs of the hands to the viewer on the
+          // live rigs). Rolls the ray-voted palm normal onto the measured
+          // landmark forward, split half LowerArm / half Hand, blended by
+          // the arm weight — before the finger solve so the ray-vote reads
+          // the rest hand.
+          vrm.scene.updateMatrixWorld(true);
+          applyDanceHandTwist(THREE, rigD, danceNode, s.armW, danceStageSt);
         }
         // the finger solve reads the hand bone's LIVE world frame (measured
         // rest geometry re-expressed in it), so it needs the matrices the

@@ -688,7 +688,96 @@ function measureHandFingers(THREE, node, side, st) {
       .angleTo(rot(hi.t, FAN_SLOT[hi.finger], sgn));
     fanSign = ang(1) >= ang(-1) ? 1 : -1;
   }
-  return { chains, normal, fanSign };
+  // roots + the ray-voted palm normal also feed applyDanceHandTwist (the
+  // D2.1 palm-out twist). Proximal bones are children of the hand at FIXED
+  // local offsets, so hand-local root positions are invariant under both the
+  // hand rotation and the finger pose — safe to cache and read every frame.
+  return { chains, normal, fanSign, roots };
+}
+
+/**
+ * D2.1 palm-out twist (docs/DANCE.md "D2.1 live fix"): the raised-arm IK
+ * orientates the forearm with a MINIMAL ARC, which leaves the roll about the
+ * forearm axis whatever the rest frame happened to carry — on every live rig
+ * reviewed the hands come up the wrong way round (backs of the hands to the
+ * viewer, thumbs away from the head). This adds the pronation/supination the
+ * pose needs, per frame and STATELESSLY, from the same rest hand geometry
+ * the finger solve measures (ray-voted palm normal, thumb side from the
+ * thumb root — no per-rig or VRM0/VRM1 sign constants):
+ *
+ *   target azimuth = the rig's measured landmark forward (rig.fwd, never a
+ *   scene quaternion). Decompose the live palm normal and F about the live
+ *   forearm axis; twist is the signed angle carrying one onto the other
+ *   about that axis. Where the palm normal sits ON the forearm axis
+ *   (twist cannot observe it), the thumb side steers toward the body
+ *   midline instead.
+ *
+ * The angle splits HALF onto the LowerArm roll and HALF onto the Hand roll
+ * (so no single bone twists past ~90 deg — Jahoda's gauntlets and Furina's
+ * sleeves skin across both joints), each blended from the current pose by
+ * the arm weight `w`; at w -> 0 nothing is written (arm bones belong to the
+ * arm solve / motion's exact-rest reset). The caller must have updated the
+ * world matrices after applyDanceArms, and must call this BEFORE
+ * applyDanceFingers so the ray-vote measures the rest hand.
+ */
+export function applyDanceHandTwist(THREE, rig, node, w, st) {
+  const ww = clamp(w || 0, 0, 1);
+  if (!rig?.arms || !st || ww <= 1e-3) return false;
+  if (!st.fingerRest) st.fingerRest = new Map();
+  if (!st.fingerGeo) st.fingerGeo = new Map();
+  const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
+  const Lv = leftUnit(F);
+  let any = false;
+  for (const side of ['right', 'left']) {
+    const arm = rig.arms[side];
+    const loN = node(`${side}LowerArm`), handN = node(`${side}Hand`);
+    if (!arm || !loN || !handN) continue;
+    if (!st.fingerGeo.has(side)) {
+      st.fingerGeo.set(side, measureHandFingers(THREE, node, side, st));
+    }
+    const geo = st.fingerGeo.get(side);
+    if (!geo) continue;                          // no fingers: keep rest hand
+    const E = loN.getWorldPosition(new THREE.Vector3());
+    const W = handN.getWorldPosition(new THREE.Vector3());
+    const a = W.sub(E);
+    if (a.lengthSq() < 1e-10) continue;
+    a.normalize();                               // live forearm axis (up)
+    const qh = handN.getWorldQuaternion(new THREE.Quaternion());
+    const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
+    const perp = (v) => v.sub(a.clone().multiplyScalar(v.dot(a)));
+    // primary: roll the (ray-voted) palm normal onto the measured forward
+    let from = perp(geo.normal.clone().applyQuaternion(qh));
+    let to = perp(new THREE.Vector3(F[0], F[1], F[2]));
+    const mR = geo.roots?.Middle || geo.roots?.Ring || geo.roots?.Index;
+    const tR = geo.roots?.Thumb || null;
+    if (from.lengthSq() < 0.02 && tR && mR) {
+      // palm normal along the forearm axis: twist cannot see it — steer the
+      // thumb side (thumb root from the middle root) toward the midline
+      const Tw = tR.clone().sub(mR).applyQuaternion(qh);
+      from = perp(Tw);
+      to = perp(new THREE.Vector3(-sgnS * Lv[0], 0, -sgnS * Lv[2]));
+    }
+    if (from.lengthSq() < 1e-8 || to.lengthSq() < 1e-8) continue;
+    from.normalize(); to.normalize();
+    // THREE cross MUTATES its receiver: take the dot first or atan2 sees a
+    // perpendicular pair and locks onto +-90 deg.
+    const theta = Math.atan2(from.clone().cross(to).dot(a), from.dot(to));
+    if (!Number.isFinite(theta) || Math.abs(theta) < 1e-4) continue;
+    // half the roll on each bone, about the forearm axis, blended by weight
+    const half = new THREE.Quaternion().setFromAxisAngle(a, theta / 2);
+    const wL = loN.getWorldQuaternion(new THREE.Quaternion());
+    const wH = handN.getWorldQuaternion(new THREE.Quaternion());
+    const pL = loN.parent
+      ? loN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
+    const locL = pL.clone().invert().multiply(half.clone().multiply(wL));
+    const locH = wL.clone().invert().multiply(half.multiply(wH));
+    loN.quaternion.copy(loN.quaternion.clone().slerp(locL, ww));
+    handN.quaternion.copy(handN.quaternion.clone().slerp(locH, ww));
+    if (!st.lastTwist) st.lastTwist = {};
+    st.lastTwist[side] = theta * 57.29577951308232;
+    any = true;
+  }
+  return any;
 }
 
 /**
