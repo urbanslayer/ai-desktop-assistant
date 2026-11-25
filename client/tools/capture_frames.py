@@ -1017,23 +1017,30 @@ def evaluate_dance_gates(outdir, rig=None):
                         d2_cols["thumbOut"] = max(d2_cols.get("thumbOut", -9.0), tm)
                         if tm > 0.02 + eps:
                             bad.append(f"{side}Thumb-outward({tm}hw>0.02)")
-                    twv = [abs(e[k]) for k in ("twistLowerDeg", "twistHandDeg")
-                           if isinstance(e.get(k), (int, float))]
-                    if twv:
-                        tmax = max(twv)
-                        d2_cols["twist"] = max(d2_cols.get("twist", -9.0), tmax)
-                        # docs gate: FOREARM TWIST FROM REST <= 120 deg per
-                        # bone (the split balances eL+share / eH+share).
-                        if tmax > 122.0:
-                            bad.append(f"{side}Forearm-twist={tmax}deg>120")
-                    # gated additionally on the twist the D2.1 fix ADDS to
-                    # each bone (the split budgets <= ~90/bone for gauntlet
-                    # skinning; 120 ceiling with margin).
+                    # docs gates, read literally: (a) FOREARM twist from rest
+                    # <= 120 deg -> the lowerArm bone's roll about the forearm
+                    # vs its rest frame (that is what stresses gauntlet/
+                    # sleeve skinning). The HAND bone's roll from rest is
+                    # dominated by the inherited palm-flip angle itself
+                    # (a wrist rotation, and the gate would have to allow
+                    # ~180 on rigs whose IK natural roll is ~0), so it is
+                    # reported as an info column, not gated. (b) no single
+                    # bone receives more than ~90 deg of the twist (the
+                    # split's ADDED roll per bone).
+                    tl = e.get("twistLowerDeg")
+                    if isinstance(tl, (int, float)):
+                        d2_cols["twist"] = max(d2_cols.get("twist", -9.0), abs(tl))
+                        if abs(tl) > 122.0:
+                            bad.append(f"{side}Forearm-twist={abs(tl)}deg>120")
+                    th = e.get("twistHandDeg")
+                    if isinstance(th, (int, float)):
+                        d2_cols["twistHand"] = max(
+                            d2_cols.get("twistHand", -9.0), abs(th))
                     ta = e.get("twistAddDeg")
                     if ta is not None:
                         d2_cols["twistAdd"] = max(d2_cols.get("twistAdd", -9.0), ta)
-                        if ta > 120.0 + eps:
-                            bad.append(f"{side}Twist-added={ta}deg>120/bone")
+                        if ta > 91.0 + eps:
+                            bad.append(f"{side}Twist-added={ta}deg>90/bone")
                 if mode == "arm_wave":
                     # wave: hands OUT past shoulder-tip + 0.5 head-widths
                     # from the body MIDLINE (head-relative lat hides an
@@ -1229,7 +1236,8 @@ def evaluate_dance_gates(outdir, rig=None):
               f"palmDotFwdMin={fmt(r['palmFwd'], 3)} "
               f"thumbOutLatHWMax={fmt(r['thumbOut'], 3)} "
               f"twistAddDegMax={fmt(r['twistAdd'], 1)} "
-              f"twistFromRestDegMax={fmt(r['twist'], 1)}")
+              f"twistFromRestDegMax={fmt(r['twist'], 1)} "
+              f"handRollInfoDegMax={fmt(r.get('twistHand'), 1)}")
     return fails
 
 
