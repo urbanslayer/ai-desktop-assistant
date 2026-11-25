@@ -162,7 +162,7 @@ import {
 } from './js/dance.js';
 import {
   applyHipsDrop, applyDanceElbows, applyDanceArms, applyDanceBaseArms,
-  applyDanceFingers,
+  applyDanceFingers, fillDanceRig,
   applyDanceHandTwist,
 } from './js/dance_stage.js';
 import {
@@ -2656,7 +2656,11 @@ import { solveHopLegs } from './js/legs.js';
       // are all measured — VRM 0.x mirrored rigs land the same poses.
       if (motion.rig) {
         vrm.scene.updateMatrixWorld(true);
-        const rigD = Object.assign({}, motion.rig, { fwd: danceForwardDir() });
+        // motion.js's measured rig carries no `hips` landmark — fillDanceRig
+        // re-measures the body-band refs the stage needs (the D4 base layer
+        // guards on hips-top..lower-chest and bailed on the live page).
+        const rigD = fillDanceRig(THREE,
+          Object.assign({}, motion.rig, { fwd: danceForwardDir() }), danceNode);
         applyDanceElbows(THREE, rigD, danceNode, s.elbowFlex);
         vrm.scene.updateMatrixWorld(true);   // live shoulders for the base IK
         // D4 base arm layer (docs "Round D4" item 1): relaxed bent elbows,

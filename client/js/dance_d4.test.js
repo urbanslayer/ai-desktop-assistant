@@ -27,8 +27,8 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { danceState, setOn, setMove, sample, MOVE_NAMES, GATES } from './dance.js';
 import {
-  makeDanceRig, applyDanceBaseArms, applyDanceArms, applyDanceFingers,
-  applyDanceHandTwist,
+  makeDanceRig, fillDanceRig, applyDanceBaseArms, applyDanceArms,
+  applyDanceFingers, applyDanceHandTwist,
 } from './dance_stage.js';
 
 const DEG = 180 / Math.PI;
@@ -475,4 +475,42 @@ test('D4 twist: segment lock engages on steady raised frames and releases when t
   // arms down -> release, so the NEXT segment re-solves fresh
   applyDanceHandTwist(THREE, t2.rig, node, 0, t2.st);
   assert.equal(Object.keys(t2.st.twistLock).length, 0, 'lock not released at weight 0');
+});
+
+// ── (3) PAGE-WIRING REGRESSION (the D4 live bug, owner-visible) ─────────
+// index.html composes its stage rig as
+//   Object.assign({}, motion.rig, { fwd: danceForwardDir() })
+// and js/motion.js measureRig() NEVER measures a `hips` landmark — the
+// object that reaches applyDanceBaseArms on the live page has no hips key,
+// the hips-top..lower-chest band guard bailed EVERY frame, and the whole
+// base arm layer (bent elbows + anti-phase pump) silently rendered nothing
+// while every module test stayed green (makeDanceRig always supplies hips).
+// The live proof: pinned-bob capture drives basePump +-1 but the rendered
+// L-R hand-height difference is ~0.02 cm (both hands only ride the body's
+// own bob). The fix: fillDanceRig() re-measures band references the page
+// rig lacks, and index.html runs every stage frame through it.
+test('D4 page wiring: motion.js-measured rig (no hips) still renders the base layer', () => {
+  const t2 = makeD4Rig();
+  const node = (b) => t2.nodes[b] || null;
+  const pageRig = Object.assign({}, t2.rig);
+  delete pageRig.hips;                    // exactly the motion.js shape
+  assert.ok(!('hips' in pageRig));
+  resetRig(t2);
+  fillDanceRig(THREE, pageRig, node);
+  assert.ok(pageRig.hips && Math.abs(pageRig.hips[1] - 0.93) < 1e-6,
+    'fillDanceRig must measure the missing hips reference');
+  const pump = { baseW: 1, curlW: 1, basePump: { left: 1, right: -1 } };
+  assert.equal(applyDanceBaseArms(THREE, pageRig, node, pump, t2.st), true,
+    'base layer wrote nothing through the page-measured rig');
+  t2.root.updateMatrixWorld(true);
+  const yL = wp(t2, 'leftHand').y, yR = wp(t2, 'rightHand').y;
+  assert.ok(yR - yL > 0.03,
+    `anti-phase pump missing: yL=${yL?.toFixed(3)} yR=${yR?.toFixed(3)}`);
+  // and it stays inside the docs band: hips-top .. lower chest
+  const yLo = pageRig.hips[1] + 0.18 * (pageRig.chest[1] - pageRig.hips[1]);
+  const yHi = pageRig.chest[1] - 0.03 * (pageRig.chest[1] - pageRig.hips[1]);
+  for (const [b, y] of [['leftHand', yL], ['rightHand', yR]]) {
+    assert.ok(y <= yHi + 0.02 && y >= yLo - 0.02,
+      `${b} y=${y?.toFixed(3)} outside hips-top ${yLo.toFixed(3)}..chest ${yHi.toFixed(3)}`);
+  }
 });

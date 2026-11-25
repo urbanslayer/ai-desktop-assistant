@@ -148,6 +148,29 @@ export function makeDanceRig(THREE, node, fwd) {
 const len3 = (a) => Math.hypot(a[0], a[1], a[2]);
 
 /**
+ * Fill the body-band references in a PAGE-measured rig (index.html passes
+ * motion.js's measureRig output through as its stage rig): motion.js
+ * measures arms/chest/head but never a `hips` landmark, so the D4 base
+ * arm layer's hips-top..lower-chest band guard bails every frame and the
+ * whole layer silently renders nothing on the live page (module tests
+ * stayed green because makeDanceRig always supplies hips). Re-measure any
+ * band reference the rig lacks from the live nodes; fills in place and
+ * returns the rig.
+ */
+export function fillDanceRig(THREE, rig, node) {
+  if (!rig || typeof node !== 'function') return rig;
+  const wp = (n) => {
+    const o = node(n);
+    if (!o) return null;
+    const v = o.getWorldPosition(new THREE.Vector3());
+    return [v.x, v.y, v.z];
+  };
+  if (!rig.hips) rig.hips = wp('hips') || wp('lowerBody') || wp('legs');
+  if (!rig.chest) rig.chest = wp('chest') || wp('upperChest') || wp('spine');
+  return rig;
+}
+
+/**
  * World wrist targets + elbow poles for one raised-arm mode frame.
  * Lateral placement solves the chord that yields `betaDeg` of elbow
  * flexion, then clamps into the 1.10-1.85 head-width band so the doc gate
