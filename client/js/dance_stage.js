@@ -1074,41 +1074,79 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     }
     if (Math.abs(theta) < 1e-4) continue;
     // The arm IK's own natural forearm roll (eL/eH measured from the rest
-    // frame) feeds the allocation below. Rest world frames are snapshotted
-    // on the first twist call, which runs at arm-weight ~1e-3, i.e. the arm
-    // is still at rest (stateless after). (D2.1 machinery, kept for D4.)
+    // frame) feeds the allocation below. (D2.1 machinery, kept for D4.)
+    // D4: the LowerArm reference is the ATTACH-time rest the rig measured
+    // (rig.arms restWorldLower/restDirLower), NOT a snapshot of the first
+    // twist call: the page crossfades into a raised move with the D4 base
+    // layer still bending the arms, so the first call (arm weight ~1e-3)
+    // used to cache a BENT pose as "rest" — every roll-from-rest cancel
+    // then held lock.x against the wrong frame (~50 deg live on Jahoda,
+    // gate 35, and load-random with the crossfade phase). Only the hand
+    // frame (no attach measurement exists) keeps the first-call snapshot.
     if (!st.armTwistRest) st.armTwistRest = {};
     let arRef = st.armTwistRest[side];
     if (!arRef) {
-      const ax0 = a.clone();
-      const qL0 = loN.getWorldQuaternion(new THREE.Quaternion());
       const qH0 = handN.getWorldQuaternion(new THREE.Quaternion());
+      const restQ = arm?.restWorldLower
+        ? new THREE.Quaternion().fromArray(arm.restWorldLower)
+        : loN.getWorldQuaternion(new THREE.Quaternion());
+      const ax0 = arm?.restDirLower
+        ? new THREE.Vector3().fromArray(arm.restDirLower).normalize() : a.clone();
       let bi = 0, bd = 1;
       for (let i = 0; i < 3; i++) {
         const v = new THREE.Vector3(i === 0 ? 1 : 0, i === 1 ? 1 : 0, i === 2 ? 1 : 0)
-          .applyQuaternion(qL0);
+          .applyQuaternion(restQ);
         if (Math.abs(v.dot(ax0)) < bd) { bd = Math.abs(v.dot(ax0)); bi = i; }
       }
       arRef = st.armTwistRest[side] = {
-        a0: ax0.toArray(), qL: qL0.toArray(), qH: qH0.toArray(), ax: bi,
+        a0: ax0.toArray(), qL: restQ.toArray(), qH: qH0.toArray(), ax: bi,
       };
     }
-    const rollOfRest = (restQ, bone) => {
-      const qt = new THREE.Quaternion().setFromUnitVectors(
-        new THREE.Vector3(...arRef.a0).normalize(), a);
-      const baxis = new THREE.Vector3(
-        arRef.ax === 0 ? 1 : 0, arRef.ax === 1 ? 1 : 0, arRef.ax === 2 ? 1 : 0);
-      const r0 = baxis.clone().applyQuaternion(
-        new THREE.Quaternion().fromArray(restQ)).applyQuaternion(qt);
-      const r1 = baxis.clone().applyQuaternion(
-        bone.getWorldQuaternion(new THREE.Quaternion()));
-      r0.addScaledVector(a, -r0.dot(a));
-      r1.addScaledVector(a, -r1.dot(a));
-      if (r0.lengthSq() < 1e-8 || r1.lengthSq() < 1e-8) return null;
-      return Math.atan2(r0.clone().cross(r1).dot(a), r0.dot(r1));
+    // D4: CONTINUOUS parallel transport of the rest weld axis along the
+    // live forearm axis, not a one-shot rest->live arc. A raised forearm is
+    // ~antiparallel to the hanging rest axis, exactly where
+    // setFromUnitVectors picks an arbitrary fallback rotation axis — the
+    // one-shot transport made eL0/eH0 (and the lock cancel built on them)
+    // jump by tens of degrees a frame whenever the sway crossed the
+    // straight-up line, which is what the sleeve swim rode (and what made
+    // the same instant read 0.3 vs 50 deg on the page). One rest->live init
+    // transport happens on the first call (arm weight ~0, arm still down —
+    // far from the singularity), every later step is the small inter-frame
+    // arc. twL/twH are per bone-reference so both rolls share one advance.
+    const weldV = () => new THREE.Vector3(
+      arRef.ax === 0 ? 1 : 0, arRef.ax === 1 ? 1 : 0, arRef.ax === 2 ? 1 : 0);
+    const measureLH = () => {
+      if (!arRef.twL || !arRef.twH) {
+        const qt = new THREE.Quaternion().setFromUnitVectors(
+          new THREE.Vector3(...arRef.a0).normalize(), a);
+        const t0 = weldV().applyQuaternion(
+          new THREE.Quaternion().fromArray(arRef.qL)).applyQuaternion(qt.clone());
+        const t1 = weldV().applyQuaternion(
+          new THREE.Quaternion().fromArray(arRef.qH)).applyQuaternion(qt);
+        arRef.twL = t0.toArray();
+        arRef.twH = t1.toArray();
+      } else {
+        const qm = new THREE.Quaternion().setFromUnitVectors(
+          new THREE.Vector3(...arRef.pa), a);
+        const t0 = new THREE.Vector3(...arRef.twL).applyQuaternion(qm);
+        const t1 = new THREE.Vector3(...arRef.twH).applyQuaternion(qm);
+        arRef.twL = t0.toArray();
+        arRef.twH = t1.toArray();
+      }
+      arRef.pa = a.toArray();
+      const out = [];
+      for (const key of ['twL', 'twH']) {
+        const r0 = new THREE.Vector3(...arRef[key]);
+        const bone = key === 'twL' ? loN : handN;
+        const r1 = weldV().applyQuaternion(bone.getWorldQuaternion(new THREE.Quaternion()));
+        r0.addScaledVector(a, -r0.dot(a));
+        r1.addScaledVector(a, -r1.dot(a));
+        out.push(r0.lengthSq() < 1e-8 || r1.lengthSq() < 1e-8
+          ? null : Math.atan2(r0.clone().cross(r1).dot(a), r0.dot(r1)));
+      }
+      return out;
     };
-    const eL0 = rollOfRest(arRef.qL, loN);
-    const eH0 = rollOfRest(arRef.qH, handN);
+    const [eL0, eH0] = measureLH();
     // D4 allocation (docs "Round D4" item 2, replacing the D2/D2.1 D90/D2
     // split): the owner clip showed sleeve-skin BLIPS from the FOREARM roll
     // changing on the beat, so the forearm bone's total roll from REST is now

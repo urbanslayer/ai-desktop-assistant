@@ -551,3 +551,57 @@ test('D4 base layer: narrow body band (Jahoda-like hips/chest bone spacing) stil
       `${b} y=${y?.toFixed(3)} outside hips-top ${yLo.toFixed(3)}..chest ${yHi.toFixed(3)}`);
   }
 });
+
+test('D4 twist: rest reference is the ATTACH rest, not the first-call pose (bent-base crossfade)', () => {
+  // The live page starts a raised segment by CROSSFADING: applyDanceBaseArms
+  // holds the arms bent forward while armW creeps past 1e-3, so the FIRST
+  // applyDanceHandTwist call used to snapshot its rest reference from that
+  // bent pose. Every roll-from-rest cancel then measures against the wrong
+  // frame — on Jahoda the LowerArm held ~50 deg (gate 35) and the offset
+  // changed per page load (which sway phase the crossfade hit). The stage
+  // must anchor on rig.arms' attach-time restWorldLower/restDirLower.
+  const t2 = makeD4Rig();
+  const node = (b) => t2.nodes[b] || null;
+  // bone roll from rest = stage split eL + lo (the frame's pre-twist IK
+  // roll measured from the ATTACH rest through the continuous transport,
+  // plus the increment written on the bone) — exactly what the page ring
+  // exposes as rl/rr. Steps between consecutive LOCKED frames are the
+  // real bone roll change (shared transport cancels).
+  const prev = {}, prevH = {};
+  let maxAbs = 0, maxStep = 0, lockedSeen = 0;
+  // crossfade start: full base layer (bent arms), then the tiny-arm-weight
+  // twist call that caches the stage's rest reference
+  applyDanceBaseArms(THREE, t2.rig, node,
+    { baseW: 1, curlW: 1, basePump: { left: 0, right: 0 } }, t2.st);
+  t2.root.updateMatrixWorld(true);
+  applyDanceHandTwist(THREE, t2.rig, node, 0.02, t2.st);
+  for (let i = 0; i < 24; i++) {
+    resetRig(t2);
+    const sway = 0.5 + 0.5 * Math.sin(2 * Math.PI * i / 32);
+    applyDanceArms(THREE, t2.rig, node, 'hands_up_sway',
+      { armW: 1, armSway: sway, armWig: { y: 0, z: 0 },
+        elbowFlex: { left: 0, right: 0 } }, t2.st);
+    t2.root.updateMatrixWorld(true);
+    applyDanceHandTwist(THREE, t2.rig, node, 1, t2.st);
+    t2.root.updateMatrixWorld(true);
+    if (i > 2) {
+      for (const side of ['left', 'right']) {
+        const sp = t2.st.lastTwistSplit && t2.st.lastTwistSplit[side];
+        if (!sp || !sp.locked || sp.eL === null) continue;
+        const roll = sp.eL + sp.lo;
+        lockedSeen++;
+        maxAbs = Math.max(maxAbs, Math.abs(roll));
+        if (prev[side] !== undefined) {
+          maxStep = Math.max(maxStep, Math.abs(roll - prev[side]));
+        }
+        prev[side] = roll;
+      }
+    }
+  }
+  assert.ok(lockedSeen > 0, 'segment lock never engaged');
+  assert.ok(maxAbs <= 35.5,
+    `locked LowerArm roll from rest reached ${maxAbs.toFixed(1)} deg > 35 — the ` +
+    'twist stage cached its rest reference from the bent crossfade pose');
+  assert.ok(maxStep <= 1.5,
+    `locked roll changes ${maxStep.toFixed(2)} deg/frame > 1.5 (docs gate)`);
+});
