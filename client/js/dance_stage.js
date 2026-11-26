@@ -912,7 +912,7 @@ function findArmTwistBones(node, side) {
   return out.wrist || out.upper ? out : null;
 }
 
-export function applyDanceHandTwist(THREE, rig, node, w, st) {
+export function applyDanceHandTwist(THREE, rig, node, w, st, now = null) {
   const ww = clamp(w || 0, 0, 1);
   if (!rig?.arms || !st) return false;
   if (ww <= 1e-3) {
@@ -921,6 +921,7 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
     // re-solved from the swaying pose and flipped). Segment ended -> drop
     // the lock so the NEXT hands_up_sway segment solves the twist fresh.
     if (st.twistLock) st.twistLock = {};
+    if (st.twistBlend) st.twistBlend = {};      // D4.1: and the blend clocks
     return false;
   }
   if (!st.fingerRest) st.fingerRest = new Map();
@@ -1201,6 +1202,50 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
         };
       }
     }
+    // D4.1 (docs "D4.1 follow-up", Furina live: a ~50 deg ONE-FRAME roll at
+    // twist-lock acquisition during the fast wide raise, then stable): the
+    // unlocked allocation above TRACKS the swinging IK roll/candidate flip at
+    // whatever rate the arm moves (the 180-deg flip pair sits ~50 deg apart
+    // and crosses mid-raise — the Furina ring ring-flipped +-35 <-> -16 at
+    // armW >= 0.9), and acquiring the lock used to switch the target from
+    // live tracking to the held roll in one frame. Both targets now pass
+    // through one slew + timed ease. The quantity limited here, eL + x, is
+    // EXACTLY what the capture ring reads as the LowerArm roll from rest
+    // (index.html ringRoll = eL + lo), so the <= 1.5 deg/frame gate holds on
+    // the ACQUISITION frames too. Slew: 60 deg/s with a 1.2 deg per-call
+    // ceiling (the ring samples 5-50 ms apart: even at 50 ms a step stays
+    // under the 1.5 deg gate). Acquisition: ease from the roll the blend
+    // last APPLIED to lock.x over max(0.25 s, gap-scaled) with a C1
+    // smoothstep; the outer slew re-caps the ease's peak rate. Release is
+    // the armW crossfade (the ww slerp fades the whole increment over the
+    // page's >= 0.25 s move transition), and this same slew then limits the
+    // fall-back to live tracking whenever a lock is gone.
+    if (!st.twistBlend) st.twistBlend = {};
+    const bl = st.twistBlend[side] || (st.twistBlend[side] = {});
+    const nowS = Number.isFinite(now)
+      ? now
+      : (bl.virt = (bl.virt ?? 0) + 1 / 60);   // clockless drivers (tests)
+    const TW_SLEW = (60 * Math.PI) / 180, TW_CAP = (1.2 * Math.PI) / 180;
+    const eLr = eL0 ?? 0;
+    const lockA = st.twistLock[side] || null;  // may have JUST landed
+    let tDes = eLr + x;                        // the roll the ring reads
+    if (lockA) {
+      if (bl.t0 == null) {                     // acquisition frame: start ease
+        bl.t0 = nowS;
+        bl.tFrom = bl.T == null ? tDes : bl.T;
+        bl.tDur = Math.max(0.30, 1.5 * Math.abs(lockA.x - bl.tFrom) / TW_SLEW);
+      }
+      const a1 = clamp((nowS - bl.t0) / bl.tDur, 0, 1);
+      tDes = bl.tFrom + (lockA.x - bl.tFrom) * (a1 * a1 * (3 - 2 * a1));
+    } else {
+      bl.t0 = null;
+    }
+    const blDt = bl.t == null ? 0 : clamp(nowS - bl.t, 0, 1 / 12);
+    const cap = Math.min(TW_SLEW * blDt, TW_CAP);
+    const tPrev = bl.T == null ? tDes : bl.T;
+    const tApp = tPrev + clamp(tDes - tPrev, -cap, cap);
+    bl.T = tApp; bl.t = nowS;
+    x = tApp - eLr;                            // the increment actually worn
     const qLo = new THREE.Quaternion().setFromAxisAngle(a, x);
     const wL = loN.getWorldQuaternion(new THREE.Quaternion());
     const wH = handN.getWorldQuaternion(new THREE.Quaternion());

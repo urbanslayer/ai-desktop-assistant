@@ -378,7 +378,10 @@ test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the 
       t2.root.updateMatrixWorld(true);
       applyDanceFingers(THREE, node, 0, stLocal, 0);  // builds fingerGeo the twist reads
       t2.root.updateMatrixWorld(true);
-      if (!lockedMode) stLocal.twistLock = {};    // OLD: stateless per frame
+      // OLD: stateless per frame — D4.1 added the blend clocks, which are
+      // part of the NEW machinery; strip them here too so this fixture
+      // still demonstrates the pre-D4.1 stateless snap.
+      if (!lockedMode) { stLocal.twistLock = {}; stLocal.twistBlend = {}; }
       applyDanceHandTwist(THREE, t2.rig, node, 1, stLocal);
       t2.root.updateMatrixWorld(true);
       for (const side of ['left', 'right']) {

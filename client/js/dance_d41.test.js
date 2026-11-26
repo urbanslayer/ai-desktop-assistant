@@ -210,3 +210,143 @@ test('D4.1-1: hands_up_sway head step <= max(3x median, 0.6 cm)/frame at 60 Hz, 
     }
   }
 });
+
+// ────────────────────── item 2: twist-lock blend ──────────────────────
+// compact anatomical fake rig (js/dance_twist.test.js fixture, plain
+// variant): hanging arms, born-curved hands, knuckles-down rest.
+const FWD2 = [0, 0, 1];
+function makeTwistRig() {
+  const root = new THREE.Object3D();
+  const nodes = {};
+  const mk = (name, parent, x, y, z) => {
+    const o = new THREE.Object3D();
+    o.position.set(x, y, z);
+    parent.add(o);
+    nodes[name] = o;
+    return o;
+  };
+  const head = mk('head', root, 0, 1.68, 0);
+  mk('eyeLeft', head, 0.033, 0.06, 0.05);
+  mk('eyeRight', head, -0.033, 0.06, 0.05);
+  for (const [side, base] of [['right', -1], ['left', 1]]) {
+    const sgn = base;
+    const up = mk(`${side}UpperArm`, root, sgn * 0.115, 1.43, 0);
+    const lo = mk(`${side}LowerArm`, up, 0, -0.185, -0.015);
+    const hand = mk(`${side}Hand`, lo, 0, -0.17, 0.04);
+    const sx = side === 'right' ? 1 : -1;
+    const curl = (o, a) => o.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), a);
+    for (const [f, x, y, l1, l2] of [
+      ['Index', 0.033, 0.068, 0.030, 0.024], ['Middle', 0.011, 0.072, 0.034, 0.026],
+      ['Ring', -0.011, 0.071, 0.030, 0.024], ['Little', -0.032, 0.064, 0.024, 0.020]]) {
+      const p = mk(`${side}${f}Proximal`, hand, sx * x, y, 0);
+      curl(p, 1.05);
+      const i = mk(`${side}${f}Intermediate`, p, 0, l1, 0);
+      curl(i, 0.9);
+      const d = mk(`${side}${f}Distal`, i, 0, l2, 0);
+      curl(d, 0.7);
+    }
+    const tp = mk(`${side}ThumbProximal`, hand, sx * 0.05, 0.015, 0.008);
+    curl(tp, 0.6);
+    const ti = mk(`${side}ThumbIntermediate`, tp, sx * 0.012, 0.024, 0);
+    curl(ti, 0.5);
+    mk(`${side}ThumbDistal`, ti, sx * 0.006, 0.018, 0);
+    hand.quaternion.copy(new THREE.Quaternion()
+      .setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI));
+  }
+  root.updateMatrixWorld(true);
+  return { root, nodes, danceRig: makeDanceRig(THREE, (b) => nodes[b] || null, FWD2) };
+}
+
+test('D4.1-2: forearm roll slew-limited through a fast wide raise; lock blends in over >= 0.25 s', () => {
+  const rig = makeTwistRig();
+  const node = (b) => rig.nodes[b] || null;
+  const st = { fingerRest: null };
+  const RAISE = 0.9;                          // s, like the capture entry
+  const T0W = 100;                            // fake wall clock (s)
+  // A FAST WIDE raise: the arm swings up while the wrist rolls about the
+  // live forearm axis (5.2 rad/s) — the Furina capture geometry where the
+  // thumb/middle lateral crossed zero mid-gate and the 180-deg candidate
+  // flip stepped the ring roll ~50 deg/frame at armW >= 0.9 (the scripted
+  // sweep reproduces that on this rig: ~34 deg/frame at the ww -> 1
+  // acquisition frame, t = RAISE).
+  const ROLL_K = 5.2;
+  const rolls = { left: [], right: [] };      // ring-style {t, aw, roll}
+  const lockedAt = { left: null, right: null };
+  const N = Math.ceil(3.0 / DT);
+  for (let f = 0; f < N; f++) {
+    const t = f * DT;
+    const aw = Math.min(1, t / RAISE);
+    const b = t / BEAT + 4.0;                 // wiggle live on the beat
+    const p = {
+      armW: aw, armSway: 0.05 * Math.sin(Math.PI * 2 * b / 4),
+      armWig: { y: 0.16 * Math.sin(Math.PI * 2 * b + 1.1),
+        z: 0.16 * Math.sin(Math.PI * 2 * b) },
+      elbowFlex: { left: 0.13 * (1 - Math.cos(Math.PI * 2 * b)),
+        right: 0.13 * (1 + Math.cos(Math.PI * 2 * b)) },
+    };
+    rig.root.updateMatrixWorld(true);
+    applyDanceArms(THREE, rig.danceRig, node, 'hands_up_sway', p, st);
+    rig.root.updateMatrixWorld(true);
+    {                                          // scripted wrist roll sweep
+      const roll = ROLL_K * Math.min(t, 1.2);  // fast wide raise, then hold
+      for (const side of ['left', 'right']) {
+        const loN = rig.nodes[`${side}LowerArm`], handN = rig.nodes[`${side}Hand`];
+        const a = handN.getWorldPosition(new THREE.Vector3())
+          .sub(loN.getWorldPosition(new THREE.Vector3())).normalize();
+        const parentW = loN.parent.getWorldQuaternion(new THREE.Quaternion());
+        const Rl = parentW.clone().invert()
+          .multiply(new THREE.Quaternion().setFromAxisAngle(a, roll))
+          .multiply(parentW);
+        loN.quaternion.multiply(Rl);
+      }
+      rig.root.updateMatrixWorld(true);
+    }
+    applyDanceHandTwist(THREE, rig.danceRig, node, aw, st, T0W + t);
+    rig.root.updateMatrixWorld(true);
+    // ring freshness guard, mirroring index.html (__fr marks the frame the
+    // split was written on; a stale split must NOT feed the ring)
+    const twFr = (st.__twFr = (st.__twFr || 0) + 1);
+    if (st.lastTwistSplit) st.lastTwistSplit.__fr = twFr;
+    const sp = (st.lastTwistSplit && st.lastTwistSplit.__fr === st.__twFr)
+      ? st.lastTwistSplit : null;
+    if (!sp) continue;
+    for (const side of ['left', 'right']) {
+      const s2 = sp[side];
+      if (!s2 || s2.eL === null || s2.eL === undefined) continue;
+      rolls[side].push({ t, aw, roll: s2.eL + s2.lo });   // what index.html ringRoll reads
+      if (s2.locked && lockedAt[side] === null) lockedAt[side] = t;
+    }
+  }
+  for (const side of ['left', 'right']) {
+    const vals = rolls[side].filter((e) => e.aw >= 0.9);
+    assert.ok(vals.length > 30,
+      `${side}: only ${vals.length} raised frames — the raise never engaged the twist`);
+    let mx = 0, at = 0;
+    for (let i = 1; i < vals.length; i++) {
+      const d = Math.abs(vals[i].roll - vals[i - 1].roll);
+      if (d > mx) { mx = d; at = vals[i].t; }
+    }
+    assert.ok(mx <= 1.5 + 1e-9,
+      `${side}: forearm roll step ${mx.toFixed(1)}deg/frame at t=${at.toFixed(3)} `
+      + `(gate 1.5 incl. acquisition)`);
+    // blend-in duration: from lock acquisition until the roll HOLDS still
+    // (all later steps <= 0.2 deg) must be >= 0.25 s whenever the roll had
+    // to travel (>1 deg) to reach the held value.
+    if (lockedAt[side] !== null) {
+      const i0 = vals.findIndex((e) => e.t >= lockedAt[side] - 1e-9);
+      const target = vals[vals.length - 1].roll;
+      const need = Math.abs(vals[Math.max(i0, 0)].roll - target);
+      if (need > 1.0) {
+        let iSet = vals.length - 1;
+        for (let i = i0 + 1; i < vals.length; i++) {
+          if (vals.slice(i, i + 10).every((e) => Math.abs(e.roll - target) <= 0.2)
+              && i + 10 <= vals.length) { iSet = i; break; }
+        }
+        const dur = vals[iSet].t - vals[Math.max(i0, 0)].t;
+        assert.ok(dur >= 0.25 - 1e-9,
+          `${side}: lock blend settled in ${dur.toFixed(2)}s < 0.25s `
+          + `(travel ${need.toFixed(1)}deg)`);
+      }
+    }
+  }
+});

@@ -2628,7 +2628,9 @@ import { solveHopLegs } from './js/legs.js';
           // the arm weight — before the finger solve so the ray-vote reads
           // the rest hand.
           vrm.scene.updateMatrixWorld(true);
-          applyDanceHandTwist(THREE, rigD, danceNode, s.armW, danceStageSt);
+          // D4.1: pass the page clock (s) so the lock blend / roll slew
+          // advance on the real frame cadence (js/dance_d41.test.js).
+          applyDanceHandTwist(THREE, rigD, danceNode, s.armW, danceStageSt, now);
           // D4: ring/QA read the STAGE's own roll-from-rest split (the one
           // measurement with the continuous transport); __fr marks which
           // frame wrote it so a stale hands_up split never leaks into a
