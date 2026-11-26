@@ -37,7 +37,7 @@ const BPM = 112, BEAT = 60 / BPM;
 // Fixture = dance_d41.test.js's makeTwistRig (palms rotated PI at rest, so
 // the raised solve is a REAL ~180-deg-candidate twist) + optional `spun`
 // rest frame (the "180-deg remainder" regime the D4.1 child reported).
-function makeRig({ spun = false } = {}) {
+export function makeRig({ spun = false } = {}) {
   const root = new THREE.Object3D();
   const nodes = {};
   const mk = (name, parent, x, y, z) => {
@@ -97,7 +97,7 @@ const resetRig = (t2) => {
 };
 
 // ground-truth probes (world finger landmarks, twist-test ported)
-function palmWorld(nodes, side) {
+export function palmWorld(nodes, side) {
   const w = (b) => nodes[b].getWorldPosition(new THREE.Vector3());
   const wrist = w(`${side}Hand`);
   const aR = w(`${side}IndexProximal`), bR = w(`${side}LittleProximal`);
@@ -127,8 +127,8 @@ function thumbOut(nodes, t2, side) {
 // seg: 0.9 s raise (armW 0->1, wig on the beat, like the capture entry)
 //      + `hold` s steady raised sway.  gap: the page stops calling entirely
 // (armMode null mid-crossfade) and the arms ride the base layer (rest here).
-function runLifecycle(t2, { hz = 60, hold = 1.6, gap = 1.5, gapCalls = false,
-  passMode = false, nowStart = 100 } = {}) {
+export function runLifecycle(t2, { hz = 60, hold = 1.6, gap = 1.5, gapCalls = false,
+  passMode = false, nowStart = 100, drift = 0, trace = null, postHold = null } = {}) {
   const node = (b) => t2.nodes[b] || null;
   const st = { fingerRest: null };
   const dt = 1 / hz;
@@ -150,8 +150,23 @@ function runLifecycle(t2, { hz = 60, hold = 1.6, gap = 1.5, gapCalls = false,
       elbowFlex: { left: 0.13 * (1 - Math.cos(Math.PI * 2 * b)),
         right: 0.13 * (1 + Math.cos(Math.PI * 2 * b)) },
     };
+    // D4.2-6/7: the groove of a LONG hold keeps evolving after the twist
+    // locked (jahoda capture: palm dot-forward 0.99 -> 0.50 across 25 s
+    // with the roll ring frozen). Injected AFTER applyDanceArms rewrote the
+    // arm bones: a slow axial rotation of the whole arm about the CURRENT
+    // elbow->wrist axis — shoulder internal rotation, the drift that turns
+    // the palm side-on and that ONLY a roll re-aim can recover (a tilt
+    // drift would be unrecoverable by roll for BOTH old and fixed code).
     t2.root.updateMatrixWorld(true);
     applyDanceArms(THREE, t2.rig, node, 'hands_up_sway', p, st);
+    if (drift && holdT >= 0) {
+      const d = drift * Math.min(1, holdT / 12);
+      for (const side of ['left', 'right']) {
+        t2.nodes[`${side}UpperArm`].quaternion.premultiply(
+          new THREE.Quaternion().setFromAxisAngle(
+            new THREE.Vector3(1, 0, 0), side === 'left' ? d : -d));
+      }
+    }
     t2.root.updateMatrixWorld(true);
     applyDanceHandTwist(THREE, t2.rig, node, aw, st, now,
       passMode ? 'hands_up_sway' : undefined);
@@ -182,6 +197,11 @@ function runLifecycle(t2, { hz = 60, hold = 1.6, gap = 1.5, gapCalls = false,
         }
         cur.lastRoll[side] = roll;
       }
+      if (trace && holdT >= 0 && Math.abs(holdT % 1) < dt * 0.5) {
+        const lk = sp?.[side]?.lock ?? st.twistLock?.[side];
+        trace.push([seg, +holdT.toFixed(2), side, +pf.toFixed(2),
+          lk ? +(lk.theta * 180 / Math.PI).toFixed(1) : null]);
+      }
       // REAL re-acquisition: locked transitions false -> true inside a
       // segment. A stale lock carried across the gap never transitions.
       const on = !!(sp?.[side]?.locked);
@@ -194,6 +214,7 @@ function runLifecycle(t2, { hz = 60, hold = 1.6, gap = 1.5, gapCalls = false,
     cur = { palm: { left: 9, right: 9 }, thumb: { left: -9, right: -9 },
       n: 0, lastRoll: {} };
     for (let f = 0; f * dt < hold; f++) call(segIdx, 1, RAISE / BEAT + 4 + f * dt / BEAT + segIdx * 32, f * dt);
+    if (postHold && segIdx === 0) postHold(st, t2, call, dt);
     segs.push(cur);
     cur = null;
     // gap: scheduler flips armMode; the page does NOT call the twist.
@@ -273,3 +294,93 @@ test('D4.2-4: ~180-deg remainder rest frame (spun) keeps palm forward across re-
   const res = runLifecycle(t2, { hz: 60 });
   assertHeldOrientation(res, 'spun rig');
 });
+
+// D4.2-6/7 (jahoda 34 s pinned capture): the acquired lock holds the roll
+// solved at the ACQUIRE pose while the groove keeps evolving for tens of
+// seconds — palm dot-forward decayed 0.99 -> 0.50 with the ring roll frozen
+// at the 35 cap: a frozen weld cannot keep a slowly turning arm palm-forward
+// forever. The lock must SLOWLY RE-AIM toward the live palm-forward direction
+// (rate-limited far below the beat, so the D4 anti-blip intent survives).
+// Fixture: the fake IK compensates any pose-level drift the instant it
+// appears (verified), so the stale-acquire condition is injected DIRECTLY:
+// the held theta/hand totals are offset 25 deg (what 25 s of groove drift
+// leaves behind), then the hold continues. Red without the re-aim: the palm
+// sits 25 deg off for the whole hold; green: recovers at <=6 deg/s and every
+// D4/D4.1 gate still holds at 60 AND 144 Hz.
+function staleRecover(st, t2, call, dt) {
+  const DEG = Math.PI / 180;
+  const azW = (side) => {
+    const h = t2.nodes[`${side}Hand`].getWorldPosition(new THREE.Vector3());
+    const e = t2.nodes[`${side}LowerArm`].getWorldPosition(new THREE.Vector3());
+    const ax = h.sub(e).normalize();
+    const p = palmWorld(t2.nodes, side);
+    const f = FWD.clone().addScaledVector(ax, -FWD.dot(ax)).normalize();
+    p.addScaledVector(ax, -p.dot(ax)).normalize();
+    return p.dot(f);
+  };
+  // continue the hold's own beat sequence (no phase teleport)
+  const bH = 0.9 / 0.536 + 4;
+  let f = 0;
+  const step = () => {
+    call(0, 1, bH + (1.6 + f * dt) / 0.536, 1.6 + f * dt);
+    f++;
+  };
+  for (let i = 0; i < 8; i++) step();
+  const out = { az0: {}, az1: {} };
+  for (const side of ['left', 'right']) {
+    const lk = st.twistLock[side];
+    const snap = { t: lk.theta, h: lk.h, x: lk.x };
+    const azPre = azW(side);
+    // the offset sign that ACTUALLY de-aims is per-side handed, not the
+    // sign of theta (measured: the +theta side barely moved on 'right')
+    let chosen = null;
+    for (const s2 of [lk.theta >= 0 ? 1 : -1, lk.theta >= 0 ? -1 : 1]) {
+      lk.theta = snap.t + 40 * DEG * s2;
+      lk.h = snap.h + 40 * DEG * s2;
+      lk.x = snap.x + 40 * DEG * s2 * (35 / 155);
+      for (let i = 0; i < 2; i++) step();
+      if (azPre - azW(side) >= 0.2) { chosen = s2; break; }
+      lk.theta = snap.t; lk.h = snap.h; lk.x = snap.x;
+    }
+    if (chosen === null) throw new Error(`${side}: neither offset sign de-aimed`);
+    for (let i = 0; i < 6; i++) step();
+    out.az0[side] = azW(side);
+  }
+  for (let i = 0; i * dt < 8; i++) step();
+  for (const side of ['left', 'right']) out.az1[side] = azW(side);
+  return out;
+}
+for (const hz of [60, 144]) {
+  test(`D4.2-${hz === 60 ? 6 : 7}: stale acquired roll re-aims palm forward (${hz} Hz)`, () => {
+    const t2 = makeRig();
+    let end = null;
+    let fired = false;
+    const res = runLifecycle(t2, {
+      hz, hold: 1.6, gap: 0.8,
+      postHold: (st, tt, call, dt) => {
+        if (fired) return;
+        fired = true;
+        end = staleRecover(st, tt, call, dt);
+      },
+    });
+    for (const side of ['left', 'right']) {
+      // re-aim must climb the azimuth back and land in the palm-forward
+      // band; the frozen-roll red control drifts DOWN (measured 0.45->0.37
+      // left), so a rising >= +0.15 delta plus the 0.6 floor is the
+      // mechanism's contract, not a lucky phase.
+      assert.ok(end.az1[side] >= 0.6,
+        `${hz}Hz stale acquire: ${side} palm azimuth-vs-forward `
+        + `${end.az1[side].toFixed(2)} never re-aimed back toward forward `
+        + '(owner: palms to camera)');
+      assert.ok(end.az1[side] >= end.az0[side] + 0.15,
+        `${hz}Hz stale acquire: ${side} azimuth ${end.az0[side].toFixed(2)} `
+        + `-> ${end.az1[side].toFixed(2)} over 8 s: the stale roll `
+        + 'must climb back')
+    }
+    assert.ok(res.maxRoll <= 35 + 1e-6,
+      `${hz}Hz re-aim: ring roll from rest reached ${res.maxRoll.toFixed(1)} deg > 35`);
+    assert.ok(res.maxStep <= 1.5 + 1e-6,
+      `${hz}Hz re-aim: ring roll step ${res.maxStep.toFixed(2)} deg/frame > 1.5 `
+      + '(re-aim must be a slide, never a blip)');
+  });
+}

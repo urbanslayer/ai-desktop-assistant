@@ -2690,8 +2690,8 @@ import { solveHopLegs } from './js/legs.js';
               ? (danceHandLatRest[side] > 0 ? 1 : -1)
               : (side === 'left' ? 1 : -1);
             const qh = hn.getWorldQuaternion(new THREE.Quaternion());
-            const pw = (geo.curlPalm || geo.probeN || geo.normal).clone().applyQuaternion(qh);
-            if (!geo.curlPalm && !(geo.vote ?? 0)) {
+            const pw = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh);
+            if (!geo.curlPalm) {
               // sign-tied normal: same real-hand invariant fix as d2/qa
               const hb = hn.getWorldPosition(new THREE.Vector3());
               const endW = (cands) => {
@@ -3068,8 +3068,8 @@ import { solveHopLegs } from './js/legs.js';
                 const handN2 = danceNode(side + 'Hand');
                 if (geo && handN2 && hl > 1e-6) {
                   const qh2 = handN2.getWorldQuaternion(new THREE.Quaternion());
-                  const pw = (geo.curlPalm || geo.probeN || geo.normal).clone().applyQuaternion(qh2);
-                  if (!geo.curlPalm && !(geo.vote ?? 0)) {
+                  const pw = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh2);
+                  if (!geo.curlPalm) {
                     // sign-tied normal (same fix as applyDanceHandTwist):
                     // orient by the real-hand invariant pw . (thumb x finger)
                     // has sign -sideSign in the world frame.

@@ -1390,6 +1390,55 @@ def evaluate_dance_gates(outdir, rig=None):
             d4_fails.append(f"{d4tag}: {snm} forearm roll {mxr:.1f}deg > 35 (60Hz)")
         if mxj > 1.5 + eps:
             d4_fails.append(f"{d4tag}: {snm} roll step {mxj:.1f}deg/frame > 1.5")
+    # ── D4.2 orientation series: the shot gates sample ~12 frames and the
+    # palms-out/thumb-medial regression hid in the held segment between
+    # them. Gate EVERY ring frame of every held segment (armW >= 0.99)
+    # after the >= 0.25 s blend-in: palm . forward >= 0.6 (which also
+    # excludes the side-on |palm.fwd| < 0.5 failure) and the signed thumb
+    # side >= 0 (positive = toward the head, docs/DANCE.md D2.1/D4.2).
+    runs, cur = [], []
+    for e in ring:
+        if (e.get("aw") or 0) >= 0.99 and e.get("pfl") is not None:
+            cur.append(e)
+        else:
+            if cur:
+                runs.append(cur)
+            cur = []
+    if cur:
+        runs.append(cur)
+    for run in runs:
+        t0 = run[0]["t"]
+        held = [e for e in run if e["t"] - t0 >= 0.25 - 1e-9]
+        if len(held) < 30:
+            continue
+        row4 = per_move.setdefault(d4tag, _d4row())
+        for sk, snm in (("pfl", "left"), ("pfr", "right")):
+            vals = [e[sk] for e in held if e.get(sk) is not None]
+            if len(vals) < 30:
+                continue
+            mn = min(vals)
+            row4["palmFwdMin60"] = (round(mn, 3)
+                                    if snm == "left"
+                                    else row4.get("palmFwdMin60"))
+            row4["palmFwdMin60R"] = round(mn, 3) if snm == "right" \
+                else row4.get("palmFwdMin60R")
+            if mn < 0.6 - eps:
+                d4_fails.append(f"{d4tag}: {snm} palm-forward min "
+                                f"{mn:.2f} < 0.6 across held segment "
+                                f"(t={t0:.1f}s, {len(vals)} frames)")
+        for sk, snm in (("tsl", "left"), ("tsr", "right")):
+            vals = [e[sk] for e in held if e.get(sk) is not None]
+            if len(vals) < 30:
+                continue
+            mn = min(vals)
+            row4["tsMin60"] = (round(mn, 3) if snm == "left"
+                               else row4.get("tsMin60"))
+            row4["tsMin60R"] = round(mn, 3) if snm == "right" \
+                else row4.get("tsMin60R")
+            if mn < -eps:
+                d4_fails.append(f"{snm} thumb side min {mn:.2f} < 0 "
+                                f"(outward) across held segment "
+                                f"(t={t0:.1f}s, {len(vals)} frames)")
     if d4_fails:
         print(f"[dance-d4] series-FAILS {d4_fails}")
     fails += len(d4_fails)
@@ -2717,11 +2766,18 @@ def main():
         elif args.dance_move:
             # dance off again at 20 s so the run also carries a REST frame
             # (the contact sheet's first column); the fixed --secs shots
-            # cover pre-on and post-off.
+            # cover pre-on and post-off. D4.2: a long pinned run (secs past
+            # 20 s — the D3 gate wants 10 worn bars ~ 21 s of groove) waits
+            # for the last shot + 2 s before the off, or the schedule and
+            # the D3 gate contradict each other. Scheduling only; the gates
+            # are untouched.
+            _last = max((float(x) for x in str(args.secs).split(',') if x.strip()),
+                        default=0.0)
+            _off_at = max(20.0, _last + 2.0)
             Handler.queue = [_on,
-                             (20.0, {"type": "command",
-                                     "cmd": 'dance:state ' + json.dumps(
-                                         {"on": False, "bpm": 112})})]
+                             (_off_at, {"type": "command",
+                                        "cmd": 'dance:state ' + json.dumps(
+                                            {"on": False, "bpm": 112})})]
         else:
             Handler.queue = [_on,
                              (12.0, {"type": "status", "state": "speaking"}),
