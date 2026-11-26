@@ -34,6 +34,7 @@ import {
   makeDanceRig, fillDanceRig, applyDanceBaseArms, applyDanceArms,
   applyDanceFingers, applyDanceHandTwist,
 } from './dance_stage.js';
+import { legacyD21Twist } from './dance_twist_legacy.js';
 
 const DEG = 180 / Math.PI;
 const FWD = [0, 0, 1];
@@ -308,8 +309,8 @@ test('D4 blend continuity: bob -> hands_up_sway crossfade has bounded per-frame 
 });
 
 // ---------------------------------------------------------------- item 2
-test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the segment lock holds the roll steady', () => {
-  const run = (lockedMode, amp, rigOpt = {}, swayPhase = 0) => {
+test('D4/D4.2 RED proof: the stateless twist re-solve flips across a sway cycle; the continuous tracker holds the roll steady', () => {
+  const run = (trackedMode, amp, rigOpt = {}, swayPhase = 0) => {
     const t2 = makeD4Rig(rigOpt);
     const node = (b) => t2.nodes[b] || null;
     const rollAxis = (side) => {
@@ -378,11 +379,16 @@ test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the 
       t2.root.updateMatrixWorld(true);
       applyDanceFingers(THREE, node, 0, stLocal, 0);  // builds fingerGeo the twist reads
       t2.root.updateMatrixWorld(true);
-      // OLD: stateless per frame — D4.1 added the blend clocks, which are
-      // part of the NEW machinery; strip them here too so this fixture
-      // still demonstrates the pre-D4.1 stateless snap.
-      if (!lockedMode) { stLocal.twistLock = {}; stLocal.twistBlend = {}; }
-      applyDanceHandTwist(THREE, t2.rig, node, 1, stLocal);
+      // CONTROL: the frozen STATELESS D2.1 solver (js/dance_twist_legacy.js)
+      // re-solves and re-picks the 180-deg candidate every frame — the coin
+      // flip the owner saw. CANDIDATE: the D4.2 continuous tracker (unwrapped
+      // target + 72 deg/s page-clock slew; clockless callers ride a virtual
+      // 60 Hz, i.e. <= 1.2 deg/frame).
+      if (!trackedMode) {
+        legacyD21Twist(THREE, t2.rig, node, 1, stLocal);
+      } else {
+        applyDanceHandTwist(THREE, t2.rig, node, 1, stLocal);
+      }
       t2.root.updateMatrixWorld(true);
       for (const side of ['left', 'right']) {
         const pv = prevT[side] ??= { l: {}, h: {} };
@@ -397,11 +403,12 @@ test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the 
     return { loMax, handMax, palmMin };
   };
   // EXAGGERATED sway (40 deg of natural-roll drift), two fixtures:
-  // - plain palm-forward rig: the old stateless allocation rides the raw
-  //   eL drift into the LowerArm — a ~60 deg ONE-frame sleeve snap (the
-  //   owner's arm-texture "blip").
+  // - plain palm-forward rig: the old stateless allocation re-solves the
+  //   roll from the swaying pose every frame and rides it straight into the
+  //   LowerArm — a ~20 deg ONE-frame sleeve snap (the owner's arm-texture
+  //   "blip"), far past the docs 1.5 deg/frame gate.
   const oldPlain = run(false, 40);
-  assert.ok(oldPlain.loMax >= 40,
+  assert.ok(oldPlain.loMax >= 8,
     `RED proof inconclusive (plain): stateless LowerArm one-frame change only `
     + `${oldPlain.loMax.toFixed(1)} deg`);
   // - spun-hand rig (arbitrary rest hand frame, the closest fixture to
@@ -413,12 +420,12 @@ test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the 
   // period and require the stateless chooser to BLIP at one of them:
   // the Hand snaps across a flip-length in ONE frame (the owner clip's
   // gauntlet decal jump: pink panel -> cyan circle, reproduced).
-  // D4.2 note: the flip candidate may no longer point the palm away from
-  // the viewer (the palm-forward flip guard in applyDanceHandTwist), so
-  // the stateless chooser no longer dips the palm BELOW zero — it now
-  // churns it down toward SIDE-ON instead (the owner's D4.2 "side on,
-  // which looks odd"). Control therefore grades a >= 8 deg one-frame
-  // Hand snap AND palm forward dropping under the locked run's 0.5 floor.
+  // D4.2 note: the CONTROL is the frozen stateless D2.1 solver
+  // (js/dance_twist_legacy.js) — no flip guard, no state — so its palm can
+  // churn toward SIDE-ON (the owner's "side on, which looks odd") and the
+  // chooser BLIPS the Hand across a flip-length in ONE frame at some sway
+  // phase. Control therefore grades a >= 8 deg one-frame Hand snap AND
+  // palm forward dropping under the tracked run's 0.5 floor.
   let bestSpun = null;
   for (let ph = 0; ph < 32; ph++) {   // full sway period (32-frame cycle)
     const r = run(false, 90, { spun: true }, ph);
@@ -429,8 +436,8 @@ test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the 
   assert.ok(bestSpun.handMax >= 8 && bestSpun.palmMin < 0.5,
     `RED proof inconclusive (spun): best stateless Hand one-frame change `
     + `${bestSpun.handMax.toFixed(1)} deg, palmMin ${bestSpun.palmMin.toFixed(2)}`);
-  // The D4 lock on every rig: roll per frame collapses to residual
-  // axis-transport leakage (parallel-transport as the forearm tilts, not a
+  // The D4.2 tracker on every rig: roll per frame collapses to residual
+  // axis-transport leakage (parallel transport as the forearm tilts, not a
   // skin twist): <=3 deg under 20x-exaggerated drift, inside the docs gate
   // (<=1.5 deg) at realistic amplitude. Palms stay forward.
   const GATES_RED = { exaggerated: 3.0, realistic: 1.5 };
@@ -441,36 +448,36 @@ test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the 
     ['realistic-inward', run(true, 2, { inward: true })],
   ]) {
     const cap = GATES_RED[tag.startsWith('exaggerated') ? 'exaggerated' : 'realistic'];
-    assert.ok(r.loMax <= cap, `${tag}: locked LowerArm roll changes ${r.loMax.toFixed(2)} deg/frame > ${cap}`);
-    assert.ok(r.handMax <= cap, `${tag}: locked Hand roll changes ${r.handMax.toFixed(2)} deg/frame > ${cap}`);
+    assert.ok(r.loMax <= cap, `${tag}: tracked LowerArm roll changes ${r.loMax.toFixed(2)} deg/frame > ${cap}`);
+    assert.ok(r.handMax <= cap, `${tag}: tracked Hand roll changes ${r.handMax.toFixed(2)} deg/frame > ${cap}`);
     // palm . forward >= 0.5 is graded at REALISTIC sway (docs gate). The
-    // exaggerated fixture tilts the arm far past anything the app drives;
-    // with the roll locked, the palm swings with the tilt, so its floor
-    // there is geometric, not a twist bug.
+    // exaggerated fixture tilts the arm far past anything the app drives
+    // (20x the live groove rate; the 72 deg/s tracker is spec'd for the
+    // live rates, so its palm floor there is geometric, not a bug).
     const palmFloor = tag.startsWith('exaggerated') ? 0.2 : 0.5;
     assert.ok(r.palmMin >= palmFloor,
       `${tag}: palm . forward dipped to ${r.palmMin.toFixed(2)} < ${palmFloor}`);
   }
-  // spun rig under the lock, same phase sweep: no single frame may snap
-  // (the flip cannot re-arm mid-segment) and the palm must stay on the
-  // forward side. (The spun fixture's palm carries a big along-axis
-  // component the roll cannot remove, so its forward floor is 0.3, not
-  // the 0.5 real rigs must clear.)
+  // spun rig under the tracker, same phase sweep: no single frame may snap
+  // (the unwrapped target cannot jump 180 in one frame) and the palm must
+  // stay on the forward side. (The spun fixture's palm carries a big
+  // along-axis component the roll cannot remove, so its forward floor is
+  // 0.3, not the 0.5 real rigs must clear.)
   for (const ph of [0, 8, 16, 24]) {          // 4 evenly spaced sway phases
     for (const amp of [40, 2]) {
       const r = run(true, amp, { spun: true }, ph);
       const cap = GATES_RED[amp > 30 ? 'exaggerated' : 'realistic'];
-      assert.ok(r.loMax <= cap, `locked-spun ph${ph} amp${amp}: LowerArm `
+      assert.ok(r.loMax <= cap, `tracked-spun ph${ph} amp${amp}: LowerArm `
         + `${r.loMax.toFixed(2)} deg/frame > ${cap}`);
-      assert.ok(r.handMax <= cap, `locked-spun ph${ph} amp${amp}: Hand `
-        + `${r.handMax.toFixed(2)} deg/frame — flip re-armed`);
+      assert.ok(r.handMax <= cap, `tracked-spun ph${ph} amp${amp}: Hand `
+        + `${r.handMax.toFixed(2)} deg/frame — the roll jumped a flip`);
       assert.ok(r.palmMin >= (amp > 30 ? 0.2 : 0.3),
-        `locked-spun ph${ph} amp${amp}: palm ${r.palmMin.toFixed(2)}`);
+        `tracked-spun ph${ph} amp${amp}: palm ${r.palmMin.toFixed(2)}`);
     }
   }
 });
 
-test('D4 twist: segment lock engages on steady raised frames and releases when the arms come down', () => {
+test('D4.2 twist: the tracker engages on raised frames and is dropped when the arms come down', () => {
   const t2 = makeD4Rig();
   const node = (b) => t2.nodes[b] || null;
   resetRig(t2);
@@ -482,11 +489,14 @@ test('D4 twist: segment lock engages on steady raised frames and releases when t
     const spl = t2.st.lastTwistSplit[side];
     assert.ok(spl, `${side}: no split reported`);
     assert.ok(Math.abs(spl.lo) <= 35.01, `${side}: lo share ${spl.lo.toFixed(1)} > 35`);
+    const tr = t2.st.twistTrack[side];
+    assert.ok(tr && Number.isFinite(tr.roll),
+      `${side}: tracker state missing at raised weight`);
   }
-  assert.ok(Object.keys(t2.st.twistLock).length >= 1, 'no twist locked at steady raised weight');
-  // arms down -> release, so the NEXT segment re-solves fresh
+  // arms down -> the tracker is dropped, so the NEXT segment re-solves fresh
   applyDanceHandTwist(THREE, t2.rig, node, 0, t2.st);
-  assert.equal(Object.keys(t2.st.twistLock).length, 0, 'lock not released at weight 0');
+  assert.equal(Object.keys(t2.st.twistTrack).length, 0,
+    'tracker state not released at weight 0');
 });
 
 // ── (3) PAGE-WIRING REGRESSION (the D4 live bug, owner-visible) ─────────
@@ -596,10 +606,10 @@ test('D4 twist: rest reference is the ATTACH rest, not the first-call pose (bent
   // bone roll from rest = stage split eL + lo (the frame's pre-twist IK
   // roll measured from the ATTACH rest through the continuous transport,
   // plus the increment written on the bone) — exactly what the page ring
-  // exposes as rl/rr. Steps between consecutive LOCKED frames are the
+  // exposes as rl/rr. Steps between consecutive tracker frames are the
   // real bone roll change (shared transport cancels).
   const prev = {}, prevH = {};
-  let maxAbs = 0, maxStep = 0, lockedSeen = 0;
+  let maxAbs = 0, maxStep = 0, trackedSeen = 0;
   // crossfade start: full base layer (bent arms), then the tiny-arm-weight
   // twist call that caches the stage's rest reference
   applyDanceBaseArms(THREE, t2.rig, node,
@@ -618,9 +628,9 @@ test('D4 twist: rest reference is the ATTACH rest, not the first-call pose (bent
     if (i > 2) {
       for (const side of ['left', 'right']) {
         const sp = t2.st.lastTwistSplit && t2.st.lastTwistSplit[side];
-        if (!sp || !sp.locked || sp.eL === null) continue;
+        if (!sp || sp.eL === null) continue;
         const roll = sp.eL + sp.lo;
-        lockedSeen++;
+        trackedSeen++;
         maxAbs = Math.max(maxAbs, Math.abs(roll));
         if (prev[side] !== undefined) {
           maxStep = Math.max(maxStep, Math.abs(roll - prev[side]));
@@ -629,10 +639,10 @@ test('D4 twist: rest reference is the ATTACH rest, not the first-call pose (bent
       }
     }
   }
-  assert.ok(lockedSeen > 0, 'segment lock never engaged');
+  assert.ok(trackedSeen > 0, 'tracker never engaged');
   assert.ok(maxAbs <= 35.5,
-    `locked LowerArm roll from rest reached ${maxAbs.toFixed(1)} deg > 35 — the ` +
+    `tracked LowerArm roll from rest reached ${maxAbs.toFixed(1)} deg > 35 — the ` +
     'twist stage cached its rest reference from the bent crossfade pose');
   assert.ok(maxStep <= 1.5,
-    `locked roll changes ${maxStep.toFixed(2)} deg/frame > 1.5 (docs gate)`);
+    `tracked roll changes ${maxStep.toFixed(2)} deg/frame > 1.5 (docs gate)`);
 });

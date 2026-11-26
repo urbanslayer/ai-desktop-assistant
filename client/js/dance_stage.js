@@ -896,12 +896,14 @@ function measureHandFingers(THREE, node, side, st) {
  *   midline instead.
  *
  * The angle is ALLOCATED (D4 item 2): the LowerArm total roll from rest is
- * capped at 35 deg, the rest goes to the Hand, a constant cosmetic humeral
- * roll, and dedicated twist bones when the rig has any; the whole choice is
- * LOCKED once per hands_up_sway segment so it never re-solves mid-sway.
+ * capped at 35 deg, the rest goes to the Hand, a rate-limited cosmetic humeral
+ * roll, and dedicated twist bones when the rig has any. Since D4.2 the
+ * total is a CONTINUOUS TRACKER (docs "Reviewer decision"): the target roll
+ * is unwrapped to the branch nearest the current one and slewed at
+ * <= 72 deg/s on the page clock — no per-segment lock, no re-aim.
  * Each part is blended from the current pose by the arm weight `w`; at
- * w -> 0 the lock is released (arm bones belong to the arm solve / motion's
- * exact-rest reset). The caller must have updated the world matrices after
+ * w -> 0 the tracker is dropped (arm bones belong to the arm solve /
+ * motion's exact-rest reset). The caller must have updated the world matrices after
  * applyDanceArms, and must call this BEFORE applyDanceFingers so the
  * ray-vote measures the rest hand.
  */
@@ -931,47 +933,36 @@ function findArmTwistBones(node, side) {
 export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = undefined) {
   const ww = clamp(w || 0, 0, 1);
   if (!rig?.arms || !st) return false;
-  // D4.2 (owner live after D4+D4.1: "her hands are not orientated correctly,
-  // as in they are the wrong way round, her thumbs should be inside"): the
-  // release below only fires when the page still CALLS us with ww ~ 0, but
-  // the real lifecycle stops calling the moment dance.js's crossfade flips
-  // armMode to null (armW is still ~0.5 on that frame). The segment lock
-  // then survives every gap, and the next raise cancels its holds against a
-  // parallel-transport weld that jumped across the untracked gap on
-  // setFromUnitVectors' fallback axis — a random rotation added to every
-  // cancel. Measured on jahoda.vrm under the real scheduler: palm dot-forward
-  // MIN per held segment 0.57 -> 0.01 -> -0.31 (segment 3 = the owner's view).
-  // So: drop the segment state whenever the caller left for another armMode,
-  // or the driving clock jumped (tab stall / resume) — the next raise then
-  // re-solves palm-forward + thumb-medial fresh, exactly like D2.1 did.
+  const nowS = Number.isFinite(now) ? now
+    : (st.__twistVirt = (st.__twistVirt ?? 0) + 1 / 60);   // clockless drivers: virtual 60 Hz
+  // Lifecycle hygiene (kept from D4.2): an armMode change or a stalled/resumed
+  // clock means the arm moved UNTRACKED — drop the tracker and the weld
+  // reference so the next raise re-solves palm-forward + thumb-medial fresh
+  // (the owner's "wrong way round from the second segment on" rode exactly
+  // such an untracked gap into stale state).
   {
-    const nowS = Number.isFinite(now) ? now
-      : (st.__twistVirt = (st.__twistVirt ?? 0) + 1 / 60);
     const m = mode === null ? null
       : (mode === undefined ? undefined : String(mode));
     const modeSw = st.__twistMode !== undefined && m !== undefined && m !== st.__twistMode;
     const clockGap = st.__twistLastCall !== undefined && nowS - st.__twistLastCall > 0.15;
-    if ((modeSw || clockGap) && (st.twistLock || st.twistBlend || st.armTwistRest)) {
-      st.twistLock = {};
-      st.twistBlend = {};
+    if ((modeSw || clockGap) && (st.twistTrack || st.armTwistRest)) {
+      st.twistTrack = {};
       st.armTwistRest = {};
     }
     if (m !== undefined || st.__twistMode === undefined) st.__twistMode = m ?? null;
     st.__twistLastCall = nowS;
   }
   if (ww <= 1e-3) {
-    // D4 (docs "Round D4" item 2, owner clip 2026-11-25: the gauntlet decal
-    // BLIPPED once per 2 beats because the 180-deg candidate selection below
-    // re-solved from the swaying pose and flipped). Segment ended -> drop
-    // the lock so the NEXT hands_up_sway segment solves the twist fresh.
-    if (st.twistLock) st.twistLock = {};
-    if (st.twistBlend) st.twistBlend = {};      // D4.1: and the blend clocks
+    // Arms down: the arm solve / motion's exact-rest reset owns the bones.
+    // Drop the tracker so the NEXT hands_up_sway segment re-solves fresh.
+    if (st.twistTrack) st.twistTrack = {};
     return false;
   }
   if (!st.fingerRest) st.fingerRest = new Map();
   if (!st.fingerGeo) st.fingerGeo = new Map();
   const F = norm([rig.fwd[0], 0, rig.fwd[2]]);
   const Lv = leftUnit(F);
+  if (!st.twistTrack) st.twistTrack = {};
   let any = false;
   for (const side of ['right', 'left']) {
     const arm = rig.arms[side];
@@ -986,56 +977,73 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
     if (!geo) continue;                          // no fingers: keep rest hand
     const E = loN.getWorldPosition(new THREE.Vector3());
     const W = handN.getWorldPosition(new THREE.Vector3());
-    const a = W.sub(E);
+    // three.js Vector3.sub() MUTATES its receiver: roll about a CLONE or
+    // every later W use sees the elbow->wrist delta (the D4.2 alias bug).
+    const a = W.clone().sub(E);
     if (a.lengthSq() < 1e-10) continue;
     a.normalize();                               // live forearm axis (up)
     const qh = handN.getWorldQuaternion(new THREE.Quaternion());
     const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
-    // palm-side normal: the curl-derived one when the geometry supports it
-    // (robust on flat-handed rigs), else the ray-voted rest normal with the
-    // real-hand identity sign fix below (D4.2: the fix now runs whenever
-    // the identity is DECISIVE, not only on a tied vote — on jahoda the
-    // gauntlet roots tie/mis-vote the sign and only the thumb/finger
-    // invariant says which side is the palm; js/dance_d42.test.js).
-    const palmN0 = geo.curlPalm || geo.normal;
-    let palmN = palmN0;
-    if (!geo.curlPalm) {
-      // Ray-vote tied at 0 and no curl: the normal's SIGN is unknown. A real
-      // hand satisfies palmN . (thumbVec x fingerVec) with sign -sideSign
-      // (left hand -1, right +1 — the mirror flips it), so the thumb/finger
-      // tips fix the side without any per-rig constant.
-      const endOfT = (base) => {
-        for (const sfx of ['Distal', 'Intermediate', 'Proximal']) {
-          const n2 = node(`${side}${base}${sfx}`);
-          if (n2) return n2.getWorldPosition(new THREE.Vector3()).sub(W);
+    // ── ATTACH-TIME palm side (docs "Reviewer decision (design)") ──────
+    // The thumb side is decided ONCE from the rig's rest geometry and kept:
+    // the curl-derived palm normal when present (its sign is physics by
+    // construction — fingers curl toward the palm — and it survives
+    // flat-handed rigs where the root-plane ray-vote ties or mis-votes:
+    // jahoda ties, furina mis-votes, measured in capture), else the
+    // ray-voted rest normal tied to the anatomical side by the real-hand
+    // invariant palmN . (thumb x finger) = -sideSign (left hand -1, right
+    // +1; the triple product is rotation-invariant, so it is measured in
+    // the hand-LOCAL frame from rest finger positions). No per-frame sign
+    // choice, no 180-deg candidate vote — the D2.1 coin flip is gone.
+    if (!geo.palmLocal) {
+      const palmN0 = (geo.curlPalm || geo.normal).clone();
+      if (!geo.curlPalm) {
+        const hw0 = handN.getWorldPosition(new THREE.Vector3());
+        const invH = handN.getWorldQuaternion(new THREE.Quaternion()).invert();
+        const endL = (cands) => {
+          for (const c of cands) {
+            const n2 = node(`${side}${c}`);
+            if (n2) return n2.getWorldPosition(new THREE.Vector3())
+              .sub(hw0).applyQuaternion(invH);
+          }
+          return null;
+        };
+        const tV = endL(['ThumbDistal', 'ThumbIntermediate', 'ThumbProximal']);
+        const fV = endL(['MiddleDistal', 'MiddleIntermediate', 'MiddleProximal',
+          'RingProximal', 'IndexProximal']);
+        if (tV && fV) {
+          const tri = tV.cross(fV).dot(palmN0);
+          if (Math.abs(tri) > 1e-6 && Math.sign(tri) === sgnS) palmN0.negate();
         }
-        return null;
-      };
-      const tV = endOfT('Thumb');
-      const fV = endOfT('Middle') || endOfT('Ring') || endOfT('Index');
-      if (tV && fV) {
-        const nw = palmN0.clone().applyQuaternion(qh);
-        const tri = tV.clone().cross(fV).dot(nw);
-        // world-frame invariant for real hands: sign = -sideSign.
-        if (Math.abs(tri) > 1e-6 && Math.sign(tri) === sgnS) palmN = palmN0.clone().negate();
       }
+      geo.palmLocal = palmN0.toArray();
+      arm.palmRestLocal = geo.palmLocal;         // stored on the rig (docs)
     }
+    const palmN = new THREE.Vector3().fromArray(geo.palmLocal);
     const perp = (v) => v.sub(a.clone().multiplyScalar(v.dot(a)));
-    // primary: roll the (curl/ray-derived) palm normal onto the measured forward
+    // ── the UNIQUE per-frame target: the roll about the forearm axis that
+    // carries the (attach-fixed) palm normal onto the measured landmark
+    // forward — palm forward + thumb medial is one orientation, not a
+    // choice between two. Where the palm normal sits ON the forearm axis
+    // (twist cannot see it), the thumb side (rest thumb root rel. to the
+    // middle root) steers toward the body midline instead — also unique.
     let from = perp(palmN.clone().applyQuaternion(qh));
     let to = perp(new THREE.Vector3(F[0], F[1], F[2]));
     const mR = geo.roots?.Middle || geo.roots?.Ring || geo.roots?.Index;
     const tR = geo.roots?.Thumb || null;
     if (from.lengthSq() < 0.02 && tR && mR) {
-      // palm normal along the forearm axis: twist cannot see it — steer the
-      // thumb side (thumb root from the middle root) toward the midline
       const Tw = tR.clone().sub(mR).applyQuaternion(qh);
       from = perp(Tw);
       to = perp(new THREE.Vector3(-sgnS * Lv[0], 0, -sgnS * Lv[2]));
     }
     if (from.lengthSq() < 1e-8 || to.lengthSq() < 1e-8) continue;
     from.normalize(); to.normalize();
-    // D2.1 DIAG (capture-time): is the ray-voted cached normal anatomically
+    // THREE cross MUTATES its receiver: take the dot first.
+    const tCos = from.dot(to);
+    const tSin = from.clone().cross(to).dot(a);
+    const thetaTgt = Math.atan2(tSin, tCos);
+    if (!Number.isFinite(thetaTgt)) continue;
+    // (D2.1 DIAG, capture-time): is the attach-time normal anatomically
     // the PALM side? The triple product (wrist->thumbTip) .
     // ((wrist->middleTip) x normal) has a fixed sign per handedness; compare
     // it against the side's rest sideSign. vote = the measure-time ray-vote
@@ -1043,7 +1051,7 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
     if (!st.twistDbg) st.twistDbg = {};
     {
       const chOf = (want, alts) => geo.chains.find((c) => c.finger === want)
-        || (alts || []).map((a) => geo.chains.find((c) => c.finger === a))
+        || (alts || []).map((a2) => geo.chains.find((c) => c.finger === a2))
           .find(Boolean) || null;
       const tC = chOf('Thumb'), mC = chOf('Middle', ['Ring', 'Index']);
       const hw2 = handN.getWorldPosition(new THREE.Vector3());
@@ -1069,87 +1077,17 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
         nLocal: palmN.toArray().map((v) => +v.toFixed(2)),
       };
     }
-    // THREE cross MUTATES its receiver: take the dot first or atan2 sees a
-    // perpendicular pair and locks onto +-90 deg.
-    if (!st.twistLock) st.twistLock = {};
-    const lock = st.twistLock[side] || null;
-    const theta0 = Math.atan2(from.clone().cross(to).dot(a), from.dot(to));
-    if (st.twistDbg[side]) {
-      st.twistDbg[side].locked = lock ? 1 : 0;
-      st.twistDbg[side].theta0 = +(lock ? lock.theta : theta0).toFixed(3);
-    }
-    if (!Number.isFinite(theta0) || Math.abs(theta0) < 1e-4) {
-      if (!lock) continue;                       // nothing to do AND nothing locked
-    }
-    // D4 item 2 (owner clip 2026-11-25): the candidate chooser below is
-    // STATELESS — it re-decides from the swaying raised pose every frame, and
-    // when the thumb-vs-middle lateral crosses zero on the beat the 180 deg
-    // candidate flips and the gauntlet decal BLIPS one frame. Inside a
-    // hands_up_sway segment the twist is now chosen ONCE (locked at the first
-    // steady raised frame, released when the arms come down), so nothing can
-    // re-solve while the arms sway.
-    // D4.2: the candidate selection below runs on EVERY frame (not just
-    // unlocked ones) so the locked branch can refresh its holds when the
-    // weld guard re-anchors; the flip guard keeps it palm-forward +
-    // thumb-medial every time.
-    let thetaLive = theta0;
-    {
-      const endOf = (base) => {
-        for (const sfx of ['Distal', 'Intermediate', 'Proximal']) {
-          const n2 = node(`${side}${base}${sfx}`);
-          if (n2) return n2.getWorldPosition(new THREE.Vector3());
-        }
-        return null;
-      };
-      const tTip = endOf('Thumb');
-      const mTip = endOf('Middle') || endOf('Ring') || endOf('Index');
-      const Lw = new THREE.Vector3(Lv[0], 0, Lv[2]);
-      if (tTip && mTip && Lw.lengthSq() > 1e-8) {
-        Lw.normalize();
-        // SAME quantity the capture gate reads: thumb-tip minus middle-tip,
-        // lateral component, outward-positive. Both tips ride the twist as a
-        // rigid rotation about the forearm axis, so each candidate's value is
-        // the perpendicular part rotated by theta.
-        const D = perp(tTip.sub(mTip));
-        if (D.lengthSq() > 1e-6) {
-          const outOf = (th) => sgnS * D.clone()
-            .applyAxisAngle(a, th).dot(Lw);      // > 0: thumb outward
-          const dOut = outOf(thetaLive + Math.PI) - outOf(thetaLive);
-          if (st.twistDbg[side]) {
-            st.twistDbg[side].thumbSel = +dOut.toFixed(3);
-          }
-          if (dOut < -1e-3) {                    // flipped candidate wins…
-            // …D4.2 unless the flip points the palm AWAY from the viewer:
-            // the flip candidate may never be picked by the thumb target
-            // alone — palm-forward is the owner's primary read ("backs of
-            // the hands to the viewer" was the D2.1 complaint). Predict
-            // with the SAME normal the solve targets (palmN, sign-corrected
-            // above) — on gauntlet rigs the old vote-based geo.normal was
-            // anti-parallel to the true palm; palmN is now probe-consistent.
-            const pw = palmN.clone().applyQuaternion(qh);
-            const fv3 = new THREE.Vector3(F[0], 0, F[2]);
-            const pCur = pw.clone().applyAxisAngle(a, thetaLive).dot(fv3);
-            const pFlip = pw.clone().applyAxisAngle(a, thetaLive + Math.PI).dot(fv3);
-            if (!(pFlip <= 0 && pCur > pFlip)) {
-              thetaLive += Math.PI;
-              if (thetaLive > Math.PI) thetaLive -= 2 * Math.PI;
-            }
-          }
-        }
-      }
-    }
-    let theta = lock ? lock.theta : thetaLive;
-    if (Math.abs(theta) < 1e-4) continue;
-    // The arm IK's own natural forearm roll (eL/eH measured from the rest
-    // frame) feeds the allocation below. (D2.1 machinery, kept for D4.)
-    // D4: the LowerArm reference is the ATTACH-time rest the rig measured
-    // (rig.arms restWorldLower/restDirLower), NOT a snapshot of the first
-    // twist call: the page crossfades into a raised move with the D4 base
-    // layer still bending the arms, so the first call (arm weight ~1e-3)
-    // used to cache a BENT pose as "rest" — every roll-from-rest cancel
-    // then held lock.x against the wrong frame (~50 deg live on Jahoda,
-    // gate 35, and load-random with the crossfade phase). Only the hand
-    // frame (no attach measurement exists) keeps the first-call snapshot.
+    // The arm IK's own natural forearm/hand roll (eL/eH) from the ATTACH
+    // rest (rig.arms restWorldLower/restDirLower — NOT a first-call pose
+    // snapshot: the page crossfades with the D4 base layer still bending the
+    // arms), transported CONTINUOUSLY to the live forearm axis by parallel
+    // transport. A raised forearm sits ~antiparallel to the hanging rest
+    // axis, exactly where a one-shot setFromUnitVectors picks an arbitrary
+    // fallback axis; the one rest->live init transport happens on the first
+    // call (arm weight ~0, arm down, well-conditioned), later steps ride the
+    // small inter-frame arcs. The allocation cancels eL/eH every frame, so
+    // the BONES' world rolls follow the tracker only — sleeve skin never
+    // sees the IK sway.
     if (!st.armTwistRest) st.armTwistRest = {};
     let arRef = st.armTwistRest[side];
     if (!arRef) {
@@ -1169,22 +1107,9 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
         a0: ax0.toArray(), qL: restQ.toArray(), qH: qH0.toArray(), ax: bi,
       };
     }
-    // D4: CONTINUOUS parallel transport of the rest weld axis along the
-    // live forearm axis, not a one-shot rest->live arc. A raised forearm is
-    // ~antiparallel to the hanging rest axis, exactly where
-    // setFromUnitVectors picks an arbitrary fallback rotation axis — the
-    // one-shot transport made eL0/eH0 (and the lock cancel built on them)
-    // jump by tens of degrees a frame whenever the sway crossed the
-    // straight-up line, which is what the sleeve swim rode (and what made
-    // the same instant read 0.3 vs 50 deg on the page). One rest->live init
-    // transport happens on the first call (arm weight ~0, arm still down —
-    // far from the singularity), every later step is the small inter-frame
-    // arc. twL/twH are per bone-reference so both rolls share one advance.
     const weldV = () => new THREE.Vector3(
       arRef.ax === 0 ? 1 : 0, arRef.ax === 1 ? 1 : 0, arRef.ax === 2 ? 1 : 0);
     const measureLH = () => {
-      let resolve = false;
-      let stepDbg = null; let jumpDbg = null;
       const initWeld = () => {
         const qt = new THREE.Quaternion().setFromUnitVectors(
           new THREE.Vector3(...arRef.a0).normalize(), a);
@@ -1197,47 +1122,19 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
       };
       if (!arRef.twL || !arRef.twH) {
         initWeld();
+      } else if (new THREE.Vector3(...arRef.pa).dot(a) < 0.5) {
+        // A step bigger than any single-frame swing (the page stopped
+        // calling across a move gap / rAF stalled): the transport did NOT
+        // see the motion and a minimal-arc step would land on the fallback
+        // axis. Re-anchor from the measured rest — on a re-raise the arm
+        // starts near rest, where that init transport is well-conditioned.
+        // The tracker just keeps slewing toward the (unique) target.
+        initWeld();
       } else {
-        // D4.2: a step bigger than any single-frame swing (the page paused
-        // calls across a move gap / rAF stalled) means the weld was NOT
-        // tracked across that motion: the minimal-arc transport lands on
-        // setFromUnitVectors' arbitrary fallback axis and silently rotates
-        // every cancel built on it — the "wrong way round" hands on every
-        // segment after the first. Re-anchor the transport from the
-        // measured rest (on a re-raise the arm starts near rest, where
-        // that init transport is well-conditioned) and re-solve this
-        // frame's candidate into the lock, KEEPING the blend state: the
-        // weld is the only pose-history the holds have (it transports
-        // rest->live), so the holds are meaningless once it jumped — but
-        // bl.T is the roll last APPLIED and the slew must keep continuity
-        // through the recovery (deleting it would bypass the slew — the
-        // D4.1-1 gate). Re-solving in place (not deleting the lock) also
-        // keeps the SLOW RE-AIM re-attachable, and the next frame's small
-        // steps ride the tracked transport again.
-        const stepCos = new THREE.Vector3(...arRef.pa).dot(a);
-        stepDbg = stepCos; jumpDbg = 0;
-        if (stepCos < 0.5) {
-          jumpDbg = 1;
-          initWeld();
-          if (lock && ww >= 0.999 && a.y >= 0.5) {
-            // Steady raised still: legitimate multi-second arm evolution
-            // the frame step tripped over — refresh the holds in place so
-            // the re-aim keeps working (D4.2-6/7).
-            resolve = true;
-          } else {
-            // The arm genuinely went down/swung out of the hold (the mid-
-            // crossfade drop the page produces): the holds are stale —
-            // drop them so the next raised frame re-solves fresh.
-            if (st.twistLock) delete st.twistLock[side];
-          }
-        } else {
-          const qm = new THREE.Quaternion().setFromUnitVectors(
-            new THREE.Vector3(...arRef.pa), a);
-          const t0 = new THREE.Vector3(...arRef.twL).applyQuaternion(qm);
-          const t1 = new THREE.Vector3(...arRef.twH).applyQuaternion(qm);
-          arRef.twL = t0.toArray();
-          arRef.twH = t1.toArray();
-        }
+        const qm = new THREE.Quaternion().setFromUnitVectors(
+          new THREE.Vector3(...arRef.pa), a);
+        arRef.twL = new THREE.Vector3(...arRef.twL).applyQuaternion(qm).toArray();
+        arRef.twH = new THREE.Vector3(...arRef.twH).applyQuaternion(qm).toArray();
       }
       arRef.pa = a.toArray();
       const out = [];
@@ -1250,239 +1147,85 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
         out.push(r0.lengthSq() < 1e-8 || r1.lengthSq() < 1e-8
           ? null : Math.atan2(r0.clone().cross(r1).dot(a), r0.dot(r1)));
       }
-      return [...out, resolve, stepDbg, jumpDbg];
+      return out;                                  // [eL, eH] from attach rest
     };
-    const [eL0, eH0, weldJump, stepDbg, jumpDbg] = measureLH();
-    // D4 allocation (docs "Round D4" item 2, replacing the D2/D2.1 D90/D2
-    // split): the owner clip showed sleeve-skin BLIPS from the FOREARM roll
-    // changing on the beat, so the forearm bone's total roll from REST is now
-    // hard-capped at 35 deg and the rotation budget moves to the Hand (a
-    // rolled gauntlet is rigid-visible only as the intended palm-forward
-    // hand), to a cosmetic constant humeral roll, and to real twist bones if
-    // the rig has any. Locked per segment below -> nothing re-solves per
-    // frame while the arms sway.
-    const LO_TOTAL = 35.0 * DEG;                // docs D4 gate: <=35 from rest
-    const HAND_CAP = 175.0 * DEG;               // hand may carry the remainder
-    // D4.2: the blend state + clock move ABOVE the allocation — the locked
-    // branch's slow re-aim (below) needs wall time to rate-limit itself,
-    // and it must feed the same slew state the acquisition ease uses.
-    if (!st.twistBlend) st.twistBlend = {};
-    const bl = st.twistBlend[side] || (st.twistBlend[side] = {});
-    const nowS = Number.isFinite(now)
-      ? now
-      : (bl.virt = (bl.virt ?? 0) + 1 / 60);   // clockless drivers (tests)
-    let x;                                       // share added to LowerArm
-    let reaimDbg = null;   // DEBUG (D4.2 harness)
-
-    if (lock) {
-      if (weldJump) {
-        // The weld guard re-anchored under a still-raised arm: the holds
-        // (x/h reference the LOST transport) are refreshed here from this
-        // frame's live solve — same allocation math as the acquire path —
-        // then the re-aim below owns them from here on.
-        const eLj = eL0 ?? 0;
-        const wantJ = (35.0 * thetaLive - 120.0 * eLj) / 155.0;
-        const loJ = Math.max(-LO_TOTAL - eLj, thetaLive - HAND_CAP);
-        const hiJ = Math.min(LO_TOTAL - eLj, thetaLive + HAND_CAP);
-        const xJ = loJ <= hiJ ? clamp(wantJ, loJ, hiJ)
-          : clamp(clamp(wantJ, thetaLive - HAND_CAP, thetaLive + HAND_CAP),
-            -LO_TOTAL - eLj, LO_TOTAL - eLj);
-        lock.theta = thetaLive;
-        lock.x = eLj + xJ;
-        lock.h = eH0 === null ? null : eH0 + thetaLive;
-        theta = thetaLive;
-      }
-      // lock.x is the TOTAL LowerArm roll from rest held for the segment;
-      // the arm IK's natural roll eL still drifts a little with the sway,
-      // so re-cancel it every frame — the BONE's world roll stays constant
-      // (that is what the sleeve skin feels), and the cancel is smooth
-      // because eL is smooth.
-      // NO clamp: any saturation would re-introduce exactly the per-frame
-      // leak the lock removes (|x| stays bounded by lock.x(<=35) + the IK's
-      // own roll, so fade-in slerp magnitudes remain sane).
-      // D4.2 SLOW RE-AIM (jahoda long-hold capture): the held θ/x were
-      // solved at the ACQUIRE pose, but the groove keeps evolving across a
-      // long hold (the raise deepens over the phrase — arm flexion drifted
-      // ~1.7 rad across 25 s), and a frozen roll about a slowly turning
-      // forearm axis lets palm dot-forward decay 0.99 -> 0.50 with the
-      // roll ring dead flat: the owner's "side-on" again, just slowly.
-      // Re-aim the held totals toward the CURRENT palm-forward direction
-      // about the forearm axis — baseline-free (it reads the actually
-      // rendered palm, not the acquire frame), rate-limited far below the
-      // beat so the D4 anti-blip intent survives (beat-scale sway is NOT
-      // tracked; only multi-second drift is), and re-flip is allowed only
-      // when the held candidate genuinely shows the back of the hand.
-      {
-        const dt = bl.t == null ? 0 : clamp(nowS - bl.t, 0, 1 / 12);
-        // The RENDERED palm, built by the SAME construction the capture
-        // gates and the D4.2 fixture palmWorld() use (root-plane normal of
-        // index/little/middle with the per-finger curl-deviation sign vote)
-        // by 180 deg on some rigs, which silently re-aims to the wrong band.
-        // qh is the rendered hand: applyDanceArms does not rewrite the Hand
-        // local, and the eH0 cancel makes hand world == pose + lock.h, so
-        // NO theta term may be added (lock.h already contains it).
-        let pwv = null;
-        {
-          // NOTE: the outer `W` was consumed in-place by `const a = W.sub(E)`
-          // above and no longer holds the wrist position — re-read it.
-          const Wp = handN.getWorldPosition(new THREE.Vector3());
-          const pa = node(`${side}IndexProximal`);
-          const pb = node(`${side}LittleProximal`);
-          const pm = node(`${side}MiddleProximal`);
-          if (pa && pb && pm) {
-            const W1 = new THREE.Vector3();
-            pa.getWorldPosition(W1);
-            const nrm = pb.getWorldPosition(new THREE.Vector3()).sub(W1)
-              .cross(pm.getWorldPosition(new THREE.Vector3()).sub(Wp));
-            if (nrm.lengthSq() > 1e-8) {
-              nrm.normalize();
-              let vote = 0;
-              for (const fb of ['Index', 'Middle', 'Ring', 'Little']) {
-                const Pn = node(`${side}${fb}Proximal`);
-                const In2 = node(`${side}${fb}Intermediate`);
-                if (!Pn || !In2) continue;
-                const P0 = Pn.getWorldPosition(new THREE.Vector3());
-                const ray = P0.clone().sub(Wp).normalize();
-                const dev = In2.getWorldPosition(new THREE.Vector3()).sub(P0);
-                dev.addScaledVector(ray, -dev.dot(ray));
-                vote += Math.sign(dev.dot(nrm));
-              }
-              if (vote < 0) nrm.negate();     // palm side = fingers curl away
-              pwv = nrm;
-            }
-          }
-        }
-        pwv = pwv || palmN.clone().applyQuaternion(qh);
-        pwv = pwv.normalize();
-        const fv3 = new THREE.Vector3(F[0], 0, F[2]);
-        const pp = pwv.clone().addScaledVector(a, -pwv.dot(a));
-        const fp = fv3.clone().addScaledVector(a, -fv3.dot(a));
-        if (dt > 0 && pp.lengthSq() > 1e-8 && fp.lengthSq() > 1e-8) {
-          pp.normalize(); fp.normalize();
-          // The rendered palm carries the frame-to-frame eH0/hInc feedback
-          // chatter of the cancel loop; smooth the in-plane palm direction
-          // (tau ~1/6 s, wrap-safe vector EMA) and steer on the SLOW error
-          // only — beat sway and chatter stay below the deadzone.
-          const al = clamp(dt * 6.0, 0, 1);
-          const pE = bl.pE
-            ? new THREE.Vector3(
-              bl.pE[0] + (pp.x - bl.pE[0]) * al,
-              bl.pE[1] + (pp.y - bl.pE[1]) * al,
-              bl.pE[2] + (pp.z - bl.pE[2]) * al)
-            : pp.clone();
-          if (pE.lengthSq() > 1e-8) pE.normalize();
-          bl.pE = [pE.x, pE.y, pE.z];
-          const dCorr = Math.atan2(pE.clone().cross(fp).dot(a), pE.dot(fp));
-          const absD = Math.abs(dCorr);
-          reaimDbg = +(dCorr * 180 / Math.PI).toFixed(1);
-          // deadzone beats beat-scale sway; slow multi-second drift exceeds
-          // it. 6 deg/s is far below the beat (D4 anti-blip survives) yet
-          // catches the real groove drift (jahoda: ~4 deg/s).
-          const dead = 4.0 * DEG;
-          if (absD <= dead) { bl.step = 0; }
-          if (absD > dead) {
-            const rate = 6.0 * DEG;
-            // Which way about a improves palm . forward is TESTED, not
-            // assumed (the chain stacks several signed rolls and the rig
-            // may invert the mapping). Gradient on the smoothed palm picks
-            // the plane direction; bl.inv self-calibrates the lock.h ->
-            // world-roll sign on THIS rig by watching the SMOOTHED error
-            // over half-second windows (chatter can't trip it).
-            const eps = 2.0 * DEG;
-            const gUp = pE.clone().applyAxisAngle(a, eps).dot(fp);
-            const gDn = pE.clone().applyAxisAngle(a, -eps).dot(fp);
-            const dir = gUp >= gDn ? 1 : -1;
-            bl.inv = bl.inv ?? 1;
-            if (bl.tChk == null || nowS - bl.tChk > 0.5) {
-              if (bl.step && bl.dChk != null
-                  && absD > bl.dChk + 2.0 * DEG) bl.inv = -bl.inv;
-              bl.tChk = nowS; bl.dChk = absD;
-            }
-            const step = dir * bl.inv * Math.min(rate * dt, absD);
-            bl.step = step;
-            lock.theta += step;
-            // same equal-load share the acquire split used (want slope
-            // 35/155): forearm world total nudges by the share, the hand
-            // total carries the whole rotation (remainder flows to it).
-            lock.x = clamp(lock.x + step * (35.0 / 155.0),
-              -LO_TOTAL, LO_TOTAL);
-            if (lock.h !== null) lock.h += step;
-          }
-        }
-      }
-      x = lock.x - (eL0 ?? 0);
-    } else {
-      const eL = eL0 ?? 0;
-      // balance |eL+x|/LO_TOTAL against |theta-x|/HAND_CAP (equal-load point),
-      // then clamp into the feasible window: loTotal <= 35 AND hand <= 175
-      // (the windows intersect empty only for |theta| > 210, impossible here,
-      // or a huge natural IK roll eL — then the forearm cap wins).
-      const want = (35.0 * theta - 120.0 * eL) / 155.0;
-      const loWin = Math.max(-LO_TOTAL - eL, theta - HAND_CAP);
-      const hiWin = Math.min(LO_TOTAL - eL, theta + HAND_CAP);
-      // The windows can be EMPTY when the IK's own natural raised roll eL
-      // already sits deep past the forearm cap (Jahoda: eL ~ -94 with
-      // theta ~ -175). Docs order is the forearm cap wins, so the FOREARM
-      // clamp is applied LAST: hand window first, forearm window outermost.
-      // (The hand's carry is the remainder; its reported increment wraps to
-      // the shortest equivalent world rotation below, so the hand side
-      // never needs to push x out of the forearm cap.)
-      x = loWin <= hiWin ? clamp(want, loWin, hiWin)
-        : clamp(clamp(want, theta - HAND_CAP, theta + HAND_CAP),
-          -LO_TOTAL - eL, LO_TOTAL - eL);
-      if (ww >= 0.999 && Math.abs(theta) >= 25.0 * DEG && a.y >= 0.5) {
-        // STEADY RAISED frame (forearm elbow->wrist at least ~60 deg from
-        // vertical — the hands_up pose signature; dance_twist.test.js drives
-        // this function at weight 1 on RESTING arms to cache geometry, and
-        // a lock there would freeze the rest-pose solve) with a REAL twist
-        // engaged: lock the TOTAL rolls (LowerArm eL0+x, Hand eH0+theta-x)
-        // for the segment; both are re-cancelled against the drifting IK roll
-        // every frame so NEITHER bone's world roll moves while the arms sway.
-        st.twistLock[side] = {
-          theta, x: (eL0 ?? 0) + x,
-          h: eH0 === null ? null : (eH0 + theta),
-        };
-      }
+    const [eL0, eH0] = measureLH();
+    if (eH0 == null) continue;     // degenerate weld frame: keep this IK pose
+    const eL = eL0 ?? 0;
+    const eH = eH0;
+    // ── THE TRACKER (docs/DANCE.md 2026-11-26 "Reviewer decision") ──────
+    // What is tracked is the hand's TOTAL world roll about the forearm axis
+    // from the attach rest: TOT = eH + thetaNeeded. thetaNeeded alone is
+    // NOT continuous (it inherits every degree of the swaying IK roll eH);
+    // TOT is, so a slewed TOT tracks without fighting the sway. The target
+    // is UNWRAPPED into the 2*pi branch nearest the current roll (a
+    // one-frame 180 jump is impossible by construction) and the current
+    // roll SLEWS toward it at <= 72 deg/s on the page clock — 1.2 deg per
+    // frame at 60 Hz, frame-rate independent (a 144 Hz monitor rides the
+    // same curve at 0.5 deg per frame). While the move is still BLENDING
+    // (ww < 0.99) the arm-weight slerp below already scales every bone
+    // write, so tracking runs at full rate and the palm converges DURING
+    // the crossfade — the docs D4.2 palm gate starts after only a 0.25 s
+    // blend-in, which a 72 deg/s-only acquisition could not meet.
+    const tr = st.twistTrack[side] || (st.twistTrack[side] = {});
+    const dt = tr.t == null ? 0 : clamp(nowS - tr.t, 0, 1 / 12);
+    tr.t = nowS;
+    let tgt = eH + thetaTgt;
+    if (tr.roll == null) tr.roll = tgt;            // acquisition: no history
+    else tgt += 2 * Math.PI * Math.round((tr.roll - tgt) / (2 * Math.PI));
+    if (dt > 0) {
+      const rate = ww >= 0.99 ? 72.0 * DEG : 1e9;
+      tr.roll += clamp(tgt - tr.roll, -rate * dt, rate * dt);
     }
-    // D4.1 (docs "D4.1 follow-up", Furina live: a ~50 deg ONE-FRAME roll at
-    // twist-lock acquisition during the fast wide raise, then stable): the
-    // unlocked allocation above TRACKS the swinging IK roll/candidate flip at
-    // whatever rate the arm moves (the 180-deg flip pair sits ~50 deg apart
-    // and crosses mid-raise — the Furina ring ring-flipped +-35 <-> -16 at
-    // armW >= 0.9), and acquiring the lock used to switch the target from
-    // live tracking to the held roll in one frame. Both targets now pass
-    // through one slew + timed ease. The quantity limited here, eL + x, is
-    // EXACTLY what the capture ring reads as the LowerArm roll from rest
-    // (index.html ringRoll = eL + lo), so the <= 1.5 deg/frame gate holds on
-    // the ACQUISITION frames too. Slew: 60 deg/s with a 1.2 deg per-call
-    // ceiling (the ring samples 5-50 ms apart: even at 50 ms a step stays
-    // under the 1.5 deg gate). Acquisition: ease from the roll the blend
-    // last APPLIED to lock.x over max(0.25 s, gap-scaled) with a C1
-    // smoothstep; the outer slew re-caps the ease's peak rate. Release is
-    // the armW crossfade (the ww slerp fades the whole increment over the
-    // page's >= 0.25 s move transition), and this same slew then limits the
-    // fall-back to live tracking whenever a lock is gone.
-    const TW_SLEW = (60 * Math.PI) / 180, TW_CAP = (1.2 * Math.PI) / 180;
-    const eLr = eL0 ?? 0;
-    const lockA = st.twistLock[side] || null;  // may have JUST landed
-    let tDes = eLr + x;                        // the roll the ring reads
-    if (lockA) {
-      if (bl.t0 == null) {                     // acquisition frame: start ease
-        bl.t0 = nowS;
-        bl.tFrom = bl.T == null ? tDes : bl.T;
-        bl.tDur = Math.max(0.30, 1.5 * Math.abs(lockA.x - bl.tFrom) / TW_SLEW);
-      }
-      const a1 = clamp((nowS - bl.t0) / bl.tDur, 0, 1);
-      tDes = bl.tFrom + (lockA.x - bl.tFrom) * (a1 * a1 * (3 - 2 * a1));
-    } else {
-      bl.t0 = null;
+    if (st.twistDbg[side]) {
+      st.twistDbg[side].tgt = +(tgt * 57.29577951308232).toFixed(1);
+      st.twistDbg[side].roll = +(tr.roll * 57.29577951308232).toFixed(1);
     }
-    const blDt = bl.t == null ? 0 : clamp(nowS - bl.t, 0, 1 / 12);
-    const cap = Math.min(TW_SLEW * blDt, TW_CAP);
-    const tPrev = bl.T == null ? tDes : bl.T;
+    // ── DISTRIBUTION (docs: humeral roll + twist bones first, forearm
+    // <= 35 deg from rest, the hand carries the rigid remainder) ─────────
+    // Every bone write below sets an ABSOLUTE world target (the local solve
+    // cancels the parent chain), so the hand's world correction from its
+    // pre-twist pose is exactly handInc — and with handInc = TOT - eH the
+    // palm lands on forward by construction while the gauntlet decal
+    // follows the tracked total, never the sway. The forearm ring quantity
+    // (what the page ring and the capture gate read, eL + x) holds the
+    // D4 equal-load share of the total, hard-capped at +-35 deg; x then
+    // CANCELS this frame's IK forearm roll eL so the bone follows the
+    // tracker only. The applied share is slewed at <= min(72 deg/s, 1.2 deg
+    // per call): the D4.1-1 acquisition gate (<= 1.5 deg/frame INCLUDING
+    // acquisition frames) lives here, whatever full-rate tracking the hand
+    // is doing during the blend.
+    const LO_TOTAL = 35.0 * DEG;
+    const handInc = tr.roll - eH;                  // hand's world correction
+    // The ring target is POSE-derived (thetaNeeded), unwrapped to the branch
+    // nearest its own history — never tr.roll itself: tr.roll carries the
+    // weld-transported eH, whose parallel transport is path-dependent and
+    // samples slightly differently at different refresh rates. thetaNeeded is
+    // identical for identical poses, so 60 Hz and 144 Hz ride bit-comparable
+    // ring curves (the same <= 72 deg/s limiter just discretizes them).
+    let thU = thetaTgt;
+    if (tr.th == null) tr.th = thU;
+    else thU += 2 * Math.PI * Math.round((tr.th - thU) / (2 * Math.PI));
+    tr.th = thU;
+    const tDes = clamp(thU * (LO_TOTAL / (LO_TOTAL + 120.0 * DEG)),
+      -LO_TOTAL, LO_TOTAL);
+    const cap = Math.min(72.0 * DEG * dt, 1.2 * DEG);
+    const tPrev = tr.T == null ? tDes : tr.T;
     const tApp = tPrev + clamp(tDes - tPrev, -cap, cap);
-    bl.T = tApp; bl.t = nowS;
-    x = tApp - eLr;                            // the increment actually worn
+    tr.T = tApp;
+    const x = tApp - eL;                           // LowerArm increment worn
+    // A world rotation about the forearm axis is defined mod 2*pi: record
+    // the hand increment as the shortest equivalent rotation (the SAME
+    // world quaternion) — with the forearm capped at 35 the hand carries
+    // remainders past 180 (Jahoda: total ~ -175 plus forearm ~ +59 books as
+    // a rigid ~126 deg gauntlet rotation); the QA gates read this wrap.
+    const handRoll = handInc - 2 * Math.PI * Math.round(handInc / (2 * Math.PI));
+    // Humeral roll: 30 % of the applied correction, cap 30 deg — rate-
+    // limited through handInc by the tracker itself, so it can never blip.
+    // Written on a real twist bone when the rig has one, else on the main
+    // UpperArm (and then cancelled out of the LowerArm local below, so only
+    // the skin sees it).
+    const dRoll = clamp(handInc * 0.3, -30.0 * DEG, 30.0 * DEG);
     const qLo = new THREE.Quaternion().setFromAxisAngle(a, x);
     const wL = loN.getWorldQuaternion(new THREE.Quaternion());
     const wH = handN.getWorldQuaternion(new THREE.Quaternion());
@@ -1490,23 +1233,13 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
       ? loN.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
     const newWLo = qLo.multiply(wL);
     let locL = pL.clone().invert().multiply(newWLo);
-    // (D4) hand increment about the forearm, applied on the hand's LIVE
-    // pre-twist world (locH below cancels the parent chain, so the hand's
-    // world roll from rest is exactly eH + handInc): unlocked = the full
-    // theta brings the live palm onto the target; locked = hold the
-    // segment's TOTAL hand roll (lock.h = eH0 + theta at lock time) against
-    // the drifting IK roll — the same cancel LowerArm gets, so the gauntlet
-    // decal does not ride the sway (owner clip). NO clamp when locked: a
-    // saturation clamp re-introduces exactly the per-frame leak the lock
-    // exists to remove.
-    const handInc = (lock && lock.h !== null && eH0 !== null)
-      ? lock.h - eH0
-      : theta;
-    const rem = handInc;                         // total hand roll applied
-    // Humeral share is CONSTANT for the segment (taken from the lock, never
-    // from the per-frame rem): a live 0.3*rem would ride the IK roll drift
-    // and every cancel clamp of the forearm/hand (the swim D4 removes).
-    const dRoll = clamp((lock ? lock.theta : rem) * 0.3, -30.0 * DEG, 30.0 * DEG);
+    // The HAND's final world carries R(handInc) about the forearm on top of
+    // its live pre-twist frame (which already includes the IK roll eH — the
+    // target above was solved FROM that pre-twist frame, so the world roll
+    // from rest is eH + handInc and the palm lands on forward by
+    // construction). Written as a local against the forearm's final world:
+    //   locH = (parent's final world)^-1 * R(handInc) * wH_pre
+    const newWHand = new THREE.Quaternion().setFromAxisAngle(a, handInc).multiply(wH);
     if (!st.twistBones) st.twistBones = {};
     if (!(side in st.twistBones)) st.twistBones[side] = findArmTwistBones(node, side);
     const tb = st.twistBones[side];
@@ -1523,28 +1256,14 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
         newWLo.clone().invert().multiply(newWM), ww));
       newWHandParent = newWM;
     }
-    // A world rotation about the forearm axis is defined mod 2*pi: record
-    // the hand increment as the shortest equivalent rotation (R(a,x) ==
-    // R(a,x+2*pi*k) — the SAME world quaternion). With the forearm capped
-    // at 35 the hand carries remainders past 180 (Jahoda: theta -175 plus
-    // forearm +59 books as 234 for a rigid 126 deg gauntlet rotation); the
-    // gates read this wrapped value. Writes above stay on handInc so the
-    // wrist twist-bone half-share keeps its pre-D4 orientation.
-    let handRoll = handInc;
-    handRoll -= 2 * Math.PI * Math.round(handInc / (2 * Math.PI));
-    // The HAND's final world must carry the increment R(handInc) about the
-    // forearm on top of its live pre-twist frame (palm forward when
-    // unlocked; constant total when locked). Written as a local:
-    //   locH = (parent's final world)^-1 * R(handInc) * wH_pre
-    const newWHand = new THREE.Quaternion().setFromAxisAngle(a, handInc).multiply(wH);
     const locH = newWHandParent.clone().invert().multiply(newWHand);
     const upMain = node(`${side}UpperArm`);
     const upperN = tb?.upper || upMain;
     const upperDeg = dRoll;
     if (upperN && Math.abs(upperDeg) > 1e-4 && E) {
-      // constant humeral roll about the shoulder->elbow axis: takes a third
-      // of the relative twist off the forearm seam. Constant within the
-      // segment (rem is locked), so it can never blip.
+      // humeral roll about the shoulder->elbow axis: takes 30 % of the
+      // relative twist off the forearm/hand seams. Rate-limited by the
+      // tracker (<= 72 deg/s * 0.3), so it can never blip.
       const S2 = upMain.getWorldPosition(new THREE.Vector3());
       const u = E.clone().sub(S2);
       if (u.lengthSq() > 1e-8) {
@@ -1555,12 +1274,11 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
         const newWU = new THREE.Quaternion().setFromAxisAngle(u, upperDeg).multiply(wU);
         upperN.quaternion.copy(upperN.quaternion.clone().slerp(pU.invert().multiply(newWU), ww));
         // The roll written on the MAIN UpperArm sits on top of the IK's own
-        // rest-relative upper roll uRestLive, and that parent roll travels
-        // into the LowerArm world. The LowerArm cancel (x) only subtracted
-        // the forearm's own drift — so undo the WHOLE parent rest-relative
-        // roll (natural + cosmetic) in the local target: otherwise the bone
-        // world roll rides ~30% of the sway every frame (the sleeve swim the
-        // owner clip shows). No-op when a separate twist bone carries dRoll.
+        // rest-relative upper roll, and that parent roll travels into the
+        // LowerArm world. The LowerArm cancel (x) only subtracted the
+        // forearm's own drift — undo the WHOLE parent rest-relative roll in
+        // the local target or the bone world roll rides the sway (the
+        // sleeve swim). No-op when a separate twist bone carries dRoll.
         if (upperN === upMain) {
           locL = newWU.clone().invert().multiply(newWLo);
         }
@@ -1568,23 +1286,20 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
     }
     loN.quaternion.copy(loN.quaternion.clone().slerp(locL, ww));
     handN.quaternion.copy(handN.quaternion.clone().slerp(locH, ww));
-    if (!st.lastTwist) st.lastTwist = {};
     if (!st.lastTwistSplit) st.lastTwistSplit = {};
-    st.lastTwist[side] = theta * 57.29577951308232;
+    st.lastTwist[side] = tr.roll * 57.29577951308232;
     st.lastTwistSplit[side] = {
       lo: x * 57.29577951308232, hi: handRoll * 57.29577951308232,
       mid: midDeg * 57.29577951308232, upper: upperDeg * 57.29577951308232,
-      locked: (lock || st.twistLock[side]) ? 1 : 0,   // (locks land this frame)
+      roll: tr.roll * 57.29577951308232,
       tbW: tb?.wrist?.name || null, tbU: tb?.upper?.name || null,
-      eL: eL0 == null ? null : +(eL0 * 57.29577951308232).toFixed(1),
+      eL: eL0 == null ? null : +(eL0 * 57.29577951308232),
       eH: eH0 == null ? null : +(eH0 * 57.29577951308232).toFixed(1),
-      reaim: reaimDbg, step: stepDbg == null ? null : +stepDbg.toFixed(3), jump: jumpDbg,
     };
     any = true;
   }
   return any;
 }
-
 /**
  * Open, spread fingers during a raised-arm move (docs/DANCE.md D2, "open
  * hands, fingers spread"): every existing finger bone — thumb/index/middle/

@@ -195,8 +195,9 @@ test('D2.1 twist: after the raised solve every variant faces palms forward, thum
       assert.equal(Math.abs(spl.upper) <= 30.01, true,
         `${label}/${side}: humeral roll ${spl.upper.toFixed(1)} deg > 30 (D4 cap)`);
       if (Math.abs(t2.st.lastTwist[side]) >= 25) {
-        assert.equal(spl.locked, 1,
-          `${label}/${side}: engaged twist not locked at full steady raised weight`);
+        const tr = t2.st.twistTrack[side];
+        assert.ok(tr && Math.abs(spl.roll - tr.roll * 57.29577951308232) < 0.01,
+          `${label}/${side}: engaged twist not tracked at full steady raised weight`);
       }
     }
   }
@@ -247,7 +248,12 @@ test('D2.1 curl-palm normal: agrees with the palm-side physics at rest, and reco
     t2.root.updateMatrixWorld(true);
     applyDanceArms(THREE, t2.danceRig, node, 'hands_up_sway', P_SAMPLE, t2.st);
     t2.root.updateMatrixWorld(true);
-    applyDanceHandTwist(THREE, t2.danceRig, node, 1, t2.st);
+    // the D4.2 tracker SLEWS (<= 72 deg/s on the page clock): the raise
+    // happened between the two calls, so let the virtual-60Hz clock run the
+    // worst-case 180 deg across (> 2.5 s) before grading the settled pose.
+    for (let f = 0; f < 300; f++) {
+      applyDanceHandTwist(THREE, t2.danceRig, node, 1, t2.st);
+    }
     t2.root.updateMatrixWorld(true);
     for (const side of ['left', 'right']) {
       const n = palmWorld(t2.nodes, side);
