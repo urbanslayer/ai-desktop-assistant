@@ -283,6 +283,21 @@ Status: **DONE 2026-11-26 (merged b06654a)**. Furina hand twist remainder 193-19
 - Twist-lock acquisition: blend the locked twist in over >= 0.25 s (never a one-frame jump); gate the
   roll step <= 1.5 deg/frame INCLUDING the acquisition frames, on all rigs (Furina showed ~50 deg once).
 
+### D4.2: palms out, thumbs toward the head again (owner live report 2026-11-26)
+Owner after D4/D4.1: "this works well, but has reintroduced the bug where her hands are not orientated
+correctly, they are the wrong way round, her thumbs should be inside - closer to her head, or a side on,
+which looks odd. The rest looks great."
+- In hands_up_sway the D2.1 result is binding again: palm faces forward (palm·forward >= 0.6 once the
+  blend-in is done) AND the thumb is on the head side (medial), on every rig and in gentle mode, for the
+  whole held segment (not just at its middle).
+- Keep everything D4/D4.1 bought: forearm roll from rest <= 35 deg, roll step <= 1.5 deg/frame including
+  acquisition, lock blend >= 0.25 s, no head jumps. The palm flip rotation goes into upper-arm (humeral)
+  roll, twist bones and the hand; choose the solution by the thumb-medial + palm-forward target, never by
+  the smallest rotation (the smallest one is the backwards hand).
+- Gates must test the orientation in the RENDERED page (capture), not only the module: palm·forward,
+  thumb side (signed, toward the head), per frame across the held segment, plus "side-on" (|palm·forward|
+  < 0.5 after the blend) = FAIL.
+
 ## Not in D1 (backlog)
 
 - Tier 2: beat/tempo sync by listening to the player's own PipeWire stream (identify by Soloist's
