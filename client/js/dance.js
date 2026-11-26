@@ -285,15 +285,35 @@ function headNodPose(b) {
  *  adaptive world IK (armMode). The body does the MAIN side-to-side sway:
  *  one side per 2 beats (hipsX 0.05 m + a pelvis drop toward the free hip),
  *  and the knee OPPOSITE the lean bends on every lean ("only one knee"),
- *  hands and hips swaying together. Weight-transfer bounces between the
- *  leans keep the head's Y travel above the visibility gate. */
+ *  hands and hips swaying together. The D2 head-Y visibility floor rides
+ *  the lean drop + the eased weight-transfer bounce below (D4.1) — never a
+ *  one-frame head drop. */
 function handsUpSwayPose(b) {
   const s = Math.sin(TAU * b / 4);           // lean: one side per 2 beats
   const j = Math.floor(b / 2), u = b - j * 2;
   const bendRight = j % 2 === 0;             // knee opposite the lean
   const shape = kneeShape(u, 0.35, 1.65);    // bend through the whole lean
   const knee = KNEE_BEND * shape;
-  const transfer = (1 - shape) * dipSuppress(shape);  // bounce while switching
+  // D4.1 (docs "D4.1 follow-up", owner clip: head/hat DROPPED in one frame):
+  // the old transfer = (1 - shape) * dipSuppress(shape) collapsed into the
+  // knee out-ramp's tail on ~2-frame ramps — 3.6 cm deep, measured up to
+  // 3.36 cm of head step per 60 Hz frame on Jahoda (gate max(3x median,
+  // 0.6 cm). The dip may only live while NO knee is driven >= 15 deg (the
+  // capture's one-knee pair gate reads the crouch as a quiet-knee bend;
+  // that zone is u in ~[1.81, 2.19] either side of a lean switch). Now the
+  // bounce eases as sin^2 across a 0.56-beat window centred on the switch,
+  // u in [1.72, 2.28] (0.27 s at the 112 bpm harness tempo): value AND
+  // slope are zero at both edges (C1, the same smooth family as the knee
+  // ramps), the head step peaks at A*pi/W/60 ~= 0.56 cm/frame (inside the
+  // 0.6 gate; measured 0.58 in js/dance_d41.test.js), the crouch landing on
+  // the two pair-gate boundary frames is <= 0.8 mm, and the DEPTH stays
+  // 3.2 cm because this bounce IS the move's head-Y visibility travel (the
+  // D2 >= 2 %-of-height floor; a shallower 0.026 bounce measured only 1.6-
+  // 1.84 %). hipsDrop 0.10 -> the 0.13 gate max adds lean-phase head-Y to
+  // the same bar. Verified: js/dance_d41.test.js head-jump + travel floor.
+  const p = (u >= 1.5 ? u - 1.72 : u + 0.28) / 0.56;   // 0..1 window phase
+  const bump = (p >= 0 && p <= 1) ? Math.sin(Math.PI * p) : 0;
+  const transfer = bump * bump;
   return {
     armMode: 'hands_up_sway', armW: 1, handOpen: 1,
     armSway: s,                              // hands sway WITH the hips
@@ -309,10 +329,10 @@ function handsUpSwayPose(b) {
     kneeL: bendRight ? 0 : knee, kneeR: bendRight ? knee : 0,
     hipsX: 0.058 * s,                         // full width the D2 gate allows
     hips: { z: 0.04 * s },
-    hipsDrop: 0.10 * s,                      // free (bent-leg) hip drops
+    hipsDrop: 0.13 * s,                      // free hip drops to the free leg
     spine: { z: 0.03 * s },
     head: { z: -0.05 * s, y: -0.03 * s },    // easy counter-lean into the shift
-    hipsY: -0.036 * transfer,                // transfer bounce (visibility)
+    hipsY: -0.032 * transfer,                // transfer bounce (visibility)
   };
 }
 
