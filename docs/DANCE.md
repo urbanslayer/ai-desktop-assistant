@@ -240,6 +240,8 @@ The live page state can't be read from outside today.
 
 ## Round D4: relaxed bent arms + no texture swim on raised arms (owner live report 2026-11-25)
 
+Status: **D4 merged 2026-11-26 (efc8d84)**: base arm layer renders (pump bug: hips landmark never measured page-side), segment-locked forearm twist on twist bones, Jahoda forearm flip gone (roll step <= 0.21 deg/frame). Open -> D4.1: hands_up_sway transfer-bounce head drop (3.6 cm one-beat dip, per-frame step up to 3.4 cm on Jahoda) and Furina's one-frame ~50 deg roll at twist-lock acquisition (+ hand remainder 201 deg).
+
 Owner, live on Jahoda after D3 ("dancing already seems better"); live `GET /dance-state` confirmed idle,
 full weight, busy empty, moves rotating and hands_up_sway twice a minute:
 1. "When she has her hands raised up beside her head, when she twists them slightly, the textures [on
@@ -272,6 +274,13 @@ full weight, busy empty, moves rotating and hands_up_sway twice a minute:
   chest; L/R forearm motion anti-phase (correlation of the two hands' heights ≤ -0.5 per bar);
   finger curl ≥ 40 % on every finger that exists.
 - hands_up_sway: D2/D2.1 position gates unchanged; the twist gates above.
+
+### D4.1 follow-up
+- hands_up_sway: the head must not drop in one or two frames. Ease the transfer bounce over a full beat
+  (or reduce it) so the per-frame head step at 60 Hz stays <= max(3x median, 0.6 cm), keeping the D2 head
+  travel floor (>= 2 %) through sway rather than the dip.
+- Twist-lock acquisition: blend the locked twist in over >= 0.25 s (never a one-frame jump); gate the
+  roll step <= 1.5 deg/frame INCLUDING the acquisition frames, on all rigs (Furina showed ~50 deg once).
 
 ## Not in D1 (backlog)
 
