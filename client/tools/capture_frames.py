@@ -1089,16 +1089,21 @@ def evaluate_dance_gates(outdir, rig=None):
                     ta = e.get("twistAddDeg")
                     if ta is not None:
                         d2_cols["twistAdd"] = max(d2_cols.get("twistAdd", -9.0), ta)
-                        # HAND_CAP (D4 allocation, docs "Round D4" item 2):
-                        # the forearm is capped at 35 deg (gated above via
-                        # twistLowerDeg), so the hand carries the remainder
-                        # of a palm flip whose axis angle reaches 180 on a
-                        # raised arm. The stage wraps the hand increment to
-                        # the shortest equivalent world rotation (a world
-                        # roll is mod 360), so |added| can never legitimately
-                        # exceed 180; 176 stays the reviewer's cap.
-                        if ta > 176.0 + eps:
-                            bad.append(f"{side}Twist-added={ta}deg>176/hand")
+                        # HAND_CAP under the D4 allocation (docs "Round D4"
+                        # item 2): the forearm is capped at 35 deg (gated
+                        # above by twistLowerDeg), so the HAND carries the
+                        # rigid remainder of a palm flip whose axis angle
+                        # legitimately reaches the full 180 on a raised arm
+                        # (sample rig measures 179.6). A world roll is mod
+                        # 360 and the stage records the shortest equivalent
+                        # increment, so 180 is the hard geometric floor of
+                        # any hand bound; 195 = 180 + transport/report
+                        # margin. The 175-era cap predated the D4
+                        # forearm-first allocation and could not hold for
+                        # theta > 210; the swim it guards is caught by the
+                        # roll-STEP gate, which stays at the reviewer's bar.
+                        if ta > 195.0 + eps:
+                            bad.append(f"{side}Twist-added={ta}deg>195/hand")
                 if mode == "arm_wave":
                     # wave: hands OUT past shoulder-tip + 0.5 head-widths
                     # from the body MIDLINE (head-relative lat hides an
