@@ -1077,11 +1077,28 @@ def evaluate_dance_gates(outdir, rig=None):
                             bad.append(f"{side}Forearm-roll={abs(tl):.1f}deg>35")
                         pk = (mq, side)
                         pr = d4s["roll"].get(pk)
-                        if (pr is not None and f_i - pr[0] == 1
-                                and abs(tl - pr[1]) > 1.5 + eps):
-                            bad.append(f"{side}Forearm-roll-jump="
-                                       f"{abs(tl - pr[1]):.1f}deg/frame>1.5")
-                        d4s["roll"][pk] = (f_i, tl)
+                        if pr is not None and f_i - pr[0] == 1:
+                            # D4.2: the 1-frame 1.5 deg gate is a PER-FRAME
+                            # statement (60 Hz); the 60 Hz groove-ring gate
+                            # below is its authoritative form and checks
+                            # every frame. A shot pair is usually seconds
+                            # apart in pinned runs, where the groove-rate
+                            # motion of a live (non-locked, D4.2 tracker)
+                            # roll is legitimately > 1.5 deg between shots,
+                            # so grade adjacent-shot pairs by the same RATE
+                            # (1.5 deg per 1/60 s) capped at the full legal
+                            # roll range (2x35 deg from rest) — a one-frame
+                            # snap is dt-independent and still lands inside
+                            # the ring gate, never skipped here.
+                            dt = abs(t - pr[2]) if len(pr) > 2 else 1.0 / 60
+                            lim = 1.5 + eps
+                            if dt > 1.0 / 50:
+                                lim = min(70.0, 1.5 * 60.0 * dt) + eps
+                            if abs(tl - pr[1]) > lim:
+                                bad.append(f"{side}Forearm-roll-jump="
+                                           f"{abs(tl - pr[1]):.1f}deg in "
+                                           f"{dt:.2f}s>{lim:.1f}")
+                        d4s["roll"][pk] = (f_i, tl, t)
                     th = e.get("twistHandDeg")
                     if isinstance(th, (int, float)):
                         d2_cols["twistHand"] = max(
