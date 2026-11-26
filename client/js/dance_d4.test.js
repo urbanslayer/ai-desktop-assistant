@@ -24,6 +24,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as THREE from 'three';
 import { danceState, setOn, setMove, sample, MOVE_NAMES, GATES } from './dance.js';
 import {
@@ -552,6 +556,25 @@ test('D4 base layer: narrow body band (Jahoda-like hips/chest bone spacing) stil
   }
 });
 
+test('D4 page gate: the index.html module script parses (the node suite must catch page syntax errors)', () => {
+  // A dropped brace in index.html killed EVERY headless dance capture
+  // (Uncaught SyntaxError: Unexpected token 'if') while all module tests
+  // stayed green — the page boot script has to be parse-checked here.
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const scripts = [...html.matchAll(/<script[^>]*type=.module.[^>]*>([\s\S]*?)<\/script>/g)]
+    .map((x) => x[1]);
+  assert.ok(scripts.length, 'no module script found in index.html');
+  const src = scripts.sort((a, b) => b.length - a.length)[0];
+  const tmp = join(tmpdir(), `riko_idx_parse_${process.pid}_${Date.now()}.mjs`);
+  writeFileSync(tmp, src);
+  try {
+    execFileSync(process.execPath, ['--check', tmp], { stdio: 'pipe' });
+  } catch (e) {
+    assert.fail(`index.html module script does not parse: ${e.stderr?.toString().slice(0, 400)}`);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+});
 test('D4 twist: rest reference is the ATTACH rest, not the first-call pose (bent-base crossfade)', () => {
   // The live page starts a raised segment by CROSSFADING: applyDanceBaseArms
   // holds the arms bent forward while armW creeps past 1e-3, so the FIRST

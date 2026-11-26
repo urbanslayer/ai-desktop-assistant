@@ -2418,7 +2418,7 @@ import { solveHopLegs } from './js/legs.js';
         body: JSON.stringify(rep),
       }).catch(() => { /* browser tab: nobody listens */ });
     }
-    function danceFrame()
+    function danceFrame() {
       if (!vrm) return;
       const now = T();
       danceSetBusy(danceSt, danceBusyOwners(), now);
