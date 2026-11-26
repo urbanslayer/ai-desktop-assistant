@@ -284,6 +284,7 @@ Status: **DONE 2026-11-26 (merged b06654a)**. Furina hand twist remainder 193-19
   roll step <= 1.5 deg/frame INCLUDING the acquisition frames, on all rigs (Furina showed ~50 deg once).
 
 ### D4.2: palms out, thumbs toward the head again (owner live report 2026-11-26)
+Status: **DONE 2026-11-26 (merged 7fe16fe)**: continuous slewed tracker; palm·fwd min 0.92/0.87/0.87 (jahoda/furina/sample), thumb medial every held frame, roll <= 35, step <= 1.2 deg/frame. Open: gentle `sway` head-jump 1.4-1.6 cm/frame (pre-existing groove bob, same on b06654a).
 Owner after D4/D4.1: "this works well, but has reintroduced the bug where her hands are not orientated
 correctly, they are the wrong way round, her thumbs should be inside - closer to her head, or a side on,
 which looks odd. The rest looks great."
