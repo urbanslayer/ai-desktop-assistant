@@ -2663,7 +2663,69 @@ import { solveHopLegs } from './js/legs.js';
             return sp && sp.eL !== null && sp.eL !== undefined
               ? +(sp.eL + sp.lo).toFixed(2) : null;
           };
+          // D4.2: per-frame palm/thumb orientation for the SERIES gates —
+          // the shot gates sample ~12 frames and the D4.2 regression hid
+          // between them. Same quantities and sign conventions as
+          // danceQALive's d2 sides entries: pf = palm normal . landmark
+          // forward (>= 0.6 target); ts = signed thumb side, POSITIVE =
+          // thumb toward the head (medial, good) = -thumbOutLatHW. Both
+          // read the RENDERED pose (ring runs after every bone write).
+          const ringOrient = (side) => {
+            const o = { pf: null, ts: null };
+            const geo = danceStageSt.fingerGeo instanceof Map
+              ? danceStageSt.fingerGeo.get(side) : null;
+            const hn = danceNode(side + 'Hand');
+            const hl = (motion.rig && motion.rig.headLen) || 0.12;
+            if (!geo || !hn || !(hl > 1e-6)) return o;
+            const sgnS = danceHandLatRest
+              ? (danceHandLatRest[side] > 0 ? 1 : -1)
+              : (side === 'left' ? 1 : -1);
+            const qh = hn.getWorldQuaternion(new THREE.Quaternion());
+            const pw = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh);
+            if (!geo.curlPalm && !(geo.vote ?? 0)) {
+              // sign-tied normal: same real-hand invariant fix as d2/qa
+              const hb = hn.getWorldPosition(new THREE.Vector3());
+              const endW = (cands) => {
+                for (const c of cands) {
+                  const n2 = danceNode(side + c);
+                  if (n2) return n2.getWorldPosition(new THREE.Vector3()).sub(hb);
+                }
+                return null;
+              };
+              const tv = endW(['ThumbDistal', 'ThumbIntermediate', 'ThumbProximal']);
+              const fv = endW(['MiddleDistal', 'MiddleIntermediate', 'MiddleProximal',
+                'RingProximal', 'IndexProximal']);
+              if (tv && fv) {
+                const tr = tv.cross(fv).dot(pw);
+                if (Math.abs(tr) > 1e-6 && Math.sign(tr) === sgnS) pw.negate();
+              }
+            }
+            const fw = rigD.fwd || [0, 0, 1];
+            o.pf = +((pw.x * fw[0] + pw.y * fw[1] + pw.z * fw[2])
+              / (pw.length() || 1)).toFixed(3);
+            const rx = fw[2], rz = -fw[0];
+            const rl = Math.hypot(rx, rz) || 1;
+            const endP = (cands) => {
+              for (const c of cands) {
+                const n2 = danceNode(side + c);
+                if (n2) return n2.getWorldPosition(new THREE.Vector3());
+              }
+              return null;
+            };
+            const tP = endP(['ThumbDistal', 'ThumbIntermediate', 'ThumbProximal']);
+            const mP = endP(['MiddleDistal', 'MiddleIntermediate', 'MiddleProximal',
+              'RingProximal', 'IndexProximal']);
+            if (tP && mP) {
+              const dd = tP.sub(mP);
+              o.ts = +(-(((dd.x * rx + dd.z * rz) / rl) * sgnS / hl)).toFixed(3);
+            }
+            return o;
+          };
+          const oL = ringOrient('left'), oR = ringOrient('right');
           danceGrooveRing.push({ t: +(now - qaT0 / 1000).toFixed(3), hx: +s.hipsX.toFixed(4),
+                                 pfl: oL.pf, pfr: oR.pf, tsl: oL.ts, tsr: oR.ts,
+                                 twl: twF?.left?.tbW ?? null, twu: twF?.left?.tbU ?? null,
+                                 twr: twF?.right?.tbW ?? null,
                                  kl: +s.kneeFlex.left.toFixed(4),
                                  kr: +s.kneeFlex.right.toFixed(4),
                                  lo: +s.weightLower.toFixed(3),
