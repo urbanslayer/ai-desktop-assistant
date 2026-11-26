@@ -1197,18 +1197,15 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
     // is doing during the blend.
     const LO_TOTAL = 35.0 * DEG;
     const handInc = tr.roll - eH;                  // hand's world correction
-    // The ring target is POSE-derived (thetaNeeded), unwrapped to the branch
-    // nearest its own history — never tr.roll itself: tr.roll carries the
-    // weld-transported eH, whose parallel transport is path-dependent and
-    // samples slightly differently at different refresh rates. thetaNeeded is
-    // identical for identical poses, so 60 Hz and 144 Hz ride bit-comparable
-    // ring curves (the same <= 72 deg/s limiter just discretizes them).
-    let thU = thetaTgt;
-    if (tr.th == null) tr.th = thU;
-    else thU += 2 * Math.PI * Math.round((tr.th - thU) / (2 * Math.PI));
-    tr.th = thU;
-    const tDes = clamp(thU * (LO_TOTAL / (LO_TOTAL + 120.0 * DEG)),
-      -LO_TOTAL, LO_TOTAL);
+    // The ring's job is to CAP the arm IK's own natural roll at +-35 deg of
+    // the forearm skin (docs Round D4 item 2), so its target is the IK roll
+    // clamped, NOT a share of the palm correction: the hand total is
+    // forearm-independent (it rides R(handInc) on the pre-twist frame), and
+    // clamping eL is the allocation with the SMALLEST bone increment
+    // (|x| = max(0, |eL|-35)). Targeting a share of thetaNeeded instead
+    // (earlier D4.2 draft) pushed Furina's increment to |eL|+35 ~ 200 deg
+    // — past the 195 added-roll gate — while gaining nothing for the palm.
+    const tDes = clamp(eL0 == null ? 0 : eL0, -LO_TOTAL, LO_TOTAL);
     const cap = Math.min(72.0 * DEG * dt, 1.2 * DEG);
     const tPrev = tr.T == null ? tDes : tr.T;
     const tApp = tPrev + clamp(tDes - tPrev, -cap, cap);
