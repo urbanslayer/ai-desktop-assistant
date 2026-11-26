@@ -815,6 +815,22 @@ function measureHandFingers(THREE, node, side, st) {
   let vote = 0;
   for (const c of chains) vote += Math.sign(c.d0.clone().normalize().sub(c.t).dot(normal));
   if (vote < 0) normal.negate();
+  // D4.2: the QA/harness PROBE palm normal (hand-local): same construction
+  // the capture gates read — knuckle-fan cross with the perpendicular-
+  // deviation ray-vote. On gauntlet rigs the vote above is degenerate or
+  // confidently wrong (jahoda ties, furina mis-votes — see the curlPalm
+  // note below), so the flip guard must predict with THIS normal, the one
+  // the owner's eyes and the gates actually measure (js/dance_d42.test.js).
+  const probe = bR.clone().sub(aR).cross(mR.clone().sub(wrist));
+  let probeN = probe.lengthSq() > 1e-12 ? probe.normalize() : null;
+  if (probeN) {
+    let pv = 0;
+    for (const c of chains) {
+      const dev = c.d0.clone().sub(c.t.clone().multiplyScalar(c.d0.dot(c.t)));
+      if (dev.lengthSq() > 1e-10) pv += Math.sign(dev.dot(probeN));
+    }
+    if (pv < 0) probeN = probeN.negate();
+  }
   // fan sign: probe both directions on the outermost two chains' straighten
   // dirs and keep the one that WIDENS their angle (fingers apart, not across)
   let fanSign = 1;
@@ -859,7 +875,7 @@ function measureHandFingers(THREE, node, side, st) {
   // D2.1 palm-out twist). Proximal bones are children of the hand at FIXED
   // local offsets, so hand-local root positions are invariant under both the
   // hand rotation and the finger pose — safe to cache and read every frame.
-  return { chains, normal, fanSign, roots, vote, curlPalm };
+  return { chains, normal, fanSign, roots, vote, curlPalm, probeN };
 }
 
 /**
@@ -912,9 +928,37 @@ function findArmTwistBones(node, side) {
   return out.wrist || out.upper ? out : null;
 }
 
-export function applyDanceHandTwist(THREE, rig, node, w, st, now = null) {
+export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = undefined) {
   const ww = clamp(w || 0, 0, 1);
   if (!rig?.arms || !st) return false;
+  // D4.2 (owner live after D4+D4.1: "her hands are not orientated correctly,
+  // as in they are the wrong way round, her thumbs should be inside"): the
+  // release below only fires when the page still CALLS us with ww ~ 0, but
+  // the real lifecycle stops calling the moment dance.js's crossfade flips
+  // armMode to null (armW is still ~0.5 on that frame). The segment lock
+  // then survives every gap, and the next raise cancels its holds against a
+  // parallel-transport weld that jumped across the untracked gap on
+  // setFromUnitVectors' fallback axis — a random rotation added to every
+  // cancel. Measured on jahoda.vrm under the real scheduler: palm dot-forward
+  // MIN per held segment 0.57 -> 0.01 -> -0.31 (segment 3 = the owner's view).
+  // So: drop the segment state whenever the caller left for another armMode,
+  // or the driving clock jumped (tab stall / resume) — the next raise then
+  // re-solves palm-forward + thumb-medial fresh, exactly like D2.1 did.
+  {
+    const nowS = Number.isFinite(now) ? now
+      : (st.__twistVirt = (st.__twistVirt ?? 0) + 1 / 60);
+    const m = mode === null ? null
+      : (mode === undefined ? undefined : String(mode));
+    const modeSw = st.__twistMode !== undefined && m !== undefined && m !== st.__twistMode;
+    const clockGap = st.__twistLastCall !== undefined && nowS - st.__twistLastCall > 0.15;
+    if ((modeSw || clockGap) && (st.twistLock || st.twistBlend || st.armTwistRest)) {
+      st.twistLock = {};
+      st.twistBlend = {};
+      st.armTwistRest = {};
+    }
+    if (m !== undefined || st.__twistMode === undefined) st.__twistMode = m ?? null;
+    st.__twistLastCall = nowS;
+  }
   if (ww <= 1e-3) {
     // D4 (docs "Round D4" item 2, owner clip 2026-11-25: the gauntlet decal
     // BLIPPED once per 2 beats because the 180-deg candidate selection below
@@ -948,10 +992,14 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null) {
     const qh = handN.getWorldQuaternion(new THREE.Quaternion());
     const sgnS = arm.sideSign ?? (side === 'left' ? 1 : -1);
     // palm-side normal: the curl-derived one when the geometry supports it
-    // (robust on flat-handed rigs), else the ray-voted rest normal.
+    // (robust on flat-handed rigs), else the ray-voted rest normal with the
+    // real-hand identity sign fix below (D4.2: the fix now runs whenever
+    // the identity is DECISIVE, not only on a tied vote — on jahoda the
+    // gauntlet roots tie/mis-vote the sign and only the thumb/finger
+    // invariant says which side is the palm; js/dance_d42.test.js).
     const palmN0 = geo.curlPalm || geo.normal;
     let palmN = palmN0;
-    if (!geo.curlPalm && !(geo.vote ?? 0)) {
+    if (!geo.curlPalm) {
       // Ray-vote tied at 0 and no curl: the normal's SIGN is unknown. A real
       // hand satisfies palmN . (thumbVec x fingerVec) with sign -sideSign
       // (left hand -1, right +1 — the mirror flips it), so the thumb/finger
@@ -1066,9 +1114,22 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null) {
           if (st.twistDbg[side]) {
             st.twistDbg[side].thumbSel = +dOut.toFixed(3);
           }
-          if (dOut < -1e-3) {                    // flipped candidate wins
-            theta += Math.PI;
-            if (theta > Math.PI) theta -= 2 * Math.PI;
+          if (dOut < -1e-3) {                    // flipped candidate wins…
+            // …D4.2 unless the flip points the palm AWAY from the viewer:
+            // the flip candidate may never be picked by the thumb target
+            // alone — palm-forward is the owner's primary read ("backs of
+            // the hands to the viewer" was the D2.1 complaint). Predict
+            // with the SAME normal the solve targets (palmN, sign-corrected
+            // above) — on gauntlet rigs the old vote-based geo.normal was
+            // anti-parallel to the true palm; palmN is now probe-consistent.
+            const pw = palmN.clone().applyQuaternion(qh);
+            const fv3 = new THREE.Vector3(F[0], 0, F[2]);
+            const pCur = pw.clone().applyAxisAngle(a, theta).dot(fv3);
+            const pFlip = pw.clone().applyAxisAngle(a, theta + Math.PI).dot(fv3);
+            if (!(pFlip <= 0 && pCur > pFlip)) {
+              theta += Math.PI;
+              if (theta > Math.PI) theta -= 2 * Math.PI;
+            }
           }
         }
       }
@@ -1117,7 +1178,7 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null) {
     const weldV = () => new THREE.Vector3(
       arRef.ax === 0 ? 1 : 0, arRef.ax === 1 ? 1 : 0, arRef.ax === 2 ? 1 : 0);
     const measureLH = () => {
-      if (!arRef.twL || !arRef.twH) {
+      const initWeld = () => {
         const qt = new THREE.Quaternion().setFromUnitVectors(
           new THREE.Vector3(...arRef.a0).normalize(), a);
         const t0 = weldV().applyQuaternion(
@@ -1126,13 +1187,34 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null) {
           new THREE.Quaternion().fromArray(arRef.qH)).applyQuaternion(qt);
         arRef.twL = t0.toArray();
         arRef.twH = t1.toArray();
+      };
+      if (!arRef.twL || !arRef.twH) {
+        initWeld();
       } else {
-        const qm = new THREE.Quaternion().setFromUnitVectors(
-          new THREE.Vector3(...arRef.pa), a);
-        const t0 = new THREE.Vector3(...arRef.twL).applyQuaternion(qm);
-        const t1 = new THREE.Vector3(...arRef.twH).applyQuaternion(qm);
-        arRef.twL = t0.toArray();
-        arRef.twH = t1.toArray();
+        // D4.2: a step bigger than any pose-driven swing (the page paused
+        // calls across a move gap / rAF stalled) means the weld was NOT
+        // tracked across that motion: the minimal-arc transport lands on
+        // setFromUnitVectors' arbitrary fallback axis and silently rotates
+        // every cancel built on it — the "wrong way round" hands on every
+        // segment after the first. Drop the holds built on the lost weld so
+        // the live solve re-establishes palm-forward/thumb-medial, and
+        // re-anchor the transport from the measured rest (on a re-raise the
+        // arm starts near rest, where that init transport is well-conditioned).
+        const stepCos = new THREE.Vector3(...arRef.pa).dot(a);
+        if (stepCos < 0.5) {
+          // The BLEND state stays: its bl.T is the roll last APPLIED, and
+          // the slew must keep continuity through the recovery (deleting it
+          // would bypass the slew — the D4.1-1 gate).
+          if (st.twistLock) delete st.twistLock[side];
+          initWeld();
+        } else {
+          const qm = new THREE.Quaternion().setFromUnitVectors(
+            new THREE.Vector3(...arRef.pa), a);
+          const t0 = new THREE.Vector3(...arRef.twL).applyQuaternion(qm);
+          const t1 = new THREE.Vector3(...arRef.twH).applyQuaternion(qm);
+          arRef.twL = t0.toArray();
+          arRef.twH = t1.toArray();
+        }
       }
       arRef.pa = a.toArray();
       const out = [];

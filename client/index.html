@@ -2630,13 +2630,22 @@ import { solveHopLegs } from './js/legs.js';
           vrm.scene.updateMatrixWorld(true);
           // D4.1: pass the page clock (s) so the lock blend / roll slew
           // advance on the real frame cadence (js/dance_d41.test.js).
-          applyDanceHandTwist(THREE, rigD, danceNode, s.armW, danceStageSt, now);
+          // D4.2: also pass s.armMode — the stage releases the segment lock
+          // when the driving armMode changes (js/dance_d42.test.js).
+          applyDanceHandTwist(THREE, rigD, danceNode, s.armW, danceStageSt, now, s.armMode);
           // D4: ring/QA read the STAGE's own roll-from-rest split (the one
           // measurement with the continuous transport); __fr marks which
           // frame wrote it so a stale hands_up split never leaks into a
           // later move's ring entry.
           const twFr = (danceStageSt.__twFr = (danceStageSt.__twFr || 0) + 1);
           if (danceStageSt.lastTwistSplit) danceStageSt.lastTwistSplit.__fr = twFr;
+        } else if (danceStageSt.__twistMode !== null) {
+          // D4.2: the crossfade flips armMode to null while armW is still
+          // ~0.5, and the branch above stops calling — without this one-shot
+          // ww=0 release the segment lock would ride into the NEXT raise
+          // against a weld that jumped the untracked gap (owner: hands the
+          // wrong way round from the second hands_up_sway segment on).
+          applyDanceHandTwist(THREE, rigD, danceNode, 0, danceStageSt, now, null);
         }
         // the finger solve reads the hand bone's LIVE world frame (measured
         // rest geometry re-expressed in it), so it needs the matrices the
@@ -2681,7 +2690,7 @@ import { solveHopLegs } from './js/legs.js';
               ? (danceHandLatRest[side] > 0 ? 1 : -1)
               : (side === 'left' ? 1 : -1);
             const qh = hn.getWorldQuaternion(new THREE.Quaternion());
-            const pw = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh);
+            const pw = (geo.curlPalm || geo.probeN || geo.normal).clone().applyQuaternion(qh);
             if (!geo.curlPalm && !(geo.vote ?? 0)) {
               // sign-tied normal: same real-hand invariant fix as d2/qa
               const hb = hn.getWorldPosition(new THREE.Vector3());
@@ -3059,7 +3068,7 @@ import { solveHopLegs } from './js/legs.js';
                 const handN2 = danceNode(side + 'Hand');
                 if (geo && handN2 && hl > 1e-6) {
                   const qh2 = handN2.getWorldQuaternion(new THREE.Quaternion());
-                  const pw = (geo.curlPalm || geo.normal).clone().applyQuaternion(qh2);
+                  const pw = (geo.curlPalm || geo.probeN || geo.normal).clone().applyQuaternion(qh2);
                   if (!geo.curlPalm && !(geo.vote ?? 0)) {
                     // sign-tied normal (same fix as applyDanceHandTwist):
                     // orient by the real-hand invariant pw . (thumb x finger)

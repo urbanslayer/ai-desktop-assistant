@@ -406,22 +406,27 @@ test('D4 RED proof: the stateless twist re-solve flips across a sway cycle; the 
     + `${oldPlain.loMax.toFixed(1)} deg`);
   // - spun-hand rig (arbitrary rest hand frame, the closest fixture to
   //   Jahoda's tilted gauntlet): the raised solve lands NEAR the 180-deg
-  //   candidate boundary, and the FOREARM TILT of the sway (not the roll
-  //   drift) walks the thumb-lateral vote across its zero. The crossing
-  //   phase is razor-thin — on the live Jahoda one beat's sway crossed it;
-  //   here it lands at some sway phase, so sweep the full 32-frame sway
-  //   period and require the stateless chooser to BLIP at one of them:
-  //   the Hand snaps ~a flip in ONE frame (the owner clip's gauntlet decal
-  //   jump: pink panel -> cyan circle, reproduced) and palm . forward dips
-  //   below 0 (palm backward) on the flipped frames.
+  // candidate boundary, and the FOREARM TILT of the sway (not the roll
+  // drift) walks the thumb-lateral vote across its zero. The crossing
+  // phase is razor-thin — on the live Jahoda one beat's sway crossed it;
+  // here it lands at some sway phase, so sweep the full 32-frame sway
+  // period and require the stateless chooser to BLIP at one of them:
+  // the Hand snaps across a flip-length in ONE frame (the owner clip's
+  // gauntlet decal jump: pink panel -> cyan circle, reproduced).
+  // D4.2 note: the flip candidate may no longer point the palm away from
+  // the viewer (the palm-forward flip guard in applyDanceHandTwist), so
+  // the stateless chooser no longer dips the palm BELOW zero — it now
+  // churns it down toward SIDE-ON instead (the owner's D4.2 "side on,
+  // which looks odd"). Control therefore grades a >= 8 deg one-frame
+  // Hand snap AND palm forward dropping under the locked run's 0.5 floor.
   let bestSpun = null;
   for (let ph = 0; ph < 32; ph++) {   // full sway period (32-frame cycle)
     const r = run(false, 90, { spun: true }, ph);
     if (!bestSpun || r.handMax > bestSpun.handMax) bestSpun = r;
   }
-  // Measured on this fixture: best stateless snap 39 deg in one frame,
-  // palm dips to -0.92 (backward). Gate 30 keeps margin for THREE churn.
-  assert.ok(bestSpun.handMax >= 30 && bestSpun.palmMin < 0.0,
+  // Measured on this fixture: best stateless snap 13.6 deg in one frame,
+  // palm floor 0.39 (side-on) with the D4.2 flip guard in place.
+  assert.ok(bestSpun.handMax >= 8 && bestSpun.palmMin < 0.5,
     `RED proof inconclusive (spun): best stateless Hand one-frame change `
     + `${bestSpun.handMax.toFixed(1)} deg, palmMin ${bestSpun.palmMin.toFixed(2)}`);
   // The D4 lock on every rig: roll per frame collapses to residual
