@@ -1287,7 +1287,8 @@ export function applyDanceHandTwist(THREE, rig, node, w, st, now = null, mode = 
     loN.quaternion.copy(loN.quaternion.clone().slerp(locL, ww));
     handN.quaternion.copy(handN.quaternion.clone().slerp(locH, ww));
     if (!st.lastTwistSplit) st.lastTwistSplit = {};
-    st.lastTwist[side] = tr.roll * 57.29577951308232;
+    st.lastTwist[side] = (tr.roll - 2 * Math.PI
+      * Math.round(tr.roll / (2 * Math.PI))) * 57.29577951308232;
     st.lastTwistSplit[side] = {
       lo: x * 57.29577951308232, hi: handRoll * 57.29577951308232,
       mid: midDeg * 57.29577951308232, upper: upperDeg * 57.29577951308232,
