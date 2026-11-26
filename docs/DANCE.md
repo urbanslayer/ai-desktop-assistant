@@ -298,6 +298,15 @@ which looks odd. The rest looks great."
   thumb side (signed, toward the head), per frame across the held segment, plus "side-on" (|palm·forward|
   < 0.5 after the blend) = FAIL.
 
+- **Reviewer decision (2026-11-26), design:** replace the D4 segment lock + D4.2 weld/re-aim/EMA machinery
+  with a **continuous tracker**. Each frame compute the target hand roll about the forearm axis that gives
+  palm forward + thumb medial (a unique orientation: the thumb side comes from the rig's rest geometry
+  measured once at attach, never a per-frame sign/coin-flip choice), unwrap it to the equivalent nearest the
+  current state (so it can never jump by 180), and move the current roll toward it at a time-based slew
+  (<= 72 deg/s, i.e. <= 1.2 deg/frame at 60 Hz, frame-rate independent). Distribute: humeral roll and twist
+  bones first, forearm <= 35 deg from rest, the hand takes the rest. Blend in/out with the arm weight. No lock,
+  no re-aim, no EMA, no self-calibrated signs.
+
 ## Not in D1 (backlog)
 
 - Tier 2: beat/tempo sync by listening to the player's own PipeWire stream (identify by Soloist's
