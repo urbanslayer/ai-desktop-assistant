@@ -1305,8 +1305,12 @@ def evaluate_dance_gates(outdir, rig=None):
         # the (left - right) difference, which cancels every common-mode
         # term exactly: grade ITS correlation with the pump drives
         # (pl - pr = 2 * pl by construction, anti-phase in dance.js).
+        # Sign convention (stage, applyDanceBaseArms): basePump +1 LOWERS
+        # the hand (yW = yMid - A*pump) while deepening elbow flexion
+        # (beta = 81 + 8*pump) — one consistent forearm rotation, so the
+        # height difference tracks -(pl - pr).
         dif = _corr([x[0] - x[1] for x in pts],
-                    [(x[2] or 0) - (x[3] or 0) for x in pts])
+                    [(x[3] or 0) - (x[2] or 0) for x in pts])
         row4 = per_move.setdefault(d4tag, _d4row())
         row4["pumpCorr"] = round(raw, 3) if raw is not None else None
         row4["pumpFollow"] = round(dif, 3) if dif is not None else None
