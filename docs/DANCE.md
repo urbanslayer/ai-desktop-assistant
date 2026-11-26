@@ -276,6 +276,7 @@ full weight, busy empty, moves rotating and hands_up_sway twice a minute:
 - hands_up_sway: D2/D2.1 position gates unchanged; the twist gates above.
 
 ### D4.1 follow-up
+Status: **DONE 2026-11-26 (merged b06654a)**. Furina hand twist remainder 193-199 deg vs the 195 gate is borderline run-to-run (reported, not loosened).
 - hands_up_sway: the head must not drop in one or two frames. Ease the transfer bounce over a full beat
   (or reduce it) so the per-frame head step at 60 Hz stays <= max(3x median, 0.6 cm), keeping the D2 head
   travel floor (>= 2 %) through sway rather than the dip.
