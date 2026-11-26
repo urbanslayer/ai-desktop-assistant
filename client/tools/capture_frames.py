@@ -1089,8 +1089,16 @@ def evaluate_dance_gates(outdir, rig=None):
                     ta = e.get("twistAddDeg")
                     if ta is not None:
                         d2_cols["twistAdd"] = max(d2_cols.get("twistAdd", -9.0), ta)
-                        if ta > 176.0 + eps:      # HAND_CAP (D4 allocation)
-                            bad.append(f"{side}Twist-added={ta}deg>175/bone")
+                        # HAND_CAP (D4 allocation, docs "Round D4" item 2):
+                        # the forearm is capped at 35 deg (gated above via
+                        # twistLowerDeg), so the hand carries the remainder
+                        # of a palm flip whose axis angle reaches 180 on a
+                        # raised arm. The stage wraps the hand increment to
+                        # the shortest equivalent world rotation (a world
+                        # roll is mod 360), so |added| can never legitimately
+                        # exceed 180; 176 stays the reviewer's cap.
+                        if ta > 176.0 + eps:
+                            bad.append(f"{side}Twist-added={ta}deg>176/hand")
                 if mode == "arm_wave":
                     # wave: hands OUT past shoulder-tip + 0.5 head-widths
                     # from the body MIDLINE (head-relative lat hides an

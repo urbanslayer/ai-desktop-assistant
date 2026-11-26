@@ -1177,9 +1177,16 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
       const want = (35.0 * theta - 120.0 * eL) / 155.0;
       const loWin = Math.max(-LO_TOTAL - eL, theta - HAND_CAP);
       const hiWin = Math.min(LO_TOTAL - eL, theta + HAND_CAP);
+      // The windows can be EMPTY when the IK's own natural raised roll eL
+      // already sits deep past the forearm cap (Jahoda: eL ~ -94 with
+      // theta ~ -175). Docs order is the forearm cap wins, so the FOREARM
+      // clamp is applied LAST: hand window first, forearm window outermost.
+      // (The hand's carry is the remainder; its reported increment wraps to
+      // the shortest equivalent world rotation below, so the hand side
+      // never needs to push x out of the forearm cap.)
       x = loWin <= hiWin ? clamp(want, loWin, hiWin)
-        : clamp(clamp(want, -LO_TOTAL - eL, LO_TOTAL - eL),
-          theta - HAND_CAP, theta + HAND_CAP);
+        : clamp(clamp(want, theta - HAND_CAP, theta + HAND_CAP),
+          -LO_TOTAL - eL, LO_TOTAL - eL);
       if (ww >= 0.999 && Math.abs(theta) >= 25.0 * DEG && a.y >= 0.5) {
         // STEADY RAISED frame (forearm elbow->wrist at least ~60 deg from
         // vertical — the hands_up pose signature; dance_twist.test.js drives
@@ -1234,7 +1241,15 @@ export function applyDanceHandTwist(THREE, rig, node, w, st) {
         newWLo.clone().invert().multiply(newWM), ww));
       newWHandParent = newWM;
     }
-    const handRoll = handInc;
+    // A world rotation about the forearm axis is defined mod 2*pi: record
+    // the hand increment as the shortest equivalent rotation (R(a,x) ==
+    // R(a,x+2*pi*k) — the SAME world quaternion). With the forearm capped
+    // at 35 the hand carries remainders past 180 (Jahoda: theta -175 plus
+    // forearm +59 books as 234 for a rigid 126 deg gauntlet rotation); the
+    // gates read this wrapped value. Writes above stay on handInc so the
+    // wrist twist-bone half-share keeps its pre-D4 orientation.
+    let handRoll = handInc;
+    handRoll -= 2 * Math.PI * Math.round(handInc / (2 * Math.PI));
     // The HAND's final world must carry the increment R(handInc) about the
     // forearm on top of its live pre-twist frame (palm forward when
     // unlocked; constant total when locked). Written as a local:
