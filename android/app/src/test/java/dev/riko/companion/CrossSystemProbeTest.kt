@@ -2,7 +2,6 @@ package dev.riko.companion
 
 import dev.riko.companion.hub.HubClient
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -64,7 +63,12 @@ class CrossSystemProbeTest {
         }
 
         val greeting = client.greetingAudio(state.active.id, state.active.voiceVersion)
-        assertNotNull("greeting audio is null-tolerant", greeting) // null when TTS off
+        if (greeting != null) {
+            assertTrue("greeting audio bytes", greeting.size > 44)
+            println("[probe] greeting audio ok: ${greeting.size} bytes")
+        } else {
+            println("[probe] greeting audio null (TTS off on the probe hub) — fine")
+        }
 
         client.unregister(id)
         assertTrue("unregistered", client.clients().none { it.clientId == id })
