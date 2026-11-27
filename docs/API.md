@@ -244,6 +244,11 @@ history (your cursor may then jump *backwards*; if
 | `POST /api/settings/reset` | drop saved LLM/TTS/tools/memory/MCP/timers/touch/reading/animations/timezone/location/switch-phrase overrides → defaults |
 | `GET /api/geocode?q=<place>` | Open-Meteo geocoder for the Settings Location picker (up to 5 matches) |
 | `POST /api/settings/test` | model probe + breeze health → `{ok, model, tts}` |
+| `GET /api/dashboard/ha/status` | dashboard: `{configured, reachable}` for Home Assistant (cached 30 s) |
+| `GET /api/dashboard/ha/entities` | dashboard: tile picker list (`?domain=`, `?q=`; domain-then-name order) |
+| `GET/PUT /api/dashboard/config` | dashboard: pinned tile list `{ha_entities: […]}` (≤ 48, order kept) |
+| `GET /api/dashboard/ha/states` | dashboard: pinned tiles' states in pinned order (`attrs` whitelisted per domain, cached 2 s) |
+| `POST /api/dashboard/ha/action` | dashboard: one whitelisted action on a pinned entity → `{ok, state}` |
 | `GET /api/timers` | one-shot timers (docs/TIMERS.md; `?status=` filter) |
 | `DELETE /api/timers/{id}` | cancel a pending/firing timer |
 | `POST /api/chat/read` | "owner read this persona's chat" → cancels `chat.read` timers |
@@ -253,6 +258,7 @@ history (your cursor may then jump *backwards*; if
 | `DELETE /api/personas/{id}/animations/{name}` | delete → `204` |
 | `POST /api/personas/{id}/animations/{name}/preview` | publish the play action to clients |
 | `GET /api/personas/{id}/animations/{name}/vrma` | the stored `.vrma` bytes of a generated animation (docs/SELF_ANIMATION.md Round M2; `application/octet-stream`, model-independent) |
+| `GET /api/dashboard/ha/picture/{entity_id}` | proxied tile artwork for a media player (never HA's token-carrying URL) |
 | `GET /` | web config page (no auth; asks for the key) |
 
 ### GET /api/health
@@ -2398,3 +2404,124 @@ three plain GET routes next to its token-authenticated WebSocket:
    (*Events*), render `emotion` from chat results / history onto your VRM
    face (*Emotion tags*), and watch tool activity live while a chat is in
    flight (*Events*).
+
+## Dashboard (Android kiosk, docs/ANDROID.md)
+
+The Android kiosk's smart-home tiles talk **only to the hub** — the hub is
+the single component that knows Home Assistant. `RIKO_HA_URL` (the HA base
+URL) + `RIKO_HA_TOKEN` (a long-lived access token) are the same pair the
+built-in `homeassistant` MCP server uses (see *MCP servers*); both set =
+**configured**. The token never appears in any response, log line or
+exception message, and HA's own media-proxy URL (which carries a short-lived
+token) is never forwarded — artwork is re-published under a hub path. All
+routes take the hub key like every other `/api/*` route.
+
+**The pinned list is the allowlist.** HA's REST API ignores HA's Assist
+exposure setting, so the hub refuses to act on any entity an owner has not
+pinned (`PUT /api/dashboard/config`). No confirmation for exposed-device
+control — pinning *is* the owner's consent, decided on the web page.
+
+### GET /api/dashboard/ha/status
+
+```json
+{"configured": true, "reachable": true}
+```
+
+`reachable` = HA's `GET /api/` answered within 3 s (a 401 answer still
+counts — the token problem then surfaces as a 502 below). Cached 30 s.
+Never errors: an unreachable HA is a normal dashboard state.
+
+### GET /api/dashboard/ha/entities?domain=<d>&q=<text>
+
+The tile picker: HA's `GET /api/states`, restricted to the domains the
+dashboard may show — `light switch fan input_boolean scene script
+media_player cover climate sensor binary_sensor weather` — sorted by
+domain, then name, then id.
+
+```json
+{"entities": [{"entity_id": "light.living_room_lamp", "name": "Living Room Lamp",
+               "domain": "light", "state": "on"}]}
+```
+
+Names come from `attributes.friendly_name`. `domain=` keeps one domain,
+`q=` matches the id or the name (case-insensitive substring). Served from
+the same snapshot as the states route below (cached 2 s).
+
+### GET / PUT /api/dashboard/config
+
+```json
+{"ha_entities": ["media_player.tv", "light.living_room_lamp", "switch.power_strip_1"]}
+```
+
+The pinned tiles, shared by every dashboard client. `PUT` replaces the
+whole list: at most **48** entries (else `400`), order kept, duplicates
+collapse to their first position, every id must be `domain.name` of a
+listed domain. Stored in the hub DB. `PUT` works without a configured HA
+(it's pure hub-side) and drops the tile cache so the tiles react at once.
+
+### GET /api/dashboard/ha/states
+
+The tile feed: the pinned entities only, **in pinned order**, from one
+(cached 2 s) `GET /api/states`.
+
+```json
+{"entities": [{"entity_id": "media_player.tv", "name": "TV", "domain": "media_player",
+               "state": "playing",
+               "attrs": {"media_title": "…", "media_artist": "…", "volume_level": 0.14,
+                         "entity_picture": "/api/dashboard/ha/picture/media_player.tv"}}]}
+```
+
+`attrs` is a small whitelist per domain — everything else (friendly_name,
+`supported_features`, `source_list`, HA internals) is dropped:
+`brightness` (0–255) / `color_mode` for lights; `media_title`,
+`media_artist`, `volume_level`, `entity_picture` (as the hub path above)
+for media players; `current_position` for covers; `current_temperature`,
+`temperature`, `hvac_action` for climate; `unit_of_measurement`,
+`device_class` for sensors; `device_class` for binary sensors;
+`temperature`, `temperature_unit`, `humidity` for weather. A pinned entity
+HA doesn't know comes back as `state: "unavailable"` with `attrs: {}`.
+
+### POST /api/dashboard/ha/action
+
+```json
+{"entity_id": "light.living_room_lamp", "action": "brightness", "value": 40}
+```
+
+→ `{"ok": true, "state": {…entity item as above…}}`. The hub runs one HA
+service call, then re-reads the entity once (~300 ms later) and returns it
+so the tile shows reality, not a guess. Allowed actions per domain:
+
+| domain | action | value |
+|---|---|---|
+| `light` `switch` `fan` `input_boolean` | `toggle` `turn_on` `turn_off` | — |
+| `light` | `brightness` | 0–100 (→ `brightness_pct`) |
+| `scene` `script` | `turn_on` | — |
+| `media_player` | `media_play_pause` `media_next_track` `media_previous_track` | — |
+| `media_player` | `volume_set` | 0–100 (→ `volume_level` 0..1) |
+| `cover` | `open_cover` `close_cover` `stop_cover` | — |
+| `climate` | `set_temperature` | number, within ±5 of the current target |
+
+Anything else → `400`. An entity that is not pinned → `403`.
+
+### GET /api/dashboard/ha/picture/{entity_id}
+
+The media-player artwork bytes, proxied (`GET
+{HA}/api/media_player_proxy/<id>`) so the HA media token never reaches the
+client. `404` when HA doesn't know the entity.
+
+### Errors (all dashboard routes)
+
+Plain `{"error": msg, "detail": msg}` bodies; nothing from HA is forwarded
+verbatim, so no URL or token can leak:
+
+| situation | status | message |
+|---|---|---|
+| HA unconfigured (no `RIKO_HA_URL`/`RIKO_HA_TOKEN`) | `503` | `Home Assistant is not configured on the hub` |
+| HA unreachable / connection error | `502` | `Home Assistant is unreachable` |
+| HA answered 4xx (not 401/404) or 5xx | `502` | `Home Assistant returned an error` |
+| HA 401 (token revoked/expired) | `502` | `Home Assistant rejected the hub's token` |
+| action on an unpinned entity | `403` | `Entity is not pinned to the dashboard` |
+| bad body / disallowed action / out-of-range value / bad config list | `400` | plain reason |
+
+(`GET /api/dashboard/config` and its `PUT` are pure hub-side and never
+produce the 503/502 rows.)
