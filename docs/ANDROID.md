@@ -190,7 +190,7 @@ boot receiver are not ported (the kiosk shell owns those).
 
 | Round | Scope | Status |
 |---|---|---|
-| A1 | Project, kiosk shell + pager with page registry, Settings (Connection, Persona, Voice: push-to-talk only working, Avatar side, Kiosk/lockdown, PIN), hub client + registration + events + greeting, chat bubble, push-to-talk → ASR → chat → her voice | dispatched |
+| A1 | Project, kiosk shell + pager with page registry, Settings (Connection, Persona, Voice: push-to-talk only working, Avatar side, Kiosk/lockdown, PIN), hub client + registration + events + greeting, chat bubble, push-to-talk → ASR → chat → her voice | done (owner device test pending) |
 | W1 | Hub dashboard proxy for Home Assistant (below) | dispatched |
 | A2 | Always listen (Silero VAD) + wake-word mode phase 1 (name gate port) + mic-muted detection | planned |
 | A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | planned |
