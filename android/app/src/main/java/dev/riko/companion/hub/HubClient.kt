@@ -1,0 +1,239 @@
+package dev.riko.companion.hub
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * The hub's HTTP API (docs/API.md) over OkHttp. Every method blocks; callers
+ * run them on Dispatchers.IO. Timeouts per docs/ANDROID.md: chat 300 s,
+ * everything else 5–10 s (long-polls get their own longer read timeout).
+ *
+ * Auth: `Authorization: Bearer *** on every api call except
+ * GET /api/health; no key configured → send nothing (docs/API.md "Auth").
+ */
+class HubClient(
+    private val baseUrl: String,
+    baseClient: OkHttpClient? = null,
+    private val keyProvider: () -> String,
+) {
+    private val base: OkHttpClient = (baseClient ?: OkHttpClient())
+        .newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    private val root: String = baseUrl.trim().trimEnd('/')
+    private val key: String get() = keyProvider().trim()
+
+    /** chat: minutes, not seconds (the LLM may think / run tools). */
+    private val chatClient by lazy {
+        base.newBuilder().readTimeout(300, TimeUnit.SECONDS).build()
+    }
+
+    /** Events long-poll: wait ≤ 30 s server-side, read timeout above that. */
+    private val pollClient by lazy {
+        base.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
+    }
+
+    /** Regular calls: 10 s read. */
+    private val callClient by lazy {
+        base.newBuilder().readTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    /** First audio fetch synthesises hub-side and can take a while. */
+    private val audioClient by lazy {
+        base.newBuilder().readTimeout(120, TimeUnit.SECONDS).build()
+    }
+
+    val configured: Boolean get() = root.isNotEmpty()
+
+    private fun url(path: String) =
+        if (root.isEmpty()) throw HubException(
+            HubErrorKind.NOT_CONFIGURED, message = "no hub URL"
+        ) else root + path
+
+    private fun Request.Builder.authorize(): Request.Builder =
+        if (key.isNotEmpty()) header("Authorization", "Bearer $key") else this
+
+    private inline fun execute(client: OkHttpClient, request: Request, check: Boolean = true): Response {
+        val response = try {
+            client.newCall(request).execute()
+        } catch (e: IOException) {
+            throw classifyIo(e)
+        }
+        if (check && !response.isSuccessful) {
+            val detail = try {
+                response.use { detailOf(it.body?.string()) }
+            } catch (e: Exception) {
+                "HTTP ${response.code}"
+            }
+            throw classify(response.code, detail)
+        }
+        return response
+    }
+
+    private fun detailOf(body: String?): String {
+        if (body.isNullOrBlank()) return ""
+        return try {
+            JSONObject(body).optString("detail").ifEmpty { body.take(160) }
+        } catch (e: Exception) {
+            body.take(160)
+        }
+    }
+
+    private fun getJson(client: OkHttpClient, path: String, auth: Boolean = true): JSONObject {
+        val builder = Request.Builder().url(url(path)).get()
+        if (auth) builder.authorize()
+        execute(client, builder.build()).use { resp ->
+            return parseJson(readBody(resp))
+        }
+    }
+
+    private fun postJson(
+        client: OkHttpClient,
+        path: String,
+        body: JSONObject?,
+    ): JSONObject {
+        val json = body?.toString() ?: "{}"
+        val request = Request.Builder()
+            .url(url(path))
+            .post(json.toRequestBody(JSON_MEDIA))
+            .authorize()
+            .build()
+        execute(client, request).use { resp ->
+            return parseJson(readBody(resp))
+        }
+    }
+
+    private fun readBody(resp: Response): String =
+        try {
+            resp.body?.string() ?: ""
+        } catch (e: IOException) {
+            throw classifyIo(e)
+        }
+
+    private fun parseJson(text: String): JSONObject =
+        try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            throw HubException(
+                HubErrorKind.BAD_RESPONSE,
+                message = "hub sent non-JSON (${text.take(60)})"
+            )
+        }
+
+    // ── routes (docs/API.md) ────────────────────────────────
+
+    /** GET /api/health — the only route with no auth. */
+    fun health(): Boolean {
+        val o = getJson(callClient, "/api/health", auth = false)
+        return o.optBoolean("ok", false)
+    }
+
+    fun state(): StateSnapshot =
+        StateSnapshot.from(getJson(callClient, "/api/state"))
+
+    /** GET /api/personas → [Persona, …] in creation order. */
+    fun personas(): List<Persona> {
+        val text = execute(callClient, Request.Builder().url(url("/api/personas")).get().authorize().build())
+            .use { readBody(it) }
+        val arr = try {
+            JSONArray(text)
+        } catch (e: Exception) {
+            throw HubException(HubErrorKind.BAD_RESPONSE, message = "personas not a list")
+        }
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(Persona::from)
+        }
+    }
+
+    /** POST /api/active {"persona": id} → the new State. */
+    fun setActive(personaId: String): StateSnapshot =
+        StateSnapshot.from(postJson(callClient, "/api/active", JSONObject().put("persona", personaId)))
+
+    /**
+     * POST /api/chat. `voice: true` marks speech-recognition text
+     * (docs/API.md). May take minutes on tool turns → chatClient.
+     */
+    fun chat(text: String, voice: Boolean, source: String = "android"): ChatResult {
+        val body = JSONObject()
+            .put("text", text)
+            .put("source", source)
+            .put("voice", voice)
+        return ChatResult.from(postJson(chatClient, "/api/chat", body))
+    }
+
+    /** GET /api/events?after=&wait= — the param is `wait`, NOT `timeout`. */
+    fun events(after: Long, waitSeconds: Int = 25): EventsPage {
+        val path = "/api/events?after=$after&wait=$waitSeconds"
+        return EventsPage.from(getJson(pollClient, path))
+    }
+
+    /** POST /api/clients/{id}/register — kind "android", tools [] for A1. */
+    fun register(clientId: String, name: String): Int {
+        val body = JSONObject()
+            .put("name", name)
+            .put("kind", "android")
+            .put("tools", JSONArray())
+        val o = postJson(callClient, "/api/clients/$clientId/register", body)
+        return o.optInt("heartbeat_seconds", 30)
+    }
+
+    fun heartbeat(clientId: String) {
+        postJson(callClient, "/api/clients/$clientId/heartbeat", JSONObject())
+    }
+
+    /** DELETE /api/clients/{id} — on clean exit. */
+    fun unregister(clientId: String) {
+        val request = Request.Builder().url(url("/api/clients/$clientId")).delete().authorize().build()
+        execute(callClient, request).close()
+    }
+
+    /** GET /api/clients — who is online (who-speaks rule for timer turns). */
+    fun clients(): List<ClientInfo> {
+        val o = getJson(callClient, "/api/clients")
+        val arr = o.optJSONArray("clients") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(ClientInfo::from)
+        }
+    }
+
+    /**
+     * GET an audio URL root-path (e.g. `/api/messages/42/audio?v=3`) with the
+     * key → WAV bytes. Cache by URL (docs/API.md "Voice & audio").
+     */
+    fun fetchAudio(pathOrUrl: String): ByteArray {
+        val path = if (pathOrUrl.startsWith("/")) pathOrUrl else url(pathOrUrl).let { pathOrUrl }
+        val full = if (path.startsWith("/")) url(path) else path
+        val request = Request.Builder().url(full).get().authorize().build()
+        execute(audioClient, request).use { resp ->
+            return try {
+                resp.body?.bytes() ?: ByteArray(0)
+            } catch (e: IOException) {
+                throw classifyIo(e)
+            }
+        }
+    }
+
+    /**
+     * GET /api/personas/{id}/greeting/audio?v=<voice_version> (the greeting
+     * cache key, docs/API.md). Returns WAV bytes, or null when the hub has
+     * no TTS for this greeting (409/503 just mean "nothing to play").
+     */
+    fun greetingAudio(personaId: String, voiceVersion: Int): ByteArray? =
+        try {
+            fetchAudio("/api/personas/$personaId/greeting/audio?v=$voiceVersion")
+        } catch (e: HubException) {
+            if (e.httpCode == 409 || e.httpCode == 503 || e.kind == HubErrorKind.UNAVAILABLE) null else throw e
+        }
+
+    companion object {
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+    }
+}

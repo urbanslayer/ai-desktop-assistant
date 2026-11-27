@@ -1,0 +1,99 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "dev.riko.companion"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "dev.riko.companion"
+        // Android 8: the oldest device we support (docs/ANDROID.md owner decision).
+        minSdk = 26
+        // Deliberately 30: the Echo Show 5 runs LineageOS 18.1 (Android 11),
+        // like PhotoFrame. Targeting higher buys us nothing but new constraints.
+        targetSdk = 30
+        versionCode = 1
+        versionName = "0.1"
+        // APK named riko-android-<versionName> (AGP appends -<buildType>).
+        setProperty("archivesBaseName", "riko-android-$versionName")
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        viewBinding = true
+        buildConfig = true
+    }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
+    lint {
+        // Kiosk sideload, never Google Play: targetSdk 30 is the owner's
+        // deliberate choice (Echo Show 5 = Android 11), so this check is noise.
+        disable += "ExpiredTargetSdkVersion"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.preference:preference-ktx:1.2.1")
+    implementation("androidx.viewpager2:viewpager2:1.1.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // Hub + ASR HTTP. Also needed later (WebDAV for the photo frame, A4).
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Keystore-backed storage for the hub key and the ASR key.
+    implementation("androidx.security:security-crypto:1.0.0")
+
+    testImplementation("junit:junit:4.13.2")
+    // Real org.json on the JVM test classpath (Android's copy is stubbed there).
+    testImplementation("org.json:json:20240303")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    testImplementation("org.robolectric:robolectric:4.12.2")
+    testImplementation("androidx.test:core:1.5.0")
+}
+
+// Copy finished APKs to ~/Applications/riko-android/ after assemble (as PhotoFrame does).
+val exportApks by tasks.registering(Copy::class) {
+    from(layout.buildDirectory.dir("outputs/apk")) {
+        include("**/*.apk")
+    }
+    into(File(System.getProperty("user.home"), "Applications/riko-android"))
+    eachFile {
+        // Flatten debug/<name>.apk -> <name>.apk
+        relativePath = RelativePath(true, name)
+    }
+    includeEmptyDirs = false
+}
+
+tasks.matching { it.name == "assembleDebug" || it.name == "assembleRelease" }
+    .configureEach { finalizedBy(exportApks) }
+
+// Opt-in cross-system probe: -PcrossSystem=true (paired with -PprobeUrl=http://…
+// and -PprobeKey=…) passes the scratch hub's URL + key to the JVM tests;
+// without it the probe test is skipped.
+tasks.withType(Test::class).configureEach {
+    if (project.hasProperty("crossSystem")) {
+        systemProperty("riko.probe.url", project.findProperty("probeUrl")?.toString() ?: "")
+        systemProperty("riko.probe.key", project.findProperty("probeKey")?.toString() ?: "")
+    }
+}

@@ -1,0 +1,7 @@
+# Local Android SDK path — never committed (machine-specific).
+local.properties
+.gradle/
+build/
+.idea/
+*.iml
+.kotlin/

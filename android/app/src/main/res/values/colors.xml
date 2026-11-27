@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#0B0E14</color>
+    <color name="panel">#161B24</color>
+    <color name="accent">#5CC8FF</color>
+    <color name="text_primary">#E8ECF2</color>
+    <color name="text_muted">#8A93A0</color>
+    <color name="bubble_bg">#1E2634</color>
+    <color name="chip_bg">#232C3B</color>
+    <color name="mic_bg">#22344A</color>
+    <color name="mic_active">#5CC8FF</color>
+    <color name="frame_border">#3A4759</color>
+</resources>

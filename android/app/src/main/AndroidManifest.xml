@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <application
+        android:name=".RikoApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="false"
+        android:theme="@style/Theme.Riko"
+        android:usesCleartextTraffic="true">
+
+        <!-- The kiosk shell: also a HOME candidate (chosen via the launcher pick
+             or `adb shell cmd package set-home-activity dev.riko.companion/.KioskActivity`),
+             which is what starts it again after a reboot. android:showWhenLocked /
+             turnScreenOn are API 27+; on API 26 KioskActivity sets the equivalent
+             window flags itself. -->
+        <activity
+            android:name=".KioskActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".settings.SettingsActivity"
+            android:exported="false"
+            android:label="@string/settings_title"
+            android:theme="@style/Theme.Riko.Settings" />
+
+        <!-- Device-admin receiver: with `adb shell dpm set-device-owner
+             dev.riko.companion/.kiosk.KioskAdminReceiver` it becomes device
+             owner and Settings can lock the device to Riko (docs/ANDROID.md,
+             "Kiosk / lock screen"). -->
+        <receiver
+            android:name=".kiosk.KioskAdminReceiver"
+            android:description="@string/device_admin_description"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/kiosk_device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

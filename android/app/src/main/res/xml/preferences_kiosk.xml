@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <SwitchPreference
+        android:key="keep_screen_on"
+        android:persistent="false"
+        android:title="@string/pref_keep_screen_on_title" />
+
+    <SwitchPreference
+        android:key="show_over_lock"
+        android:persistent="false"
+        android:title="@string/pref_show_over_lock_title" />
+
+    <Preference
+        android:key="device_owner_status"
+        android:persistent="false"
+        android:title="@string/pref_device_owner_title" />
+
+    <SwitchPreference
+        android:key="lockdown"
+        android:persistent="false"
+        android:title="@string/pref_lockdown_title" />
+
+    <SwitchPreference
+        android:key="screen_pin"
+        android:persistent="false"
+        android:title="@string/pref_screen_pin_title" />
+
+    <EditTextPreference
+        android:key="settings_pin"
+        android:persistent="false"
+        android:title="@string/pref_pin_title" />
+
+    <Preference
+        android:key="open_android_settings"
+        android:persistent="false"
+        android:title="@string/pref_android_settings_title" />
+</PreferenceScreen>

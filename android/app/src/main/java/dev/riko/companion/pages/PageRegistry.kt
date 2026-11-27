@@ -1,0 +1,141 @@
+package dev.riko.companion.pages
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.view.LayoutInflater
+import android.view.View
+import dev.riko.companion.R
+import dev.riko.companion.databinding.PageHomeBinding
+import dev.riko.companion.databinding.PageMoreBinding
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Anything a page may ask of the shell. KioskActivity implements it.
+ */
+interface PageHost {
+    /** Long-press (1.5 s) on the clock → Settings (PIN gate first). */
+    fun openSettingsFromLongPress()
+
+    fun addPersonaListener(listener: (String) -> Unit)
+    fun addConnectionListener(listener: (String) -> Unit)
+
+    /** Last-known hub connection verdict: "online" | "offline" | "unauthorized" | "". */
+    fun currentConnection(): String
+
+    /** The active persona's display name ("" when unknown yet). */
+    fun currentPersonaName(): String
+}
+
+/**
+ * One swipeable page. Later rounds add a page by adding its own package plus
+ * ONE line in [PageRegistry] (docs/ANDROID.md Architecture).
+ */
+data class PageSpec(
+    val id: String,
+    val title: String,
+    val factory: (Context, PageHost) -> View,
+)
+
+object PageRegistry {
+    val pages: List<PageSpec> = listOf(
+        PageSpec("home", "Home") { ctx, host -> HomePage.create(ctx, host) },
+        PageSpec("more", "More") { ctx, _ -> MorePage.create(ctx) },
+    )
+}
+
+/** Home: big clock + date, the persona's name, the hub connection state. */
+object HomePage {
+    fun create(context: Context, host: PageHost): View {
+        val b = PageHomeBinding.inflate(LayoutInflater.from(context))
+        tickClock(b)
+
+        // Long-press 1.5 s on the clock (docs/ANDROID.md: a slow touch panel
+        // shouldn't open Settings on an accidental hold).
+        installLongPress(b.clock) { host.openSettingsFromLongPress() }
+
+        b.personaName.text = host.currentPersonaName().ifEmpty {
+            context.getString(R.string.persona_unknown)
+        }
+        b.hubState.text = connectionLabel(context, host.currentConnection())
+        host.addPersonaListener { name ->
+            b.personaName.text = name.ifEmpty { context.getString(R.string.persona_unknown) }
+        }
+        host.addConnectionListener { state ->
+            b.hubState.text = connectionLabel(context, state)
+        }
+        return b.root
+    }
+
+    private fun connectionLabel(context: Context, state: String) = when (state) {
+        "online" -> context.getString(R.string.conn_online)
+        "offline" -> context.getString(R.string.conn_offline)
+        "unauthorized" -> context.getString(R.string.conn_unauthorized)
+        else -> context.getString(R.string.conn_unknown)
+    }
+
+    private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val dateFmt = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault())
+
+    private fun tickClock(b: PageHomeBinding) {
+        val handler = Handler(Looper.getMainLooper())
+        val runnable = object : Runnable {
+            override fun run() {
+                val now = Date()
+                b.clock.text = timeFmt.format(now)
+                b.dateLine.text = dateFmt.format(now)
+                if (b.root.isAttachedToWindow) {
+                    // wake at the next whole minute (+ a little slack)
+                    handler.postDelayed(this, 60_000L - System.currentTimeMillis() % 60_000L + 50)
+                }
+            }
+        }
+        b.root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = runnable.run()
+            override fun onViewDetachedFromWindow(v: View) = handler.removeCallbacks(runnable)
+        })
+    }
+
+    /**
+     * A press that survives 1500 ms fires [action] (and swallows the click);
+     * anything shorter is not a long-press at all.
+     */
+    internal fun installLongPress(view: View, action: () -> Unit) {
+        val handler = Handler(Looper.getMainLooper())
+        var fired = false
+        val fire = Runnable {
+            fired = true
+            action()
+        }
+        view.isLongClickable = true
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    fired = false
+                    handler.postDelayed(fire, LONG_PRESS_MS)
+                    v.performClick() // accessibility: announce the long-press
+                    false
+                }
+
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL,
+                -> {
+                    handler.removeCallbacks(fire)
+                    fired // a completed long-press consumes the gesture
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private const val LONG_PRESS_MS = 1_500L
+}
+
+/** A1 placeholder page: proves swiping + the dots work. */
+object MorePage {
+    fun create(context: Context): View =
+        PageMoreBinding.inflate(LayoutInflater.from(context)).root
+}

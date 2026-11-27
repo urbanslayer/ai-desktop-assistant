@@ -1,0 +1,357 @@
+package dev.riko.companion
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.view.WindowManager
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.viewpager2.widget.ViewPager2
+import dev.riko.companion.audio.MicRecorder
+import dev.riko.companion.core.PinHash
+import dev.riko.companion.databinding.ActivityKioskBinding
+import dev.riko.companion.kiosk.KioskLockdown
+import dev.riko.companion.pages.PageHost
+import dev.riko.companion.pages.PageRegistry
+import dev.riko.companion.settings.SettingsActivity
+
+/**
+ * The one always-on activity (docs/ANDROID.md "Kiosk / lock screen"):
+ * HOME+MAIN+LAUNCHER, singleTask, show-over-lock + turn-screen-on,
+ * immersive sticky, keep-screen-on while the setting says so.
+ * Layout contract (A3 keeps it): avatar pane left/right/gone at
+ * `avatar_width_pct` + ViewPager2 + bottom strip (bubble, chip, mic).
+ */
+class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
+
+    private lateinit var binding: ActivityKioskBinding
+    private lateinit var session: KioskSession
+    private val recorder = MicRecorder()
+
+    private val personaListeners = mutableListOf<(String) -> Unit>()
+    private val connectionListeners = mutableListOf<(String) -> Unit>()
+
+    @Volatile
+    private var personaName = ""
+
+    @Volatile
+    private var connection = ""
+
+    @Volatile
+    private var busy = false
+
+    private var micGranted = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        session = KioskSession(this, this)
+        binding = ActivityKioskBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        applyLockScreenFlags()
+        if (Riko.settings.keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        setupPager()
+        applyAvatarPane()
+        wireBottomStrip()
+        binding.gearBtn.setOnClickListener { openSettingsFromLongPress() }
+        // HOME app: a back press must never close the kiosk.
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() = Unit
+            },
+        )
+
+        requestMicIfNeeded()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        applyLockScreenFlags()
+        applyAvatarPane()
+        session.start(lifecycleScope)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (isFinishing) session.stop() // clean exit → DELETE /api/clients/<id>
+    }
+
+    override fun onDestroy() {
+        session.stop()
+        Riko.player.stop()
+        super.onDestroy()
+    }
+
+    // ── kiosk window mechanics ──────────────────────────────
+
+    private fun applyLockScreenFlags() {
+        if (!Riko.settings.showOverLock) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(false)
+                setTurnScreenOn(false)
+            }
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            // API 26: the manifest attributes don't exist — window flags do.
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD,
+            )
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enterImmersive()
+    }
+
+    private fun enterImmersive() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let {
+                it.hide(android.view.WindowInsets.Type.systemBars())
+                it.systemBarsBehavior =
+                    android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+    }
+
+    // ── pager + pages ───────────────────────────────────────
+
+    private fun setupPager() {
+        binding.pager.adapter = PageAdapter()
+        binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+            override fun onPageSelected(position: Int) = updateDots(position)
+        })
+        updateDots(0)
+    }
+
+    private fun updateDots(selected: Int) {
+        val row = binding.pageDots
+        if (row.childCount != PageRegistry.pages.size) {
+            row.removeAllViews()
+            PageRegistry.pages.forEach {
+                val dot = View(this)
+                val size = (8 * resources.displayMetrics.density).toInt()
+                val params = android.widget.LinearLayout.LayoutParams(size, size)
+                val margin = (6 * resources.displayMetrics.density).toInt()
+                params.marginStart = margin
+                params.marginEnd = margin
+                dot.layoutParams = params
+                dot.background = ContextCompat.getDrawable(this, R.drawable.dot_indicator)
+                row.addView(dot)
+            }
+        }
+        for (i in 0 until row.childCount) row.getChildAt(i).isSelected = i == selected
+    }
+
+    private inner class PageAdapter : androidx.recyclerview.widget.RecyclerView.Adapter<PageVH>() {
+        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int) = PageVH(
+            PageRegistry.pages[viewType].factory(parent.context, this@KioskActivity),
+        )
+
+        override fun onBindViewHolder(holder: PageVH, position: Int) {
+            // Pages build themselves in the factory; nothing to rebind in A1.
+        }
+
+        override fun getItemCount() = PageRegistry.pages.size
+        override fun getItemViewType(position: Int) = position
+    }
+
+    private class PageVH(view: View) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view)
+
+    // ── avatar pane (placeholder content; A3 swaps it) ──────
+
+    private fun applyAvatarPane() {
+        val side = Riko.settings.avatarSide
+        val pane = binding.avatarPane
+        val row = binding.contentRow
+        if (side == dev.riko.companion.core.AppSettings.AVATAR_OFF) {
+            pane.visibility = View.GONE
+            return
+        }
+        pane.visibility = View.VISIBLE
+        if (row.indexOfChild(pane) != (if (side == dev.riko.companion.core.AppSettings.AVATAR_RIGHT) 1 else 0)) {
+            row.removeView(pane)
+            row.addView(pane, if (side == dev.riko.companion.core.AppSettings.AVATAR_RIGHT) 1 else 0)
+        }
+        // Pane width = avatar_width_pct of the screen (layout contract).
+        val pct = Riko.settings.avatarWidthPct
+        val width = binding.root.width.let { if (it > 0) it else resources.displayMetrics.widthPixels }
+        val lp = pane.layoutParams
+        lp.width = width * pct / 100
+        pane.layoutParams = lp
+        binding.avatarPersonaName.text = personaName.ifEmpty { getString(R.string.avatar_frame_hint) }
+    }
+
+    // ── bottom strip: bubble, chip, hold-to-talk ────────────
+
+    private fun wireBottomStrip() {
+        val mic = binding.micBtn
+        mic.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    v.performClick()
+                    startHold()
+                    true
+                }
+
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL,
+                -> {
+                    endHold(event.actionMasked == android.view.MotionEvent.ACTION_UP)
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun startHold() {
+        if (!micGranted || busy) return
+        binding.chip.text = getString(R.string.chip_listening)
+        binding.micBtn.setBackgroundResource(R.drawable.bg_mic_active)
+        try {
+            recorder.start()
+        } catch (e: Exception) {
+            binding.chip.text = getString(R.string.chip_mic_muted)
+        }
+    }
+
+    private fun endHold(submit: Boolean) {
+        binding.micBtn.setBackgroundResource(R.drawable.bg_mic)
+        if (!micGranted || busy) return
+        recorder.stop()
+        if (submit) {
+            val pcm = recorder.pendingPcm
+            session.submitClip(pcm, source = "ptt")
+        }
+    }
+
+    private fun requestMicIfNeeded() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            micGranted = true
+            return
+        }
+        if (shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            binding.chip.text = getString(R.string.mic_rationale)
+        }
+        androidx.core.app.ActivityCompat.requestPermissions(
+            this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC,
+        )
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC) {
+            micGranted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            if (!micGranted) binding.chip.text = getString(R.string.mic_denied)
+        }
+    }
+
+    // ── Settings entry (long-press / gear, PIN first) ───────
+
+    override fun openSettingsFromLongPress() {
+        val pin = Riko.settings.pinHash
+        if (pin.isEmpty()) {
+            openSettings()
+            return
+        }
+        val input = android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.pin_prompt)
+            .setView(input)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                if (PinHash.verify(input.text.toString(), pin)) {
+                    openSettings()
+                } else {
+                    binding.chip.text = getString(R.string.pin_wrong)
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun openSettings() {
+        startActivity(Intent(this, SettingsActivity::class.java))
+    }
+
+    // ── PageHost ────────────────────────────────────────────
+
+    override fun addPersonaListener(listener: (String) -> Unit) {
+        personaListeners += listener
+    }
+
+    override fun addConnectionListener(listener: (String) -> Unit) {
+        connectionListeners += listener
+    }
+
+    override fun currentConnection() = connection
+    override fun currentPersonaName() = personaName
+
+    // ── KioskSession.Ui (already on the main thread) ────────
+
+    override fun onBubble(text: String) {
+        binding.bubble.text = text
+    }
+
+    override fun onChip(text: String) {
+        binding.chip.text = text
+    }
+
+    override fun onPersona(name: String, personaId: String) {
+        personaName = name
+        personaListeners.toList().forEach { it(name) }
+        binding.avatarPersonaName.text = name.ifEmpty { getString(R.string.avatar_frame_hint) }
+    }
+
+    override fun onConnection(state: String) {
+        connection = state
+        Riko.settings.lastConnection = state
+        connectionListeners.toList().forEach { it(state) }
+    }
+
+    override fun onBusy(busy: Boolean) {
+        this.busy = busy
+        if (!busy) binding.chip.text = getString(R.string.chip_idle)
+    }
+
+    companion object {
+        private const val REQ_MIC = 41
+    }
+}

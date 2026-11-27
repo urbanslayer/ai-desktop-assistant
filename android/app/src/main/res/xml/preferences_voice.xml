@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- All three modes are selectable; `always`/`wake_word` land on
+         push-to-talk with "coming in the next update" until A2. -->
+    <ListPreference
+        android:key="listen_mode"
+        android:persistent="false"
+        android:title="@string/pref_listen_mode_title"
+        android:entries="@array/listen_mode_entries"
+        android:entryValues="@array/listen_mode_values" />
+
+    <EditTextPreference
+        android:key="name_aliases"
+        android:persistent="false"
+        android:title="@string/pref_name_aliases_title"
+        android:summary="@string/pref_name_aliases_summary" />
+
+    <EditTextPreference
+        android:key="follow_up_seconds"
+        android:persistent="false"
+        android:title="@string/pref_follow_up_title" />
+</PreferenceScreen>

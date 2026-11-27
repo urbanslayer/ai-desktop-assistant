@@ -1,0 +1,66 @@
+package dev.riko.companion
+
+import android.content.Context
+import androidx.security.crypto.EncryptedSharedPreferences
+import dev.riko.companion.audio.VoicePlayer
+import dev.riko.companion.core.AppSettings
+import dev.riko.companion.core.PrefsStore
+import dev.riko.companion.core.SecureStore
+import dev.riko.companion.listen.ListenController
+
+/**
+ * Process-wide singletons. The secure prefs build lazily (first touch can
+ * cost ~100 ms on the Keystore).
+ */
+object Riko {
+    lateinit var settings: AppSettings
+        private set
+
+    val secure: SecureStore by lazy {
+        val ctx = appContext
+        SecureStore(PrefsStore(securePrefs(ctx)))
+    }
+
+    val player: VoicePlayer by lazy { VoicePlayer(appContext) }
+
+    private lateinit var appContext: Context
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        settings = AppSettings(
+            PrefsStore(appContext.getSharedPreferences("riko_prefs", Context.MODE_PRIVATE)),
+        )
+    }
+
+    private fun securePrefs(context: Context) = try {
+        // security-crypto 1.0.0 API: MasterKeys returns a Keystore ALIAS and
+        // create() takes (fileName, alias, context, keyScheme, valueScheme).
+        val alias = androidx.security.crypto.MasterKeys.getOrCreate(
+            androidx.security.crypto.MasterKeys.AES256_GCM_SPEC,
+        )
+        androidx.security.crypto.EncryptedSharedPreferences.create(
+            SecureStore.PREFS_NAME, alias, context,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+    } catch (e: Exception) {
+        // A broken Keystore must not brick the kiosk: fall back to plain
+        // storage (still app-private) and keep running.
+        context.getSharedPreferences(SecureStore.PREFS_NAME + "_plain", Context.MODE_PRIVATE)
+    }
+}
+
+/** Once-per-process flags (docs/ANDROID.md greeting rule). */
+object ProcessOnce {
+    @Volatile
+    var greeted = false
+}
+
+/** Callbacks the mic controller fires into (A2 reuses this seam). */
+typealias ClipSink = (pcm16: ByteArray, source: String) -> Unit
+
+fun ListenController.Callback(sink: ClipSink, onError: (String) -> Unit): ListenController.Callback =
+    object : ListenController.Callback {
+        override fun onClip(pcm16: ByteArray, source: String) = sink(pcm16, source)
+        override fun onMicError(message: String) = onError(message)
+    }

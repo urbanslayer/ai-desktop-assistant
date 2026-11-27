@@ -1,0 +1,94 @@
+# Riko Android companion (kiosk)
+
+Round A1: kiosk shell, Settings, hub chat, push-to-talk speech, greeting,
+events. Built for the owner's Echo Show 5 (LineageOS 18.1, Android 11, no
+Google Play Services), but runs on any phone from API 26 up.
+
+The behaviour contract lives in [`../docs/ANDROID.md`](../docs/ANDROID.md)
+and the hub wire format in [`../docs/API.md`](../docs/API.md).
+
+## Build
+
+Requirements: JDK 17+ (the host JDK 21 works; the toolchain targets 17),
+Android SDK with platform 34 (`local.properties` must point at it, e.g.
+`sdk.dir=~/Android/Sdk` — that file is gitignored).
+
+```sh
+cd android
+./gradlew --no-daemon testDebugUnitTest assembleDebug lintDebug
+```
+
+The debug APK lands in `app/build/outputs/apk/debug/` and is copied to
+`~/Applications/riko-android/riko-android-<version>-debug.apk` (same habit
+as the PhotoFrame app).
+
+Tests are plain JVM (JUnit4 + OkHttp MockWebServer). One test
+(`CrossSystemProbeTest`) is skipped unless `riko.probe.url` is set — see
+below.
+
+## Cross-system probe (opt-in)
+
+Boots a real scratch hub from the repo and drives it through the app's real
+`HubClient` (health → state → personas → register/heartbeat → one chat →
+events poll → delete), then stops the hub:
+
+```sh
+android/scripts/cross_system_probe.sh
+```
+
+Needs the repo `.env` (LLM key) next to the checkout; only the key length is
+printed, never the value.
+
+## Install over adb
+
+```sh
+adb install -r ~/Applications/riko-android/riko-android-0.1-debug.apk
+```
+
+## Owner steps on the Echo Show
+
+1. **Settings → Security → Screen lock → None.** The app can disable the
+   keyguard itself when it is device owner, but turning it off first keeps
+   the first boots simple.
+2. **Make Riko the home app** — either press Home and pick *Riko* (and
+   *Always*), or from the host:
+
+   ```sh
+   adb shell cmd package set-home-activity dev.riko.companion/.KioskActivity
+   ```
+
+3. **Optional, for the full lockdown (Settings → Kiosk → Apply lockdown):**
+   declare the app device owner once, from a clean state (fails if a device
+   owner or any Google/account login already exists — factory-reset the
+   profile first):
+
+   ```sh
+   adb shell dpm set-device-owner dev.riko.companion/.kiosk.KioskAdminReceiver
+   ```
+
+   Without device owner, Settings → Kiosk → *Screen pin* still works
+   (plain screen pinning), it just re-prompts each session.
+
+4. First run: long-press the clock (≈1.5 s) or tap the corner gear to open
+   Settings, set **Hub URL** (e.g. `http://192.0.2.51:8002`) and **Hub key**,
+   press *Test connection*. ASR URL/key are only needed for voice (push to
+   talk); leave ASR URL blank to reuse the hub's built-in `/v1` ASR endpoint.
+5. Hardware mic mute (top button on the Show) shows a "mic muted" chip
+   instead of a hang.
+
+## Logs
+
+```sh
+adb logcat -s Riko:V
+```
+
+Everything the app says about itself is under the `Riko` tag. Secrets
+(hub key, ASR key) are never logged; they live in Keystore-backed
+encrypted preferences.
+
+## Leaving the kiosk
+
+- Device owner + lockdown: Settings → Kiosk → *Turn lockdown off* (or
+  `adb shell dpm remove-active-admin dev.riko.companion/.kiosk.KioskAdminReceiver`).
+- Screen pinning: the pinning dialog's *Unpin*, or Settings → Kiosk.
+- Worst case: `adb shell am force-stop dev.riko.companion`.
