@@ -1,0 +1,132 @@
+package dev.riko.companion.hub
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Parsed hub objects — fields exactly as docs/API.md defines them. */
+
+data class Persona(
+    val id: String,
+    val name: String,
+    val keywords: List<String>,
+    val greeting: String,
+    val voiceVersion: Int,
+) {
+    companion object {
+        fun from(o: JSONObject) = Persona(
+            id = o.optString("id"),
+            name = o.optString("name"),
+            keywords = o.optJSONArray("keywords").toStringList(),
+            greeting = o.optString("greeting"),
+            voiceVersion = o.optInt("voice_version", 0),
+        )
+    }
+}
+
+data class StateSnapshot(
+    val version: Int,
+    val active: Persona,
+    /** [{id, name}] summaries from the State object. */
+    val personas: List<Pair<String, String>>,
+    val lastMessageId: Long,
+    val llmModel: String,
+) {
+    companion object {
+        fun from(o: JSONObject): StateSnapshot {
+            val list = mutableListOf<Pair<String, String>>()
+            o.optJSONArray("personas")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val p = arr.optJSONObject(i) ?: continue
+                    list += p.optString("id") to p.optString("name")
+                }
+            }
+            return StateSnapshot(
+                version = o.optInt("version", 0),
+                active = o.optJSONObject("active")?.let(Persona::from)
+                    ?: Persona("", "", emptyList(), "", 0),
+                personas = list,
+                lastMessageId = o.optLong("last_message_id", 0),
+                llmModel = o.optString("llm_model"),
+            )
+        }
+    }
+}
+
+data class ChatResult(
+    val reply: String,
+    val speech: String,
+    val persona: String,
+    val switched: Boolean,
+    val emotion: String,
+    /** Root path like "/api/messages/42/audio", or null (docs/API.md). */
+    val audioUrl: String?,
+    val messageIds: List<Long>,
+    val stateVersion: Int,
+) {
+    companion object {
+        fun from(o: JSONObject) = ChatResult(
+            reply = o.optString("reply"),
+            speech = o.optString("speech"),
+            persona = o.optString("persona"),
+            switched = o.optBoolean("switched", false),
+            emotion = o.optString("emotion"),
+            audioUrl = if (o.isNull("audio_url")) null else o.optString("audio_url").ifEmpty { null },
+            messageIds = o.optJSONArray("message_ids").toLongList(),
+            stateVersion = o.optInt("state_version", 0),
+        )
+    }
+}
+
+/** One entry of GET /api/clients — enough to spot an embodied desktop. */
+data class ClientInfo(
+    val clientId: String,
+    val name: String,
+    val kind: String,
+    val bodyActions: List<String>,
+) {
+    val embodied: Boolean get() = bodyActions.isNotEmpty()
+
+    companion object {
+        fun from(o: JSONObject) = ClientInfo(
+            clientId = o.optString("client_id"),
+            name = o.optString("name"),
+            kind = o.optString("kind"),
+            bodyActions = o.optJSONObject("body")?.optJSONArray("actions").toStringList()
+                ?: emptyList(),
+        )
+    }
+}
+
+/** Raw events page (GET /api/events): the app reacts per `type`. */
+data class EventsPage(val events: List<JSONObject>, val last: Long) {
+    companion object {
+        fun from(o: JSONObject): EventsPage {
+            val out = mutableListOf<JSONObject>()
+            o.optJSONArray("events")?.let { arr ->
+                for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(out::add)
+            }
+            return EventsPage(out, o.optLong("last", 0))
+        }
+    }
+}
+
+internal fun JSONArray?.toStringList(): List<String> {
+    if (this == null) return emptyList()
+    val out = mutableListOf<String>()
+    for (i in 0 until length()) out += optString(i)
+    return out
+}
+
+internal fun JSONArray?.toLongList(): List<Long> {
+    if (this == null) return emptyList()
+    val out = mutableListOf<Long>()
+    for (i in 0 until length()) out += optLong(i)
+    return out
+}
+
+/**
+ * Who speaks a timer turn (docs/ANDROID.md A1 rule): play it on the Show only
+ * when `GET /api/clients` shows no embodied desktop online.
+ */
+fun shouldPlayTimerTurn(clients: List<ClientInfo>): Boolean =
+    clients.none { it.kind == "desktop" && it.embodied }
