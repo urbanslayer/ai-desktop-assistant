@@ -32,7 +32,7 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
      Show 5 (1st gen) running LineageOS 18.1 (Android 11), also Fire OS 7/8 and phones (minSdk 26); home
      launcher + optional device-owner lockdown, camera presence, avatar pane left/right, swipeable widget
      pages (Spotify, Tidal, Home Assistant), photo frame (PhotoFrame port), push-to-talk / always listen /
-     wake word. Rounds A1–A8 + hub W1; A1 and W1 dispatched 2026-11-27.
+     wake word. Rounds A1–A8 + hub W1; A1 and W1 merged 2026-11-27 (W1 deployed), A1 awaiting the owner's device test.
    - **Connectivity: embedded Tailscale ("Tailscale for apps")**, so the app always reaches the home
      network (hub `192.0.2.51:8002`) without the system-wide Tailscale VPN app. Use the embeddable
      userspace Tailscale library (libtailscale/tsnet, built for Android via gomobile). It joins the
