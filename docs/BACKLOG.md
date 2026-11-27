@@ -28,6 +28,11 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
 1. **Android app** (owner request). A native client against docs/API.md: chat, voice (push-to-talk and
    always-listen, like the desktop), the hub's audio for her voice, persona switching, events long-poll,
    body capabilities if it shows the avatar, memory chips, approvals.
+   - **Contract: docs/ANDROID.md** (owner decisions 2026-11-27): a kiosk / lock-screen companion for an Echo
+     Show 5 (1st gen) running LineageOS 18.1 (Android 11), also Fire OS 7/8 and phones (minSdk 26); home
+     launcher + optional device-owner lockdown, camera presence, avatar pane left/right, swipeable widget
+     pages (Spotify, Tidal, Home Assistant), photo frame (PhotoFrame port), push-to-talk / always listen /
+     wake word. Rounds A1–A8 + hub W1; A1 and W1 dispatched 2026-11-27.
    - **Connectivity: embedded Tailscale ("Tailscale for apps")**, so the app always reaches the home
      network (hub `192.0.2.51:8002`) without the system-wide Tailscale VPN app. Use the embeddable
      userspace Tailscale library (libtailscale/tsnet, built for Android via gomobile). It joins the
