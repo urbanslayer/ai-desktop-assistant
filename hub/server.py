@@ -33,6 +33,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import body as _body
     from . import brain as _brain
     from . import clients as _clients
+    from . import dashboard as _dashboard
     from . import emotion as _emotion
     from . import homelab as _homelab
     from . import intents as _intents
@@ -63,6 +64,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import body as _body  # type: ignore[no-redef]
     import brain as _brain  # type: ignore[no-redef]
     import clients as _clients  # type: ignore[no-redef]
+    import dashboard as _dashboard  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
     import homelab as _homelab  # type: ignore[no-redef]
     import intents as _intents  # type: ignore[no-redef]
@@ -4512,6 +4514,187 @@ def create_app(data_dir, api_key: str | None = None,
     @app.delete("/api/clients/{client_id}", status_code=204)
     def delete_client(client_id: str):
         clients_hub.forget(client_id)
+
+    # ── Dashboard: Home Assistant proxy (docs/ANDROID.md Round W1) ─────
+    # The Android kiosk only ever talks to the hub: RIKO_HA_URL (HA base
+    # URL) + RIKO_HA_TOKEN (long-lived token, the mcp_defaults pair) stay
+    # here and the token never enters a response, log line or exception
+    # message. The pinned tile list (PUT /api/dashboard/config) is the
+    # action allowlist — HA's REST API ignores HA's own Assist exposure
+    # setting, so the hub must not act on unpinned entities (403). Error
+    # bodies follow the homelab proxy shape ({error, detail}, same text).
+    _ha_md = mcp_defaults or {}
+    ha_dash = _dashboard.HaDashboard(
+        str(_ha_md.get("ha_url") or os.getenv("RIKO_HA_URL", "")),
+        str(_ha_md.get("ha_token") or os.getenv("RIKO_HA_TOKEN", "")))
+    _DASH_ENTITY_RE = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
+
+    def dash_fail(e: _dashboard.HaError) -> JSONResponse:
+        return JSONResponse({"error": e.message, "detail": e.message},
+                            status_code=e.status)
+
+    def dash_msg(message: str, status: int = 400) -> JSONResponse:
+        return JSONResponse({"error": message, "detail": message},
+                            status_code=status)
+
+    def pinned_entities() -> list:
+        ents = store.get_json("dashboard", {}).get("ha_entities")
+        return [e for e in ents if isinstance(e, str)] if isinstance(ents, list) else []
+
+    @app.get("/api/dashboard/ha/status")
+    def get_dashboard_ha_status():
+        """{configured, reachable}; reachable = HA GET /api/ answered
+        within 3 s, cached 30 s. Never raises: an unreachable HA is a
+        normal dashboard state."""
+        return ha_dash.status()
+
+    @app.get("/api/dashboard/ha/entities")
+    def get_dashboard_ha_entities(domain: str = "", q: str = ""):
+        """Tile picker list {entities: [{entity_id, name, domain, state}]}
+        from one (cached) GET /api/states; only LISTABLE_DOMAINS, sorted
+        by domain then name. `domain=` filters, `q=` matches id/name."""
+        try:
+            rows = ha_dash.states()
+        except _dashboard.HaError as e:
+            return dash_fail(e)
+        needle = q.strip().lower()
+        out = []
+        for row in rows:
+            eid = str(row.get("entity_id") or "")
+            d = eid.split(".", 1)[0]
+            if d not in _dashboard.LISTABLE_DOMAINS:
+                continue
+            if domain and d != domain:
+                continue
+            name = _dashboard.entity_name(row)
+            if needle and needle not in f"{eid} {name}".lower():
+                continue
+            out.append({"entity_id": eid, "name": name, "domain": d,
+                        "state": str(row.get("state", "unknown"))})
+        out.sort(key=lambda e: (e["domain"], e["name"].lower(), e["entity_id"]))
+        return {"entities": out}
+
+    @app.get("/api/dashboard/config")
+    def get_dashboard_config():
+        return {"ha_entities": pinned_entities()}
+
+    @app.put("/api/dashboard/config")
+    async def put_dashboard_config(request: Request):
+        """Store the pinned tile list (≤ MAX_PINNED, order kept, shared by
+        every dashboard client). Pure hub-side: works with no HA."""
+        try:
+            body = await request.json()
+        except Exception:
+            return dash_msg("invalid JSON body")
+        if not isinstance(body, dict):
+            return dash_msg("body must be a JSON object")
+        ents = body.get("ha_entities")
+        if not isinstance(ents, list):
+            return dash_msg("ha_entities must be a list of entity ids")
+        clean: list = []
+        for eid in ents:
+            if not isinstance(eid, str) or not _DASH_ENTITY_RE.fullmatch(eid):
+                return dash_msg("ha_entities must be a list of entity ids")
+            if eid.split(".", 1)[0] not in _dashboard.LISTABLE_DOMAINS:
+                return dash_msg(f"entity domain not allowed on the dashboard: {eid}")
+            if eid not in clean:                    # dedupe, first position wins
+                clean.append(eid)
+        if len(clean) > _dashboard.MAX_PINNED:
+            return dash_msg(f"too many pinned entities (max {_dashboard.MAX_PINNED})")
+        store.set_json("dashboard", {"ha_entities": clean})
+        ha_dash.invalidate_states()                 # tiles react at once
+        return {"ha_entities": clean}
+
+    @app.get("/api/dashboard/ha/states")
+    def get_dashboard_ha_states():
+        """Tile feed: the pinned entities only, in pinned order, from one
+        GET /api/states cached 2 s. `attrs` is the per-domain whitelist;
+        a pinned entity HA doesn't know → state "unavailable"."""
+        pinned = pinned_entities()
+        try:
+            rows = {str(r.get("entity_id") or ""): r for r in ha_dash.states()}
+        except _dashboard.HaError as e:
+            return dash_fail(e)
+        out = []
+        for eid in pinned:
+            row = rows.get(eid)
+            if row is None:
+                out.append(_dashboard.unavailable_item(eid))
+                continue
+            pic = (_dashboard.picture_path(eid)
+                   if (row.get("attributes") or {}).get("entity_picture") else None)
+            out.append(_dashboard.entity_item(row, picture_path=pic))
+        return {"entities": out}
+
+    @app.post("/api/dashboard/ha/action")
+    async def post_dashboard_ha_action(request: Request):
+        """{entity_id, action, value?} → {ok, state}: run one whitelisted
+        service on a PINNED entity (anything else 403), then re-read the
+        entity once after the settle delay so the tile updates."""
+        try:
+            body = await request.json()
+        except Exception:
+            return dash_msg("invalid JSON body")
+        if not isinstance(body, dict):
+            return dash_msg("body must be a JSON object")
+        eid, action, value = body.get("entity_id"), body.get("action"), body.get("value")
+        if not isinstance(eid, str) or not _DASH_ENTITY_RE.fullmatch(eid):
+            return dash_msg("entity_id must be an 'domain.name' string")
+        if not isinstance(action, str):
+            return dash_msg("action must be a string")
+        if eid not in pinned_entities():
+            return dash_msg("Entity is not pinned to the dashboard", 403)
+        domain = eid.split(".", 1)[0]
+
+        def _run():
+            current_target = None
+            if domain == "climate":     # ±5 check against the live target
+                try:
+                    row = ha_dash.state(eid)
+                except _dashboard.HaError:
+                    row = None
+                t = ((row or {}).get("attributes") or {}).get("temperature")
+                if isinstance(t, (int, float)) and not isinstance(t, bool):
+                    current_target = t
+            try:
+                service, extra = _dashboard.build_action(domain, action, value,
+                                                         current_target)
+            except ValueError as e:
+                return dash_msg(str(e))
+            try:
+                ha_dash.call_service(domain, service, {"entity_id": eid, **extra})
+            except _dashboard.HaError as e:
+                return dash_fail(e)
+            ha_dash.invalidate_states()
+            time.sleep(_dashboard.ACTION_SETTLE_S)
+            try:
+                row = ha_dash.state(eid)
+            except _dashboard.HaError as e:
+                return dash_fail(e)
+            if row is None:
+                item = _dashboard.unavailable_item(eid)
+            else:
+                pic = (_dashboard.picture_path(eid)
+                       if (row.get("attributes") or {}).get("entity_picture") else None)
+                item = _dashboard.entity_item(row, picture_path=pic)
+            return {"ok": True, "state": item}
+
+        return await run_in_threadpool(_run)
+
+    @app.get("/api/dashboard/ha/picture/{entity_id}")
+    def get_dashboard_ha_picture(entity_id: str):
+        """Proxied tile artwork: the client never sees HA's entity_picture
+        URL because it carries HA's short-lived media token."""
+        if not _DASH_ENTITY_RE.fullmatch(entity_id):
+            return dash_msg("entity_id must be an 'domain.name' string")
+        try:
+            pic = ha_dash.picture(entity_id)
+        except _dashboard.HaError as e:
+            return dash_fail(e)
+        if pic is None:
+            return dash_fail(_dashboard.HaNotFound())
+        data, ctype = pic
+        return Response(content=data, media_type=ctype)
 
     @app.get("/")
     def index():
