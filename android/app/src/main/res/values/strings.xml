@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Riko</string>
+    <string name="settings_title">Riko settings</string>
+    <string name="device_admin_description">Lets Riko lock this device to itself (kiosk mode).</string>
+
+    <!-- Kiosk shell -->
+    <string name="bubble_placeholder">…</string>
+    <string name="chip_idle">ready</string>
+    <string name="chip_listening">listening…</string>
+    <string name="chip_heard_nothing">heard nothing</string>
+    <string name="chip_clip_too_short">too short</string>
+    <string name="chip_mic_muted">mic muted</string>
+    <string name="chip_thinking">thinking…</string>
+    <string name="chip_hub_offline">hub offline</string>
+    <string name="chip_hub_unauthorized">hub key wrong</string>
+    <string name="chip_error_generic">error: %1$s</string>
+    <string name="cd_mic">Hold to talk</string>
+    <string name="cd_settings">Open settings</string>
+    <string name="conn_unknown">hub: —</string>
+    <string name="conn_online">hub: online</string>
+    <string name="conn_offline">hub: offline</string>
+    <string name="conn_unauthorized">hub: key wrong</string>
+    <string name="persona_unknown">—</string>
+    <string name="coming_next_update">coming in the next update</string>
+
+    <!-- Pages -->
+    <string name="page_home">Home</string>
+    <string name="page_more">More</string>
+    <string name="page_more_body">More pages coming.\n\nDashboards, the photo frame and widgets arrive in later rounds (docs/ANDROID.md A4–A6).</string>
+    <string name="avatar_frame_hint">avatar</string>
+
+    <!-- Permissions -->
+    <string name="mic_rationale">Riko needs the microphone so you can hold the button and talk to her.</string>
+    <string name="mic_denied">Microphone permission denied — hold-to-talk stays off until you allow it in Android settings.</string>
+
+    <!-- Settings: root -->
+    <string name="cat_connection">Connection</string>
+    <string name="cat_persona">Persona</string>
+    <string name="cat_voice">Voice</string>
+    <string name="cat_avatar">Avatar</string>
+    <string name="cat_kiosk">Kiosk</string>
+    <string name="cat_about">About</string>
+
+    <!-- Settings: connection -->
+    <string name="pref_hub_url_title">Hub URL</string>
+    <string name="pref_hub_url_hint">http://192.0.2.51:8002</string>
+    <string name="pref_hub_key_title">Hub key</string>
+    <string name="pref_key_set_placeholder">•••• set (leave blank to keep)</string>
+    <string name="pref_asr_url_title">ASR URL</string>
+    <string name="pref_asr_url_hint">http://192.0.2.51:8001/v1</string>
+    <string name="pref_asr_key_title">ASR key</string>
+    <string name="pref_vocabulary_title">Extra vocabulary</string>
+    <string name="pref_vocabulary_summary">Comma-separated names Whisper should know (persona names are added automatically).</string>
+    <string name="pref_device_name_title">Device name</string>
+    <string name="pref_device_name_default">Echo Show</string>
+    <string name="pref_test_title">Test connection</string>
+    <string name="pref_test_summary">Checks the hub (/api/health) and the ASR server.</string>
+    <string name="test_hub_ok">hub OK</string>
+    <string name="test_hub_fail">hub failed: %1$s</string>
+    <string name="test_asr_ok">ASR OK</string>
+    <string name="test_asr_fail">ASR failed: %1$s</string>
+
+    <!-- Settings: persona -->
+    <string name="pref_persona_title">Active persona</string>
+    <string name="pref_persona_summary_offline">Load the list from the hub first.</string>
+    <string name="persona_load_failed">Couldn\'t load personas: %1$s</string>
+
+    <!-- Settings: voice -->
+    <string name="pref_listen_mode_title">Listen mode</string>
+    <string name="pref_name_aliases_title">Name aliases</string>
+    <string name="pref_name_aliases_summary">Extra spellings/nicknames, comma-separated (used by wake-word mode).</string>
+    <string name="pref_follow_up_title">Follow-up window (seconds)</string>
+
+    <!-- Settings: avatar -->
+    <string name="pref_avatar_side_title">Avatar side</string>
+    <string name="pref_avatar_width_title">Avatar width (%)</string>
+
+    <!-- Settings: kiosk -->
+    <string name="pref_keep_screen_on_title">Keep screen on</string>
+    <string name="pref_show_over_lock_title">Show over the lock screen</string>
+    <string name="pref_device_owner_title">Device owner</string>
+    <string name="pref_lockdown_title">Lock this device to Riko</string>
+    <string name="pref_lockdown_summary_on">The device is locked to Riko. Set a PIN below so you can get out.</string>
+    <string name="not_device_owner">Not device owner. On the device, with adb:\nadb shell dpm set-device-owner dev.riko.companion/.kiosk.KioskAdminReceiver\n(fails when a device owner or an account already exists). Without it Riko can still use plain screen pinning.</string>
+    <string name="pref_screen_pin_title">Pin screen to Riko</string>
+    <string name="pref_pin_title">Settings PIN</string>
+    <string name="pref_pin_summary_set">PIN set (type a new one to change, blank to clear)</string>
+    <string name="pref_pin_summary_unset">Not set — Settings opens without asking</string>
+    <string name="pref_android_settings_title">Open Android settings</string>
+    <string name="lockdown_started">Locked to Riko. Press the gear + PIN to get out.</string>
+    <string name="lockdown_stopped">Lock released.</string>
+
+    <!-- Settings: about -->
+    <string name="pref_version_title">Version</string>
+    <string name="pref_client_id_title">Client id</string>
+
+    <!-- PIN gate -->
+    <string name="pin_prompt">Enter the Settings PIN</string>
+    <string name="pin_wrong">Wrong PIN</string>
+    <string name="pin_new_prompt">New PIN (blank clears it)</string>
+
+    <!-- Settings: connection (write-only secrets) -->
+    <string name="pref_secret_set">•••• set (blank = unchanged)</string>
+    <string name="pref_secret_unset">not set</string>
+    <string name="test_running">testing…</string>
+    <string name="test_result">%1$s\n%2$s</string>
+
+    <!-- Settings: persona -->
+    <string name="persona_no_hub">set the hub URL first</string>
+    <string name="persona_pick_title">Switch persona</string>
+
+    <!-- Settings: voice modes -->
+    <string name="mode_ptt">Push to talk</string>
+    <string name="mode_always">Always listen (coming in the next update)</string>
+    <string name="mode_wake">Wake word (coming in the next update)</string>
+    <string name="mode_fallback_note">coming in the next update — Riko stays push-to-talk</string>
+
+    <!-- Settings: avatar -->
+    <string name="avatar_left">Left</string>
+    <string name="avatar_right">Right</string>
+    <string name="avatar_off">Off</string>
+    <string name="pref_avatar_width_summary">Percent of the screen (15–50)</string>
+
+    <!-- Settings: kiosk status -->
+    <string name="device_owner_yes">yes — full lockdown available</string>
+    <string name="device_owner_no">no — screen pinning only</string>
+</resources>

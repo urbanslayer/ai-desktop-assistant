@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A simple speech bubble: the launcher mark and nothing else. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#5CC8FF"
+        android:pathData="M34,34h40a8,8 0 0 1 8,8v20a8,8 0 0 1 -8,8h-20l-14,10v-10h-6a8,8 0 0 1 -8,-8v-20a8,8 0 0 1 8,-8z" />
+</vector>

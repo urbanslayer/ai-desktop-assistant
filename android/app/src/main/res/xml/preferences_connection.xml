@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Nothing persists itself: every preference writes AppSettings/SecureStore
+     in code (single source of truth, write-only secrets). -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <EditTextPreference
+        android:key="hub_url"
+        android:persistent="false"
+        android:title="@string/pref_hub_url_title"
+        android:summary="@string/pref_hub_url_hint" />
+
+    <EditTextPreference
+        android:key="hub_key"
+        android:persistent="false"
+        android:title="@string/pref_hub_key_title" />
+
+    <EditTextPreference
+        android:key="asr_url"
+        android:persistent="false"
+        android:title="@string/pref_asr_url_title"
+        android:summary="@string/pref_asr_url_hint" />
+
+    <EditTextPreference
+        android:key="asr_key"
+        android:persistent="false"
+        android:title="@string/pref_asr_key_title" />
+
+    <EditTextPreference
+        android:key="vocabulary"
+        android:persistent="false"
+        android:title="@string/pref_vocabulary_title"
+        android:summary="@string/pref_vocabulary_summary" />
+
+    <EditTextPreference
+        android:key="device_name"
+        android:persistent="false"
+        android:title="@string/pref_device_name_title" />
+
+    <Preference
+        android:key="test_connection"
+        android:persistent="false"
+        android:title="@string/pref_test_title"
+        android:summary="@string/pref_test_summary" />
+</PreferenceScreen>
