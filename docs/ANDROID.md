@@ -1,7 +1,7 @@
 # Riko for Android: kiosk / lock-screen companion (BACKLOG Planned 1)
 
 Status: **contract written 2026-11-27. Rounds A1 (app shell, settings, chat, push-to-talk, kiosk) and W1
-(hub dashboard proxy for Home Assistant) dispatched.** Later rounds below are planned, not started.
+(hub dashboard proxy for Home Assistant) merged 2026-11-27.** Later rounds below are planned, not started.
 
 ## Owner decisions (2026-11-27)
 
@@ -191,7 +191,7 @@ boot receiver are not ported (the kiosk shell owns those).
 | Round | Scope | Status |
 |---|---|---|
 | A1 | Project, kiosk shell + pager with page registry, Settings (Connection, Persona, Voice: push-to-talk only working, Avatar side, Kiosk/lockdown, PIN), hub client + registration + events + greeting, chat bubble, push-to-talk → ASR → chat → her voice | done (owner device test pending) |
-| W1 | Hub dashboard proxy for Home Assistant (below) | dispatched |
+| W1 | Hub dashboard proxy for Home Assistant (below) | done, deploy pending |
 | A2 | Always listen (Silero VAD) + wake-word mode phase 1 (name gate port) + mic-muted detection | planned |
 | A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | planned |
 | A4 | Photo frame page (PhotoFrame port) | planned |
