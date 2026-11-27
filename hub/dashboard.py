@@ -10,7 +10,10 @@ needs, the pinned-list action allowlist and the per-domain attribute
 whitelist. The token NEVER appears in a response body, a log line or an
 exception message — requests exceptions carry the URL only, and the token
 travels in a header; the HA media-proxy URL carries its own short-lived
-token, which is why entity_picture is re-published as a hub path.
+token, which is why entity_picture is re-published as a hub path — for
+PINNED media players only, and only when HA's entity_picture is a relative
+/api/ path (an absolute artwork URL is never fetched, so the token can
+never leave the HA host).
 
 The route handlers live in hub/server.py; they map the HaError subclasses
 raised here to the plain documented error bodies.
@@ -38,8 +41,17 @@ LISTABLE_DOMAINS = frozenset((
     "media_player", "cover", "climate", "sensor", "binary_sensor", "weather",
 ))
 
+# domains whose whitelisted attrs publish a proxied picture path — the
+# picture route serves ONLY pinned entities of these domains (an entity may
+# carry an entity_picture on ANY domain: camera.* snapshots, person.*
+# avatars — those must not reach the dashboard proxy)
+PICTURE_DOMAINS = frozenset(("media_player",))
+
+MAX_PICTURE_BYTES = 2 * 1024 * 1024   # hard cap on proxied artwork
+
 # per-domain attribute whitelist for the tile feed (entity_picture is added
-# for media players as a hub-proxied path, never HA's token-carrying URL)
+# for media players as a hub-proxied path, never HA's token-carrying URL,
+# and only when HA's own entity_picture is a RELATIVE /api/ path)
 ATTR_WHITELIST = {
     "light": ("brightness", "color_mode"),
     "media_player": ("media_title", "media_artist", "volume_level"),
@@ -108,6 +120,13 @@ class HaNotFound(HaError):
         super().__init__(404, "Home Assistant does not know this entity")
 
 
+class HaBadPicture(HaError):
+    def __init__(self):
+        # upstream artwork over MAX_PICTURE_BYTES, not image/*, or a redirect
+        # (a redirect could leave the HA host — the proxy never follows them)
+        super().__init__(502, "Home Assistant did not return an image")
+
+
 # ── value rules for whitelisted actions ─────────────────────────────────
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -166,7 +185,7 @@ def entity_item(row: dict, picture_path: str | None = None) -> dict:
     for key in ATTR_WHITELIST.get(domain, ()):
         if key in attrs:
             out_attrs[key] = attrs[key]
-    if domain == "media_player" and attrs.get("entity_picture") and picture_path:
+    if picture_path and domain in PICTURE_DOMAINS and relative_picture(attrs):
         out_attrs["entity_picture"] = picture_path
     return {"entity_id": eid, "name": entity_name(row), "domain": domain,
             "state": str(row.get("state", "unknown")), "attrs": out_attrs}
@@ -181,6 +200,17 @@ def unavailable_item(entity_id: str) -> dict:
 def picture_path(entity_id: str) -> str:
     """The hub-proxied artwork path (HA's own URL carries a token)."""
     return f"/api/dashboard/ha/picture/{entity_id}"
+
+
+def relative_picture(attrs: dict) -> str | None:
+    """HA's entity_picture only when it is a RELATIVE /api/... path. An
+    absolute http(s) URL can point at another host (external artwork);
+    fetching that with the HA token could leak it, so it is never proxied
+    and the tile simply carries no picture."""
+    pic = (attrs or {}).get("entity_picture")
+    if isinstance(pic, str) and pic.startswith("/api/"):
+        return pic
+    return None
 
 
 # ── the outbound client ─────────────────────────────────────────────────
@@ -286,9 +316,47 @@ class HaDashboard:
     def call_service(self, domain: str, service: str, payload: dict) -> None:
         self._request("POST", f"/api/services/{domain}/{service}", json_body=payload)
 
-    def picture(self, entity_id: str):
-        """(bytes, content_type) of the media artwork, or None if unknown."""
-        r = self._request("GET", f"/api/media_player_proxy/{entity_id}", ok404=True)
-        if r is None:
-            return None
-        return r.content, r.headers.get("Content-Type", "application/octet-stream")
+    def fetch_picture(self, picture: str):
+        """(bytes, content_type) for a RELATIVE HA picture path (an entity's
+        entity_picture). Only /api/... paths are ever requested — an
+        absolute URL to another host is never fetched with the HA token.
+        The answer is capped at MAX_PICTURE_BYTES and must be image/*;
+        oversized / non-image / redirecting answers raise HaBadPicture.
+        Returns None when HA 404s the path."""
+        self._require_configured()
+        if not picture.startswith("/api/"):
+            raise HaBadPicture()
+        try:
+            r = requests.get(self.base + picture, headers=self._headers(),
+                             timeout=HA_TIMEOUT_S, stream=True,
+                             allow_redirects=False)
+        except requests.RequestException as exc:
+            log.info("dashboard HA picture failed: %s",
+                     exc.__class__.__name__)   # never str(url): the path
+            raise HaUnreachable() from None   # carries HA's media token
+        try:
+            if r.status_code in (301, 302, 303, 307, 308):
+                raise HaBadPicture()          # a redirect could leave the HA host
+            if r.status_code == 401:
+                raise HaUnauthorized()
+            if r.status_code == 404:
+                return None
+            if not r.ok:
+                log.info("dashboard HA picture -> HTTP %d", r.status_code)
+                raise HaUpstream()
+            ctype = str(r.headers.get("Content-Type") or "").split(";", 1)[0]
+            ctype = ctype.strip().lower()
+            if not ctype.startswith("image/"):
+                log.info("dashboard HA picture -> content-type %.60r", ctype)
+                raise HaBadPicture()
+            chunks, total = [], 0
+            for chunk in r.iter_content(64 * 1024):
+                total += len(chunk)
+                if total > MAX_PICTURE_BYTES:
+                    log.info("dashboard HA picture -> over %d bytes",
+                             MAX_PICTURE_BYTES)
+                    raise HaBadPicture()
+                chunks.append(chunk)
+            return b"".join(chunks), ctype
+        finally:
+            r.close()

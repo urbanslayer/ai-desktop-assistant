@@ -37,6 +37,11 @@ class FakeHA:
         self.fail = ""           # "", "down", "http500", "unauth"
         self.hits = {"ping": 0, "states": 0, "state_one": 0, "service": 0,
                      "picture": 0, "other": 0}
+        # every request seen, BEFORE the auth check: (method, path, auth-header)
+        # — lets a test prove nothing (with or without a token) reached a host
+        self.requests: list[tuple] = []
+        self.picture_bytes = PNG           # what the picture route answers with
+        self.picture_ctype = "image/png"
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.srv.fake = self
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
@@ -96,6 +101,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ── verbs ─────────────────────────────────────────────────────────
     def do_GET(self):
+        self.fake.requests.append(
+            ("GET", self.path, self.headers.get("Authorization", "")))
         if self.fake.fail == "http500":
             return self._reply(500, {"message": "Internal Server Error"})
         if not self._authorised():
@@ -114,10 +121,13 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/media_player_proxy/"):
             if self.fake.find(path[len("/api/media_player_proxy/"):]) is None:
                 return self._reply(404, {"message": "Entity not found."})
-            return self._reply(200, PNG, "image/png")
+            return self._reply(200, self.fake.picture_bytes,
+                               self.fake.picture_ctype)
         return self._reply(404, {"message": "Not found."})
 
     def do_POST(self):
+        self.fake.requests.append(
+            ("POST", self.path, self.headers.get("Authorization", "")))
         if self.fake.fail == "http500":
             return self._reply(500, {"message": "Internal Server Error"})
         if not self._authorised():

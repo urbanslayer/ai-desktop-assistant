@@ -258,7 +258,7 @@ history (your cursor may then jump *backwards*; if
 | `DELETE /api/personas/{id}/animations/{name}` | delete → `204` |
 | `POST /api/personas/{id}/animations/{name}/preview` | publish the play action to clients |
 | `GET /api/personas/{id}/animations/{name}/vrma` | the stored `.vrma` bytes of a generated animation (docs/SELF_ANIMATION.md Round M2; `application/octet-stream`, model-independent) |
-| `GET /api/dashboard/ha/picture/{entity_id}` | proxied tile artwork for a media player (never HA's token-carrying URL) |
+| `GET /api/dashboard/ha/picture/{entity_id}` | proxied tile artwork for a **pinned media player** (relative `entity_picture` paths only, ≤ 2 MB, `image/*`) |
 | `GET /` | web config page (no auth; asks for the key) |
 
 ### GET /api/health
@@ -2478,8 +2478,11 @@ The tile feed: the pinned entities only, **in pinned order**, from one
 for media players; `current_position` for covers; `current_temperature`,
 `temperature`, `hvac_action` for climate; `unit_of_measurement`,
 `device_class` for sensors; `device_class` for binary sensors;
-`temperature`, `temperature_unit`, `humidity` for weather. A pinned entity
-HA doesn't know comes back as `state: "unavailable"` with `attrs: {}`.
+`temperature`, `temperature_unit`, `humidity` for weather. `entity_picture`
+is published **only** when HA's own `entity_picture` is a relative `/api/…`
+path; an absolute artwork URL (another host) is omitted entirely, so the
+hub token is never sent to a third party. A pinned entity HA doesn't know
+comes back as `state: "unavailable"` with `attrs: {}`.
 
 ### POST /api/dashboard/ha/action
 
@@ -2505,9 +2508,25 @@ Anything else → `400`. An entity that is not pinned → `403`.
 
 ### GET /api/dashboard/ha/picture/{entity_id}
 
-The media-player artwork bytes, proxied (`GET
-{HA}/api/media_player_proxy/<id>`) so the HA media token never reaches the
-client. `404` when HA doesn't know the entity.
+The media-player artwork bytes, proxied so the HA media token never
+reaches the client. The pinned list is the allowlist here too:
+
+- an entity that is **not pinned** → `403`
+  (`Entity is not pinned to the dashboard`, same as the action route);
+- a pinned entity of a domain that publishes no picture (everything but
+  `media_player` today — `entity_picture` also lives on `camera.*`,
+  `person.*` and friends) → `404`;
+- the fetch follows only HA's **relative** `entity_picture` path
+  (`/api/…`), never an absolute artwork URL to another host — an entity
+  whose `entity_picture` is an external URL has no picture on its tile and
+  this route answers `404` (`entity has no dashboard picture`), so the HA
+  token is never sent off the HA host;
+- the upstream answer is capped at **2 MB** and must be `image/*`;
+  oversized, non-image or redirecting answers → `502`
+  (`Home Assistant did not return an image`).
+
+`404` (`Home Assistant does not know this entity`) when HA doesn't know
+the pinned entity.
 
 ### Errors (all dashboard routes)
 
@@ -2521,6 +2540,9 @@ verbatim, so no URL or token can leak:
 | HA answered 4xx (not 401/404) or 5xx | `502` | `Home Assistant returned an error` |
 | HA 401 (token revoked/expired) | `502` | `Home Assistant rejected the hub's token` |
 | action on an unpinned entity | `403` | `Entity is not pinned to the dashboard` |
+| picture route on an unpinned entity | `403` | `Entity is not pinned to the dashboard` |
+| picture route: pinned non-media domain / no relative artwork path | `404` | `entity has no dashboard picture` |
+| picture upstream over 2 MB, not `image/*`, or redirecting | `502` | `Home Assistant did not return an image` |
 | bad body / disallowed action / out-of-range value / bad config list | `400` | plain reason |
 
 (`GET /api/dashboard/config` and its `PUT` are pure hub-side and never

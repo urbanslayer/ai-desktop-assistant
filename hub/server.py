@@ -4622,7 +4622,8 @@ def create_app(data_dir, api_key: str | None = None,
                 out.append(_dashboard.unavailable_item(eid))
                 continue
             pic = (_dashboard.picture_path(eid)
-                   if (row.get("attributes") or {}).get("entity_picture") else None)
+                   if _dashboard.relative_picture(row.get("attributes"))
+                   else None)
             out.append(_dashboard.entity_item(row, picture_path=pic))
         return {"entities": out}
 
@@ -4675,7 +4676,8 @@ def create_app(data_dir, api_key: str | None = None,
                 item = _dashboard.unavailable_item(eid)
             else:
                 pic = (_dashboard.picture_path(eid)
-                       if (row.get("attributes") or {}).get("entity_picture") else None)
+                       if _dashboard.relative_picture(row.get("attributes"))
+                       else None)
                 item = _dashboard.entity_item(row, picture_path=pic)
             return {"ok": True, "state": item}
 
@@ -4684,11 +4686,30 @@ def create_app(data_dir, api_key: str | None = None,
     @app.get("/api/dashboard/ha/picture/{entity_id}")
     def get_dashboard_ha_picture(entity_id: str):
         """Proxied tile artwork: the client never sees HA's entity_picture
-        URL because it carries HA's short-lived media token."""
+        URL because it carries HA's short-lived media token. Serves ONLY
+        pinned entities of PICTURE_DOMAINS (other domains may carry an
+        entity_picture — camera snapshots, person avatars — and must not
+        be pulled through here); follows only a RELATIVE /api/ picture
+        path, capped at MAX_PICTURE_BYTES and image/*."""
         if not _DASH_ENTITY_RE.fullmatch(entity_id):
             return dash_msg("entity_id must be an 'domain.name' string")
+        if entity_id not in pinned_entities():
+            return dash_msg("Entity is not pinned to the dashboard", 403)
+        if entity_id.split(".", 1)[0] not in _dashboard.PICTURE_DOMAINS:
+            return dash_msg("entity has no dashboard picture", 404)
         try:
-            pic = ha_dash.picture(entity_id)
+            row = ha_dash.state(entity_id)
+        except _dashboard.HaError as e:
+            return dash_fail(e)
+        if row is None:
+            return dash_fail(_dashboard.HaNotFound())
+        picture = _dashboard.relative_picture(row.get("attributes") or {})
+        if picture is None:
+            # no artwork, or an absolute external URL (never proxied —
+            # fetching it could send the HA token to another host)
+            return dash_msg("entity has no dashboard picture", 404)
+        try:
+            pic = ha_dash.fetch_picture(picture)
         except _dashboard.HaError as e:
             return dash_fail(e)
         if pic is None:

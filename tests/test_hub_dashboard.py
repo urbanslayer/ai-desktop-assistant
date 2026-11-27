@@ -15,7 +15,10 @@ per-domain action whitelist and value ranges (400), the attribute
 whitelist (no entity_picture HA URL, never the token), unknown pinned
 entities → unavailable, the config limit/order/persistence, the 2 s / 30 s
 caches, and every error mapping (503 unconfigured / 502 unreachable /
-502 HA 5xx / 502 HA 401).
+502 HA 5xx / 502 HA 401). The picture route serves only PINNED entities of
+picture-publishing domains (403 unpinned, 404 other domains), follows only
+a relative /api/ entity_picture (an absolute external URL is never
+fetched, so no token leaves the HA host), and caps size and content type.
 """
 import json
 import time
@@ -24,7 +27,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from fake_ha_dashboard import FAKE_TOKEN, FakeHA
+from fake_ha_dashboard import FAKE_TOKEN, PNG, FakeHA
 from hub import dashboard as dash
 from hub.server import create_app
 
@@ -407,15 +410,15 @@ def test_action_ha_4xx_maps_to_502(tmp_path, fake):
 # ── HA-side error mapping on every HA-touching route ───────────────────
 def test_unconfigured_is_503_everywhere(tmp_path):
     client = make_client(tmp_path)
-    pin(client, ["light.living_room_lamp"])            # config is pure-hub
+    pin(client, ["light.living_room_lamp", "media_player.tv"])   # pure-hub
     assert client.get("/api/dashboard/ha/entities").status_code == 503
     assert client.get("/api/dashboard/ha/states").status_code == 503
     r = client.post("/api/dashboard/ha/action",
                     json={"entity_id": "light.living_room_lamp", "action": "toggle"})
     assert r.status_code == 503
-    assert client.get("/api/dashboard/ha/picture/light.living_room_lamp").status_code == 503
+    assert client.get("/api/dashboard/ha/picture/media_player.tv").status_code == 503
     for route in ("/api/dashboard/ha/entities", "/api/dashboard/ha/states",
-                  "/api/dashboard/ha/picture/light.living_room_lamp"):
+                  "/api/dashboard/ha/picture/media_player.tv"):
         assert client.get(route).json()["error"] == \
             "Home Assistant is not configured on the hub"
 
@@ -435,7 +438,7 @@ def test_unreachable_is_502(tmp_path, fake):
 
 def test_ha_401_is_502_and_never_mentions_the_token(tmp_path, fake):
     client = make_client(tmp_path, fake, token="stale-token")
-    pin(client, ["light.living_room_lamp"])
+    pin(client, ["light.living_room_lamp", "media_player.tv"])
     for r in (client.get("/api/dashboard/ha/entities"),
               client.get("/api/dashboard/ha/states"),
               client.get("/api/dashboard/ha/picture/media_player.tv"),
@@ -449,12 +452,69 @@ def test_ha_401_is_502_and_never_mentions_the_token(tmp_path, fake):
 
 
 # ── GET /api/dashboard/ha/picture/{entity_id} ───────────────────────────
-def test_picture_proxies_artwork(tmp_path, fake):
+def test_picture_serves_only_pinned_picture_domains(tmp_path, fake):
+    # any hub-key holder could previously pull ANY entity's entity_picture
+    # through here (camera.* snapshots, person.* avatars); the route now
+    # mirrors the action route's allowlist.
     client = make_client(tmp_path, fake)
+    pin(client, ["light.living_room_lamp"])
+    r = client.get("/api/dashboard/ha/picture/media_player.tv")   # unpinned
+    assert r.status_code == 403
+    assert r.json()["error"] == "Entity is not pinned to the dashboard"
+    r = client.get("/api/dashboard/ha/picture/light.living_room_lamp")
+    assert r.status_code == 404         # pinned, but lights publish no picture
+    assert fake.hits["picture"] == 0 and fake.hits["state_one"] == 0
+    assert client.get("/api/dashboard/ha/picture/nope").status_code == 400
+
+
+def test_picture_proxies_relative_artwork_with_auth(tmp_path, fake):
+    client = make_client(tmp_path, fake)
+    pin(client, ["media_player.tv", "media_player.ghost"])
     r = client.get("/api/dashboard/ha/picture/media_player.tv")
     assert r.status_code == 200
     assert r.headers["content-type"] == "image/png"
     assert r.content.startswith(b"\x89PNG")
     assert FAKE_TOKEN not in r.text
-    assert client.get("/api/dashboard/ha/picture/light.ghost").status_code == 404
-    assert client.get("/api/dashboard/ha/picture/nope").status_code == 400
+    # the fake only answers the HA token — it saw the Authorization header
+    assert any(p.startswith("/api/media_player_proxy/media_player.tv")
+               and auth == f"Bearer {FAKE_TOKEN}"
+               for _m, p, auth in fake.requests)
+    # a pinned media player HA doesn't know → 404, no picture fetch
+    assert client.get(
+        "/api/dashboard/ha/picture/media_player.ghost").status_code == 404
+    assert fake.hits["picture"] == 1
+
+
+def test_picture_absolute_external_url_is_never_fetched(tmp_path, fake):
+    # HA artwork can be an absolute URL to ANOTHER host; fetching that with
+    # the HA token would leak it (SSRF), so the tile omits the picture and
+    # the picture route 404s without any outbound request.
+    external = FakeHA()                       # a different host (port)
+    try:
+        client = make_client(tmp_path, fake)
+        fake.find("media_player.bedroom_tv")["attributes"][
+            "entity_picture"] = external.url + "/cover.png"
+        pin(client, ["media_player.tv", "media_player.bedroom_tv"])
+        rows = {e["entity_id"]: e for e in
+                client.get("/api/dashboard/ha/states").json()["entities"]}
+        assert rows["media_player.tv"]["attrs"]["entity_picture"] == \
+            "/api/dashboard/ha/picture/media_player.tv"
+        assert "entity_picture" not in rows["media_player.bedroom_tv"]["attrs"]
+        assert client.get("/api/dashboard/ha/picture/media_player.bedroom_tv"
+                          ).status_code == 404
+        assert external.requests == []        # no request, token or not
+        assert fake.hits["picture"] == 0
+    finally:
+        external.stop()
+
+
+def test_picture_rejects_oversized_or_non_image(tmp_path, fake):
+    client = make_client(tmp_path, fake)
+    pin(client, ["media_player.tv"])
+    fake.picture_bytes = PNG + b"x" * dash.MAX_PICTURE_BYTES      # over cap
+    r = client.get("/api/dashboard/ha/picture/media_player.tv")
+    assert r.status_code == 502
+    assert r.json()["error"] == "Home Assistant did not return an image"
+    fake.picture_bytes, fake.picture_ctype = PNG, "text/plain"    # not image/*
+    assert client.get(
+        "/api/dashboard/ha/picture/media_player.tv").status_code == 502
