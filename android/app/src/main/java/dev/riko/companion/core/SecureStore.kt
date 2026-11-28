@@ -15,12 +15,26 @@ class SecureStore(private val store: KeyValueStore) {
         get() = store.getString(KEY_ASR_KEY, "")
         set(v) = store.putString(KEY_ASR_KEY, v)
 
+    /** A4: Nextcloud public-share password (photo frame). Never plain prefs. */
+    var ncSharePassword: String
+        get() = store.getString(KEY_FRAME_NC_PASS, "")
+        set(v) = store.putString(KEY_FRAME_NC_PASS, v)
+
+    /** A4: SMB password (photo frame). Never plain prefs, never logged. */
+    var smbPassword: String
+        get() = store.getString(KEY_FRAME_SMB_PASS, "")
+        set(v) = store.putString(KEY_FRAME_SMB_PASS, v)
+
     fun hubKeySet(): Boolean = hubKey.isNotEmpty()
     fun asrKeySet(): Boolean = asrKey.isNotEmpty()
+    fun ncSharePasswordSet(): Boolean = ncSharePassword.isNotEmpty()
+    fun smbPasswordSet(): Boolean = smbPassword.isNotEmpty()
 
     companion object {
         const val KEY_HUB_KEY = "hub_key"
         const val KEY_ASR_KEY = "asr_key"
+        const val KEY_FRAME_NC_PASS = "frame_nc_password"
+        const val KEY_FRAME_SMB_PASS = "frame_smb_password"
         const val PREFS_NAME = "riko_secure"
     }
 }

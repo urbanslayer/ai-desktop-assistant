@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import dev.riko.companion.audio.VoicePlayer
 import dev.riko.companion.core.AppSettings
+import dev.riko.companion.core.FrameSettings
 import dev.riko.companion.core.PrefsStore
 import dev.riko.companion.core.SecureStore
 import dev.riko.companion.listen.ListenController
@@ -16,6 +17,9 @@ object Riko {
     lateinit var settings: AppSettings
         private set
 
+    /** A4 photo-frame prefs (frame_* keys in the same plain store). */
+    val frame: FrameSettings by lazy { FrameSettings(plainStore) }
+
     val secure: SecureStore by lazy {
         val ctx = appContext
         SecureStore(PrefsStore(securePrefs(ctx)))
@@ -24,12 +28,12 @@ object Riko {
     val player: VoicePlayer by lazy { VoicePlayer(appContext) }
 
     private lateinit var appContext: Context
+    private lateinit var plainStore: dev.riko.companion.core.KeyValueStore
 
     fun init(context: Context) {
         appContext = context.applicationContext
-        settings = AppSettings(
-            PrefsStore(appContext.getSharedPreferences("riko_prefs", Context.MODE_PRIVATE)),
-        )
+        plainStore = PrefsStore(appContext.getSharedPreferences("riko_prefs", Context.MODE_PRIVATE))
+        settings = AppSettings(plainStore)
     }
 
     private fun securePrefs(context: Context) = try {

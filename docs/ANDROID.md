@@ -248,6 +248,18 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
 
 ### Photo frame page (A4)
 
+> **Status 2026-11-28: done on branch `android/a4`.** Ported under
+> `pages/frame/**` (page + Local/SAF, Nextcloud public-share WebDAV and
+> jcifs-ng SMB sources, `DiskCache`, night window, `FrameController`
+> idle-screen/blank hooks A5 drives) + a "Photo frame" Settings section
+> (`FrameFragment`; passwords in `SecureStore` only). "Show full screen"
+> row on the page is A5's entry point. Verified on the Show: 21-photo SAF
+> folder cycling at 3 s through 2+ full passes with the avatar live — app
+> PSS 338–345 MB flat (avatar-only baseline ~330), MemAvailable ~157–172 MB
+> steady, `lowMemory=false`, `rendererDeaths=0`, no lmkd kill, no A3
+> MemoryRule fallback (RGB_565 + inSampleSize + current/next-only budget).
+> Item 0 (avatar column reaching the chip row) is in the same branch.
+
 Port of PhotoFrame (local folder via SAF, Nextcloud public share via WebDAV, SMB via jcifs-ng, recursive
 to 8 levels, EXIF orientation, crossfade, interval, shuffle, the three scaling modes, rotation-aware,
 512 MB offline cache, periodic rescan, night blanking). It becomes `pages/frame/**` + a "Photo frame"
@@ -374,7 +386,7 @@ Two layers, each with the least code that does its job:
 | W1 | Hub dashboard proxy for Home Assistant (below) | done, deployed to eve 2026-11-27 (live status: configured + reachable) |
 | A2 | Always listen (Silero VAD) + wake-word mode phase 1 (name gate port) + mic-muted detection | done, merged 2026-11-28 (device soak: mic thread 14% of a core, no crash) |
 | A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | done, merged 2026-11-28 (Furina has no mouth presets in her VRM) |
-| A4 | Photo frame page (PhotoFrame port) | planned |
+| A4 | Photo frame page (PhotoFrame port) | done 2026-11-28 on branch `android/a4` (page + local/WebDAV/SMB sources, cache, night blanking, Settings section; device-verified on the Show, PSS flat ~340 MB with avatar + frame cycling) |
 | A5 | Presence (camera) + idle/night/greet state machine | planned |
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |

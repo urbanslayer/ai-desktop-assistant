@@ -259,6 +259,58 @@ abstract class KioskLayoutTestBase {
             }
         }
     }
+
+    /**
+     * A4 layout contract (docs/ANDROID.md, owner device review 28 Nov): the
+     * avatar column is FULL height — its bottom edge sits just above the
+     * status-chip row (on the Show it used to stop ~90 px above the chips,
+     * at the pages row). The pager must NOT slide down: pages keep ending
+     * at the dots row; only the column extends (dots may graze her edge and
+     * draw on top of her, never under her).
+     */
+    @Test
+    fun avatarColumnReachesJustAboveChipRow() {
+        for (side in listOf("left", "right")) {
+            blankSettings()
+            Riko.settings.avatarSide = side
+            ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    forceLayout(activity) // first pass queues applyPaneReach
+                    forceLayout(activity) // second pass applies the new margin
+                    val pane = activity.findViewById<android.view.ViewGroup>(R.id.avatarPane)
+                    val row = activity.findViewById<android.view.ViewGroup>(R.id.contentRow)
+                    val chips = activity.findViewById<android.view.View>(R.id.chipRow)
+                    val dots = activity.findViewById<android.view.View>(R.id.pageDots)
+                    fun topInWindow(v: android.view.View): Int =
+                        IntArray(2).also { v.getLocationInWindow(it) }[1]
+                    val gap = (4 * activity.resources.displayMetrics.density).toInt()
+                    val reach = -(pane.layoutParams as android.view.ViewGroup.MarginLayoutParams).bottomMargin
+                    assertEquals(
+                        "side=$side: pane height must be the row + the reach below it",
+                        row.height + reach,
+                        pane.height,
+                    )
+                    val paneBottom = topInWindow(pane) + pane.height
+                    assertTrue(
+                        "side=$side: column must extend past the pages row",
+                        paneBottom > topInWindow(row) + row.height,
+                    )
+                    assertEquals(
+                        "side=$side: column bottom must sit just above the chip row",
+                        topInWindow(chips).toDouble(), paneBottom.toDouble() + gap, 2.0,
+                    )
+                    assertTrue(
+                        "side=$side: column must not overlap the chips themselves",
+                        paneBottom <= topInWindow(chips),
+                    )
+                    assertTrue(
+                        "pages row must still end at the dots row (pager unchanged)",
+                        topInWindow(row) + row.height <= topInWindow(dots) + gap,
+                    )
+                }
+            }
+        }
+    }
 }
 
 /** The owner's device: Echo Show 5 1st gen — 960x480 landscape, ~mdpi. */

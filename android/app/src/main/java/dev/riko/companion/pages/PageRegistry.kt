@@ -28,6 +28,12 @@ interface PageHost {
 
     /** The active persona's display name ("" when unknown yet). */
     fun currentPersonaName(): String
+
+    /**
+     * A4: the photo-frame page asks the shell to show it fullscreen as the
+     * idle screen (the entry point the A5 presence page drives).
+     */
+    fun showFrameAsIdleScreen() {}
 }
 
 /**
@@ -49,6 +55,9 @@ data class PageSpec(
 object PageRegistry {
     val pages: List<PageSpec> = listOf(
         PageSpec("home", "Home") { ctx, host, parent -> HomePage.create(ctx, host, parent) },
+        PageSpec("frame", "Photo frame") { _, host, parent ->
+            dev.riko.companion.pages.frame.FramePage.create(host, parent)
+        },
         PageSpec("more", "More") { ctx, _, parent -> MorePage.create(ctx, parent) },
     )
 }

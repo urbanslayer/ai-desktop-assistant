@@ -55,6 +55,20 @@ android {
         // Kiosk sideload, never Google Play: targetSdk 30 is the owner's
         // deliberate choice (Echo Show 5 = Android 11), so this check is noise.
         disable += "ExpiredTargetSdkVersion"
+        // A4: jcifs-ng references Kerberos/JNDI classes that don't exist on
+        // Android. They're never reached unless you use Kerberos auth
+        // (same disable as the owner's PhotoFrame app).
+        disable += "InvalidPackage"
+    }
+    packaging {
+        // jcifs-ng drags META-INF licence files that collide at merge time
+        // (PhotoFrame's working excludes, kept verbatim).
+        resources.excludes += setOf(
+            "META-INF/DEPENDENCIES",
+            "META-INF/LICENSE*",
+            "META-INF/NOTICE*",
+            "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+        )
     }
 }
 
@@ -73,6 +87,12 @@ dependencies {
     // A2: on-device Silero VAD (assets/vad/silero_vad_v6.onnx, MIT — see
     // android/README.md NOTICE). 1.17.3 still ships armeabi-v7a natives.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.3")
+
+    // A4 photo frame (docs/ANDROID.md): EXIF orientation of ported photos.
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+    // A4 SMB source (ported from PhotoFrame). LGPL-2.1, see android/README.md;
+    // pulls slf4j-api and bouncycastle transitively (both licence-clean for us).
+    implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
 
     testImplementation("junit:junit:4.13.2")
     // Real org.json on the JVM test classpath (Android's copy is stubbed there).

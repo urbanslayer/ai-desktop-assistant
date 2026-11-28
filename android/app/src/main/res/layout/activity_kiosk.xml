@@ -1,17 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="@color/bg"
-    android:orientation="vertical">
+    android:layout_height="match_parent">
 
-    <!-- Row: avatar pane (positioned in code: left / right / gone) + pages -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/bg"
+        android:clipChildren="false"
+        android:orientation="vertical">
+
+    <!-- Row: avatar pane (positioned in code: left / right / gone) + pages.
+         A4: no static negative margin here. KioskActivity grows the PANE
+         only (ColumnLayout.applyPaneHeight) down to just above the bottom
+         strip; the pager keeps its old bounds so pages never slide under
+         the dots row. -->
     <LinearLayout
         android:id="@+id/contentRow"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:layout_marginBottom="-22dp"
+        android:clipChildren="false"
         android:orientation="horizontal">
 
         <!-- A3: the live pane = the shared client page in the app's ONE
@@ -138,7 +147,10 @@
                 android:textColor="@color/text_primary"
                 android:textSize="17sp" />
 
+            <!-- A4: the chip row is the bottom of the avatar column's reach
+                 (ColumnLayout/KioskActivity extend the pane to just above it). -->
             <LinearLayout
+                android:id="@+id/chipRow"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
@@ -187,4 +199,16 @@
             android:scaleType="fitCenter"
             android:src="@drawable/ic_mic" />
     </LinearLayout>
-</LinearLayout>
+    </LinearLayout>
+
+    <!-- A4: night-blanking overlay (PhotoFrame's sleep blackout). Last child
+         so it covers everything; KioskActivity shows it + drops screen
+         brightness when FrameController.requestBlank(true) fires, and any
+         touch lifts it (docs/ANDROID.md: any touch lights it again). -->
+    <View
+        android:id="@+id/nightOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:visibility="gone" />
+</FrameLayout>

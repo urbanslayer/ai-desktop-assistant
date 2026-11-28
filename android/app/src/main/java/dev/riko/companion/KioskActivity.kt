@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
@@ -29,6 +30,7 @@ import dev.riko.companion.listen.SileroVad
 import dev.riko.companion.listen.VadConfig
 import dev.riko.companion.pages.PageHost
 import dev.riko.companion.pages.PageRegistry
+import dev.riko.companion.pages.frame.FrameController
 import dev.riko.companion.settings.SettingsActivity
 
 /**
@@ -100,6 +102,16 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         setupAvatarPane()
         applyAvatarPane()
         wireBottomStrip()
+        // A4: when the strip relayouts (long reply grows the bubble and moves
+        // the chips down), the pane must re-measure its reach.
+        binding.bottomStrip.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (top != oldTop || bottom != oldBottom) applyPaneReach()
+        }
+        // A4: the photo-frame page's hooks (night blanking + the A5 idle
+        // screen entry point). Listeners live on FrameController so the frame
+        // page never needs a reference to the shell.
+        FrameController.blankListener = { on -> applyFrameBlank(on) }
+        FrameController.idleListener = { on -> applyFrameIdleScreen(on) }
         binding.gearBtn.setOnClickListener { openSettingsFromLongPress() }
         // HOME app: a back press must never close the kiosk.
         onBackPressedDispatcher.addCallback(
@@ -118,10 +130,13 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         applyAvatarPane()
         applyListenMode()   // (re)build the A2 controller for the current mode
         session.start(lifecycleScope)
+        updateFrameVisibility()
     }
 
     override fun onStop() {
         super.onStop()
+        // A4 memory rule: hidden ≠ decodes (docs/ANDROID.md "Photo frame").
+        FrameController.frameVisible = false
         if (isFinishing) session.stop() // clean exit → DELETE /api/clients/<id>
     }
 
@@ -132,6 +147,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         avatarView?.release()
         avatarView = null
         Riko.player.stop()
+        FrameController.blankListener = null
+        FrameController.idleListener = null
+        FrameController.frameVisible = false
         super.onDestroy()
     }
 
@@ -189,9 +207,71 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     private fun setupPager() {
         binding.pager.adapter = PageAdapter()
         binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-            override fun onPageSelected(position: Int) = updateDots(position)
+            override fun onPageSelected(position: Int) {
+                updateDots(position)
+                framePageCurrent = PageRegistry.pages.getOrNull(position)?.id == "frame"
+                updateFrameVisibility()
+            }
         })
         updateDots(0)
+    }
+
+    // ── A4 photo frame hooks ────────────────────────────────
+
+    private var framePageCurrent = false
+
+    /** The frame page decodes only when visible: current page AND started. */
+    private fun updateFrameVisibility() {
+        FrameController.frameVisible = framePageCurrent && lifecycle.currentState
+            .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    }
+
+    /** Night blanking (PhotoFrame sleep_*): black overlay + brightness off. */
+    private fun applyFrameBlank(on: Boolean) {
+        binding.nightOverlay.visibility = if (on) View.VISIBLE else View.GONE
+        val lp = window.attributes
+        lp.screenBrightness =
+            if (on) 0f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        window.attributes = lp
+    }
+
+    /**
+     * A5 entry point (docs/ANDROID.md Presence): the frame runs fullscreen
+     * as the idle screen — pane and bottom strip out of the way. Any touch
+     * (dispatchTouchEvent) hands control back to the normal kiosk.
+     */
+    private fun applyFrameIdleScreen(on: Boolean) {
+        if (on) {
+            binding.pager.setCurrentItem(
+                PageRegistry.pages.indexOfFirst { it.id == "frame" }.coerceAtLeast(0),
+                false,
+            )
+            binding.avatarPane.visibility = View.GONE
+            binding.bottomStrip.visibility = View.GONE
+        } else {
+            binding.bottomStrip.visibility = View.VISIBLE
+            applyAvatarPane()
+            binding.avatarPane.post { applyPaneReach() }
+        }
+    }
+
+    override fun showFrameAsIdleScreen() {
+        FrameController.applyIdleScreen(true)
+    }
+
+    /** Any touch: wake a blanked screen, or leave the idle screen (consume). */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (FrameController.blanked) {
+                FrameController.requestBlank(false)
+                return true
+            }
+            if (FrameController.idleScreen) {
+                FrameController.applyIdleScreen(false)
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     private fun updateDots(selected: Int) {
@@ -290,6 +370,37 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         pane.layoutParams = lp
         binding.avatarPersonaName.text = personaName.ifEmpty { getString(R.string.avatar_frame_hint) }
         avatarView?.onSideChanged(side)
+        pane.post { applyPaneReach() }
+    }
+
+    /**
+     * A4 layout contract (owner device review, 28 Nov): the pane is a
+     * FULL-height column — it must reach down to just above the status-chip
+     * row, not stop at the pages row (on the 960x480 Show it ended ~90 px
+     * above the chips). A negative bottom margin extends the pane over the
+     * dots row and the bubble; clipChildren=false lets it draw there, and
+     * dots/chips/mic draw ON TOP of her column (dots may graze her lower
+     * edge — never the other way). Re-applied whenever the strip relayouts
+     * (a long reply grows the bubble and pushes the chips down).
+     */
+    fun applyPaneReach() {
+        val pane = binding.avatarPane
+        if (pane.visibility != View.VISIBLE) return
+        val chipRow = binding.chipRow
+        if (!chipRow.isLaidOut || !binding.contentRow.isLaidOut) {
+            binding.root.post { applyPaneReach() }
+            return
+        }
+        val gap = (4 * resources.displayMetrics.density).toInt()
+        val chipLoc = IntArray(2).also { chipRow.getLocationInWindow(it) }
+        val rowLoc = IntArray(2).also { binding.contentRow.getLocationInWindow(it) }
+        val rowBottom = rowLoc[1] + binding.contentRow.height
+        val extra = (chipLoc[1] - rowBottom - gap).coerceAtLeast(0)
+        val lp = pane.layoutParams as android.widget.LinearLayout.LayoutParams
+        if (lp.bottomMargin != -extra) {
+            lp.bottomMargin = -extra
+            pane.layoutParams = lp
+        }
     }
 
     // ── bottom strip: bubble, chip, hold-to-talk ────────────

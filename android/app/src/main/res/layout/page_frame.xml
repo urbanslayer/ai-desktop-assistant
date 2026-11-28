@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A4 photo-frame page (ported from PhotoFrame's FrameActivity layout:
+     two stacked ImageViews so the crossfade never shows a blank frame). -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/frameRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black">
+
+    <ImageView
+        android:id="@+id/frameImage"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="fitCenter" />
+
+    <!-- Outgoing photo during the crossfade; VISIBLE only while fading out.
+         Holding it is the "current + next" budget: exactly one extra bitmap,
+         recycled in the animation's withEndAction. -->
+    <ImageView
+        android:id="@+id/frameGhost"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="fitCenter"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/frameStatus"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:textColor="@color/text_primary"
+        android:textSize="14sp"
+        android:visibility="gone" />
+
+    <!-- A5 hook surface: the "show full screen as idle screen" entry point. -->
+    <Button
+        android:id="@+id/frameIdleButton"
+        style="?android:attr/buttonBarButtonStyle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="8dp"
+        android:alpha="0.5"
+        android:text="@string/frame_idle_button"
+        android:textColor="@color/text_primary"
+        android:textSize="11sp" />
+</FrameLayout>
