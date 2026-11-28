@@ -810,6 +810,10 @@ def create_app(data_dir, api_key: str | None = None,
             return err(429, str(e))
         if isinstance(e, (_tidal.TidalNotConfigured, _tidal.TidalNotConnected)):
             return err(409, str(e))
+        if isinstance(e, _tidal.TidalUpstream):
+            # TIDAL faulted on the HUB's request (unexpected 4xx / 5xx) —
+            # an upstream fault, never a 400 blamed on the caller.
+            return err(502, str(e))
         return err(400, str(e))
 
     # ── timezone setting (docs/TIMERS.md H) — blank = server TZ ─────────
