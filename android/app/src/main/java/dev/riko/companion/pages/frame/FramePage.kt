@@ -1,6 +1,8 @@
 package dev.riko.companion.pages.frame
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.ImageView
@@ -10,7 +12,6 @@ import dev.riko.companion.core.FrameSettings
 import dev.riko.companion.databinding.PageFrameBinding
 import dev.riko.companion.pages.PageHost
 import java.io.File
-import java.io.IOException
 import java.util.Calendar
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * A4 photo-frame page — a port of the owner's PhotoFrame FrameActivity
@@ -35,10 +37,21 @@ import kotlinx.coroutines.launch
  * The loop lives as long as the view is ATTACHED (ViewPager2 attaches current
  * ±1); actual work is gated on [FrameController.decodingAllowed] so adjacent
  * pages don't burn the memory budget next to the visible one.
+ *
+ * Threading (A5 SMB fix): the loop runs on [Dispatchers.Main] but EVERY byte
+ * transfer (SmbSource/WebDavSource socket read, [DiskCache] file IO) and the
+ * bitmap decode happen inside `withContext(Dispatchers.IO)` — reading the
+ * jcifs socket on the main thread threw NetworkOnMainThreadException, which
+ * the old silent `catch` turned into an eternal black screen. Failures are
+ * now logged once per photo under tag `Riko.frame` and the FIRST photo shows
+ * an error status after [FAILURES_BEFORE_STATUS] consecutive misses instead
+ * of spinning invisibly.
  */
-class FramePage private constructor(
-    private val binding: PageFrameBinding,
+class FramePage internal constructor(
+    val binding: PageFrameBinding,
     host: PageHost,
+    private val buildSource: (Context, FrameSettings) -> PhotoSource?,
+    private val remoteCheck: (FrameSettings) -> Boolean,
 ) {
 
     private var playlist = FramePlaylist(emptyList(), shuffle = true)
@@ -46,7 +59,8 @@ class FramePage private constructor(
     private var prefetch: Deferred<Bitmap?>? = null
     private var lastLoadOk = false
     private var lastRefresh = 0L
-    private var sourceKind = FrameSettings.SOURCE_NONE
+    private var consecutiveFailures = 0
+    private var sourceConfig = ""
     private var source: PhotoSource? = null
     private var remote = false
     private var cache: DiskCache? = null
@@ -66,14 +80,14 @@ class FramePage private constructor(
         )
     }
 
-    private fun start() {
+    internal fun start() {
         if (loop != null) return
         val scope = CoroutineScope(Dispatchers.Main + Job())
         this.scope = scope
         loop = scope.launch { runLoop() }
     }
 
-    private fun stop() {
+    internal fun stop() {
         loop?.cancel()
         loop = null
         scope?.cancel()
@@ -82,7 +96,8 @@ class FramePage private constructor(
         prefetch = null
         source?.close()
         source = null
-        sourceKind = FrameSettings.SOURCE_NONE
+        sourceConfig = ""
+        consecutiveFailures = 0
         releaseBitmaps()
     }
 
@@ -124,12 +139,34 @@ class FramePage private constructor(
                 delay(2000)
                 continue
             }
-            hideStatus()
+            if (current != null && lastLoadOk) hideStatus()
+
+            // ImageView size must be read on the main thread; the decode
+            // sampling uses it inside load() on IO.
+            val targetW = binding.frameImage.width.coerceAtLeast(1)
+            val targetH = binding.frameImage.height.coerceAtLeast(1)
 
             if (current == null) {
                 val first = playlist.next() ?: continue
-                val bitmap = load(first, binding.frameImage)
-                if (bitmap != null) showImmediately(bitmap)
+                val bitmap = load(first, targetW, targetH)
+                if (bitmap != null) {
+                    consecutiveFailures = 0
+                    showImmediately(bitmap)
+                } else {
+                    // Nothing has EVER shown: after a few tries say so on the
+                    // screen (the black-without-status bug) and back off
+                    // 2 s → 4 → 8 → … capped at 30 s.
+                    consecutiveFailures += 1
+                    if (consecutiveFailures >= FAILURES_BEFORE_STATUS) {
+                        showStatus(view.context.getString(R.string.frame_error))
+                    }
+                    delay(
+                        minOf(
+                            BACKOFF_BASE_MS shl consecutiveFailures.coerceAtMost(MAX_BACKOFF_SHIFT),
+                            BACKOFF_MAX_MS,
+                        ),
+                    )
+                }
                 continue
             }
             if (!lastLoadOk) {
@@ -144,7 +181,7 @@ class FramePage private constructor(
             val upcomingRef = playlist.next() ?: continue
             // Prefetch + decode the next photo while this one shows, so the
             // crossfade never waits on a download (PhotoFrame's pipeline).
-            prefetch = scope!!.async(Dispatchers.Default) { load(upcomingRef, binding.frameImage) }
+            prefetch = scope!!.async(Dispatchers.IO) { load(upcomingRef, targetW, targetH) }
             delay(Riko.frame.intervalSeconds * 1000L)
             if (!FrameController.decodingAllowed()) continue
             val upcoming = runCatching { prefetch?.await() }.getOrNull()
@@ -154,66 +191,123 @@ class FramePage private constructor(
     }
 
     /**
-     * Re-list the source when the kind changed or the refresh interval passed.
-     * Returns true when a non-empty playlist is available afterwards
-     * (a failed re-scan keeps the previous list, like PhotoFrame).
+     * Rebuild + re-list the source when its CONFIG changed (kind, folder,
+     * host, url, tree — or a saved password, via the epoch counter) or the
+     * refresh interval passed. A mere `sourceType` compare ignored folder
+     * changes for frame_refresh_minutes; the browser sets the folder and
+     * expects the next photo, not the next noon. Returns true when a
+     * non-empty playlist is available afterwards (a failed re-scan keeps the
+     * previous list, like PhotoFrame). Build + list run on [Dispatchers.IO]
+     * — SMB/WebDAV enumeration is socket IO.
      */
     private suspend fun refreshIfNeeded(settings: FrameSettings): Boolean {
         val now = System.currentTimeMillis()
-        val changed = settings.sourceType != sourceKind
+        val config = fingerprint(settings)
         val expired = now - lastRefresh >= settings.refreshMinutes * 60_000L
-        if (source != null && !changed && !expired) return !playlist.isEmpty()
+        if (source != null && config == sourceConfig && !expired) return !playlist.isEmpty()
 
-        val built = runCatching { SourceFactory.build(binding.root.context, settings) }.getOrNull()
+        val built = withContext(Dispatchers.IO) {
+            runCatching { buildSource(binding.root.context, settings) }
+                .onFailure { Log.w(TAG, "frame source build failed: ${it.describe()}") }
+                .getOrNull()
+        }
         source?.close()
         source = built
-        sourceKind = settings.sourceType
+        sourceConfig = config
         lastRefresh = now
         if (built == null) {
             playlist = FramePlaylist(emptyList(), settings.shuffle)
             return false
         }
-        remote = SourceFactory.isRemote(settings)
+        remote = remoteCheck(settings)
         cache = if (remote) {
             DiskCache(File(binding.root.context.cacheDir, "frame_cache"), FrameSettings.CACHE_MAX_BYTES)
         } else {
             null
         }
-        val photos = runCatching { built.list().sortedBy { it.name } }.getOrNull()
+        val photos = withContext(Dispatchers.IO) {
+            runCatching { built.list().sortedBy { it.name } }
+                .onFailure { Log.w(TAG, "frame list failed (${sourceDesc(settings)}): ${it.describe()}") }
+                .getOrNull()
+        }
         if (photos == null) {
             // Failed re-scan: keep playing the last known list.
             return !playlist.isEmpty()
         }
+        Log.i(TAG, "listed ${photos.size} photos (${sourceDesc(settings)})")
         playlist = FramePlaylist(photos, settings.shuffle)
         releaseBitmaps()
         return !playlist.isEmpty()
     }
 
-    private suspend fun load(ref: PhotoRef, view: ImageView): Bitmap? {
-        val src = source ?: return null
-        val bytes = try {
-            if (remote) {
-                val cache = cache ?: return null
-                val key = cache.keyFor(ref)
-                cache.read(key) ?: src.open(ref).use { it.readBytes() }.also { cache.write(key, it) }
-            } else {
-                src.open(ref).use { it.readBytes() }
+    /**
+     * Fetch + cache + decode, entirely on [Dispatchers.IO]. Only scalars in,
+     * a finished Bitmap out — nothing touches the network or a file on the
+     * main thread (NetworkOnMainThreadException was the black-screen bug).
+     */
+    private suspend fun load(ref: PhotoRef, targetW: Int, targetH: Int): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val src = source ?: return@withContext null
+            val bytes = try {
+                if (remote) {
+                    val cache = cache ?: return@withContext null
+                    val key = cache.keyFor(ref)
+                    cache.read(key) ?: src.open(ref).use { it.readBytes() }.also { cache.write(key, it) }
+                } else {
+                    src.open(ref).use { it.readBytes() }
+                }
+            } catch (e: Exception) {
+                // One line per failed photo; class + message only, with both
+                // source passwords masked out just in case a stack message
+                // carries one (host/share/path are fine to show).
+                Log.w(TAG, "frame load failed name=${ref.name}: ${sanitize(e.describe())}")
+                lastLoadOk = false
+                return@withContext null
             }
-        } catch (e: IOException) {
-            lastLoadOk = false
-            return null
-        } catch (e: Exception) {
-            lastLoadOk = false
-            return null
+            val bitmap = BitmapDecoder.decode(bytes, targetW, targetH)
+            lastLoadOk = bitmap != null
+            if (bitmap != null) {
+                Log.i(
+                    TAG,
+                    "frame loaded name=${ref.name} bytes=${bytes.size} " +
+                        "bitmap=${bitmap.width}x${bitmap.height}",
+                )
+            } else {
+                Log.w(TAG, "frame decode failed name=${ref.name} bytes=${bytes.size}")
+            }
+            bitmap
         }
-        val bitmap = BitmapDecoder.decode(
-            bytes,
-            view.width.coerceAtLeast(1),
-            view.height.coerceAtLeast(1),
-        )
-        lastLoadOk = bitmap != null
-        return bitmap
+
+    /**
+     * Source identity for rebuild decisions: the config fields plus the
+     * password-changed epoch — never a password, never a raw URL with one.
+     */
+    private fun fingerprint(s: FrameSettings): String = when (s.sourceType) {
+        FrameSettings.SOURCE_SMB -> "smb|${s.smbHost}|${s.smbShare}|${s.smbPath}|${s.smbUser}|${s.smbDomain}|p${Riko.secure.passwordEpoch}"
+        FrameSettings.SOURCE_NEXTCLOUD -> "nc|${s.ncUrl}|p${Riko.secure.passwordEpoch}"
+        FrameSettings.SOURCE_LOCAL -> "local|${s.localTreeUri}"
+        else -> "none"
     }
+
+    /** Human description for logs: host/share/path only, no credentials. */
+    private fun sourceDesc(s: FrameSettings): String = when (s.sourceType) {
+        FrameSettings.SOURCE_SMB -> "smb://${s.smbHost}/${s.smbShare}/${s.smbPath}"
+        FrameSettings.SOURCE_NEXTCLOUD -> "nextcloud host " +
+            s.ncUrl.substringAfter("://", s.ncUrl).substringBefore('/')
+        FrameSettings.SOURCE_LOCAL -> "local tree"
+        else -> "none"
+    }
+
+    private fun sanitize(text: String): String {
+        var out = text
+        for (secret in listOf(Riko.secure.smbPassword, Riko.secure.ncSharePassword)) {
+            if (secret.isNotEmpty()) out = out.replace(secret, "***")
+        }
+        return out
+    }
+
+    private fun Throwable.describe(): String =
+        "${javaClass.simpleName}: ${message?.take(160) ?: "no message"}"
 
     private fun showImmediately(bitmap: Bitmap) {
         applyScaleType(bitmap)
@@ -282,11 +376,33 @@ class FramePage private constructor(
 
     companion object {
         const val CROSSFADE_MS = 800L
+        private const val TAG = "Riko.frame"
 
-        fun create(host: PageHost, parent: android.view.ViewGroup): View =
+        /** Consecutive first-photo misses before the error status appears. */
+        internal const val FAILURES_BEFORE_STATUS = 3
+        private const val BACKOFF_BASE_MS = 1_000L
+        private const val BACKOFF_MAX_MS = 30_000L
+        private const val MAX_BACKOFF_SHIFT = 5
+
+        fun create(
+            host: PageHost,
+            parent: android.view.ViewGroup,
+            factory: (Context, FrameSettings) -> PhotoSource? = { c, s -> SourceFactory.build(c, s) },
+            remote: (FrameSettings) -> Boolean = { s -> SourceFactory.isRemote(s) },
+        ): View = createPage(host, parent, factory, remote).binding.root
+
+        /** Same, handing back the controller (tests drive the lifecycle). */
+        internal fun createPage(
+            host: PageHost,
+            parent: android.view.ViewGroup,
+            factory: (Context, FrameSettings) -> PhotoSource?,
+            remote: (FrameSettings) -> Boolean,
+        ): FramePage =
             FramePage(
                 PageFrameBinding.inflate(LayoutInflater.from(parent.context), parent, false),
                 host,
-            ).binding.root
+                factory,
+                remote,
+            )
     }
 }
