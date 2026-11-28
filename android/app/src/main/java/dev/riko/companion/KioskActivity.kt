@@ -100,6 +100,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         setupAvatarPane()
         applyAvatarPane()
         wireBottomStrip()
+        // A4: when the strip relayouts (long reply grows the bubble and moves
+        // the chips down), the pane must re-measure its reach.
+        binding.bottomStrip.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (top != oldTop || bottom != oldBottom) applyPaneReach()
+        }
         binding.gearBtn.setOnClickListener { openSettingsFromLongPress() }
         // HOME app: a back press must never close the kiosk.
         onBackPressedDispatcher.addCallback(
@@ -290,6 +295,37 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         pane.layoutParams = lp
         binding.avatarPersonaName.text = personaName.ifEmpty { getString(R.string.avatar_frame_hint) }
         avatarView?.onSideChanged(side)
+        pane.post { applyPaneReach() }
+    }
+
+    /**
+     * A4 layout contract (owner device review, 28 Nov): the pane is a
+     * FULL-height column — it must reach down to just above the status-chip
+     * row, not stop at the pages row (on the 960x480 Show it ended ~90 px
+     * above the chips). A negative bottom margin extends the pane over the
+     * dots row and the bubble; clipChildren=false lets it draw there, and
+     * dots/chips/mic draw ON TOP of her column (dots may graze her lower
+     * edge — never the other way). Re-applied whenever the strip relayouts
+     * (a long reply grows the bubble and pushes the chips down).
+     */
+    fun applyPaneReach() {
+        val pane = binding.avatarPane
+        if (pane.visibility != View.VISIBLE) return
+        val chipRow = binding.chipRow
+        if (!chipRow.isLaidOut || !binding.contentRow.isLaidOut) {
+            binding.root.post { applyPaneReach() }
+            return
+        }
+        val gap = (4 * resources.displayMetrics.density).toInt()
+        val chipLoc = IntArray(2).also { chipRow.getLocationInWindow(it) }
+        val rowLoc = IntArray(2).also { binding.contentRow.getLocationInWindow(it) }
+        val rowBottom = rowLoc[1] + binding.contentRow.height
+        val extra = (chipLoc[1] - rowBottom - gap).coerceAtLeast(0)
+        val lp = pane.layoutParams as android.widget.LinearLayout.LayoutParams
+        if (lp.bottomMargin != -extra) {
+            lp.bottomMargin = -extra
+            pane.layoutParams = lp
+        }
     }
 
     // ── bottom strip: bubble, chip, hold-to-talk ────────────
