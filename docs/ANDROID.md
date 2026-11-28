@@ -370,16 +370,16 @@ Two layers, each with the least code that does its job:
 
 | Round | Scope | Status |
 |---|---|---|
-| A1 | Project, kiosk shell + pager with page registry, Settings (Connection, Persona, Voice: push-to-talk only working, Avatar side, Kiosk/lockdown, PIN), hub client + registration + events + greeting, chat bubble, push-to-talk → ASR → chat → her voice | done (owner device test pending) |
+| A1 | Project, kiosk shell + pager with page registry, Settings (Connection, Persona, Voice: push-to-talk only working, Avatar side, Kiosk/lockdown, PIN), hub client + registration + events + greeting, chat bubble, push-to-talk → ASR → chat → her voice | done, on the device |
 | W1 | Hub dashboard proxy for Home Assistant (below) | done, deployed to eve 2026-11-27 (live status: configured + reachable) |
-| A2 | Always listen (Silero VAD) + wake-word mode phase 1 (name gate port) + mic-muted detection | planned |
-| A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | planned |
+| A2 | Always listen (Silero VAD) + wake-word mode phase 1 (name gate port) + mic-muted detection | done, merged 2026-11-28 (device soak: mic thread 14% of a core, no crash) |
+| A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | done, merged 2026-11-28 (Furina has no mouth presets in her VRM) |
 | A4 | Photo frame page (PhotoFrame port) | planned |
 | A5 | Presence (camera) + idle/night/greet state machine | planned |
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
-| T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | dispatched |
+| T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
 | A7 | On-device openWakeWord "hey <name>" | planned |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 
