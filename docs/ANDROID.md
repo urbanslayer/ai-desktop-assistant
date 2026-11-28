@@ -259,7 +259,7 @@ Two layers, each with the least code that does its job:
 | A4 | Photo frame page (PhotoFrame port) | planned |
 | A5 | Presence (camera) + idle/night/greet state machine | planned |
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
-| T1 | Hub: TIDAL credentials, login, search + play tools | done, deploy pending (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
+| T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
 | A7 | On-device openWakeWord "hey <name>" | planned |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
