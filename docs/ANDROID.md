@@ -462,7 +462,7 @@ Routes (hub key auth like every `/api/*` route; HA base URL and token from the e
   driven by the app's REAL Kotlin hub client from a JVM test tagged as slow/opt-in
   (`-PcrossSystem=true`).
 - Hub: `uv run pytest -q` full suite (run by the reviewer), `docker compose -f hub/compose.yaml config -q`.
-- No real LAN address, private domain, home path or username in tracked files (`grep -rnE
-  '192\.168\.|gott\.|/home/lain'` on the diff = 0).
+- No real LAN address, private domain, home path or username in tracked files (the reviewer greps the
+  diff for the owner's LAN prefix, domain and home path before every merge and push).
 - One heavy job at a time on the PC: a Gradle build counts as one; never during the reviewer's full
   pytest run.
