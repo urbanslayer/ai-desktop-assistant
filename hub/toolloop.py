@@ -50,8 +50,10 @@ def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
     `specs`     ToolSpecs already filtered to permission != never.
     `messages`  the base list (system prompt + history + fresh user text);
                 never mutated.
-    `ctx`       {"persona", "events", "log", "status", "clients", "deadline"}
-                deadline is a time.monotonic() value; `clients` may be None.
+    `ctx`       {"persona", "events", "log", "status", "clients", "source",
+                "deadline"} — `source` is the chat request's client/source
+                tag; deadline is a time.monotonic() value; `clients` may be
+                None.
 
     Returns {"text": str, "tools_used": [{"tool","label","args"}, …],
              "steps": int, "tools_rejected": bool}. Raises whatever brain.chat

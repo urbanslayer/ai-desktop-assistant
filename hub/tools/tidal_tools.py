@@ -3,8 +3,15 @@
 Two tools through hub/tidal.py (TidalHub): `tidal_search` (catalogue
 search with the client-credentials token — works with nobody logged in)
 and `tidal_play` (resolve → hand off to the CLIENT tool `tidal_play_local`
-on an online client, round T2: the Android Show opens the TIDAL app).
+on an online client, round T2: the Android Show opens the TIDAL app;
+round T3 the desktop adds TIDAL Hi-Fi as a second target).
 Playback is never the hub's job, so there is no player/device state here.
+
+Which client plays when SEVERAL registered tidal_play_local (round T3):
+the client the turn came from (ctx['source'] — the chat request's
+source/client, matched against client_id / kind / name), else one the
+owner NAMED in the request (device="my PC" / "the Show"), else the most
+recently active, else the first. The result names the device that played.
 
 Spoken results never read a URL aloud: the human line names the track,
 the JSON result carries the `link` field separately (the system prompt's
@@ -12,11 +19,38 @@ no-URL rule does the rest, same convention as the spotify_* tools).
 """
 from __future__ import annotations
 
+import re
 import time
 
 from .registry import ToolSpec, permission_for
 
 CLIENT_PLAY_TOOL = "tidal_play_local"
+
+# Owner phrasing -> strings that identify such a client (client_id, name
+# or kind all count; round T3 "on my PC" / "on the Show").
+_DEVICE_WORDS = {
+    "pc": ("pc", "desktop", "computer"),
+    "computer": ("pc", "desktop", "computer"),
+    "desktop": ("pc", "desktop", "computer"),
+    "show": ("show", "echo", "android"),
+    "echo": ("show", "echo", "android"),
+    "speaker": ("show", "echo", "speaker", "android"),
+    "phone": ("phone", "android"),
+}
+_DEVICE_STOP = {"my", "the", "own", "on", "device", "player", "use",
+                "play", "put", "it", "to", "in", "a", "an", "her", "his"}
+
+
+def _device_words(text) -> tuple[str, ...]:
+    text = str(text or "").strip().lower()
+    if not text:
+        return ()
+    words: set[str] = set(_DEVICE_WORDS.get(text, ()))
+    for tok in re.findall(r"[a-z0-9]+", text):
+        if tok in _DEVICE_STOP:
+            continue
+        words.update(_DEVICE_WORDS.get(tok, (tok,)))
+    return tuple(sorted(words))
 
 DESCRIPTIONS = {
     "tidal_search": (
@@ -29,10 +63,13 @@ DESCRIPTIONS = {
         "Play on TIDAL: query_or_id is a song/artist/album/playlist name "
         "or an exact TIDAL id (digits = track/album, UUID = playlist); "
         "kind as above (omit to guess). Resolves the best hit and hands it "
-        "to the owner's online TIDAL player app (the Echo Show app "
-        "implements the play). If no TIDAL player is online nothing "
-        "starts — say that plainly and offer the link; do not claim it is "
-        "playing."),
+        "to the owner's online TIDAL player app (their PC runs TIDAL "
+        "Hi-Fi, the Echo Show app plays TIDAL). When the owner names the "
+        "device ('on my PC', 'on the Show'), pass those exact words as "
+        "device. Otherwise the player is the device this request came "
+        "from, else the most recently active one. If no TIDAL player is "
+        "online nothing starts — say that plainly and offer the link; do "
+        "not claim it is playing."),
 }
 
 SPECS = (
@@ -55,6 +92,10 @@ SPECS = (
                                            "or exact TIDAL id"},
             "kind": {"type": "string",
                      "enum": ["track", "album", "playlist", "artist"]},
+            "device": {"type": "string",
+                       "description": "the device the owner named for "
+                                      "playback (e.g. 'my PC', 'the "
+                                      "Show'), empty = pick automatically"},
         },
         "required": ["query_or_id"],
     }, lambda a: f"playing “{str((a or {}).get('query_or_id', ''))[:60]}” "
@@ -77,6 +118,66 @@ def _play_payload(row: dict) -> dict:
     """The exact tidal_play_local argument contract (docs/API.md)."""
     return {"kind": row["kind"], "id": row["id"], "url": row["url"],
             "title": row["title"], "artist": row.get("artists") or ""}
+
+
+def _client_records(channel) -> dict:
+    """client_id -> online record ({name, kind, seconds_since_seen, …});
+    {} when the channel test double does not expose them."""
+    fn = getattr(channel, "online_clients", None)
+    if fn is None:
+        return {}
+    try:
+        return {str(c.get("client_id") or ""): c for c in (fn() or [])}
+    except Exception:
+        return {}
+
+
+def _client_haystack(cid: str, rec: dict) -> str:
+    return " ".join([cid, str(rec.get("name") or ""),
+                     str(rec.get("kind") or "")]).lower()
+
+
+def _matches_device(cid: str, rec: dict, words) -> bool:
+    hay = _client_haystack(cid, rec)
+    return any(w in hay for w in words)
+
+
+def pick_client_play_spec(specs: list, records: dict, source: str = "",
+                          device: str = "") -> tuple:
+    """Round T3 target selection over the ONLINE tidal_play_local specs:
+    the turn's own client/source → the device named in the request → the
+    most recently active → the first. Returns (spec, reason) or
+    (None, 'none'). One spec per client (the first registration wins,
+    matching online_tool_specs' own dedup)."""
+    if not specs:
+        return None, "none"
+    by_client: dict[str, ToolSpec] = {}
+    for s in specs:
+        by_client.setdefault(str(getattr(s, "client_id", "") or ""), s)
+    source = str(source or "").strip().lower()
+    if source:
+        for cid, s in by_client.items():
+            if cid.lower() == source:
+                return s, "turn"
+        words = _device_words(source)
+        for cid, s in by_client.items():
+            if words and _matches_device(cid, records.get(cid, {}), words):
+                return s, "turn"
+    words = _device_words(device)
+    if words:
+        for cid, s in by_client.items():
+            if _matches_device(cid, records.get(cid, {}), words):
+                return s, "named"
+
+    def recency(s):
+        rec = records.get(str(getattr(s, "client_id", "") or ""), {})
+        try:
+            return float(rec.get("seconds_since_seen", 1e18))
+        except (TypeError, ValueError):
+            return 1e18
+    # min() keeps registration order on ties (and with no records at all)
+    return min(by_client.values(), key=recency), (
+        "recent" if records else "first")
 
 
 def build_tidal_specs(hub, tools_cfg: dict | None = None,
@@ -112,13 +213,21 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
                                str(a.get("kind") or ""))
         payload = _play_payload(row)
         turn_ctx = ctx if isinstance(ctx, dict) else {}
-        spec = None
         channel = turn_ctx.get("clients") if turn_ctx else None
-        if channel is not None:
-            for s in channel.online_tool_specs():
-                if getattr(s, "display", "") == CLIENT_PLAY_TOOL:
-                    spec = s
-                    break
+        specs = [s for s in (channel.online_tool_specs() if channel
+                             is not None else [])
+                 if getattr(s, "display", "") == CLIENT_PLAY_TOOL]
+        records = _client_records(channel) if channel is not None else {}
+        # round T3: the turn's own client first, then a named device, then
+        # the most recently active, then the first (docs/ANDROID.md)
+        spec, _reason = pick_client_play_spec(
+            specs, records, source=str(turn_ctx.get("source") or ""),
+            device=str(a.get("device") or ""))
+        player_name = ""
+        if spec is not None:
+            cid = str(getattr(spec, "client_id", "") or "")
+            player_name = str((records.get(cid) or {}).get("name")
+                              or cid or "the TIDAL player")
         line = _row_line(row)
         alts = [x for x in (row.get("alternatives") or []) if x]
         alt_note = (" Other TIDAL matches: "
@@ -148,7 +257,8 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
                             + alt_note}
         return {"playing": True, "player_online": True, **payload,
                 "link": row["url"], "player": spec.client_id,
-                "line": f"Playing {line} on the TIDAL player." + alt_note}
+                "device": player_name,
+                "line": f"Playing {line} on {player_name}." + alt_note}
 
     runs = {"tidal_search": search, "tidal_play": play}
     specs = []
