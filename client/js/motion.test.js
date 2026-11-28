@@ -461,4 +461,28 @@ if (THREE) {
       assert.ok(Math.abs(off('head').y) < 0.12, `head returns near front (y=${off('head').y})`);
     } finally { restore(); }
   });
+
+  test('lip-sync: setVowelTarget actually drives the mouth morphs', need, () => {
+    // R2-fix regression: setVowelTarget wrote the SMOOTHED store (_vowel)
+    // instead of the target store (_vowels), so _vowelShapes always saw
+    // want=0 and the mouth only twitched off raw-feed residue. The page's
+    // speech path calls setVowelTarget(vowelWeights(...)) every frame —
+    // the expressionManager must receive a real attack and a full release.
+    const vrm = fakeVRM();
+    const seen = {};
+    vrm.expressionManager = { setValue: (n, v) => { seen[n] = v; } };
+    const scene = new THREE.Scene();
+    scene.add(vrm.scene);
+    const camera = new THREE.PerspectiveCamera(30, 1.6, 0.1, 20);
+    camera.position.set(0, 1.55, 2.0);
+    camera.lookAt(0, 1.4, 0);
+    const motion = new AvatarMotion(THREE, { scene, camera });
+    motion.attach(vrm);
+    motion.setVowelTarget({ aa: 1, ih: 0, ee: 0, oh: 0, ou: 0 });
+    for (let f = 0; f < 30; f++) motion.update(1 / 60);
+    assert.ok((seen.aa || 0) > 0.1, `aa must attack while the target is live (got ${seen.aa})`);
+    motion.setVowelTarget({ aa: 0, ih: 0, ee: 0, oh: 0, ou: 0 });
+    for (let f = 0; f < 180; f++) motion.update(1 / 60);
+    assert.ok((seen.aa ?? 1) < 0.05, `aa must release to rest after speech (got ${seen.aa})`);
+  });
 }
