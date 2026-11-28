@@ -176,10 +176,52 @@ boot receiver are not ported (the kiosk shell owns those).
 - Widgets are tiles on dashboard pages (more pages = swipe): clock/date, her next timers (`GET
   /api/timers`), Spotify now playing with play/pause/next (hub `GET /api/spotify/now-playing` + the
   existing Spotify control routes), Home Assistant tiles (hub W1 routes below), weather later.
-- **Tidal:** no hub integration exists yet (BACKLOG Planned 2: needs Tidal developer access). The widget
-  slot is reserved; nothing is built until the hub has Tidal.
 - **Home Assistant goes through the hub** (W1), so the HA token stays in eve's hub `.env` and never
   reaches the Show.
+
+#### Music on the Show (owner decision 2026-11-28: hub first + one generic Android layer)
+
+Two layers, each with the least code that does its job:
+
+1. **Hub = search, voice requests and remote control (already built for Spotify).** "Play some lo-fi"
+   spoken to the Show is a normal chat turn; the hub's Spotify tools run it whichever client asked. The
+   Spotify tile reads `GET /api/spotify/now-playing` and uses the existing control routes, so it also
+   shows and controls music playing on the phone, the PC or an Echo. No Spotify SDK in the app.
+2. **Android media sessions = whatever plays ON the Show.** A `NotificationListenerService`
+   (`media/MediaWatch.kt`) + `MediaSessionManager.getActiveSessions` gives now-playing (title, artist,
+   art, position) and transport controls (play/pause/next/previous/seek) for ANY local player: the Spotify
+   app, the Tidal app, Bluetooth audio, anything, with no per-service code. The owner grants it once:
+   `adb shell cmd notification allow_listener dev.riko.companion/dev.riko.companion.media.MediaWatch`
+   (Settings shows the status and the command). The tile prefers the local session when one is playing,
+   else the hub's Spotify snapshot.
+- **Her voice over music:** her clips request `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`, so Android ducks the
+  Spotify/Tidal app itself (no custom ducking code, unlike the desktop). Release focus when the clip ends.
+- **Sound out of the Show for Spotify:** install the official Spotify Android app; it is then a Spotify
+  Connect device the hub can transfer to/play on ("play it on the Show"). The in-app librespot receiver
+  stays the BACKLOG stretch. Check on the device first that the Spotify app runs without Google Play
+  Services on this LineageOS build, and its memory cost next to the avatar (the A3 memory rule decides
+  whether the avatar falls back while a music app is open).
+- **Rejected: the Spotify App Remote SDK** — more code (dashboard registration with the app's signing
+  fingerprint, an auth flow, an extra library) for control the hub already has.
+
+#### Tidal (owner has created TIDAL developer API credentials, 2026-11-28)
+
+- TIDAL's developer platform: a **client ID + client secret** per app; catalog access by client
+  credentials, user data (favourites, playlists) by OAuth Authorization Code + PKCE; **audio playback only
+  through TIDAL's official Player SDK (Web/iOS/Android)** — the API itself streams nothing, like Spotify's
+  Web API. Re-verify the current terms, scopes and SDK requirements (minSdk, login) when the round starts.
+- **Where the credentials live: eve's hub `.env` only**, as `RIKO_TIDAL_CLIENT_ID` and
+  `RIKO_TIDAL_CLIENT_SECRET` (the secret must never reach the Show, the desktop or the repo). The hub round
+  adds them under `environment:` in `hub/compose.yaml`, a write-only status in the web Settings (Tidal
+  card like Spotify's: configured / connected), and the user login (PKCE, loopback redirect rules as in
+  docs/SPOTIFY_NOTES.md) with the refresh token stored hub-side.
+- **Hub round T1:** `tidal_search` / `music_play(service="tidal")` tools that resolve a query to TIDAL
+  track/album/playlist ids, plus favourites/playlists.
+- **Android round T2:** play the resolved id ON the Show — first try handing it to the installed TIDAL app
+  (a `tidal.com/track/<id>` link intent, or `playFromSearch`/`playFromMediaId` on its media session through
+  layer 2 — test on the device whether the TIDAL app accepts either from another app); only if neither
+  works, embed the TIDAL Android Player SDK (more code, its own login, memory next to the avatar).
+  Control and now-playing come free from layer 2 either way.
 
 ### Later rounds
 
@@ -196,7 +238,9 @@ boot receiver are not ported (the kiosk shell owns those).
 | A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | planned |
 | A4 | Photo frame page (PhotoFrame port) | planned |
 | A5 | Presence (camera) + idle/night/greet state machine | planned |
-| A6 | Dashboard widgets: clock, timers, Spotify, Home Assistant tiles (W1), Tidal slot | planned |
+| A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
+| T1 | Hub: TIDAL credentials, login, search + play tools | planned (credentials created; go in eve's hub .env) |
+| T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
 | A7 | On-device openWakeWord "hey <name>" | planned |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 

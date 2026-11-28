@@ -157,7 +157,9 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
          standalone Android "Riko Speaker" app first, which is easier to test on an Echo Show / old Fire
          device, then fold it into the main app.
    - **Tidal:** the official Tidal developer platform / player SDKs (Web and Android), which need
-     developer access approval; otherwise control via Tidal Connect.
+     developer access approval; otherwise control via Tidal Connect. **Owner created TIDAL API
+     credentials 2026-11-28; plan = docs/ANDROID.md \"Tidal\" (hub round T1, Android round T2), credentials in
+     eve's hub `.env` as `RIKO_TIDAL_CLIENT_ID` / `RIKO_TIDAL_CLIENT_SECRET`.**
    - Shape: hub tools (`music_play(query, service?)`, `music_control(pause|resume|next|prev|volume)`,
      `now_playing()`) with OAuth tokens stored server-side (write-only, refresh handled by the hub);
      the desktop shows the popup from a `now_playing` event; she ducks or pauses music while she speaks.
