@@ -11,36 +11,63 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
+        android:layout_marginBottom="-22dp"
         android:orientation="horizontal">
 
-        <!-- Avatar pane placeholder (A3 swaps a WebView in without changing
-             this layout contract). Re-added left or right by KioskActivity,
-             which re-sets the width to avatar_width_pct of the screen. -->
+        <!-- A3: the live pane = the shared client page in the app's ONE
+             WebView (avatarWebHost, filled by AvatarPane); avatarPortrait is
+             the still-portrait fallback, avatarNamePanel the last resort.
+             KioskActivity re-adds this pane left / right / gone and re-sets
+             the width to avatar_width_pct of the screen (layout contract). -->
         <LinearLayout
             android:id="@+id/avatarPane"
             android:layout_width="288dp"
             android:layout_height="match_parent"
-            android:layout_margin="10dp"
-            android:background="@drawable/bg_avatar_frame"
+            android:background="@color/bg"
             android:gravity="center"
             android:orientation="vertical"
             android:visibility="gone">
 
-            <TextView
-                android:id="@+id/avatarPersonaName"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:textColor="@color/accent"
-                android:textSize="28sp"
-                android:textStyle="bold" />
+            <FrameLayout
+                android:id="@+id/avatarWebHost"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:visibility="gone" />
 
-            <TextView
+            <ImageView
+                android:id="@+id/avatarPortrait"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:adjustViewBounds="true"
+                android:contentDescription="@string/avatar_portrait_desc"
+                android:scaleType="fitCenter"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/avatarNamePanel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="@string/avatar_frame_hint"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp" />
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/avatarPersonaName"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/accent"
+                    android:textSize="28sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/avatar_frame_hint"
+                    android:textColor="@color/text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <FrameLayout

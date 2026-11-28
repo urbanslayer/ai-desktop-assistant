@@ -12,4 +12,10 @@
         android:key="avatar_width"
         android:persistent="false"
         android:title="@string/pref_avatar_width_title" />
+
+    <!-- A3: why the pane shows a still/name instead of the live avatar. -->
+    <Preference
+        android:key="avatar_status"
+        android:selectable="false"
+        android:title="@string/pref_avatar_status_title" />
 </PreferenceScreen>

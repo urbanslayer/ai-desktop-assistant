@@ -175,13 +175,28 @@ class HubClient(
         return EventsPage.from(getJson(pollClient, path))
     }
 
-    /** POST /api/clients/{id}/register — kind "android", tools [] for A1. */
-    fun register(clientId: String, name: String): Int {
-        val body = JSONObject()
+    /** POST /api/clients/{id}/register — kind "android", tools [] for A1.
+     *  A3: when the avatar pane reported its gesture library, tell the hub
+     *  (the desktop registers the same `body` shape, docs/API.md), so the
+     *  prompt offers reply actions she can actually perform. */
+    fun register(
+        clientId: String,
+        name: String,
+        body: Pair<List<String>, List<String>>? = null,
+    ): Int {
+        val reg = JSONObject()
             .put("name", name)
             .put("kind", "android")
             .put("tools", JSONArray())
-        val o = postJson(callClient, "/api/clients/$clientId/register", body)
+        if (body != null && body.first.isNotEmpty()) {
+            reg.put(
+                "body",
+                JSONObject()
+                    .put("actions", JSONArray(body.first))
+                    .put("expressions", JSONArray(body.second)),
+            )
+        }
+        val o = postJson(callClient, "/api/clients/$clientId/register", reg)
         return o.optInt("heartbeat_seconds", 30)
     }
 
@@ -232,6 +247,64 @@ class HubClient(
         } catch (e: HubException) {
             if (e.httpCode == 409 || e.httpCode == 503 || e.kind == HubErrorKind.UNAVAILABLE) null else throw e
         }
+
+    /**
+     * GET /api/personas/{id}/avatar — the active persona's VRM bytes (A3).
+     * Streaming to a caller-owned file, so a 60 MB rig is never buffered
+     * twice on a 1 GB device (docs/ANDROID.md memory note). Plain
+     * HttpURLConnection on purpose: no OkHttp response-body buffering.
+     */
+    fun fetchPersonaAvatar(
+        personaId: String,
+        etag: String?,
+        sink: java.io.File,
+    ): AvatarFetch {
+        if (!configured) throw HubException(HubErrorKind.NOT_CONFIGURED, message = "no hub URL")
+        val conn = java.net.URL(url("/api/personas/$personaId/avatar")).openConnection()
+            as java.net.HttpURLConnection
+        return try {
+            conn.connectTimeout = 8_000
+            conn.readTimeout = 60_000
+            conn.instanceFollowRedirects = true
+            if (key.isNotEmpty()) conn.setRequestProperty("Authorization", "Bearer $key")
+            if (!etag.isNullOrEmpty()) conn.setRequestProperty("If-None-Match", etag)
+            when (val code = conn.responseCode) {
+                304 -> AvatarFetch(notModified = true, bytes = ByteArray(0), etag = etag ?: "")
+                in 200..299 -> {
+                    val out = sink.absolutePath + ".part"
+                    java.io.File(out).outputStream().use { raw ->
+                        java.io.BufferedOutputStream(raw).use { out2 ->
+                            conn.inputStream.use { it.copyTo(out2) }
+                        }
+                    }
+                    val part = java.io.File(out)
+                    if (!part.renameTo(sink)) {
+                        part.delete()
+                        throw HubException(HubErrorKind.BAD_RESPONSE, message = "cannot store avatar")
+                    }
+                    AvatarFetch(
+                        notModified = false,
+                        bytes = ByteArray(0),
+                        etag = conn.getHeaderField("ETag") ?: "",
+                    )
+                }
+                else -> {
+                    val body = runCatching { conn.errorStream?.readBytes()?.decodeToString() }.getOrNull()
+                    throw HubException(
+                        if (code == 401 || code == 403) HubErrorKind.UNAUTHORIZED else HubErrorKind.SERVER,
+                        httpCode = code,
+                        message = detailOf(body),
+                    )
+                }
+            }
+        } catch (e: java.io.IOException) {
+            throw classifyIo(e)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    data class AvatarFetch(val notModified: Boolean, val bytes: ByteArray, val etag: String)
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()

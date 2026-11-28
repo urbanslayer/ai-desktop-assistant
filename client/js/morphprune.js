@@ -28,12 +28,10 @@ function morphList(geometry) {
   return ma.position || ma.normal || ma.color || [];
 }
 
-/** Byte size of three's packed morph texture for a geometry (CPU buffer ==
- *  GPU upload size for RGBA32F): width*height*4 floats*4 bytes*layerCount,
- *  width = vertexCount * attrsPerMorph, wrapped to maxTextureSize rows. */
-export function packedMorphBytes(geometry, maxTextureSize = 2048) {
+/** Byte size of three's packed morph texture for a geometry with EXACTLY
+ *  `count` morph layers (CPU buffer == GPU upload size for RGBA32F). */
+export function packedBytesForCount(geometry, count, maxTextureSize = 2048) {
   const ma = (geometry && geometry.morphAttributes) || {};
-  const count = morphList(geometry).length;
   const verts = geometry && geometry.attributes && geometry.attributes.position
     ? geometry.attributes.position.count : 0;
   let attrs = 0;
@@ -46,6 +44,13 @@ export function packedMorphBytes(geometry, maxTextureSize = 2048) {
   const width = Math.min(rawWidth, max);
   const height = Math.ceil(rawWidth / width);
   return width * height * count * 16;              // 4 floats x 4 bytes
+}
+
+/** Byte size of three's packed morph texture for a geometry (CPU buffer ==
+ *  GPU upload size for RGBA32F): width*height*4 floats*4 bytes*layerCount,
+ *  width = vertexCount * attrsPerMorph, wrapped to maxTextureSize rows. */
+export function packedMorphBytes(geometry, maxTextureSize = 2048) {
+  return packedBytesForCount(geometry, morphList(geometry).length, maxTextureSize);
 }
 
 /** A VRMExpressionMorphTargetBind stand-in with the same apply semantics as
@@ -67,6 +72,51 @@ function makeMorphBind(primitives, index, weight) {
       }
     },
   };
+}
+
+/**
+ * Non-mutating estimate of the packed morph bytes a prune with `keepPreset`
+ * would LEAVE (same bind collection as pruneMorphs passes 1–2, then the byte
+ * math on the kept layer counts). The Android pane calls it before deciding
+ * which expression families to keep (docs/ANDROID.md A3).
+ */
+export function estimatePackedBytes(vrm, { keepPreset = null, maxTextureSize = 2048 } = {}) {
+  const scene = vrm && vrm.scene;
+  if (!scene || typeof scene.traverse !== 'function') return 0;
+  const presets = (vrm.expressionManager
+    && (vrm.expressionManager.expressions || vrm.expressionManager._expressions)) || [];
+  const keep = new Map();   // geometry -> Set of kept indices
+  const touch = (g) => { if (!keep.has(g)) keep.set(g, new Set()); };
+  scene.traverse((o) => { if (o && o.isMesh && o.geometry) touch(o.geometry); });
+  for (const preset of presets) {
+    if (keepPreset && !keepPreset(preset && preset.expressionName)) continue;
+    const binds = (preset && (preset.binds || preset._binds)) || [];
+    for (const b of binds) {
+      if (!b || !Array.isArray(b.primitives) || !Number.isFinite(b.index)) continue;
+      for (const p of b.primitives) {
+        if (!p || !p.geometry) continue;
+        touch(p.geometry);
+        if (b.index >= 0 && b.index < morphList(p.geometry).length) keep.get(p.geometry).add(b.index);
+      }
+    }
+  }
+  let bytes = 0;
+  for (const [g, kept] of keep) bytes += packedBytesForCount(g, kept.size, maxTextureSize);
+  return bytes;
+}
+
+/**
+ * Android expression decision (docs/ANDROID.md A3, owner review 28 Nov):
+ * keep ALL expression presets when the packed morph texture they leave fits
+ * the 48 MB budget; otherwise fall back to the lip-sync minimum
+ * (visemes + blink + happy). Pure so js/morphprune.test.js can pin it.
+ */
+export const ANDROID_EXPR_BUDGET_BYTES = 48 * 1024 * 1024;
+export const ANDROID_MIN_PRESET = /^(aa|ih|ou|ee|oh|blink|blink_lid|blink_l|blink_r|happy)$/i;
+export function androidKeepPreset(allPresetsBytes, budget = ANDROID_EXPR_BUDGET_BYTES) {
+  return allPresetsBytes <= budget
+    ? { mode: 'all', keepPreset: () => true }
+    : { mode: 'minimal', keepPreset: (n) => ANDROID_MIN_PRESET.test(String(n || '')) };
 }
 
 /**
@@ -92,9 +142,10 @@ function makeMorphBind(primitives, index, weight) {
  * harness use `geometries[i].keptOld[newIndex] === oldIndex` to prove that a
  * pruned influence vector maps back to exactly the unpruned one.
  */
+
 export function pruneMorphs(vrm, opts = {}) {
   const {
-    enabled = true, dropNormals = false, maxTextureSize = 2048,
+    enabled = true, dropNormals = false, maxTextureSize = 2048, keepPreset = null,
   } = opts;
   const stats = {
     enabled, dropNormals, presets: 0, binds: 0, meshes: 0,
@@ -113,8 +164,13 @@ export function pruneMorphs(vrm, opts = {}) {
   const bindsByPreset = [];
   for (const preset of presets) {
     const binds = (preset && (preset.binds || preset._binds)) || [];
-    const morphBinds = binds.filter((b) => b && Array.isArray(b.primitives)
+    let morphBinds = binds.filter((b) => b && Array.isArray(b.primitives)
                                        && Number.isFinite(b.index));
+    // Android pane (docs/ANDROID.md A3): keepPreset drops whole expression
+    // families (everything except visemes/blink) so the packed morph
+    // texture — this device's dominant GPU cost — shrinks further. The
+    // dropped expressions become silent no-ops on that page only.
+    if (keepPreset && !keepPreset(preset && preset.expressionName)) morphBinds = [];
     bindsByPreset.push({ preset, morphBinds, all: binds });
     stats.presets++;
     stats.binds += morphBinds.length;
@@ -215,10 +271,13 @@ export function pruneMorphs(vrm, opts = {}) {
   // geometry (one index space) -> assign in place. When they disagree after
   // remapping, split the bind into per-geometry binds with equal semantics.
   if (enabled) {
-    for (const { preset, morphBinds, all } of bindsByPreset) {
+    for (const { preset, all } of bindsByPreset) {
       const groups = new Map();
       let changed = false;
-      for (const b of morphBinds) {
+      // iterate ALL morph binds (also keepPreset-dropped ones): every bind
+      // must end up remapped or -1, never pointing at a stale old index.
+      for (const b of all) {
+        if (!b || !Array.isArray(b.primitives) || !Number.isFinite(b.index)) continue;
         const byGeo = new Map();
         for (const p of b.primitives) {
           const info = geoInfo.get(p.geometry);

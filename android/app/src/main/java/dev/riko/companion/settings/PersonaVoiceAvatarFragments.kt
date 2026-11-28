@@ -148,6 +148,9 @@ class AvatarFragment : PreferenceFragmentCompat() {
         setPreferencesFromResource(R.xml.preferences_avatar, rootKey)
         val s = Riko.settings
 
+        findPreference<androidx.preference.Preference>("avatar_status")?.summary =
+            s.avatarStatus.ifEmpty { getString(R.string.pref_avatar_status_live) }
+
         findPreference<androidx.preference.ListPreference>("avatar_side")?.apply {
             entryValues = arrayOf(
                 AppSettings.AVATAR_LEFT, AppSettings.AVATAR_RIGHT, AppSettings.AVATAR_OFF,

@@ -8,6 +8,7 @@ import dev.riko.companion.asr.AsrClient
 import dev.riko.companion.asr.Vocabulary
 import dev.riko.companion.audio.VoicePlayer
 import dev.riko.companion.audio.WavEncoder
+import dev.riko.companion.avatar.AvatarPane
 import dev.riko.companion.core.AppSettings
 import dev.riko.companion.core.ClientId
 import dev.riko.companion.hub.ChatResult
@@ -37,10 +38,27 @@ import org.json.JSONObject
 class KioskSession(private val context: Context, private val ui: Ui) {
     interface Ui {
         fun onBubble(text: String)
+
+        /**
+         * The shown line has audio coming (or playing): the text-only hide
+         * timer pauses — the bubble must not vanish mid-sentence
+         * (BubbleTiming, docs/ANDROID.md A3).
+         */
+        fun onBubbleVoiceStart() {}
+
+        /** Her voice for the current line reached ended/error/stopped. */
+        fun onBubbleVoiceEnd() {}
+
         fun onChip(text: String)
         fun onPersona(name: String, personaId: String)
         fun onConnection(state: String) // online | offline | unauthorized | ""
         fun onBusy(busy: Boolean)       // she is thinking/speaking: hold the mic
+
+        /** A3: avatar_version of the active persona (drives the pane cache key). */
+        fun onPersonaVersion(version: Int) {}
+
+        /** A3: the live avatar pane, when the kiosk shell has one. */
+        fun avatarPane(): AvatarPane? = null
     }
 
     private val settings: AppSettings get() = Riko.settings
@@ -77,6 +95,8 @@ class KioskSession(private val context: Context, private val ui: Ui) {
 
     fun start(scope: CoroutineScope) {
         this.scope = scope
+        // the bubble hides 6 s after each clip of hers ends (A3 rule)
+        player.onFinished = { post { ui.onBubbleVoiceEnd() } }
         loopJob?.cancel()
         loopJob = io {
             while (isActive) {
@@ -97,6 +117,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         }
         loopJob?.cancel(); heartbeatJob?.cancel(); eventsJob?.cancel()
         loopJob = null; heartbeatJob = null; eventsJob = null
+        player.onFinished = null
         scope = null
     }
 
@@ -117,7 +138,10 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         return try {
             client.health()
             post { ui.onConnection("online") }
-            val hb = client.register(clientId, settings.deviceName)
+            val body = ui.avatarPane()?.reportedActions?.let {
+                it to ui.avatarPane()?.reportedExpressions.orEmpty()
+            }
+            val hb = client.register(clientId, settings.deviceName, body)
             if (hb > 0) heartbeatSeconds = hb
             refreshState(client)
             greetIfNeeded(client)
@@ -184,7 +208,10 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                 stateVersion = s.version
                 activePersona = s.active
                 personaNames = s.personas.map { it.second }
-                post { ui.onPersona(s.active.name, s.active.id) }
+                post {
+                    ui.onPersona(s.active.name, s.active.id)
+                    ui.onPersonaVersion(s.active.avatarVersion)
+                }
             }
         } catch (e: Exception) {
             /* next pass */
@@ -206,8 +233,22 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             val bytes = client.greetingAudio(persona.id, persona.voiceVersion)
             if (bytes != null && bytes.isNotEmpty()) {
                 val key = "/api/personas/${persona.id}/greeting/audio?v=${persona.voiceVersion}"
-                val file = player.cached(key) ?: player.store(key, bytes)
-                post { player.play(file) }
+                player.store(key, bytes)
+                // A3 greeting: one wave + the line, through the pane when it
+                // is up (the page runs the wave with the lip-sync, like the
+                // desktop); MediaPlayer only when the pane is off/dead.
+                val pane = ui.avatarPane()
+                if (pane == null || settings.avatarSide == AppSettings.AVATAR_OFF) {
+                    player.cached(key)?.let { f -> post { player.play(f) } }
+                } else {
+                    post { ui.onBusy(true) }
+                    // one wave + the greeting line per app launch, and only
+                    // because the pane body can wave (docs/BODY.md §3 rule)
+                    val wave = org.json.JSONArray()
+                        .put(org.json.JSONObject().put("name", "wave").put("at", 0))
+                    playAudio(client, key, text = persona.greeting,
+                        emotion = "happy", actions = wave)
+                }
             }
         } catch (e: Exception) {
             /* no voice is fine: the bubble already shows the greeting */
@@ -255,6 +296,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             post { ui.onChip(str(R.string.chip_heard_nothing)) }
             return
         }
+        onHeardByUi(heard) // the pane echoes it like the desktop viewer does
         sendText(heard, voice = true)
     }
 
@@ -267,31 +309,79 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             post { ui.onChip(e.chipText()) }
             return
         }
-        post { ui.onBubble(result.reply) }
         if (result.switched) {
+            // the switch posts onPersona (which clears the bubble) on main;
+            // show the new reply AFTER it, or the clear wipes a fresh line
             activePersona = null // force a full refresh
             refreshState(client)
+            post { ui.onBubble(result.reply) }
+        } else {
+            post { ui.onBubble(result.reply) }
         }
-        playAudio(client, result.audioUrl)
+        playAudio(client, result.audioUrl, text = result.speech.ifEmpty { result.reply },
+            emotion = result.emotion)
     }
 
-    private fun playAudio(client: HubClient, audioUrl: String?) {
+    /** Her chat input box inside the avatar pane (POST /say from the page). */
+    fun sayFromPage(text: String) {
+        io { sendText(text, voice = true) }
+    }
+
+    /**
+     * Play a reply: while the avatar pane's page is alive and its voice gate
+     * is open, the clip goes THROUGH the page (docs/ANDROID.md A3: she
+     * lip-syncs, bubbles and performs the reply actions itself — the exact
+     * viewer.play contract of riko/viewer.py, /next + /done reports); the
+     * app's own MediaPlayer remains the fallback for pane=off and failures.
+     */
+    internal fun playAudio(
+        client: HubClient,
+        audioUrl: String?,
+        text: String = "",
+        emotion: String = "neutral",
+        actions: org.json.JSONArray? = null,
+    ) {
         if (audioUrl.isNullOrEmpty()) return
-        val cached = player.cached(audioUrl)
-        if (cached != null) {
-            post { ui.onBusy(true); player.play(cached) }
+        // audio for this line is expected: pause the text-only hide timer
+        post { ui.onBubbleVoiceStart() }
+        val pane = ui.avatarPane()
+        if (pane != null && settings.avatarSide != AppSettings.AVATAR_OFF) {
+            io {
+                val file = audioFile(client, audioUrl)
+                if (file == null) {
+                    post { ui.onBubbleVoiceEnd() } // silence = line over
+                    return@io
+                }
+                if (pane.pageVoiceReady() || pane.awaitVoiceReady(PANE_GATE_WAIT_MS)) {
+                    val report = pane.speak(file, text, emotion, actions)
+                    if (report != null) {
+                        android.util.Log.d("Riko.avatar", "clip via page: $report")
+                        post { ui.onBusy(false); ui.onBubbleVoiceEnd() }
+                        return@io
+                    }
+                }
+                post { ui.onBusy(true); player.play(file) } // end arrives via onFinished
+            }
             return
         }
         io {
-            try {
-                val bytes = client.fetchAudio(audioUrl)
-                if (bytes.isNotEmpty()) {
-                    val file = player.store(audioUrl, bytes)
-                    post { ui.onBusy(true); player.play(file) }
+            val file = audioFile(client, audioUrl)
+            if (file == null) {
+                    post { ui.onBubbleVoiceEnd() } // silence = line over
+                    return@io
                 }
-            } catch (e: Exception) {
-                /* silence allowed: the bubble still shows the reply */
-            }
+            post { ui.onBusy(true); player.play(file) } // end arrives via onFinished
+        }
+    }
+
+    /** Cached-by-URL WAV, fetching once (docs/API.md audio caching rule). */
+    private suspend fun audioFile(client: HubClient, audioUrl: String): java.io.File? {
+        player.cached(audioUrl)?.let { return it }
+        return try {
+            val bytes = client.fetchAudio(audioUrl)
+            if (bytes.isNotEmpty()) player.store(audioUrl, bytes) else null
+        } catch (e: Exception) {
+            null // silence allowed: the bubble still shows the reply
         }
     }
 
@@ -349,10 +439,24 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     /** The mode the shell actually runs (A1: always push-to-talk). */
     fun effectiveMode(): ListenMode = ListenPolicy.effectiveMode(settings.listenMode)
 
+    /** A3 mirror for the pane: what the user said + rough state (page events). */
+    fun onHeardByUi(text: String) {
+        ui.avatarPane()?.pushHeard(text)
+    }
+
+    fun pushUiState(stateName: String) {
+        ui.avatarPane()?.pushStatus(stateName)
+    }
+
     fun toast(message: String) =
         main.post { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
 
     private fun str(res: Int): String = context.getString(res)
 
     private fun post(block: () -> Unit) = main.post(block)
+
+    companion object {
+        /** How long a reply waits (IO thread) for a starting pane's voice gate. */
+        private const val PANE_GATE_WAIT_MS = 20_000L
+    }
 }

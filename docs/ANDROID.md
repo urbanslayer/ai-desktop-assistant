@@ -141,16 +141,110 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
 - The page talks to its host through the same HTTP routes `riko/viewer.py` serves (`/next`, `/control/…`,
   audio root, avatar file…). A3 implements the needed subset in-app (loopback server or a JS bridge —
   the child decides after reading `riko/viewer.py` and the page's fetches) and documents it here.
+- **Seam decision (A3, implemented):** the page's contract is POST-heavy (`/say`, `/done`, `/control/*`,
+  JSON bodies; `shouldInterceptRequest` cannot see POST bodies), so `WebViewAssetLoader` alone cannot
+  carry it. The app instead runs `avatar/ViewerServer.kt`: a tiny HTTP/1.1 server bound to
+  `127.0.0.1:0` (random port) inside the app process that serves the copied assets and replicates
+  viewer.py's routes byte-compatible: `GET /` (the page), static files under the asset root,
+  `GET /settings` (the pane geometry + persona as `INIT_FIT_KEY` settings), `GET /avatar.vrm?v=id:ver`
+  (503 until cached), `GET /audio/<name>` (only app-staged clips), `GET /animations.json`,
+  `GET /next?r=1` (`{events, audio}`, popped once, `r` marks the AUDIO-ready gate), `POST /say`,
+  `POST /done?clip=<name>` (viewer.py tolerance: unparseable body = plain `ended`; a `clip` from a
+  replaced/stopped clip is ignored), and `POST /control/<cmd>` (`body-capabilities` reaches the app,
+  everything else answers `{ok:true}`). Per-launch token: WebView loads `/?android=1&t=<token>` once;
+  the response sets an `rtk` cookie and every later request (fetch + audio element) must present the
+  token (cookie or `?t=`) or it gets 401 — nothing else on the device can drive the pane. Path
+  traversal outside the asset/audio roots is refused (404). Clip completion is synchronous:
+  `KioskSession` blocks on `playClip()` exactly like the desktop's play_audio blocks the worker, so
+  push-to-talk stays held while she speaks.
 - Android mode: `?android=1` (or the existing desktop flag set) = fixed framing, no zoom/scroll gestures,
   no roam/walk, no touch-limb grab in phase 1 (pats may come later), device pixel ratio capped at 1, frame
-  rate capped (30, 20 when idle), and morph-target pruning for low RAM. The active persona's VRM is
+  rate capped (30, 15 when idle), and morph-target pruning for low RAM. The active persona's VRM is
   fetched from `GET /api/personas/<id>/avatar` (ETag cached) and reloaded on persona switch.
-- She lip-syncs to her voice the way the desktop does (the page plays the clip, or the app feeds it the
-  amplitude envelope — A3 decides from the page code).
-- Memory gate on the real device: total PSS of the app (`dumpsys meminfo dev.riko.companion`) and the
-  WebView renderer under 350 MB with the owner's active avatar; if a model cannot fit, the pane shows the
-  persona's still portrait instead (rendered once on the PC side, or the hub's avatar thumbnail if one
-  exists) and says why in Settings.
+- Pane layout (owner review, 28 Nov): the pane is a **full-height column** on the chosen side
+  (`avatar_side`, width = `avatar_width_pct` of the screen, default 32) spanning screen top to just above
+  the bottom strip (`contentRow` carries a `-22dp` bottom margin over the page-dots row; the dots may sit
+  over the column's lower edge — never over her). Its background is the app's dark theme colour
+  (`@color/bg`) and the page paints see-through in Android mode (the `desktop` CSS class path), so she is
+  never on a white card — before load, live, or in the still-portrait fallback (fitCenter, dark around
+  it). The page frames her for the column (`androidFrame()` under `?android=1`): the skull→feet span
+  ~88.5% of the pane height, feet rest 7.5% above the pane's bottom edge — the pane ends just above
+  the status-chip strip (layout contract, FROZEN: the bubble/chip block lives under her; the strip
+  occupies the rest of the screen), so on the 960x480 Show she fills the whole usable column:
+  Jahoda measured skull y=12, feet y=299 centred in the 0..324 pane (hat pixels graze y=0, nothing
+  cropped; Asuka feet y=302); the chip row sits at 412 below the pane edge. Re-applied on every resize and persona
+  (re-)attach; the width-fit fallback uses the shoulder-driven idle silhouette (NOT the raised-hand
+  envelope — that shrunk her to 55%), so a narrow column never crops her and a wide one still gets
+  the full-height fill.
+- She lip-syncs to her voice the way the desktop does: while the pane runs, `KioskActivity.avatarPane()`
+  exposes it (LIVE plays at once, LOADING rides the 20 s voice-gate wait so a greeting that fires
+  mid-load still reaches her mouth) and every reply AND greeting clip goes through the page
+  (`viewer.play`: `/next` carries the clip + the say event, the page plays it, the bubble/mic-hold key
+  on its terminal `/done` report); off / portrait-name fallback return null and the app's `MediaPlayer`
+  plays (no lip-sync there — accepted for the fallback ladder). The Android fps post carries
+  `mouthMax {aa,oh}` — the peak viseme weight the motion layer drove since the last report — logged
+  by the app as the lip-sync proof. (Found while wiring this: R2-fix had renamed `setVowelTarget`'s
+  store to the smoothed `_vowel` while `_vowelShapes` reads the target `_vowels` — the mouth ran on
+  raw-feed residue with no attack/release. Fixed + regression test in `js/motion.test.js`.)
+- Edges (owner review: jagged at DPR 1): the WebGL context now requests `antialias: true` on Android too.
+  Measured on the device 28 Nov with Jahoda live and MSAA ON: idle fps 15 (= the idle cap, not lower),
+  app PSS 378 MB (≈ unchanged vs 379–398 MB with AA off), renderer PSS 85 MB / RSS 121 MB,
+  MemAvailable 244–247 MB, zero renderer deaths — both keep thresholds met (idle fps ≥ 12,
+  MemAvailable ≥ 150 MB), and screenshot edge statistics confirm softer transitions
+  (hard 2-step gradients −34%, mild transitions +17%). AA stays on.
+- Bubble lifetime (owner report, 28 Nov: the greeting line sat there forever and survived persona
+  switches): a spoken line hides 6 s after its clip reaches a terminal state (`VoicePlayer.onFinished`
+  fires on completion/error/stop; the page path reports it after `/done`), a text-only line hides after
+  4 s + 60 ms per character capped at 20 s (`BubbleTiming`), a new line replaces the old one immediately,
+  and any persona switch (`onPersona` with a new id — Settings or hub-side) clears the bubble at once.
+  Greeting frequency unchanged: still exactly one greeting per app launch.
+- Memory gate on the real device (measured 28 Nov, Echo Show 5 1 GB, Jahoda 60 MB
+  VRM live: app PSS ~337 MB, renderer RSS ~129 MB, system MemAvailable ~208 MB, no
+  lmkd kills). An absolute PSS ceiling is the wrong signal — the pane stays **live**
+  and only steps down when the *system* is under sustained pressure (`avatar/MemoryRule.kt`,
+  sampled every 5 s while live, pure function + unit tests): (a) the WebView renderer
+  process has died twice, or (b) `ActivityManager.MemoryInfo.availMem` stays under
+  120 MB for 30 s continuously, or (c) `lowMemory` is true for 30 s. The reason is
+  measured, not guessed, and lands in Settings > Avatar. A3 decisions by measurement: textures are
+  downscaled page-side before GPU upload (`?texmax=`, default 512 px on Android — the vendored loader
+  resizes on the CPU thread), morph targets are pruned page-side before upload (see adaptive expression
+  mode below), and the still portrait is captured by the page itself (one fresh render +
+  canvas `drawImage`/`toDataURL` after the body settles, POSTed to `/control/snapshot` into app files) — so a
+  model that loads but renders too slowly for this device still leaves a good portrait behind. Expression
+  presets are ADAPTIVE (owner review, 28 Nov): the page estimates the packed morph texture ALL presets
+  would leave (`estimatePackedBytes`, no mutation) and keeps every preset (happy/angry/sad/relaxed/
+  surprised + visemes + blink) when it fits 48 MB (asuka: all 18 presets → 98 morphs, 5 MB) and
+  otherwise falls
+  back to visemes + blink + happy (Jahoda's and Mochi's all-preset textures bust the budget,
+  765 MB and 55 MB). The mode and the
+  measured estimate ride along in the `/control/fps` readout (`expr=`, `exprAllMB=`). The pane
+  state machine is LIVE → (load timeout / renderer crash) PORTRAIT → NAME; a WebView renderer crash
+  (`onRenderProcessGone`) never kills the app: the pane recreates the WebView once, then falls back.
+- Device sweep (28 Nov, owner's Echo Show 5, final A3 build, persona switched per rig, one
+  screenshot per rig under `scratch/android/`): **all four rigs rendered LIVE, head-to-feet, in the
+  full-height dark column; no fallback, no lmkd kills, crash buffer empty, fps at the 15 idle cap on
+  every rig.**
+
+  | rig | expr mode (all-est) | kept morphs | app PSS | renderer PSS/RSS | MemAvailable |
+  |---|---|---|---|---|---|
+  | jahoda (60 MB) | minimal (765 MB) | 168 | 379–398 MB | 64–86 / 82–114 MB | 201–247 MB |
+  | riko/Furina (35 MB) | all (0 MB)* | 0* | 171 MB | 81 / 105 MB | 308 MB |
+  | asuka (11 MB) | all (8 MB) | 98 | 184–189 MB | 83 / 107 MB | 336–346 MB |
+  | nicole/Mochi (19 MB) | minimal (55 MB) | 49 | 197–238 MB | 79–86 / 97–105 MB | 260–275 MB |
+
+  *Furina's VRM0 registers **zero** expression presets (`blendShapeGroups: []`, 1050 raw unbound
+  morphs) — the page drives morphs only through `expressionManager`, so nothing is bindable on ANY
+  client (the desktop QA note "this persona's VRM registers no expressions at all" predates A3). Body,
+  spring bones and gestures run; visemes cannot until the rig gains presets. Verified 28 Nov with a
+  headless desktop capture during a `say` step (client/tools/capture_frames.py, rigs/riko.vrm):
+  `mouthQA.presets=[]`, `influenceSum=0` throughout the clip — there is no raw-morph-name fallback
+  anywhere in the page (grep: no あ/い/う/え/お or A/I/U/E/O name mapping), so no Android pruning
+  can rescue her; re-saving the VRM with presets is an owner call. Re-verified AFTER the
+  `setVowelTarget` fix: same capture shows Furina `influenceSum=0.000` on every sampled frame of
+  the say window while the Jahoda control (16 presets) runs `influenceSum` 0 → 24.0 — the desktop
+  cannot move her mouth either; nothing to mirror on Android this round.
+  Adaptive mode behaved correctly on all rigs. `side=right` measured (pane `[653,0][960,324]`, she
+  renders there), then set back to left; sweep ended with Jahoda active on the home page.
 
 ### Photo frame page (A4)
 

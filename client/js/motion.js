@@ -307,7 +307,10 @@ export class AvatarMotion {
     }
   }
 
-  setVowelTarget(w) { this._vowel = w; }  // from vowelWeights()
+  // target store is _vowels; _vowel is the SMOOTHED value _vowelShapes
+  // attacks/releases every frame (R2-fix renamed one and broke the other —
+  // lip-sync silently degraded to raw-reset jitter). Keep them separate.
+  setVowelTarget(w) { this._vowels = w; }  // from vowelWeights()
 
   /**
    * Play a gesture. `clip` (optional) is a THREE.AnimationClip from
