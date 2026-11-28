@@ -514,8 +514,9 @@ class AvatarPane(
         }
         "fps" -> {
             Log.i(TAG, "page fps=${body.optInt("fps")}" +
-                " gpuMorphMB=${body.opt("gpuMorphMB")}" +
                 " dedupe=${body.opt("dedupe")}" +
+                " expr=${body.opt("expr")} exprAllMB=${body.opt("exprAllMB")}" +
+                " gpuMorphMB=${body.opt("gpuMorphMB")}" +
                 " gpuTexMB=${body.opt("gpuTexMB")}" +
                 " morphCount=${body.opt("morphCount")}" +
                 " jsHeapMB=${body.opt("jsHeapMB")}" +

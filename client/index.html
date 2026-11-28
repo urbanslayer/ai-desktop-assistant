@@ -180,7 +180,7 @@ import { solveHopLegs } from './js/legs.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
              planContextRestore, avatarUrlFor, capTextureImages,
              armFetchBodyGuard } from './js/release.js';
-    import { pruneMorphs, packedMorphBytes, shareIdenticalGeometries } from './js/morphprune.js';
+    import { pruneMorphs, packedMorphBytes, shareIdenticalGeometries, estimatePackedBytes, androidKeepPreset } from './js/morphprune.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
@@ -517,15 +517,28 @@ import { solveHopLegs } from './js/legs.js';
       // the whole session. Runs on EVERY attach (startup, persona switch,
       // context-restore re-load) because each loads a fresh, unpruned model.
       window.__rikoDedupe = ANDROID ? shareIdenticalGeometries(vrm.scene) : 0;
+      // Android expression mode (docs/ANDROID.md A3, owner review 28 Nov):
+      // adaptive, not a blanket minimum — estimate the packed morph texture
+      // ALL presets would leave (no mutation) and keep them when it fits
+      // 48 MB; big PMX rigs (Jahoda ~360 MB) fall back to the honest
+      // lip-sync minimum (visemes + blink + happy).
+      let androidKeep = null;
+      window.__rikoExprMode = 'all(desktop)';
+      window.__rikoExprAllMB = null;
+      if (ANDROID) {
+        const allBytes = estimatePackedBytes(vrm, {
+          maxTextureSize: renderer.capabilities.maxTextureSize });
+        const d = androidKeepPreset(allBytes);
+        androidKeep = d.keepPreset;
+        window.__rikoExprMode = d.mode;
+        window.__rikoExprAllMB = Math.round(allBytes / 1048576);
+        console.log(`[android] expressions=${d.mode} (all-presets packed would be ${window.__rikoExprAllMB} MB)`);
+      }
       window.__rikoPruneStats = pruneMorphs(vrm, {
         enabled: PRUNE_MORPHS,
         dropNormals: DROP_MORPH_NORMALS,
         maxTextureSize: renderer.capabilities.maxTextureSize,
-        // 1 GB devices (docs/ANDROID.md A3): lip-sync + blink is the honest
-        // minimum; emotion presets cost ~3x more packed morph texture here.
-        keepPreset: ANDROID
-          ? (n) => /^(aa|ih|ou|ee|oh|blink|blink_lid|blink_l|blink_r|happy)$/i.test(String(n || ''))
-          : null,
+        keepPreset: androidKeep,
       });
       // geometry identity for the expression QA round-trip (kept OUT of the
       // stats object: geometries are circular and must not be serialized):
@@ -4948,6 +4961,7 @@ import { solveHopLegs } from './js/legs.js';
           if (window.__rikoMemQA) {
             const q = window.__rikoMemQA();
             extra = { dedupe: window.__rikoDedupe || 0,
+                      expr: window.__rikoExprMode, exprAllMB: window.__rikoExprAllMB,
                       gpuMorphMB: Math.round((q.gpuMorphBytes || 0) / 104857.6) / 10,
                       gpuTexMB: Math.round((q.gpuTexBytes || 0) / 104857.6) / 10,
                       morphCount: q.morphCount, prune: q.prune,

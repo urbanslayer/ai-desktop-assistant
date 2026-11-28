@@ -182,7 +182,12 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   resizes on the CPU thread), morph targets are pruned to the 12 visemes + the blendshapes the
   director/animations use, and the still portrait is captured by the page itself (one fresh render +
   canvas `drawImage`/`toDataURL` after the body settles, POSTed to `/control/snapshot` into app files) — so a
-  model that loads but renders too slowly for this device still leaves a good portrait behind. The pane
+  model that loads but renders too slowly for this device still leaves a good portrait behind. Expression
+  presets are ADAPTIVE (owner review, 28 Nov): the page estimates the packed morph texture ALL presets
+  would leave (`estimatePackedBytes`, no mutation) and keeps every preset (happy/angry/sad/relaxed/
+  surprised + visemes + blink) when it fits 48 MB — small rigs like asuka/Mochi — and otherwise falls
+  back to visemes + blink + happy (Jahoda's all-preset texture busts the budget ~7x). The mode and the
+  measured estimate ride along in the `/control/fps` readout (`expr=`, `exprAllMB=`). The pane
   state machine is LIVE → (load timeout / renderer crash) PORTRAIT → NAME; a WebView renderer crash
   (`onRenderProcessGone`) never kills the app: the pane recreates the WebView once, then falls back.
 

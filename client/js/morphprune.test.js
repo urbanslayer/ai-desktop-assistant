@@ -360,3 +360,83 @@ test('keepPreset drops whole expression families (Android pane budget)', () => {
   })();
   assert.equal(pruneMorphs(vrm2, { maxTextureSize: 8192 }).morphsAfter, 2);
 });
+
+// ── Android adaptive expressions (docs/ANDROID.md A3, owner review 28 Nov) ─
+
+import { estimatePackedBytes, androidKeepPreset, ANDROID_EXPR_BUDGET_BYTES,
+         ANDROID_MIN_PRESET } from './morphprune.js';
+
+/** One face mesh, one bind per named preset, indices 0..names.length-1. */
+function makeExprVRM(verts, morphs, names) {
+  const g = makeGeometry(verts, morphs);
+  const m = makeMesh('face', g);
+  const presets = names.map((n, i) => {
+    const p = makePreset(n);
+    p.addBind(makeBind([m], i, 1));
+    return p;
+  });
+  return { vrm: makeVRM([m], presets), g };
+}
+
+const ALL_EXPR = ['aa', 'ih', 'ou', 'ee', 'oh', 'blink', 'blink_l', 'blink_r',
+                  'happy', 'angry', 'sad', 'relaxed', 'surprised'];
+
+test('estimatePackedBytes measures the kept subset without mutating', () => {
+  const { vrm, g } = makeExprVRM(100, 20, ALL_EXPR);   // 13 presets, 20 morphs
+  const before = packedMorphBytes(g);                  // all 20 layers
+  const all = estimatePackedBytes(vrm, { maxTextureSize: 8192 });
+  // 13 bound morphs on a 100-vert pos+normal geo: 800 floats wide, 1 layer tall
+  assert.equal(all, 800 * 13 * 16);
+  assert.ok(all < before, 'the estimate is the bound subset, not the raw morph set');
+  const min = estimatePackedBytes(vrm, {
+    maxTextureSize: 8192, keepPreset: (n) => ANDROID_MIN_PRESET.test(String(n)),
+  });
+  // visemes + blink + happy = 9 of the 13 presets
+  assert.equal(min, 800 * 9 * 16);
+  // measurement changed nothing (a second identical pass proves it):
+  assert.equal(estimatePackedBytes(vrm, { maxTextureSize: 8192 }), all);
+  assert.equal(packedMorphBytes(g), before);
+});
+
+test('androidKeepPreset: all presets when the estimate fits 48 MB', () => {
+  const d = androidKeepPreset(ANDROID_EXPR_BUDGET_BYTES);      // exactly on budget
+  assert.equal(d.mode, 'all');
+  for (const n of ['aa', 'blink', 'happy', 'angry', 'sad', 'relaxed', 'surprised']) {
+    assert.ok(d.keepPreset(n), n + ' kept in all-mode');
+  }
+});
+
+test('androidKeepPreset: falls back to visemes+blink+happy over budget', () => {
+  const d = androidKeepPreset(ANDROID_EXPR_BUDGET_BYTES + 1);
+  assert.equal(d.mode, 'minimal');
+  for (const n of ['aa', 'ih', 'ou', 'ee', 'oh', 'blink', 'blink_lid', 'happy']) {
+    assert.ok(d.keepPreset(n), n + ' survives the fallback');
+  }
+  for (const n of ['angry', 'sad', 'relaxed', 'surprised', 'neutral', '']) {
+    assert.ok(!d.keepPreset(n), n + ' dropped in minimal-mode');
+  }
+  assert.ok(!d.keepPreset(undefined));
+});
+
+test('a small rig keeps every expression, a Jahoda-sized rig does not', () => {
+  // 13 presets on a 15k-vertex pos+normal rig (asuka/Mochi class):
+  const small = makeExprVRM(15000, 40, ALL_EXPR);
+  const smallAll = estimatePackedBytes(small.vrm, { maxTextureSize: 2048 });
+  assert.ok(smallAll <= ANDROID_EXPR_BUDGET_BYTES, `small rig fits: ${smallAll}`);
+  assert.equal(androidKeepPreset(smallAll).mode, 'all');
+  // a 150k-vertex rig with 13 presets (Jahoda class: on the device her
+  // all-preset packed texture busts this budget several times over)
+  const big = makeExprVRM(150000, 300, ALL_EXPR);
+  const bigAll = estimatePackedBytes(big.vrm, { maxTextureSize: 2048 });
+  assert.ok(bigAll > ANDROID_EXPR_BUDGET_BYTES, `big rig busts: ${bigAll}`);
+  assert.equal(androidKeepPreset(bigAll).mode, 'minimal');
+});
+
+test('the decision flows into pruneMorphs end to end', () => {
+  const { vrm } = makeExprVRM(100, 20, ALL_EXPR);
+  const all = estimatePackedBytes(vrm, { maxTextureSize: 8192 });
+  const { mode, keepPreset } = androidKeepPreset(all);
+  assert.equal(mode, 'all');
+  const stats = pruneMorphs(vrm, { maxTextureSize: 8192, keepPreset });
+  assert.equal(stats.morphsAfter, ALL_EXPR.length);   // every bound preset kept
+});
