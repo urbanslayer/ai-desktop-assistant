@@ -88,11 +88,14 @@ class KioskVoiceRoutingTest {
                     // output (AOSP's does not) — unescape before fetching.
                     val clip = Regex("\"audio\":\"([^\"]+)\"").find(answer)
                         ?.groupValues?.get(1)?.replace("\\/", "/")
+                    // a real page acts on say events whenever they arrive —
+                    // they ride the clip response or land a poll earlier
+                    // (pushEvent and playClip are two lock acquisitions).
+                    Regex("\"type\":\"say\"[^}]*").find(answer)?.value?.let { ev ->
+                        sayText = Regex("\"text\":\"([^\"]*)\"").find(ev)?.groupValues?.get(1) ?: ""
+                        sayEmotion = Regex("\"emotion\":\"([^\"]*)\"").find(ev)?.groupValues?.get(1) ?: ""
+                    }
                     if (clip != null) {
-                        Regex("\"type\":\"say\"[^}]*").find(answer)?.value?.let { ev ->
-                            sayText = Regex("\"text\":\"([^\"]*)\"").find(ev)?.groupValues?.get(1) ?: ""
-                            sayEmotion = Regex("\"emotion\":\"([^\"]*)\"").find(ev)?.groupValues?.get(1) ?: ""
-                        }
                         audioBytes = get("/$clip&t=${server.token}")
                         postRaw("/done?t=${server.token}",
                             "{\"reason\":\"$reason\",\"clip\":\"$clip\"}")

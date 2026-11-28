@@ -392,6 +392,7 @@ import { solveHopLegs } from './js/legs.js';
       // and the feet stay exactly where they were (scale.js invariant) —
       // this is what makes the gesture's grow/fit invisible.
       if (DESKTOP && !manualFrame) applyScaleFrame(scaleShown);
+      if (ANDROID) androidFrame();  // column fill re-applied on every resize
     }
     addEventListener('resize', syncViewport);
 
@@ -665,6 +666,7 @@ import { solveHopLegs } from './js/legs.js';
           updateWalkBounds();
           vrm.scene.position.x = director.walk.x;
         }
+        if (ANDROID) androidFrame();
         return;
       }
       const rig = motion.rig;
@@ -728,6 +730,55 @@ import { solveHopLegs } from './js/legs.js';
         camera.position.set(0, headY * 0.68, headY * 2.6);
         controls.target.set(0, headY * 0.62, 0);
       }
+      if (ANDROID) androidFrame();
+    }
+
+    // Android pane framing (docs/ANDROID.md A3, owner review 28 Nov): she must
+    // FILL the side column the way she fills the desktop window, not sit in it
+    // at ~40%. The desktop fit reserves a raised-hand/dance envelope and the
+    // bubble band; here the bubble is an app overlay and phase 1 has no
+    // grabs/pats, so frame the BODY: skull→feet spans ~88.5% of the pane
+    // height, feet rest 7.5% above the bottom edge (just over the app's
+    // status chip strip), the skull lands ~3.5% below the top, centred. A
+    // column narrower than the body falls back to the width fit (no crop).
+    function androidFrame() {
+      if (!vrm || !fitMeasure) return;
+      const rig = motion.rig;
+      if (!rig || !(rig.bboxTop > rig.bboxBottom)) return;
+      const W = viewW(), H = viewH();
+      const halfFovY = Math.tan((camera.fov * Math.PI) / 360);
+      // The task's own anchors: HEAD ~3% below the top, FEET 10% above the
+      // bottom — head means the skull (rig.headTop), not rig.bboxTop, which
+      // covers hats/hair cones (Jahoda's measured 2.6 m and made her 55%).
+      // NOTE the canvas IS the column: the app ends the pane just above the
+      // status-chip strip (layout contract), so these fractions of the PANE
+      // are what put her feet just above the chips on screen.
+      const bodyTop = rig.headTop > 0.5 ? rig.headTop : rig.bboxTop;
+      const bodyH = Math.max(0.3, bodyTop - rig.bboxBottom);
+      const distH = bodyH / (2 * halfFovY * 0.885);
+      // Idle silhouette width — NOT fitMeasure.qa.needW (that is the raised-
+      // hand/dance sweep envelope; folding it in here shrunk her to ~55% of
+      // the column). Shoulder-driven + generous skirt/cape allowance; the
+      // rare mid-gesture excursion may clip a hand for a second — accepted,
+      // the column fill is the requirement.
+      const bodyW = Math.max(0.55, (rig.shoulderWidth || 0.32) * 2.6);
+      const distW = bodyW / (2 * halfFovY * (W / H) * 0.97);
+      const dist = Math.max(distH, distW, 0.8);
+      const yt = feetAnchorTarget(rig.bboxBottom - 0.02, dist, camera.fov, H,
+                                  Math.max(8, Math.round(0.075 * H)));
+      camera.near = Math.max(0.02, Math.min(0.1, dist * 0.01));
+      camera.far = Math.max(20, dist * 6);
+      [controls.minDistance, controls.maxDistance] = controlsDistanceBand(dist);
+      camera.position.set(0, yt, dist);
+      controls.target.set(0, yt, 0);
+      camera.aspect = W / H;
+      camera.updateProjectionMatrix();
+      scaleFrameState = { fitDist: fitMeasure.dist, dist, yt,
+                          ppm: pixelsPerMetre(H, dist, camera.fov),
+                          scaleShown: 1, canvasH: H };
+      console.log(`[android] pane frame ${W}x${H} bodyH=${bodyH.toFixed(3)}`
+        + ` dist=${dist.toFixed(3)} (H=${distH.toFixed(3)} W=${distW.toFixed(3)})`
+        + ` yt=${yt.toFixed(3)} ppm=${pixelsPerMetre(H, dist, camera.fov).toFixed(1)}`);
     }
 
     // ── Scroll = zoom her (desktop): the PAGE renders the zoom ──────────
@@ -3364,6 +3415,24 @@ import { solveHopLegs } from './js/legs.js';
         },
         ndc: { rightHand: handNdc, rightElbow: elbowNdc, leftHand: lHandNdc, leftElbow: lElbowNdc },
         metrics: {
+          // lip-sync QA (docs/ANDROID.md A3, Furina investigation): what the
+          // motion layer drives at the mouth + what the rig can actually
+          // receive. presets = expressionManager names the FILE registered;
+          // influenceSum = real morph influence activity (the proof the
+          // mouth moves, not just that weights were computed).
+          mouthQA: {
+            presets: (vrm.expressionManager
+              ? vrm.expressionManager.expressions.map((e) => e.expressionName) : []),
+            vowelSmoothed: { ...(motion._vowel || {}) },
+            influenceSum: (() => {
+              let s = 0;
+              vrm.scene.traverse((o) => {
+                const a = o.morphTargetInfluences;
+                if (a) for (let i = 0; i < a.length; i++) s += Math.abs(a[i]);
+              });
+              return s;
+            })(),
+          },
           // speech-bubble placement QA (bubblePlacement in this page):
           // mode + bubble/head/face/body rects in CSS px; null when hidden.
           // Gate: client/tools/capture_frames.py evaluate_bubble_gates.

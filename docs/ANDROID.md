@@ -167,7 +167,15 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   over the column's lower edge — never over her). Its background is the app's dark theme colour
   (`@color/bg`) and the page paints see-through in Android mode (the `desktop` CSS class path), so she is
   never on a white card — before load, live, or in the still-portrait fallback (fitCenter, dark around
-  it). The fit framing shows her head-to-feet centred in the column; feet end above the bubble row.
+  it). The page frames her for the column (`androidFrame()` under `?android=1`): the skull→feet span
+  ~88.5% of the pane height, feet rest 7.5% above the pane's bottom edge — the pane ends just above
+  the status-chip strip (layout contract, FROZEN: the bubble/chip block lives under her; the strip
+  occupies the rest of the screen), so on the 960x480 Show she fills the whole usable column:
+  Jahoda measured skull y=12, feet y=299 centred in the 0..324 pane (hat pixels graze y=0, nothing
+  cropped); the chip row sits at 412 below the pane edge. Re-applied on every resize and persona
+  (re-)attach; the width-fit fallback uses the shoulder-driven idle silhouette (NOT the raised-hand
+  envelope — that shrunk her to 55%), so a narrow column never crops her and a wide one still gets
+  the full-height fill.
 - She lip-syncs to her voice the way the desktop does: while the pane runs, `KioskActivity.avatarPane()`
   exposes it (LIVE plays at once, LOADING rides the 20 s voice-gate wait so a greeting that fires
   mid-load still reaches her mouth) and every reply AND greeting clip goes through the page
@@ -175,7 +183,9 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   on its terminal `/done` report); off / portrait-name fallback return null and the app's `MediaPlayer`
   plays (no lip-sync there — accepted for the fallback ladder). The Android fps post carries
   `mouthMax {aa,oh}` — the peak viseme weight the motion layer drove since the last report — logged
-  by the app as the lip-sync proof.
+  by the app as the lip-sync proof. (Found while wiring this: R2-fix had renamed `setVowelTarget`'s
+  store to the smoothed `_vowel` while `_vowelShapes` reads the target `_vowels` — the mouth ran on
+  raw-feed residue with no attack/release. Fixed + regression test in `js/motion.test.js`.)
 - Edges (owner review: jagged at DPR 1): the WebGL context now requests `antialias: true` on Android too.
   Measured on the device 28 Nov with Jahoda live and MSAA ON: idle fps 15 (= the idle cap, not lower),
   app PSS 378 MB (≈ unchanged vs 379–398 MB with AA off), renderer PSS 85 MB / RSS 121 MB,
@@ -225,9 +235,13 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   *Furina's VRM0 registers **zero** expression presets (`blendShapeGroups: []`, 1050 raw unbound
   morphs) — the page drives morphs only through `expressionManager`, so nothing is bindable on ANY
   client (the desktop QA note "this persona's VRM registers no expressions at all" predates A3). Body,
-  spring bones and gestures run; visemes cannot until the rig gains presets. Adaptive mode behaved
-  correctly on all rigs. `side=right` measured (pane `[653,0][960,324]`, she renders there), then set
-  back to left; sweep ended with Jahoda active on the home page.
+  spring bones and gestures run; visemes cannot until the rig gains presets. Verified 28 Nov with a
+  headless desktop capture during a `say` step (client/tools/capture_frames.py, rigs/riko.vrm):
+  `mouthQA.presets=[]`, `influenceSum=0` throughout the clip — there is no raw-morph-name fallback
+  anywhere in the page (grep: no あ/い/う/え/お or A/I/U/E/O name mapping), so no Android pruning
+  change can recover her mouth. Owner decision: re-save the VRM with presets (out of A3 scope).
+  Adaptive mode behaved correctly on all rigs. `side=right` measured (pane `[653,0][960,324]`, she
+  renders there), then set back to left; sweep ended with Jahoda active on the home page.
 
 ### Photo frame page (A4)
 
