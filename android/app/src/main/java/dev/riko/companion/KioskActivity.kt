@@ -381,8 +381,33 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
 
     // ── KioskSession.Ui (already on the main thread) ────────
 
+    /** The one scheduled hide for the bubble (see BubbleTiming). */
+    private val hideBubble = Runnable { binding.bubble.visibility = View.INVISIBLE }
+
     override fun onBubble(text: String) {
-        binding.bubble.text = text
+        // a new line replaces the old one immediately and re-arms the timer
+        val b = binding.bubble
+        b.removeCallbacks(hideBubble)
+        b.text = text
+        b.visibility = View.VISIBLE
+        b.postDelayed(hideBubble, BubbleTiming.textOnlyDelayMs(text))
+    }
+
+    override fun onBubbleVoiceStart() {
+        // her voice is playing for this line: no text-only hide
+        binding.bubble.removeCallbacks(hideBubble)
+    }
+
+    override fun onBubbleVoiceEnd() {
+        val b = binding.bubble
+        b.removeCallbacks(hideBubble)
+        b.postDelayed(hideBubble, BubbleTiming.AFTER_VOICE_MS)
+    }
+
+    /** Persona changed: an old persona's line never sits under a new avatar. */
+    private fun clearBubbleNow() {
+        binding.bubble.removeCallbacks(hideBubble)
+        binding.bubble.visibility = View.INVISIBLE
     }
 
     override fun onChip(text: String) {
@@ -390,6 +415,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     }
 
     override fun onPersona(name: String, personaId: String) {
+        if (personaId != this.personaId) clearBubbleNow()
         personaName = name
         this.personaId = personaId
         personaListeners.toList().forEach { it(name) }

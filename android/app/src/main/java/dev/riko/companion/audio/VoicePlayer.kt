@@ -13,6 +13,13 @@ import java.security.MessageDigest
 class VoicePlayer(private val context: Context) {
     private var player: MediaPlayer? = null
 
+    /**
+     * Fires once a clip reaches a terminal state — completion, error, or a
+     * manual stop while it was actually playing (the bubble's hide timer
+     * schedules off exactly these events, docs/ANDROID.md A3).
+     */
+    var onFinished: (() -> Unit)? = null
+
     private fun cacheFileFor(urlKey: String): File {
         val dir = File(context.cacheDir, "audio").apply { mkdirs() }
         val hash = MessageDigest.getInstance("SHA-256")
@@ -34,31 +41,35 @@ class VoicePlayer(private val context: Context) {
 
     /** Stop anything playing, then speak this file. Off the UI thread it all is anyway. */
     fun play(file: File) {
-        stop()
+        stop(notify = false) // a replace is not the old line "finishing"
         try {
             player = MediaPlayer().apply {
                 setAudioStreamType(android.media.AudioManager.STREAM_MUSIC)
                 setDataSource(file.absolutePath)
-                setOnCompletionListener { releaseQuiet() }
-                setOnErrorListener { _, _, _ -> releaseQuiet(); true }
+                setOnCompletionListener { releaseQuiet(); onFinished?.invoke() }
+                setOnErrorListener { _, _, _ -> releaseQuiet(); onFinished?.invoke(); true }
                 prepare()
                 start()
             }
         } catch (e: Exception) {
             releaseQuiet()
+            onFinished?.invoke() // a clip that cannot play is still a finished line
         }
     }
 
     val isSpeaking: Boolean get() = player?.isPlaying == true
 
-    fun stop() {
+    fun stop(notify: Boolean = true) {
+        var wasPlaying = false
         player?.let {
             try {
-                if (it.isPlaying) it.stop()
+                wasPlaying = it.isPlaying
+                if (wasPlaying) it.stop()
             } catch (e: Exception) { /* ignore */ }
             it.release()
         }
         player = null
+        if (wasPlaying && notify) onFinished?.invoke() // 'stopped' counts as line end
     }
 
     private fun releaseQuiet() {

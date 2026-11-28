@@ -38,6 +38,17 @@ import org.json.JSONObject
 class KioskSession(private val context: Context, private val ui: Ui) {
     interface Ui {
         fun onBubble(text: String)
+
+        /**
+         * The shown line has audio coming (or playing): the text-only hide
+         * timer pauses — the bubble must not vanish mid-sentence
+         * (BubbleTiming, docs/ANDROID.md A3).
+         */
+        fun onBubbleVoiceStart() {}
+
+        /** Her voice for the current line reached ended/error/stopped. */
+        fun onBubbleVoiceEnd() {}
+
         fun onChip(text: String)
         fun onPersona(name: String, personaId: String)
         fun onConnection(state: String) // online | offline | unauthorized | ""
@@ -84,6 +95,8 @@ class KioskSession(private val context: Context, private val ui: Ui) {
 
     fun start(scope: CoroutineScope) {
         this.scope = scope
+        // the bubble hides 6 s after each clip of hers ends (A3 rule)
+        player.onFinished = { post { ui.onBubbleVoiceEnd() } }
         loopJob?.cancel()
         loopJob = io {
             while (isActive) {
@@ -104,6 +117,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         }
         loopJob?.cancel(); heartbeatJob?.cancel(); eventsJob?.cancel()
         loopJob = null; heartbeatJob = null; eventsJob = null
+        player.onFinished = null
         scope = null
     }
 
@@ -295,10 +309,14 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             post { ui.onChip(e.chipText()) }
             return
         }
-        post { ui.onBubble(result.reply) }
         if (result.switched) {
+            // the switch posts onPersona (which clears the bubble) on main;
+            // show the new reply AFTER it, or the clear wipes a fresh line
             activePersona = null // force a full refresh
             refreshState(client)
+            post { ui.onBubble(result.reply) }
+        } else {
+            post { ui.onBubble(result.reply) }
         }
         playAudio(client, result.audioUrl, text = result.speech.ifEmpty { result.reply },
             emotion = result.emotion)
@@ -324,25 +342,35 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         actions: org.json.JSONArray? = null,
     ) {
         if (audioUrl.isNullOrEmpty()) return
+        // audio for this line is expected: pause the text-only hide timer
+        post { ui.onBubbleVoiceStart() }
         val pane = ui.avatarPane()
         if (pane != null && settings.avatarSide != AppSettings.AVATAR_OFF) {
             io {
-                val file = audioFile(client, audioUrl) ?: return@io
+                val file = audioFile(client, audioUrl)
+                if (file == null) {
+                    post { ui.onBubbleVoiceEnd() } // silence = line over
+                    return@io
+                }
                 if (pane.pageVoiceReady() || pane.awaitVoiceReady(PANE_GATE_WAIT_MS)) {
                     val report = pane.speak(file, text, emotion, actions)
                     if (report != null) {
                         android.util.Log.d("Riko.avatar", "clip via page: $report")
-                        post { ui.onBusy(false) }
+                        post { ui.onBusy(false); ui.onBubbleVoiceEnd() }
                         return@io
                     }
                 }
-                post { ui.onBusy(true); player.play(file) }
+                post { ui.onBusy(true); player.play(file) } // end arrives via onFinished
             }
             return
         }
         io {
-            val file = audioFile(client, audioUrl) ?: return@io
-            post { ui.onBusy(true); player.play(file) }
+            val file = audioFile(client, audioUrl)
+            if (file == null) {
+                    post { ui.onBubbleVoiceEnd() } // silence = line over
+                    return@io
+                }
+            post { ui.onBusy(true); player.play(file) } // end arrives via onFinished
         }
     }
 

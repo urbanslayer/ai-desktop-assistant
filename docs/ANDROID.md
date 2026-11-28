@@ -170,6 +170,12 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   it). The fit framing shows her head-to-feet centred in the column; feet end above the bubble row.
 - She lip-syncs to her voice the way the desktop does (the page plays the clip, or the app feeds it the
   amplitude envelope — A3 decides from the page code).
+- Bubble lifetime (owner report, 28 Nov: the greeting line sat there forever and survived persona
+  switches): a spoken line hides 6 s after its clip reaches a terminal state (`VoicePlayer.onFinished`
+  fires on completion/error/stop; the page path reports it after `/done`), a text-only line hides after
+  4 s + 60 ms per character capped at 20 s (`BubbleTiming`), a new line replaces the old one immediately,
+  and any persona switch (`onPersona` with a new id — Settings or hub-side) clears the bubble at once.
+  Greeting frequency unchanged: still exactly one greeting per app launch.
 - Memory gate on the real device (measured 28 Nov, Echo Show 5 1 GB, Jahoda 60 MB
   VRM live: app PSS ~337 MB, renderer RSS ~129 MB, system MemAvailable ~208 MB, no
   lmkd kills). An absolute PSS ceiling is the wrong signal — the pane stays **live**
