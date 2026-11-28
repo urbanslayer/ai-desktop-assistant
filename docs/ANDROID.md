@@ -163,9 +163,14 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   fetched from `GET /api/personas/<id>/avatar` (ETag cached) and reloaded on persona switch.
 - She lip-syncs to her voice the way the desktop does (the page plays the clip, or the app feeds it the
   amplitude envelope — A3 decides from the page code).
-- Memory gate on the real device: total PSS of the app (`dumpsys meminfo dev.riko.companion`) and the
-  WebView renderer under 350 MB with the owner's active avatar; if a model cannot fit, the pane shows the
-  persona's still portrait instead and says why in Settings. A3 decisions by measurement: textures are
+- Memory gate on the real device (measured 28 Nov, Echo Show 5 1 GB, Jahoda 60 MB
+  VRM live: app PSS ~337 MB, renderer RSS ~129 MB, system MemAvailable ~208 MB, no
+  lmkd kills). An absolute PSS ceiling is the wrong signal — the pane stays **live**
+  and only steps down when the *system* is under sustained pressure (`avatar/MemoryRule.kt`,
+  sampled every 5 s while live, pure function + unit tests): (a) the WebView renderer
+  process has died twice, or (b) `ActivityManager.MemoryInfo.availMem` stays under
+  120 MB for 30 s continuously, or (c) `lowMemory` is true for 30 s. The reason is
+  measured, not guessed, and lands in Settings > Avatar. A3 decisions by measurement: textures are
   downscaled page-side before GPU upload (`?texmax=`, default 512 px on Android — the vendored loader
   resizes on the CPU thread), morph targets are pruned to the 12 visemes + the blendshapes the
   director/animations use, and the still portrait is captured by the page itself (one fresh render +

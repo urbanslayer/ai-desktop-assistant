@@ -345,12 +345,18 @@ class AvatarPane(
     private fun loadPage() {
         val s = server ?: return
         createWebView()
-        pageLoadedFor = "$personaId:$personaVersion"
+        val key = "$personaId:$personaVersion"
+        if (key != pageLoadedFor) {
+            // fresh persona: a new run, count renderer deaths from zero
+            rendererDeaths = 0
+        }
+        pageLoadedFor = key
         Log.i(TAG, "loading pane page (vrm=${avatarFile?.name ?: "pending"})")
         web?.loadUrl(s.pageUrl())
     }
 
     private fun handleRendererGone() {
+        rendererDeaths++
         destroyWebView()
         if (!recreated) {
             recreated = true
@@ -359,12 +365,16 @@ class AvatarPane(
             main.postDelayed(watchdog, LOAD_TIMEOUT_MS)
             loadPage()
         } else {
-            fallback("Her avatar viewer crashed on this device.")
+            // Rule (a): two renderer deaths — the page is not viable here.
+            fallback(MemoryRule.decide(emptyList(), rendererDeaths).let {
+                (it as? MemoryRule.Verdict.Fallback)?.reason
+                    ?: "her avatar viewer crashed on this device"
+            })
         }
     }
 
     private fun destroyWebView() {
-        main.removeCallbacks(budgetCheck)
+        main.removeCallbacks(memSampler)
         web?.let { w ->
             runCatching { w.stopLoading() }
             views.webHost.removeView(w)
@@ -375,42 +385,53 @@ class AvatarPane(
     }
 
     /** Fallback: still portrait for this persona, else the name panel. */
-    // ── memory budget (docs/ANDROID.md A3 device gate) ─────────────────────
-    // One-shot PSS check a minute after the page goes live: if this app plus
-    // its WebView renderer together blow the 350 MB gate, the pane falls back
-    // to the still portrait and Settings explains why. Small rigs stay live.
-    private val budgetCheck = Runnable { checkMemoryBudget() }
+    // ── memory rule (docs/ANDROID.md A3 device gate) ───────────────────────
+    // While the page is live, sample system memory every 5 s and let
+    // [MemoryRule] decide: stay live unless the renderer died twice or the
+    // device is under sustained pressure (available < 120 MB, or the
+    // lowMemory flag, for 30 s). The old fixed 350 MB PSS gate measured the
+    // wrong thing — Jahoda runs fine above it. Renderer PSS is not readable
+    // from the app (isolated uid); the sweep takes it from adb dumpsys.
+    private val memSamples = ArrayDeque<MemoryRule.Sample>()
+    @Volatile private var rendererDeaths = 0
 
-    private fun checkMemoryBudget() {
-        if (state != State.LIVE) return
-        val own = Debug.getMemoryInfo(null).totalPss
-        var renderer = -1
-        try {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            for (p in am.runningAppProcesses ?: emptyList()) {
-                if (!p.processName.contains("sandboxed", ignoreCase = true)) continue
-                val info = am.getProcessMemoryInfo(intArrayOf(p.pid))
-                info?.firstOrNull()?.let { renderer = (renderer).coerceAtLeast(it.totalPss) }
-                info?.close()
-            }
-        } catch (e: Throwable) {
-            Log.d(TAG, "renderer pss probe failed: ${e.message}")
-        }
-        // Renderer PSS is not always readable from the app (isolated uid);
-        // budget the typical sandboxed renderer footprint when it isn't.
-        val totalKb = own + if (renderer >= 0) renderer else 100_000
-        Log.i(TAG, "memory budget check: app=${own / 1024}MB renderer=" +
-            (if (renderer >= 0) "${renderer / 1024}MB" else "n/a(100MB est)") +
-            " total=${totalKb / 1024}MB")
-        if (totalKb > PSS_BUDGET_KB) {
-            fallback("avatar needs ${totalKb / 1024} MB, over the ${PSS_BUDGET_KB / 1024} MB budget on this device")
+    private val memSampler = object : Runnable {
+        override fun run() {
+            if (state != State.LIVE) return
+            sampleMemory()
+            main.postDelayed(this, MEMORY_SAMPLE_INTERVAL_MS)
         }
     }
+
+    private fun sampleMemory() {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        val availableKb = runCatching { mi.availMem / 1024 }.getOrDefault(-1L)
+        val ownPssKb = runCatching {
+            val d = Debug.MemoryInfo()
+            Debug.getMemoryInfo(d)
+            d.totalPss.toLong()
+        }.getOrDefault(-1L)
+        memSamples.addLast(MemoryRule.Sample(nowMs(), availableKb, mi.lowMemory))
+        while (memSamples.size > MEMORY_SAMPLE_KEEP) memSamples.removeFirst()
+        Log.i(TAG, "memory sample: app_pss=${kbToMb(ownPssKb)}MB " +
+            "available=${kbToMb(availableKb)}MB lowMemory=${mi.lowMemory} " +
+            "rendererDeaths=$rendererDeaths")
+        when (val v = MemoryRule.decide(memSamples.toList(), rendererDeaths)) {
+            is MemoryRule.Verdict.Fallback -> fallback(v.reason)
+            MemoryRule.Verdict.Live -> Unit
+        }
+    }
+
+    private fun nowMs(): Long = android.os.SystemClock.elapsedRealtime()
+
+    private fun kbToMb(kb: Long): Long = if (kb < 0) -1 else kb / 1024
 
     private fun fallback(reason: String) {
         main.post {
             if (state == State.OFF) return@post
-            main.removeCallbacks(budgetCheck)
+            main.removeCallbacks(memSampler)
             destroyWebView()
             val shot = portraitFileFor(personaId)
             val bitmap = if (shot.isFile) BitmapFactory.decodeFile(shot.absolutePath) else null
@@ -523,7 +544,9 @@ class AvatarPane(
                 if (state != State.LOADING) return@post
                 state = State.LIVE
                 main.removeCallbacks(watchdog)
-                main.postDelayed(budgetCheck, BUDGET_CHECK_DELAY_MS)
+                main.removeCallbacks(memSampler)
+                memSamples.clear()
+                main.postDelayed(memSampler, MEMORY_SAMPLE_INTERVAL_MS)
                 Riko.settings.avatarStatus = ""
                 Log.i(TAG, "avatar pane live (voiceReady=$ready)")
             }
@@ -538,9 +561,9 @@ class AvatarPane(
         const val TAG = "Riko.avatar"
         private const val AppOff = "off"
         private const val LOAD_TIMEOUT_MS = 90_000L
-        // docs/ANDROID.md A3 device gate: app + WebView renderer PSS budget
-        private const val PSS_BUDGET_KB = 350_000
-        private const val BUDGET_CHECK_DELAY_MS = 60_000L
+        // docs/ANDROID.md A3 device gate: system-pressure sampling (MemoryRule)
+        private const val MEMORY_SAMPLE_INTERVAL_MS = 5_000L
+        private const val MEMORY_SAMPLE_KEEP = 24
 
         fun JSONArray?.toStringList(): List<String> {
             if (this == null) return emptyList()
