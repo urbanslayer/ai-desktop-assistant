@@ -301,7 +301,11 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             val hubLine = try {
                 if (hub().health()) str(R.string.test_hub_ok) else "hub answered not-ok"
             } catch (e: Exception) {
-                str(R.string.test_hub_fail).format((e as? HubException)?.chipText() ?: "error")
+                if ((e as? HubException)?.kind == HubErrorKind.UNAUTHORIZED) {
+                    str(R.string.hub_key_wrong) // plainly: no mystery "unauthorized"
+                } else {
+                    str(R.string.test_hub_fail).format((e as? HubException)?.chipText() ?: "error")
+                }
             }
             val asrLine = try {
                 val a = asr()

@@ -55,7 +55,7 @@ class HubException(
         HubErrorKind.NOT_CONFIGURED -> "set the hub URL in Settings"
         HubErrorKind.TIMEOUT -> "hub timed out"
         HubErrorKind.NETWORK -> "hub unreachable"
-        HubErrorKind.UNAUTHORIZED -> "hub key wrong"
+        HubErrorKind.UNAUTHORIZED -> "Hub key is wrong"
         HubErrorKind.NOT_FOUND -> "not found"
         HubErrorKind.CONFLICT -> message
         HubErrorKind.VALIDATION -> "hub refused that"

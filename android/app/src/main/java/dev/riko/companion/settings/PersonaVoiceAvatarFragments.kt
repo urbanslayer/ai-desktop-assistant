@@ -116,20 +116,25 @@ class VoiceFragment : PreferenceFragmentCompat() {
 
         findPreference<androidx.preference.EditTextPreference>("name_aliases")?.apply {
             text = s.nameAliases
+            summary = s.nameAliases.ifBlank { getString(R.string.pref_name_aliases_summary) }
             setOnPreferenceChangeListener { _, value ->
                 s.nameAliases = (value as String).trim()
+                // Show what the store now holds; hint only while blank.
+                summary = s.nameAliases.ifBlank { getString(R.string.pref_name_aliases_summary) }
                 true
             }
         }
 
         findPreference<androidx.preference.EditTextPreference>("follow_up_seconds")?.apply {
             text = s.followUpSeconds.toString()
+            summary = s.followUpSeconds.toString()
             setOnBindEditTextListener {
                 it.inputType = android.text.InputType.TYPE_CLASS_NUMBER
             }
             setOnPreferenceChangeListener { _, value ->
                 val v = (value as String).toIntOrNull() ?: return@setOnPreferenceChangeListener false
                 s.followUpSeconds = v.coerceIn(0, 120)
+                summary = s.followUpSeconds.toString()
                 true
             }
         }
@@ -161,13 +166,14 @@ class AvatarFragment : PreferenceFragmentCompat() {
 
         findPreference<androidx.preference.EditTextPreference>("avatar_width")?.apply {
             text = s.avatarWidthPct.toString()
-            summary = getString(R.string.pref_avatar_width_summary)
+            summary = s.avatarWidthPct.toString()
             setOnBindEditTextListener {
                 it.inputType = android.text.InputType.TYPE_CLASS_NUMBER
             }
             setOnPreferenceChangeListener { _, value ->
                 val v = (value as String).toIntOrNull() ?: return@setOnPreferenceChangeListener false
                 s.avatarWidthPct = v.coerceIn(10, 90)
+                summary = s.avatarWidthPct.toString()
                 true
             }
         }
