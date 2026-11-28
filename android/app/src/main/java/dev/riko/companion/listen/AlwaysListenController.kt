@@ -68,6 +68,8 @@ class AlwaysListenController(
     // reader-thread-only
     private var lastHeld = false
     private var silenceAccumMs = 0.0
+    private var hbFrames = 0
+    private var hbPeak = -120.0
     private val tail = ArrayDeque<ShortArray>()
 
     // ptt tap buffer (written by the reader, swapped out from the UI thread)
@@ -149,7 +151,14 @@ class AlwaysListenController(
         }
 
         // mic-muted detection (only while we are actually listening)
-        if (frameDbfs(frame) > cfg.muteDbfs) {
+        val db = frameDbfs(frame)
+        hbFrames += 1
+        if (db > hbPeak) hbPeak = db
+        if (hbFrames >= 100) {   // ~3.2 s at 32 ms/frame: keep the VAD visible
+            Log.d(TAG, "vad alive: %d frames, peak %.1f dBFS".format(hbFrames, hbPeak))
+            hbFrames = 0; hbPeak = -120.0
+        }
+        if (db > cfg.muteDbfs) {
             silenceAccumMs = 0.0
             if (muted) {
                 muted = false
