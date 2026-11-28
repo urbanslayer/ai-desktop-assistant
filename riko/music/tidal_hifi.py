@@ -70,15 +70,13 @@ DESKTOP_ID = "tidal-hifi"
 PLAYBACK_KINDS = ("track", "album", "playlist")   # the exact POST enum (9.0.1)
 ARTIST_KIND = "artist"                            # accepted by the contract,
 #     refused plainly by the client: TIDAL Hi-Fi has no play-an-artist route.
+_ARTIST_LINE = "TIDAL Hi-Fi can't play an artist directly."
 
 HTTP_TIMEOUT_S = 3.0
 HEALTH_TIMEOUT_S = 1.5
 HEALTH_WAIT_S = 15.0        # owner ask: launch, then wait up to ~15 s
 HEALTH_POLL_S = 0.5
 VERIFY_DELAY_S = 2.0        # owner ask: verify via /current after ~2 s
-
-_ARTIST_LINE = ("TIDAL Hi-Fi can't play an artist directly — offer the "
-                "owner the artist link instead (do not read it aloud).")
 
 
 class TidalHiFiError(Exception):
