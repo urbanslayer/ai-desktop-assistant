@@ -171,9 +171,20 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     }
 
     private inner class PageAdapter : androidx.recyclerview.widget.RecyclerView.Adapter<PageVH>() {
-        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int) = PageVH(
-            PageRegistry.pages[viewType].factory(parent.context, this@KioskActivity),
-        )
+        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): PageVH {
+            val page = PageRegistry.pages[viewType].factory(
+                parent.context, this@KioskActivity, parent,
+            )
+            // Belt and braces: ViewPager2 throws IllegalStateException on attach
+            // for any page that is not MATCH_PARENT x MATCH_PARENT (a null parent
+            // inflate loses the XML LayoutParams → crash on every launch).
+            // Forcing the params here makes ANY future registered page safe.
+            page.layoutParams = androidx.recyclerview.widget.RecyclerView.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            return PageVH(page)
+        }
 
         override fun onBindViewHolder(holder: PageVH, position: Int) {
             // Pages build themselves in the factory; nothing to rebind in A1.
