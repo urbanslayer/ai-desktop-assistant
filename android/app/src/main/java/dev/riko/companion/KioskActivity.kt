@@ -23,6 +23,11 @@ import dev.riko.companion.databinding.ActivityKioskBinding
 import dev.riko.companion.hub.HubClient
 import dev.riko.companion.kiosk.KioskLockdown
 import dev.riko.companion.listen.AlwaysListenController
+import dev.riko.companion.presence.Camera2Presence
+import dev.riko.companion.presence.PresenceAnalyzer
+import dev.riko.companion.presence.PresenceManager
+import dev.riko.companion.presence.PresenceState
+import dev.riko.companion.presence.RikoChip
 import dev.riko.companion.listen.ListenController
 import dev.riko.companion.listen.ListenMode
 import dev.riko.companion.listen.ListenPolicy
@@ -40,7 +45,8 @@ import dev.riko.companion.settings.SettingsActivity
  * Layout contract (A3 keeps it): avatar pane left/right/gone at
  * `avatar_width_pct` + ViewPager2 + bottom strip (bubble, chip, mic).
  */
-class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
+class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
+    PresenceManager.Listener {
 
     private lateinit var binding: ActivityKioskBinding
     private lateinit var session: KioskSession
@@ -84,6 +90,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
 
     @Volatile
     private var busy = false
+    private var cameraGranted = false
+    private var presence: PresenceManager? = null
+    private val presenceHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val presenceTicker = object : Runnable {
+        override fun run() {
+            presence?.onTick()
+            presenceHandler.postDelayed(this, 1_000L)
+        }
+    }
 
     private var micGranted = false
 
@@ -122,6 +137,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         )
 
         requestMicIfNeeded()
+        requestCameraIfNeeded()
     }
 
     override fun onStart() {
@@ -131,16 +147,22 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         applyListenMode()   // (re)build the A2 controller for the current mode
         session.start(lifecycleScope)
         updateFrameVisibility()
+        startPresence()
     }
 
     override fun onStop() {
         super.onStop()
         // A4 memory rule: hidden ≠ decodes (docs/ANDROID.md "Photo frame").
         FrameController.frameVisible = false
+        // A5: screen truly off / settings on top → release the presence camera.
+        presenceHandler.removeCallbacks(presenceTicker)
+        presence?.onActivityStop()
         if (isFinishing) session.stop() // clean exit → DELETE /api/clients/<id>
     }
 
     override fun onDestroy() {
+        presenceHandler.removeCallbacks(presenceTicker)
+        presence = null
         session.stop()
         listen?.stop()
         listen = null
@@ -262,6 +284,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     /** Any touch: wake a blanked screen, or leave the idle screen (consume). */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            presence?.onTouch() // A5: any touch is presence; may un-idle via effects
             if (FrameController.blanked) {
                 FrameController.requestBlank(false)
                 return true
@@ -461,13 +484,21 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     }
 
     private val listenCallback = object : ListenController.Callback {
+        override fun onSpeechStart() {
+            // A5: VAD heard a human start talking — presence wake (reader
+            // thread -> main).
+            binding.root.post { presence?.onSpeech() }
+        }
+
         override fun onClip(pcm16: ByteArray, source: String, voicedSeconds: Double, meanProb: Double) {
             // vad clips: KioskSession filters on evidence before any status;
             // ptt taps keep their chips (source decides, never the mode)
+            binding.root.post { presence?.onSpeech() }
             session.submitClip(pcm16, source, voicedSeconds, meanProb)
         }
 
         override fun onClip(pcm16: ByteArray, source: String) {
+            binding.root.post { presence?.onSpeech() }
             session.submitClip(pcm16, source)
         }
 
@@ -560,6 +591,13 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA) {
+            cameraGranted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            if (!cameraGranted) {
+                binding.chip.text = getString(R.string.camera_denied)
+            }
+            return
+        }
         if (requestCode == REQ_MIC) {
             micGranted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
             if (!micGranted) {
@@ -690,9 +728,94 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         // warm); onBusy(false) IS her clip's terminal (page /done or
         // MediaPlayer end) — the controller resumes after echo_tail_ms
         listen?.setHeld(busy)
+        presence?.onBusy(busy) // A5: never go away while she thinks/speaks
+    }
+
+    // ── A5 presence ─────────────────────────────────────────
+
+    /** Built once per activity; the camera may only run while started. */
+    private fun startPresence() {
+        val mgr = presence ?: PresenceManager(
+            Riko.settings,
+            Riko.frame,
+            Camera2Presence(this),
+            PresenceAnalyzer(),
+            permission = {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            },
+            mainPost = { r -> binding.root.post { r() } },
+            listener = this,
+        ).also { presence = it }
+        mgr.onActivityResume()
+        presenceHandler.removeCallbacks(presenceTicker)
+        presenceHandler.postDelayed(presenceTicker, 1_000L)
+    }
+
+    /** Runtime camera permission with a visible rationale (mic pattern). */
+    private fun requestCameraIfNeeded() {
+        if (!Riko.settings.presenceCameraOn) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            cameraGranted = true
+            return
+        }
+        if (shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+            binding.chip.text = getString(R.string.camera_rationale)
+        }
+        androidx.core.app.ActivityCompat.requestPermissions(
+            this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA,
+        )
+    }
+
+    override fun onGreetingShown() {
+        // The startup greeting starts the presence greet cooldown (persisted).
+        presence?.noteGreeting()
+    }
+
+    override fun onEffects(effects: List<PresenceState.Effect>) {
+        for (e in effects) when (e) {
+            is PresenceState.Effect.IdleScreen -> FrameController.applyIdleScreen(e.on)
+            is PresenceState.Effect.Blank -> FrameController.requestBlank(e.on)
+            is PresenceState.Effect.Wake -> if (e.greet) {
+                presence?.noteGreeting()
+                session.greetNow()
+            }
+            is PresenceState.Effect.CameraChip -> {
+                binding.chip.text = if (e.covered) {
+                    getString(R.string.chip_camera_covered)
+                } else {
+                    getString(R.string.chip_idle)
+                }
+            }
+        }
+        if (effects.any { it is PresenceState.Effect.Wake }) {
+            // Wake = back to the dashboard (docs/ANDROID.md Presence).
+            binding.pager.setCurrentItem(0, false)
+        }
+    }
+
+    override fun onChip(chip: RikoChip) {
+        binding.chip.text = getString(
+            when (chip) {
+                RikoChip.CAMERA_DENIED -> R.string.camera_denied
+                RikoChip.CAMERA_BROKEN -> R.string.chip_camera_broken
+            },
+        )
+    }
+
+    override fun onDebugLine(line: String?) {
+        val v = binding.presenceDebug
+        if (line == null) {
+            if (v.visibility != android.view.View.GONE) v.visibility = android.view.View.GONE
+            return
+        }
+        v.visibility = android.view.View.VISIBLE
+        v.text = line
     }
 
     companion object {
         private const val REQ_MIC = 41
+        private const val REQ_CAMERA = 42
     }
 }

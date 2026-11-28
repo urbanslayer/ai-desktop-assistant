@@ -56,6 +56,12 @@ interface ListenController {
 
     interface Callback {
         /**
+         * A5 presence: VAD just decided a human started talking (reader
+         * thread — post before touching views).
+         */
+        fun onSpeechStart() {}
+
+        /**
          * A finished 16 kHz mono PCM16 clip. For VAD segments the Silero
          * stats ride along for the evidence noise filter (voicedSeconds /
          * meanProb of the voiced frames); push-to-talk sends zeros — it is

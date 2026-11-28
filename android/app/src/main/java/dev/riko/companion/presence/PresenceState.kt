@@ -70,6 +70,9 @@ class PresenceState(
 
     /** True while a motion/voice/touch-free period is counting down. */
     private var lastActivityMs = clock()
+
+    /** For the debug line only (how much of the away countdown is left). */
+    fun lastActivityMs(): Long = lastActivityMs
     private var busy = false
     private var nightWindow = false
     private var cameraAvailable = true

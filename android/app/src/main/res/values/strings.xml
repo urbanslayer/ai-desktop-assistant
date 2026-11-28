@@ -35,7 +35,22 @@
     <string name="pref_avatar_status_title">Avatar pane</string>
     <string name="pref_avatar_status_live">Live (the page shows her)</string>
 
+    <!-- Presence (A5) -->
+    <string name="cat_presence">Presence</string>
+    <string name="pref_presence_summary">Camera sees you; frame sleeps, she wakes</string>
+    <string name="pref_presence_camera_title">Presence camera</string>
+    <string name="pref_presence_away_title">Away after</string>
+    <string name="pref_presence_cooldown_title">Greet at most once per</string>
+    <string name="pref_presence_sens_title">Motion sensitivity</string>
+    <string name="pref_presence_debug_title">Show presence debug line</string>
+    <string name="pref_presence_night_title">Night hours</string>
+    <string name="pref_presence_night_summary">Shared with the photo frame (Settings → Photo frame) — one window for both</string>
+
     <!-- Permissions -->
+    <string name="camera_rationale">Riko uses the front camera only to notice when you are around — pictures never leave this device.</string>
+    <string name="camera_denied">Camera permission denied — presence stays off until you allow it in Android settings.</string>
+    <string name="chip_camera_covered">Camera covered</string>
+    <string name="chip_camera_broken">Camera unavailable — presence off</string>
     <string name="mic_rationale">Riko needs the microphone so you can hold the button and talk to her.</string>
     <string name="mic_denied">Microphone permission denied — hold-to-talk stays off until you allow it in Android settings.</string>
 

@@ -97,6 +97,9 @@ class Segmenter(
         ring.clear()
     }
 
+    /** A5 presence seam: true from the moment VAD believes speech started. */
+    fun speaking(): Boolean = active
+
     fun push(frame: ShortArray, prob: Double): SegmentEnd? {
         require(frame.size == Vad.FRAME_SAMPLES)
         pushRing(frame)

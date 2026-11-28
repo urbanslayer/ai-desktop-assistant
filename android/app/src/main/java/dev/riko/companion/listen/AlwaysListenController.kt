@@ -67,6 +67,7 @@ class AlwaysListenController(
 
     // reader-thread-only
     private var lastHeld = false
+    private var lastSpeech = false
     private var silenceAccumMs = 0.0
     private var hbFrames = 0
     private var hbPeak = -120.0
@@ -177,7 +178,13 @@ class AlwaysListenController(
             if (muted) return
         }
 
-        val end = segmenter.push(frame, scorer.prob(frame).toDouble()) ?: return
+        val end = segmenter.push(frame, scorer.prob(frame).toDouble())
+        // A5 presence: fire once at the START of an utterance (someone is
+        // clearly there — don't wait for the clip to finish).
+        val speaking = segmenter.speaking()
+        if (speaking && !lastSpeech) callback.onSpeechStart()
+        lastSpeech = speaking
+        if (end == null) return
         if (end.audio == null) {
             // a cough blip or a door: the noise filter never even sees it
             Log.d(TAG, "segment dropped: only %.2fs voiced".format(end.voicedSeconds))
