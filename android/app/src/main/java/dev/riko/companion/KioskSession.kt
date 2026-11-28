@@ -17,9 +17,14 @@ import dev.riko.companion.hub.HubErrorKind
 import dev.riko.companion.hub.HubException
 import dev.riko.companion.hub.Persona
 import dev.riko.companion.hub.shouldPlayTimerTurn
+import dev.riko.companion.listen.Corrections
+import dev.riko.companion.listen.FollowWindow
 import dev.riko.companion.listen.ListenMode
 import dev.riko.companion.listen.ListenPolicy
+import dev.riko.companion.listen.NameGate
+import dev.riko.companion.listen.NoiseFilter
 import dev.riko.companion.listen.TranscriptFilter
+import dev.riko.companion.listen.parseAliasText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,6 +83,17 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     @Volatile
     private var personaNames: List<String> = emptyList()
 
+    /** Full roster (keywords included) for the wake-word name gate (A2). */
+    @Volatile
+    private var allPersonas: List<Persona> = emptyList()
+
+    /**
+     * The wake gate's follow-up window (name_gate.py FollowWindow): every
+     * accepted utterance re-arms it, a persona switch closes it.
+     */
+    @Volatile
+    private var gateWindow = FollowWindow(AppSettings.DEFAULT_FOLLOW_UP_SECONDS.toDouble())
+
     @Volatile
     private var eventsLast = 0L
 
@@ -95,6 +111,8 @@ class KioskSession(private val context: Context, private val ui: Ui) {
 
     fun start(scope: CoroutineScope) {
         this.scope = scope
+        // the follow-up window follows Settings (0 = off, name_gate rule)
+        gateWindow = FollowWindow(settings.followUpSeconds.toDouble().coerceIn(0.0, 600.0))
         // the bubble hides 6 s after each clip of hers ends (A3 rule)
         player.onFinished = { post { ui.onBubbleVoiceEnd() } }
         loopJob?.cancel()
@@ -205,9 +223,18 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         try {
             val s = client.state()
             if (s.version != stateVersion) {
+                val switched = stateVersion >= 0 &&
+                    s.active.id.isNotEmpty() && activePersona?.id != s.active.id
                 stateVersion = s.version
                 activePersona = s.active
                 personaNames = s.personas.map { it.second }
+                if (switched) {
+                    // a persona switch closes the follow-up window (both the
+                    // app's own and a hub-side one — name_gate rule)
+                    gateWindow.close()
+                }
+                // the wake gate needs keywords for EVERY persona (A2)
+                allPersonas = runCatching { client.personas() }.getOrDefault(allPersonas)
                 post {
                     ui.onPersona(s.active.name, s.active.id)
                     ui.onPersonaVersion(s.active.avatarVersion)
@@ -258,14 +285,16 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     // ── push-to-talk turn ───────────────────────────────────
 
     /**
-     * A finished mic clip (release of the hold-to-talk button).
-     * < 0.3 s is a mis-press, pure zeros is the hardware mic mute,
-     * then WAV → ASR → POST /api/chat (voice:true) → bubble + her voice.
+     * A finished mic clip. `source` decides everything (voice-input skill:
+     * branch on the SOURCE, never the mode): "ptt" is a released hold-to-talk
+     * button — intent, keeps its chips, never gated; "vad" is a VAD segment —
+     * it passes the evidence noise filter before ANY status chip shows, and
+     * in wake-word mode the name gate before it may reach the hub at all.
      */
-    fun submitClip(pcm16: ByteArray, source: String = "ptt") {
+    fun submitClip(pcm16: ByteArray, source: String, voicedSeconds: Double = 0.0, meanProb: Double = 0.0) {
         io {
             try {
-                runTurn(pcm16, source)
+                runTurn(pcm16, source, voicedSeconds, meanProb)
             } catch (e: HubException) {
                 post { ui.onChip(e.chipText()) }
             } catch (e: Exception) {
@@ -276,28 +305,98 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         }
     }
 
-    private suspend fun runTurn(pcm16: ByteArray, source: String) {
+    private suspend fun runTurn(pcm16: ByteArray, source: String, voicedSeconds: Double, meanProb: Double) {
         post { ui.onBusy(true) }
+        val isVad = source == "vad"
         if (source == "ptt" && WavEncoder.secondsOf(pcm16.size) < WavEncoder.MIN_SECONDS) {
             post { ui.onChip(str(R.string.chip_clip_too_short)) }
             return
         }
         if (pcm16.isEmpty() || pcm16.all { it == 0.toByte() }) {
-            post { ui.onChip(str(R.string.chip_mic_muted)) }
+            if (!isVad) post { ui.onChip(str(R.string.chip_mic_muted)) }
             return
         }
         val wav = WavEncoder.encode(pcm16)
-        post { ui.onChip(str(R.string.chip_thinking)) }
+        if (!isVad) post { ui.onChip(str(R.string.chip_thinking)) }
         val prompt = Vocabulary.prompt(
             activePersona?.name ?: "", personaNames, settings.vocabulary,
         )
-        val heard = asr().transcribe(wav, prompt).text
-        if (TranscriptFilter.emptyReason(heard) != null) {
+        val heard0 = asr().transcribe(wav, prompt)
+        val fixes = ArrayList<String>()
+        val heard = Corrections.apply(heard0.text, fixes)
+        fixes.forEach { android.util.Log.i("Riko", "[asr] corrected $it") }
+        if (isVad) {
+            // evidence noise filter BEFORE any status (docs/ANDROID.md A2):
+            // ignored utterances are logcat-only, never a chip, never a bubble
+            val why = NoiseFilter.reason(heard, heard0.segments, voicedSeconds, meanProb)
+            if (why != null) {
+                android.util.Log.i("Riko", "[asr] vad segment ignored ($why): \"$heard\"")
+                return
+            }
+            if (!nameGateAccepts(heard)) {
+                android.util.Log.i("Riko", "[asr] ignored (no name): \"$heard\"")
+                return
+            }
+        } else if (TranscriptFilter.emptyReason(heard) != null) {
             post { ui.onChip(str(R.string.chip_heard_nothing)) }
             return
         }
+        if (isVad) post { ui.onChip(str(R.string.chip_thinking)) }
         onHeardByUi(heard) // the pane echoes it like the desktop viewer does
         sendText(heard, voice = true)
+    }
+
+    /**
+     * The wake-word gate on the final transcript (name_gate.py semantics):
+     * the active persona's name / keyword / alias anywhere opens it; a
+     * DIFFERENT persona's name switches to her first (existing switch path),
+     * then the text still goes to her; follow-ups without a name ride the
+     * window. Non-WAKE_WORD modes and push-to-talk clips never come here.
+     */
+    private suspend fun nameGateAccepts(text: String): Boolean {
+        if (ListenPolicy.effectiveMode(settings.listenMode) != ListenMode.WAKE_WORD) {
+            gateWindow.restart()   // always mode: every filtered segment is a turn
+            return true
+        }
+        val active = activePersona
+        val entries = NameGate.buildEntries(
+            allPersonas.map { Triple(it.id, it.name, it.keywords) },
+            active?.id ?: "",
+            aliasesForActive(),
+        )
+        if (entries.isEmpty()) return true // no roster yet: don't swallow audio
+        val mention = NameGate.findMention(text, entries)
+        when {
+            mention.active != null -> gateWindow.restart()
+            mention.other != null && settings.nameGateAnyPersona -> {
+                android.util.Log.i("Riko", "[asr] addressed ${mention.other.name}: switching")
+                gateWindow.close()
+                try {
+                    hub().setActive(mention.other.id)
+                    activePersona = null
+                    refreshState(hub())
+                } catch (e: Exception) {
+                    post { ui.onChip((e as? HubException)?.chipText() ?: str(R.string.chip_error_generic).format(e.message ?: "error")) }
+                    return false
+                }
+            }
+            gateWindow.isOpen() -> gateWindow.restart()
+            else -> return false
+        }
+        return true
+    }
+
+    /** Settings aliases: plain entries answer to the ACTIVE persona. */
+    private fun aliasesForActive(): Map<String, List<String>> {
+        val raw = parseAliasText(settings.nameAliases)
+        if (raw[""].isNullOrEmpty()) return raw
+        val out = raw.toMutableMap()
+        val activeId = activePersona?.id ?: ""
+        if (activeId.isNotEmpty()) {
+            out[activeId] = (out[activeId] ?: emptyList()) + out.getValue("")
+        }
+        out.remove("")
+        return out
     }
 
     /** The single chat path: POST /api/chat, bubble shows `reply`, play audio. */
@@ -436,7 +535,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         }
     }
 
-    /** The mode the shell actually runs (A1: always push-to-talk). */
+    /** The mode the shell actually runs (A2: every mode runs as itself). */
     fun effectiveMode(): ListenMode = ListenPolicy.effectiveMode(settings.listenMode)
 
     /** A3 mirror for the pane: what the user said + rough state (page events). */

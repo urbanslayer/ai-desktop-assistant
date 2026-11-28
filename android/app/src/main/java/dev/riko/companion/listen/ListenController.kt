@@ -3,10 +3,9 @@ package dev.riko.companion.listen
 import dev.riko.companion.core.AppSettings
 
 /**
- * Listen modes (docs/ANDROID.md): all three are selectable in Settings today,
- * but A1 ships push-to-talk only — `always` and `wake_word` fall back to
- * push-to-talk and show "coming in the next update". A2 implements the real
- * controllers behind [ListenController] and this fallback disappears there.
+ * Listen modes (docs/ANDROID.md). A2 implements all three: push-to-talk
+ * (A1) plus always-listen (Silero VAD on-device) and wake-word (VAD + the
+ * ported name gate). The "coming in the next update" fallback is gone.
  */
 enum class ListenMode { PUSH_TO_TALK, ALWAYS, WAKE_WORD }
 
@@ -17,18 +16,17 @@ object ListenPolicy {
         else -> ListenMode.PUSH_TO_TALK
     }
 
-    fun isImplemented(mode: ListenMode): Boolean = mode == ListenMode.PUSH_TO_TALK
+    fun isImplemented(mode: ListenMode): Boolean = true   // A2: all of them
 
-    /** What the app ACTUALLY runs for a requested mode (A1: always ptt). */
-    fun effectiveMode(raw: String): ListenMode {
-        val requested = fromSetting(raw)
-        return if (isImplemented(requested)) requested else ListenMode.PUSH_TO_TALK
-    }
+    /** What the app actually runs for a requested mode (A2: as requested). */
+    fun effectiveMode(raw: String): ListenMode = fromSetting(raw)
 }
 
 /**
- * Seam A2 fills: always-listen (Silero VAD) and wake-word (name gate) plug in
- * here without touching the activity. Push-to-talk is the built-in one.
+ * One controller per mode, swapped by the activity when Settings changes.
+ * Thread rule (voice-input skill): the controller's audio frames arrive on
+ * the mic reader thread ONLY — the controller is the single consumer, and
+ * stop() must have fully released the mic before another controller starts.
  */
 interface ListenController {
     val mode: ListenMode
@@ -37,16 +35,41 @@ interface ListenController {
     fun start()
 
     /**
-     * Stop. For push-to-talk this is "released the button": finish the clip
-     * and hand it to [onClip] (source tag "ptt", docs/ANDROID.md: branch on
-     * the clip's SOURCE, never the mode).
+     * Stop for good: release the mic. Push-to-talk never routes here for a
+     * finished clip — releasing the button delivers [Callback.onClip] with
+     * source tag "ptt" (branch on the clip's SOURCE, never the mode).
      */
     fun stop()
 
+    /**
+     * She is thinking/speaking: hold the ears (mic stays warm), resume after
+     * the echo tail on the next terminal. Push-to-talk ignores it (the
+     * button already blocks during busy).
+     */
+    fun setHeld(busy: Boolean) {}
+
+    /** Hold-to-talk while this controller owns the mic (always/wake modes). */
+    fun startPttTap() {}
+
+    /** Release the button: the tapped clip (source "ptt"), may be empty. */
+    fun stopPttTap(): ByteArray = ByteArray(0)
+
     interface Callback {
-        /** A finished 16 kHz mono PCM16 clip, in seconds-order bytes. */
+        /**
+         * A finished 16 kHz mono PCM16 clip. For VAD segments the Silero
+         * stats ride along for the evidence noise filter (voicedSeconds /
+         * meanProb of the voiced frames); push-to-talk sends zeros — it is
+         * intent, never filtered by silence.
+         */
+        fun onClip(pcm16: ByteArray, source: String, voicedSeconds: Double, meanProb: Double) {
+            onClip(pcm16, source)
+        }
+
         fun onClip(pcm16: ByteArray, source: String)
 
         fun onMicError(message: String)
+
+        /** Mic went digital-silent (>3 s) or signal came back (A2 chip). */
+        fun onMutedChanged(muted: Boolean) {}
     }
 }

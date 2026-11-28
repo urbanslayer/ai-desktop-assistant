@@ -2,8 +2,8 @@
 <resources>
     <string-array name="listen_mode_entries">
         <item>Push to talk</item>
-        <item>Always listen (coming in the next update)</item>
-        <item>Wake word (coming in the next update)</item>
+        <item>Always listen</item>
+        <item>Wake word (say her name)</item>
     </string-array>
     <string-array name="listen_mode_values">
         <item>push_to_talk</item>

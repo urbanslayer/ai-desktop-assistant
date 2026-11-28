@@ -30,10 +30,23 @@ class AppSettings(private val store: KeyValueStore) {
     var nameAliases: String
         get() = store.getString(KEY_NAME_ALIASES, "")
         set(v) = store.putString(KEY_NAME_ALIASES, v)
-    /** Mirrors the desktop's listen.follow_up_seconds. */
+    /** Mirrors the desktop's listen.follow_up_seconds (0 = off). */
     var followUpSeconds: Int
         get() = store.getInt(KEY_FOLLOW_UP, DEFAULT_FOLLOW_UP_SECONDS)
-        set(v) = store.putInt(KEY_FOLLOW_UP, v.coerceIn(1, 300))
+        set(v) = store.putInt(KEY_FOLLOW_UP, v.coerceIn(0, 300))
+    /** listen.name_gate_any_persona (desktop default on): other names switch. */
+    var nameGateAnyPersona: Boolean
+        get() = store.getBoolean(KEY_GATE_ANY_PERSONA, true)
+        set(v) = store.putBoolean(KEY_GATE_ANY_PERSONA, v)
+    /** always_listen.threshold (VAD speech-probability cutoff). */
+    var vadThreshold: Float
+        get() = store.getString(KEY_VAD_THRESHOLD, "")
+            .toFloatOrNull()?.coerceIn(0.2f, 0.9f) ?: DEFAULT_VAD_THRESHOLD
+        set(v) = store.putString(KEY_VAD_THRESHOLD, v.coerceIn(0.2f, 0.9f).toString())
+    /** always_listen.silence_ms: this much quiet ends an utterance. */
+    var vadSilenceMs: Int
+        get() = store.getInt(KEY_VAD_SILENCE_MS, DEFAULT_VAD_SILENCE_MS)
+        set(v) = store.putInt(KEY_VAD_SILENCE_MS, v.coerceIn(300, 5000))
 
     // ── Avatar ──────────────────────────────────────────────
     /** left | right | off (docs/ANDROID.md: A3 replaces the pane content only). */
@@ -81,6 +94,9 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_LISTEN_MODE = "listen_mode"
         const val KEY_NAME_ALIASES = "name_aliases"
         const val KEY_FOLLOW_UP = "follow_up_seconds"
+        const val KEY_GATE_ANY_PERSONA = "name_gate_any_persona"
+        const val KEY_VAD_THRESHOLD = "vad_threshold"
+        const val KEY_VAD_SILENCE_MS = "vad_silence_ms"
         const val KEY_AVATAR_SIDE = "avatar_side"
         const val KEY_AVATAR_WIDTH = "avatar_width_pct"
         const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
@@ -95,6 +111,10 @@ class AppSettings(private val store: KeyValueStore) {
         const val DEFAULT_AVATAR_WIDTH_PCT = 32
         const val MIN_AVATAR_WIDTH_PCT = 15
         const val MAX_AVATAR_WIDTH_PCT = 50
+
+        // character_config.yaml desktop.always_listen defaults (A2 parity).
+        const val DEFAULT_VAD_THRESHOLD = 0.5f
+        const val DEFAULT_VAD_SILENCE_MS = 800
 
         const val MODE_PUSH_TO_TALK = "push_to_talk"
         const val MODE_ALWAYS = "always"
