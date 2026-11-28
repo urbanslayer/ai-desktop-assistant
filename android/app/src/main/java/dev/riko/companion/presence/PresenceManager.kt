@@ -43,7 +43,13 @@ class PresenceManager(
 
         /** Debug line (Settings > presence debug): null = hide. */
         fun onDebugLine(line: String?)
+
+        /** Rate-limited status line (state/fps/score) for logcat — the
+         *  device check needs proof the stream runs even with debug off. */
+        fun onPresenceLog(line: String)
     }
+
+    private companion object { const val RETRY_BACKOFF_MS = 10_000L }
 
     val state = PresenceState(clock, settings.presenceLastGreetingMs)
 
@@ -52,6 +58,10 @@ class PresenceManager(
     private var lastMotion = false
     private var lastCovered = false
     private var deniedChipSent = false
+    private var retryAfterMs = 0L
+    private var lastStatusLogMs = 0L
+    private var lastStatusFrames = 0L
+    private var lastStatusMs = clock()
     private var lastDebugFrames = 0L
     private var lastDebugMs = clock()
 
@@ -102,7 +112,10 @@ class PresenceManager(
             // Shutter closed = no usable signal: touch/voice only for now
             // (docs/ANDROID.md: say it, don't fake absence forever).
             effects += state.setCameraAvailable(!covered)
-            if (covered) analyzer.reset()
+            // NOTE: do NOT reset() here — reset clears the detector's own
+            // covered verdict, so the next frame would "change" it back and
+            // the pair would oscillate every COVER_ON_MS, zeroing fps and
+            // spamming chips (seen on the Show at night with luma ~4).
         }
         if (motion && !lastMotion) effects += state.onMotion()
         lastMotion = motion
@@ -132,16 +145,48 @@ class PresenceManager(
         )
         apply(state.tick())
         listener.onDebugLine(if (settings.presenceDebugLine) debugLine() else null)
+        if (port.running() && now() - lastStatusLogMs >= 60_000L) {
+            lastStatusLogMs = now()
+            listener.onPresenceLog(statusLine())
+        }
     }
 
+    /** "state present fps 3.9 score 0.08 luma 96 covered 0" (device check). */
+    fun statusLine(): String {
+        val now = now()
+        val dt = (now - lastStatusMs).coerceAtLeast(1L)
+        val frames = analyzer.processedFrames
+        val fps = (frames - lastStatusFrames) * 1000.0 / dt
+        lastStatusFrames = frames
+        lastStatusMs = now
+        return "state %s fps %.1f score %.2f luma %.0f covered %d"
+            .format(
+                state.state.name.lowercase(),
+                fps,
+                analyzer.lastScore(),
+                analyzer.lastLuma(),
+                if (lastCovered) 1 else 0,
+            )
+    }
+
+    private fun now(): Long = clock()
+
     // ── camera policy ───────────────────────────────────────
+
+    /**
+     * Cached at first use: [CameraPort.available] touches the camera HAL
+     * (CameraManager.cameraIdList + characteristics) — a slow binder call
+     * that has no business running on the main thread every tick.
+     */
+    private var hwAvailable: Boolean? = null
 
     /** Presence camera on + permission + activity resumed + hardware there. */
     private fun wantCamera(): Boolean =
         settings.presenceCameraOn &&
             permission() == PackageManager.PERMISSION_GRANTED &&
             activityResumed &&
-            port.available()
+            (hwAvailable ?: port.available().also { hwAvailable = it }) &&
+            clock() >= retryAfterMs
 
     /** Open/close strictly on transitions. */
     private fun syncCamera() {
@@ -162,6 +207,7 @@ class PresenceManager(
                 lastMotion = false
                 lastCovered = false
             } else {
+                retryAfterMs = clock() + RETRY_BACKOFF_MS
                 listener.onChip(RikoChip.CAMERA_BROKEN)
             }
         } else if (!want && port.running()) {
@@ -173,6 +219,7 @@ class PresenceManager(
     }
 
     private fun onCameraStatus(status: String) {
+        retryAfterMs = clock() + RETRY_BACKOFF_MS
         when (status) {
             "denied" -> listener.onChip(RikoChip.CAMERA_DENIED)
             "open failed", "open timeout", "camera disconnected", "no camera",

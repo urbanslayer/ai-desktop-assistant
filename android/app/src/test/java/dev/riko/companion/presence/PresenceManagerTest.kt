@@ -55,6 +55,8 @@ class PresenceManagerTest {
         override fun onDebugLine(line: String?) {
             debug = line
         }
+
+        override fun onPresenceLog(line: String) = Unit
     }
 
     private var now = 1_000_000L
@@ -228,6 +230,19 @@ class PresenceManagerTest {
         }
         val chipOn = rec.effects.count { it == PresenceState.Effect.CameraChip(true) }
         assertEquals("one chip per episode", 1, chipOn)
+        // Regression (device night check): continuing the dark stream for
+        // many cover-windows must NOT re-trigger — the covered verdict is
+        // sticky until light returns (an old reset() in the covered branch
+        // made covered flip every 3 s, zeroing fps and spamming chips).
+        rec.effects.clear()
+        for (i in 0 until 100) {
+            now += 300
+            port.onFrame!!.invoke(80, 60, 80, plane(0, 0, luma = 3f, blockLuma = 3f))
+        }
+        assertTrue(
+            "no chip churn while shutter stays closed",
+            rec.effects.none { it is PresenceState.Effect.CameraChip },
+        )
         // Shutter lifts: chip clears.
         for (i in 0 until 6) {
             now += 300

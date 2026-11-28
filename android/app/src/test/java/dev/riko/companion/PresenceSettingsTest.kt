@@ -111,6 +111,7 @@ class PresenceSettingsTest {
 
         override fun onChip(chip: RikoChip) = Unit
         override fun onDebugLine(line: String?) = Unit
+        override fun onPresenceLog(line: String) = Unit
     }
 
     @Test

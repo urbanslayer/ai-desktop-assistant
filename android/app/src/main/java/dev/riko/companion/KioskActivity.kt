@@ -804,6 +804,10 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         )
     }
 
+    override fun onPresenceLog(line: String) {
+        android.util.Log.i("Riko.presence", line)
+    }
+
     override fun onDebugLine(line: String?) {
         val v = binding.presenceDebug
         if (line == null) {
