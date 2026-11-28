@@ -20,9 +20,17 @@ Catalogue API: `GET {api}/searchResults?filter[query]=…&countryCode=XX
 relationships data arrays carry the ordered hit ids per kind; full objects
 ride in `included` (JSON:API; verified live — the older
 `GET /searchResults/<query>` path form is a 400 INVALID_RESOURCE_ID).
+Header policy (verified live 2026-11-28 against BOTH hosts — a blanket
+Accept broke every search in production): the catalogue API demands
+exactly `Accept: application/vnd.api+json` (anything else, or none, is a
+404 "No static resource jsonapi/…"), while `POST {auth}/oauth2/token`
+accepts ONLY `Accept: application/json` (vnd.api+json → 406 "Acceptable
+representations: [application/json]."). So Accept is per-call, never
+blanket: TOKEN_ACCEPT for the token endpoint, API_ACCEPT for {api}.
 By-id reads: `GET {api}/{tracks|albums|playlists}/{id}?countryCode=…
 &include=…`. Errors: 401 once (re-token / re-refresh), 429 → TidalQuota
-respecting Retry-After, 5xx → TidalError with a plain retry message.
+respecting Retry-After, unexpected 4xx / 5xx → TidalUpstream (the route
+answers 502 — an upstream fault is never blamed on the caller).
 
 Playback happens on a CLIENT (round T2, the Android Show): this module only
 resolves a playable {kind, id, url, title, artist}; the tool hands that to
@@ -67,6 +75,11 @@ KIND_PLURAL = {"track": "tracks", "album": "albums",
                "artist": "artists", "playlist": "playlists"}
 PLURAL_KIND = {v: k for k, v in KIND_PLURAL.items()}
 
+# Per-endpoint Accept (both verified live 2026-11-28 — see the module
+# docstring): a blanket header was the production 406 bug.
+API_ACCEPT = "application/vnd.api+json"
+TOKEN_ACCEPT = "application/json"
+
 _SETTINGS_KEYS = ("country", "auth_url", "api_url", "login_url",
                   "redirect_uri")
 
@@ -90,6 +103,13 @@ class TidalQuota(TidalError):
     def __init__(self, message: str, retry_after: float = QUOTA_BACKOFF_S):
         super().__init__(message)
         self.retry_after = max(1.0, float(retry_after))
+
+
+class TidalUpstream(TidalError):
+    """TIDAL answered the HUB's request with an error that is not the
+    caller's fault (unexpected 4xx — e.g. a 406 header rejection — or a
+    5xx). The route maps this to 502; a plain TidalError stays 400/409
+    for the caller's own bad input."""
 
 
 def make_pkce() -> tuple[str, str]:
@@ -173,10 +193,11 @@ class TidalClient:
         return "Basic " + base64.b64encode(raw).decode()
 
     def _request(self, method: str, url: str, *, headers=None, form=None,
-                 timeout=HTTP_TIMEOUT_S):
+                 accept=API_ACCEPT, timeout=HTTP_TIMEOUT_S):
         data = urllib.parse.urlencode(form).encode() if form else None
         req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Accept", "application/vnd.api+json")
+        if accept:
+            req.add_header("Accept", accept)
         for k, v in (headers or {}).items():
             req.add_header(k, v)
         try:
@@ -197,14 +218,23 @@ class TidalClient:
                 detail = _error_detail(parsed) or "TIDAL asked us to slow down"
                 raise TidalQuota(f"TIDAL rate limit hit: {detail}", ra) from None
             if e.code in (500, 502, 503, 504):
-                raise TidalError(
+                raise TidalUpstream(
                     f"TIDAL is unavailable right now (HTTP {e.code}) — "
                     "try again shortly.") from None
             if e.code in (401, 403):
                 raise _AuthRejected(_error_detail(parsed) or
                                     f"HTTP {e.code}") from None
-            raise TidalError(_error_detail(parsed) or
-                             f"TIDAL returned HTTP {e.code}.") from None
+            if e.code == 404:
+                # a missing resource is the caller's id, not our fault
+                raise TidalError(_error_detail(parsed) or
+                                 "TIDAL has no such resource.") from None
+            # any other 4xx: TIDAL rejected OUR request (e.g. a header it
+            # won't accept). Not the caller's fault — the route answers 502.
+            detail = _error_detail(parsed)
+            raise TidalUpstream(
+                f"TIDAL's API rejected the hub's request (HTTP {e.code}"
+                f"{': ' + detail if detail else ''}) — not a problem with "
+                "your request.") from None
         except urllib.error.URLError as e:
             raise TidalError(f"Cannot reach TIDAL: {e.reason}") from None
         except TimeoutError:
@@ -221,7 +251,8 @@ class TidalClient:
                 "POST", f"{self.auth}/oauth2/token",
                 headers={"Authorization": self._basic(),
                          "Content-Type": "application/x-www-form-urlencoded"},
-                form={"grant_type": "client_credentials"})
+                form={"grant_type": "client_credentials"},
+                accept=TOKEN_ACCEPT)
             token = str(body.get("access_token") or "")
             if status != 200 or not token:
                 raise TidalError("TIDAL rejected the client credentials — "
@@ -261,7 +292,8 @@ class TidalClient:
                      "Content-Type": "application/x-www-form-urlencoded"},
             form={"grant_type": "authorization_code", "code": code,
                   "redirect_uri": redirect_uri, "scope": scope,
-                  "code_verifier": verifier, "client_id": self.client_id})
+                  "code_verifier": verifier, "client_id": self.client_id},
+            accept=TOKEN_ACCEPT)
         token = str(body.get("access_token") or "")
         if status != 200 or not token:
             raise TidalError("TIDAL did not accept the login code — ask it "
@@ -274,7 +306,8 @@ class TidalClient:
             headers={"Authorization": self._basic(),
                      "Content-Type": "application/x-www-form-urlencoded"},
             form={"grant_type": "refresh_token", "refresh_token": refresh_token,
-                  "client_id": self.client_id})
+                  "client_id": self.client_id},
+            accept=TOKEN_ACCEPT)
         token = str(body.get("access_token") or "")
         if status != 200 or not token:
             raise TidalError("TIDAL refused to refresh the login — "
@@ -299,13 +332,16 @@ def _user_token_dict(body: dict, keep_refresh: str = "") -> dict:
 
 
 def _error_detail(body) -> str:
-    """First TIDAL errors[].detail (JSON:API shape) or the plain message."""
+    """First TIDAL errors[].detail (JSON:API shape), the Spring-problem
+    `detail` the auth endpoint answers with ({"detail", "title", "status",
+    "instance"} — captured live), or the OAuth plain message."""
     if isinstance(body, dict):
         errs = body.get("errors")
         if isinstance(errs, list) and errs:
             first = errs[0] if isinstance(errs[0], dict) else {}
             return str(first.get("detail") or first.get("title") or "")
-        return str(body.get("error_description") or body.get("error") or "")
+        return str(body.get("detail") or body.get("error_description")
+                   or body.get("error") or "")
     return ""
 
 

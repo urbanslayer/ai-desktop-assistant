@@ -14,7 +14,20 @@ Programmable: `one_shot(method, path, status, body, headers)` queues a single
 canned response (e.g. 429 with Retry-After); `.token_error`, `.bad_tokens`
 (401 for these bearer tokens), `.expect_basic`, `.codes` (accepted login
 codes), `.granted_scope`. Every request lands in `.log` as
-{method, path, query, form, json, auth}. No real tokens/credentials here.
+{method, path, query, form, json, auth, accept, content_type}. No real
+tokens/credentials here.
+
+STRICT, like the real API (rules captured live 2026-11-28 — the old hub
+sent one blanket `Accept: application/vnd.api+json` for everything and the
+suite stayed green while production searched 406'd):
+* `POST /oauth2/token` answers 406 (REAL_406_TOKEN below) for any Accept
+  that is not `application/json` (absent Accept is fine — that is exactly
+  what the real endpoint answered 200 to), and 400 without the
+  x-www-form-urlencoded Content-Type its form parsing depends on.
+* every `GET /v2/...` answers the real 404 "No static resource jsonapi/…"
+  unless Accept is exactly `application/vnd.api+json`.
+* the search form is enforced: `filter[query]`, `countryCode` and
+  `include` are all required.
 """
 from __future__ import annotations
 
@@ -28,6 +41,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CID = "tidalclientid"
 SECRET = "tidalsecret"
 BASIC_OK = "Basic " + base64.b64encode(f"{CID}:{SECRET}".encode()).decode()
+
+# Real error bodies (captured live 2026-11-28) the fake mirrors verbatim:
+# POST /v1/oauth2/token with an Accept the endpoint won't negotiate
+REAL_406_TOKEN = {"detail": "Acceptable representations: [application/json].",
+                  "instance": "/v1/oauth2/token", "status": 406,
+                  "title": "Not Acceptable"}
+API_ACCEPT = "application/vnd.api+json"
+
+
+def real_404_no_static(path: str) -> dict:
+    """openapi.tidal.com/v2 with an Accept that is not exactly
+    application/vnd.api+json (captured live)."""
+    return {"detail": f"No static resource jsonapi{path}.",
+            "instance": f"/jsonapi{path}", "status": 404,
+            "title": "Not Found"}
 
 # ── real-shape catalog fixtures (from the live captures) ───────────────────
 TRACK_GIRL = {
@@ -150,7 +178,9 @@ class _Handler(BaseHTTPRequestHandler):
         entry = {"method": self.command, "path": parsed.path,
                  "query": dict(urllib.parse.parse_qsl(parsed.query)),
                  "form": {}, "json": None,
-                 "auth": self.headers.get("Authorization", "")}
+                 "auth": self.headers.get("Authorization", ""),
+                 "accept": self.headers.get("Accept", ""),
+                 "content_type": self.headers.get("Content-Type", "")}
         if body_raw:
             if "application/x-www-form-urlencoded" in (
                     self.headers.get("Content-Type") or ""):
@@ -252,11 +282,27 @@ class FakeTidal:
     # -- routing ------------------------------------------------------------
     def route(self, method, path, query, entry, respond):
         if method == "POST" and path == "/oauth2/token":
+            # real Accept policy (captured live): anything but
+            # application/json (or none) is a hard 406; the form body needs
+            # its urlencoded Content-Type.
+            accept = (entry.get("accept") or "").split(";")[0].strip()
+            if accept and accept != "application/json":
+                return respond(406, REAL_406_TOKEN)
+            if "application/x-www-form-urlencoded" not in (
+                    entry.get("content_type") or ""):
+                return respond(400, {"error": "invalid_request",
+                                     "error_description":
+                                     "form body must be "
+                                     "application/x-www-form-urlencoded"})
             return self._token(entry, respond)
         if method == "GET" and path == "/authorize":
             self.pending_auth = dict(query)
             return respond(200, {"ok": True})   # owner's browser, unused
         if method == "GET" and path.startswith("/v2/"):
+            # the catalogue API routes on Accept: not exactly
+            # application/vnd.api+json → the real 404 "No static resource"
+            if (entry.get("accept") or "") != API_ACCEPT:
+                return respond(404, real_404_no_static(path[len("/v2"):]))
             return self._api(path[len("/v2"):], query, entry, respond)
         return respond(404, {"errors": [{"code": "NOT_FOUND",
                                          "detail": f"no route {path}"}]})
@@ -364,6 +410,10 @@ class FakeTidal:
         if not query.get("countryCode"):
             return respond(400, {"errors": [{"code": "INVALID_PARAMETER",
                                              "detail": "countryCode is "
+                                             "required"}]})
+        if not query.get("include"):
+            return respond(400, {"errors": [{"code": "INVALID_PARAMETER",
+                                             "detail": "include is "
                                              "required"}]})
         q = query["filter[query]"]
         wanted = {w.strip() for w in

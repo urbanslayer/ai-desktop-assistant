@@ -1379,6 +1379,14 @@ the verified current form `GET https://openapi.tidal.com/v2/searchResults
 carry the ordered hit ids; full objects ride in `included` — JSON:API,
 `Accept: application/vnd.api+json`). The older
 `GET /searchResults/<query>` path form is a 400 `INVALID_RESOURCE_ID`.
+**Accept is per-endpoint, never blanket** (both rules captured live
+2026-11-28): the token endpoint answers `Accept:
+application/vnd.api+json` with **406** "Acceptable representations:
+[application/json]." — it takes `application/json` or no Accept only —
+while the catalogue API answers anything but exactly
+`application/vnd.api+json` with 404 "No static resource jsonapi/…".
+Sending one blanket header for both broke every production search (the
+in-repo fake now enforces both policies). GETs carry no Content-Type.
 Spec: TIDAL OpenAPI v1.10.277 (tidal-music/tidal-api-reference).
 
 Settings block (GET /api/settings projection `tidal` — schema keys only):
@@ -1438,8 +1446,11 @@ curl -s -H "$AUTH" "$HUB/api/tidal/search?q=…&kind=track"
 # mapping of the real JSON:API payloads (search hits carry no artist names,
 # so the returned rows are enriched with the by-id read). 409 not
 # configured, 429 inside a TIDAL quota back-off (Retry-After honoured, the
-# hub holds every catalog call back until the window passes), 400 with a
-# plain message for 5xx ("TIDAL is unavailable right now…").
+# hub holds every catalog call back until the window passes), **502** with
+# a plain message when TIDAL faults on the hub's own request (unexpected
+# 4xx such as a header rejection, or 5xx: "TIDAL is unavailable
+# right now…"). 400/422 are reserved for the caller's own bad input
+# (unknown kind, missing q, a TIDAL 404 for an id that does not exist).
 ```
 
 `url` is the sharing link `https://tidal.com/<kind-plural>/<id>` (playlist

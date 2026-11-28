@@ -4,13 +4,18 @@ Everything runs against tests/fake_tidal.py (one loopback server playing
 auth.tidal.com + openapi.tidal.com/v2 with the REAL captured JSON:API
 shapes): client-credentials token caching/expiry, search mapping +
 enrichment (search hits carry no artist names — the by-id read does),
-by-id reads, 401 re-grant / 429 Retry-After back-off / 5xx plain errors,
-the PKCE login round trip (incl. paste-back, state mismatch), status
+by-id reads, 401 re-grant / 429 Retry-After back-off / upstream 4xx-5xx →
+502 (TidalUpstream — an upstream fault never blames the caller), the REAL
+per-endpoint Accept policy (the strict fake 406s a vnd.api+json token POST
+and 404s a catalogue GET without it — the blanket-header bug that shipped
+green past the old lenient fake), the PKCE login round trip (incl.
+paste-back, state mismatch), status
 secrecy (no token ever in a GET), tool availability while unconfigured,
 and the tidal_play client hand-off with and without an online
 tidal_play_local — spoken lines never contain a URL. No real network.
 """
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from types import SimpleNamespace
@@ -236,8 +241,102 @@ def test_5xx_plain_unavailable(hub_app, fake):
     app, client = hub_app
     fake.one_shot("GET", "/v2/searchResults", 503, {"errors": []})
     r = client.get("/api/tidal/search", params={"q": "halo"})
-    assert r.status_code == 400
+    assert r.status_code == 502         # upstream fault, not the caller's
     assert "unavailable" in r.json()["detail"]
+
+
+def test_upstream_406_maps_to_502_not_400(hub_app, fake):
+    """An unexpected 4xx TIDAL sends to the HUB (a header/contract fault on
+    our side, e.g. the production 406) is an upstream fault: 502 with a
+    plain message — never a 400 blaming the caller."""
+    app, client = hub_app
+    fake.one_shot("GET", "/v2/searchResults", 406,
+                  {"detail": "Acceptable representations: "
+                             "[application/vnd.api+json].",
+                   "instance": "/v2/searchResults", "status": 406,
+                   "title": "Not Acceptable"})
+    r = client.get("/api/tidal/search", params={"q": "halo"})
+    assert r.status_code == 502
+    d = r.json()["detail"]
+    assert "HTTP 406" in d and "not a problem with your request" in d
+
+
+def test_search_missing_query_still_422(hub_app):
+    app, client = hub_app
+    assert client.get("/api/tidal/search").status_code == 422
+
+
+def test_hub_sends_the_headers_the_real_api_accepts(hub_app, fake):
+    """THE regression this whole fake was tightened for: the old hub sent a
+    blanket `Accept: application/vnd.api+json`, auth.tidal.com 406'd the
+    token POST, and every search died in production while the lenient fake
+    stayed green. The strict fake 406s/404s such requests outright; this
+    additionally pins what the hub actually put on the wire."""
+    app, client = hub_app
+    r = client.get("/api/tidal/search", params={"q": "beyonce girl"})
+    assert r.status_code == 200
+    tokens = fake.requests("POST", "/oauth2/token")
+    assert tokens, "the hub never fetched a client token"
+    for e in tokens:                     # auth.tidal.com's Accept policy
+        assert e["accept"] == "application/json"
+        assert "x-www-form-urlencoded" in e["content_type"]
+    apis = [e for e in fake.log if e["path"].startswith("/v2/")]
+    assert apis, "the hub never called the catalogue API"
+    for e in apis:                       # openapi.tidal.com's Accept policy
+        assert e["accept"] == "application/vnd.api+json"
+        assert not e["content_type"]     # no Content-Type on a GET
+    for e in apis:                       # the real search query form
+        if e["path"] == "/v2/searchResults":
+            assert e["query"]["filter[query]"]
+            assert e["query"]["countryCode"]
+            assert e["query"]["include"]
+
+
+def test_fake_enforces_the_real_accept_policy(fake):
+    """The fake itself must answer the real API's captured 406/404 bodies,
+    so a future blanket-header regression fails the suite, not production."""
+    import json as _json
+
+    def call(method, url, headers, data=None):
+        req = urllib.request.Request(url, data=data, method=method)
+        for k, v in headers.items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, _json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, _json.loads(e.read().decode())
+
+    from fake_tidal import BASIC_OK, REAL_406_TOKEN
+    form = urllib.parse.urlencode(
+        {"grant_type": "client_credentials"}).encode()
+    st, body = call("POST", fake.base + "/oauth2/token",
+                    {"Authorization": BASIC_OK,
+                     "Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/vnd.api+json"}, form)
+    assert st == 406 and body == REAL_406_TOKEN      # the production bug
+    st, body = call("POST", fake.base + "/oauth2/token",
+                    {"Authorization": BASIC_OK,
+                     "Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/json"}, form)
+    assert st == 200 and body["access_token"]
+    q = urllib.parse.urlencode({"filter[query]": "halo",
+                                "countryCode": "GB",
+                                "include": "tracks"})
+    for bad in ("application/json", None):           # catalogue side
+        h = {"Authorization": "Bearer anything"}
+        if bad:
+            h["Accept"] = bad
+        st, body = call("GET", f"{fake.base}/v2/searchResults?{q}", h)
+        assert st == 404 and body["title"] == "Not Found"
+        assert "No static resource jsonapi" in body["detail"]
+    # wrong search query form (missing include) is refused like the real API
+    st, body = call("GET", f"{fake.base}/v2/searchResults?" +
+                    urllib.parse.urlencode({"filter[query]": "halo",
+                                            "countryCode": "GB"}),
+                    {"Authorization": "Bearer anything",
+                     "Accept": "application/vnd.api+json"})
+    assert st == 400 and body["errors"][0]["code"] == "INVALID_PARAMETER"
 
 
 # ── login (authorization code + PKCE) ──────────────────────────────────────
