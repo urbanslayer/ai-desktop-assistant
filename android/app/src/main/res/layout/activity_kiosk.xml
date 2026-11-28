@@ -11,6 +11,7 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
+        android:layout_marginBottom="-22dp"
         android:orientation="horizontal">
 
         <!-- A3: the live pane = the shared client page in the app's ONE
@@ -22,8 +23,7 @@
             android:id="@+id/avatarPane"
             android:layout_width="288dp"
             android:layout_height="match_parent"
-            android:layout_margin="10dp"
-            android:background="@drawable/bg_avatar_frame"
+            android:background="@color/bg"
             android:gravity="center"
             android:orientation="vertical"
             android:visibility="gone">
@@ -42,7 +42,7 @@
                 android:layout_weight="1"
                 android:adjustViewBounds="true"
                 android:contentDescription="@string/avatar_portrait_desc"
-                android:scaleType="centerCrop"
+                android:scaleType="fitCenter"
                 android:visibility="gone" />
 
             <LinearLayout

@@ -322,9 +322,11 @@ import { solveHopLegs } from './js/legs.js';
     // Exception: force=walk@N must still flow, or the capture harness could
     // never photograph the gait (it also implies ?roam=1 for the walk director).
     const FORCE_WALK = !!FORCE && FORCE.split(',').some((s) => s.trim().startsWith('walk'));
-    if (DESKTOP) {
+    if (DESKTOP || ANDROID) {
       // Both elements paint a white background by default; on HTML it is not covered
-      // by the body rule, and Qt would happily show that white as an opaque box.
+      // by the body rule, and Qt (or the Android WebView) would happily show that
+      // white as an opaque box. The host — desktop window or the kiosk pane column
+      // (docs/ANDROID.md A3 layout) — paints behind her instead.
       document.documentElement.classList.add('desktop');
       document.body.classList.add('desktop');
     }

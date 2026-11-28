@@ -159,8 +159,15 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   push-to-talk stays held while she speaks.
 - Android mode: `?android=1` (or the existing desktop flag set) = fixed framing, no zoom/scroll gestures,
   no roam/walk, no touch-limb grab in phase 1 (pats may come later), device pixel ratio capped at 1, frame
-  rate capped (30, 20 when idle), and morph-target pruning for low RAM. The active persona's VRM is
+  rate capped (30, 15 when idle), and morph-target pruning for low RAM. The active persona's VRM is
   fetched from `GET /api/personas/<id>/avatar` (ETag cached) and reloaded on persona switch.
+- Pane layout (owner review, 28 Nov): the pane is a **full-height column** on the chosen side
+  (`avatar_side`, width = `avatar_width_pct` of the screen, default 32) spanning screen top to just above
+  the bottom strip (`contentRow` carries a `-22dp` bottom margin over the page-dots row; the dots may sit
+  over the column's lower edge — never over her). Its background is the app's dark theme colour
+  (`@color/bg`) and the page paints see-through in Android mode (the `desktop` CSS class path), so she is
+  never on a white card — before load, live, or in the still-portrait fallback (fitCenter, dark around
+  it). The fit framing shows her head-to-feet centred in the column; feet end above the bubble row.
 - She lip-syncs to her voice the way the desktop does (the page plays the clip, or the app feeds it the
   amplitude envelope — A3 decides from the page code).
 - Memory gate on the real device (measured 28 Nov, Echo Show 5 1 GB, Jahoda 60 MB
