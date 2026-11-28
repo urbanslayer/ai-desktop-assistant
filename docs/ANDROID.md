@@ -319,6 +319,30 @@ Two layers, each with the least code that does its job:
   layer 2 — test on the device whether the TIDAL app accepts either from another app); only if neither
   works, embed the TIDAL Android Player SDK (more code, its own login, memory next to the avatar).
   Control and now-playing come free from layer 2 either way.
+- **Desktop round T3 (owner request 2026-11-28): TIDAL Hi-Fi as the PC's TIDAL player.** The owner runs
+  TIDAL Hi-Fi (Mastermindzh/tidal-hifi, Electron wrapper of TIDAL's web player; AUR `tidal-hifi-bin`
+  9.0.1; launcher `tidal-hifi.desktop`) with its local API on (`api: true`, `127.0.0.1:47836`, config in
+  `~/.config/tidal-hifi/config.json`) and MPRIS on. API 9.0.0+ has `POST /player/play/{type}/{id}`
+  (type ∈ track|album|playlist; numeric ids, playlist UUIDs; 200 text/plain OK, 400 text/plain on a bad
+  type) plus play/pause/playpause/next/previous/volume (PUT, 0.0–1.0)/seek, `GET /current` (title,
+  artists, album, status, duration, durationInSeconds, playingFrom, …), `GET /health`. 7.x/8.x lack
+  play-by-id. Spec: its `src/features/api/swagger.json` at tag 9.0.1.
+  - The desktop registers the SAME client tool `tidal_play_local` (docs/API.md contract) when TIDAL Hi-Fi
+    is installed (the desktop id exists), with `permission_default: "always"`: if the API doesn't answer
+    `/health`, launch the installed desktop entry (gtk-launch / the sanitized Exec, never a shell string)
+    and wait up to ~15 s for `/health`; then `POST /player/play/<kind>/<id>`; `kind: "artist"` → a plain
+    result "TIDAL Hi-Fi can't play an artist directly" plus the link. Results verify the effect (read
+    `/current` after ~2 s: status playing + the title) and say it in one plain line.
+  - Now-playing / ducking: TIDAL Hi-Fi publishes its own MPRIS, so the owner's bar already shows it. Her
+    voice ducks it like any local active player (check that the desktop's MPRIS duck includes it, and
+    use the API's `PUT /player/volume` if its MPRIS Volume is read-only), restoring the exact volume.
+  - **Which device plays (hub change):** when several clients registered `tidal_play_local`, `tidal_play`
+    targets the client the turn came from (the chat request's client/source), else an explicitly named
+    device ("on my PC" / "on the Show"), else the most recently active client, else the first. The result
+    names the device that played.
+  - Tests only against a fake TIDAL Hi-Fi HTTP server built from the 9.0.1 swagger + source (never the real
+    app, never a launched GUI); the reviewer does one read-only real check (`/health`, `/current`) with the
+    owner's TIDAL Hi-Fi running.
 - **Verified API facts (reviewer probe + official spec, 2026-11-28):**
   - Spec: TIDAL OpenAPI v1.10.277 — https://tidal-music.github.io/tidal-api-reference/tidal-api-oas.json
     (base `https://openapi.tidal.com/v2`; auth `https://auth.tidal.com/v1/oauth2/token`; login
@@ -355,6 +379,7 @@ Two layers, each with the least code that does its job:
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
+| T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | dispatched |
 | A7 | On-device openWakeWord "hey <name>" | planned |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 
