@@ -117,6 +117,27 @@ def wait_absent(client, name, timeout=READY_DEADLINE_S):
     raise AssertionError(f"server '{name}' never left the list")
 
 
+def wait_defaults(client, want, timeout=READY_DEADLINE_S):
+    """Wait until the settings defaults carry server `want`, then return the
+    default servers by name. riko-ops backends are discovered by the
+    homelab boot-refresh DAEMON thread on purpose (an unreachable riko-ops
+    must never delay startup or chat — docs/HOMELAB.md Part B), so the
+    env-default servers appear only after that first refresh lands. On a
+    loaded box the boot thread can lose the race with a test's immediate
+    GET /api/settings: assert on settled state, like wait_state does for
+    the MCP rows — never on a snapshot taken before the boot thread ran."""
+    deadline = time.monotonic() + timeout
+    last: list[str] = []
+    while time.monotonic() < deadline:
+        s = client.get("/api/settings").json()
+        srvs = {x["name"]: x for x in s["defaults"]["mcp"]["servers"]}
+        if want in srvs:
+            return srvs
+        last = sorted(srvs)
+        time.sleep(0.1)
+    raise AssertionError(f"defaults never gained '{want}': {last}")
+
+
 # ── units: defensive re-masking ─────────────────────────────────────────────
 
 def test_mask_secrets_defense():
@@ -295,7 +316,9 @@ def test_env_default_linux_ready_and_perms(tmp_path, ops):
     assert ro["risk"] == "read" and ro["permission"] == "always"
     wr = by["mcp_linux__restart_service"]
     assert wr["risk"] in ("act", "danger") and wr["permission"] == "ask"
-    # env-default semantics on the settings page
+    # env-default semantics on the settings page (defaults follow the same
+    # boot-refresh thread — settle through the same path as wait_state)
+    wait_defaults(client, "linux")
     s = client.get("/api/settings").json()
     names = [x["name"] for x in s["mcp"]["servers"]]
     assert "linux" in names
@@ -376,12 +399,42 @@ def test_homeassistant_preset_untouched_alongside(tmp_path, ops):
     client = hub(tmp_path, mcp_defaults=dict(ops["defaults"],
                                              ha_url="http://192.0.2.9:8123",
                                              ha_token="ha-" + "tok"))
-    s = client.get("/api/settings").json()
-    srvs = {x["name"]: x for x in s["defaults"]["mcp"]["servers"]}
+    # the 'linux' default exists only after the homelab boot-refresh thread
+    # lands its first sync; settle before asserting (see wait_defaults)
+    srvs = wait_defaults(client, "linux")
     assert srvs["homeassistant"]["url"] == "http://192.0.2.9:8123/api/mcp/assist"
     assert srvs["homeassistant"]["default_permission"] == "always"
     assert srvs["linux"]["url"] == ops["base"] + "/mcp/linux"
     assert "default_permission" not in srvs["linux"]
+
+
+def test_settings_defaults_stable_while_boot_refresh_pending(tmp_path, ops,
+                                                             monkeypatch):
+    """Regression (tests/flake1): a slow FIRST /admin/status (loaded box,
+    slow riko-ops) must not make GET /api/settings lose the presets. The
+    HA preset is built synchronously; the riko-ops defaults appear when the
+    boot-refresh thread lands — the test must sync (wait_defaults) before
+    asserting, never race the daemon thread. Full-suite order-dependent
+    KeyError: 'linux' came from asserting a snapshot taken before the boot
+    thread ran."""
+    orig = hl.OpsGateway._call
+    first = {"done": False}
+
+    def slow_status(self, method, path, body=None, timeout=10.0):
+        if path == "/admin/status" and not first["done"]:
+            first["done"] = True
+            time.sleep(0.5)
+        return orig(self, method, path, body, timeout)
+
+    monkeypatch.setattr(hl.OpsGateway, "_call", slow_status)
+    client = hub(tmp_path, mcp_defaults=dict(ops["defaults"],
+                                             ha_url="http://192.0.2.9:8123",
+                                             ha_token="ha-" + "tok"))
+    early = {x["name"] for x in client.get("/api/settings").json()
+             ["defaults"]["mcp"]["servers"]}
+    assert "homeassistant" in early    # sync preset: never boot-thread dependent
+    srvs = wait_defaults(client, "linux")
+    assert srvs["linux"]["url"] == ops["base"] + "/mcp/linux"
 
 
 # ── prompt block ────────────────────────────────────────────────────────────
