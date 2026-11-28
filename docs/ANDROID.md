@@ -191,17 +191,37 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   120 MB for 30 s continuously, or (c) `lowMemory` is true for 30 s. The reason is
   measured, not guessed, and lands in Settings > Avatar. A3 decisions by measurement: textures are
   downscaled page-side before GPU upload (`?texmax=`, default 512 px on Android — the vendored loader
-  resizes on the CPU thread), morph targets are pruned to the 12 visemes + the blendshapes the
-  director/animations use, and the still portrait is captured by the page itself (one fresh render +
+  resizes on the CPU thread), morph targets are pruned page-side before upload (see adaptive expression
+  mode below), and the still portrait is captured by the page itself (one fresh render +
   canvas `drawImage`/`toDataURL` after the body settles, POSTed to `/control/snapshot` into app files) — so a
   model that loads but renders too slowly for this device still leaves a good portrait behind. Expression
   presets are ADAPTIVE (owner review, 28 Nov): the page estimates the packed morph texture ALL presets
   would leave (`estimatePackedBytes`, no mutation) and keeps every preset (happy/angry/sad/relaxed/
-  surprised + visemes + blink) when it fits 48 MB — small rigs like asuka/Mochi — and otherwise falls
-  back to visemes + blink + happy (Jahoda's all-preset texture busts the budget ~7x). The mode and the
+  surprised + visemes + blink) when it fits 48 MB (asuka: all 18 presets → 98 morphs, 5 MB) and
+  otherwise falls
+  back to visemes + blink + happy (Jahoda's and Mochi's all-preset textures bust the budget,
+  765 MB and 55 MB). The mode and the
   measured estimate ride along in the `/control/fps` readout (`expr=`, `exprAllMB=`). The pane
   state machine is LIVE → (load timeout / renderer crash) PORTRAIT → NAME; a WebView renderer crash
   (`onRenderProcessGone`) never kills the app: the pane recreates the WebView once, then falls back.
+- Device sweep (28 Nov, owner's Echo Show 5, final A3 build, persona switched per rig, one
+  screenshot per rig under `scratch/android/`): **all four rigs rendered LIVE, head-to-feet, in the
+  full-height dark column; no fallback, no lmkd kills, crash buffer empty, fps at the 15 idle cap on
+  every rig.**
+
+  | rig | expr mode (all-est) | kept morphs | app PSS | renderer PSS/RSS | MemAvailable |
+  |---|---|---|---|---|---|
+  | jahoda (60 MB) | minimal (765 MB) | 168 | 379–398 MB | 64–86 / 82–114 MB | 201–247 MB |
+  | riko/Furina (35 MB) | all (0 MB)* | 0* | 171 MB | 81 / 105 MB | 308 MB |
+  | asuka (11 MB) | all (8 MB) | 98 | 184–189 MB | 83 / 107 MB | 336–346 MB |
+  | nicole/Mochi (19 MB) | minimal (55 MB) | 49 | 197–238 MB | 79–86 / 97–105 MB | 260–275 MB |
+
+  *Furina's VRM0 registers **zero** expression presets (`blendShapeGroups: []`, 1050 raw unbound
+  morphs) — the page drives morphs only through `expressionManager`, so nothing is bindable on ANY
+  client (the desktop QA note "this persona's VRM registers no expressions at all" predates A3). Body,
+  spring bones and gestures run; visemes cannot until the rig gains presets. Adaptive mode behaved
+  correctly on all rigs. `side=right` measured (pane `[653,0][960,324]`, she renders there), then set
+  back to left; sweep ended with Jahoda active on the home page.
 
 ### Photo frame page (A4)
 
