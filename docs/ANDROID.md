@@ -172,7 +172,7 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   the status-chip strip (layout contract, FROZEN: the bubble/chip block lives under her; the strip
   occupies the rest of the screen), so on the 960x480 Show she fills the whole usable column:
   Jahoda measured skull y=12, feet y=299 centred in the 0..324 pane (hat pixels graze y=0, nothing
-  cropped); the chip row sits at 412 below the pane edge. Re-applied on every resize and persona
+  cropped; Asuka feet y=302); the chip row sits at 412 below the pane edge. Re-applied on every resize and persona
   (re-)attach; the width-fit fallback uses the shoulder-driven idle silhouette (NOT the raised-hand
   envelope — that shrunk her to 55%), so a narrow column never crops her and a wide one still gets
   the full-height fill.
@@ -239,7 +239,10 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   headless desktop capture during a `say` step (client/tools/capture_frames.py, rigs/riko.vrm):
   `mouthQA.presets=[]`, `influenceSum=0` throughout the clip — there is no raw-morph-name fallback
   anywhere in the page (grep: no あ/い/う/え/お or A/I/U/E/O name mapping), so no Android pruning
-  change can recover her mouth. Owner decision: re-save the VRM with presets (out of A3 scope).
+  can rescue her; re-saving the VRM with presets is an owner call. Re-verified AFTER the
+  `setVowelTarget` fix: same capture shows Furina `influenceSum=0.000` on every sampled frame of
+  the say window while the Jahoda control (16 presets) runs `influenceSum` 0 → 24.0 — the desktop
+  cannot move her mouth either; nothing to mirror on Android this round.
   Adaptive mode behaved correctly on all rigs. `side=right` measured (pane `[653,0][960,324]`, she
   renders there), then set back to left; sweep ended with Jahoda active on the home page.
 
