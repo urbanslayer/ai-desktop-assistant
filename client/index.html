@@ -352,7 +352,11 @@ import { solveHopLegs } from './js/legs.js';
     const bodyH = () => Math.max(1, viewH() - BUBBLE_HEADROOM);
 
     // ── Scene ──
-    const renderer = new THREE.WebGLRenderer({ antialias: !ANDROID, alpha: DESKTOP || ANDROID, preserveDrawingBuffer: !!CAPTURE });
+    // A3 AA experiment (docs/ANDROID.md): MSAA on for the Android pane too —
+    // DPR 1 without AA left visibly jagged edges on the Echo Show 5 panel.
+    // Keep decision is measured on the device (fps >= 12 idle, MemAvailable
+    // >= 150 MB with Jahoda); otherwise flip back to `antialias: !ANDROID`.
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: DESKTOP || ANDROID, preserveDrawingBuffer: !!CAPTURE });
     // Android pane (docs/ANDROID.md A3): the Show reports dpr 1 anyway, but
     // any future 2× device must still render at CSS pixels, not 4× the pixels.
     renderer.setPixelRatio(ANDROID ? 1 : devicePixelRatio);

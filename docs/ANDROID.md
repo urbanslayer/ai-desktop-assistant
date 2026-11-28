@@ -170,6 +170,12 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   it). The fit framing shows her head-to-feet centred in the column; feet end above the bubble row.
 - She lip-syncs to her voice the way the desktop does (the page plays the clip, or the app feeds it the
   amplitude envelope — A3 decides from the page code).
+- Edges (owner review: jagged at DPR 1): the WebGL context now requests `antialias: true` on Android too.
+  Measured on the device 28 Nov with Jahoda live and MSAA ON: idle fps 15 (= the idle cap, not lower),
+  app PSS 378 MB (≈ unchanged vs 379–398 MB with AA off), renderer PSS 85 MB / RSS 121 MB,
+  MemAvailable 244–247 MB, zero renderer deaths — both keep thresholds met (idle fps ≥ 12,
+  MemAvailable ≥ 150 MB), and screenshot edge statistics confirm softer transitions
+  (hard 2-step gradients −34%, mild transitions +17%). AA stays on.
 - Bubble lifetime (owner report, 28 Nov: the greeting line sat there forever and survived persona
   switches): a spoken line hides 6 s after its clip reaches a terminal state (`VoicePlayer.onFinished`
   fires on completion/error/stop; the page path reports it after `/done`), a text-only line hides after
