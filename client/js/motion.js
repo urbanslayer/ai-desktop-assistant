@@ -249,7 +249,7 @@ export class AvatarMotion {
       this.vrm.scene.updateMatrixWorld(true);
       const l1 = hip.distanceTo(knee0), l2 = knee0.distanceTo(foot0);
       if (!(l1 > 0.05) || !(l2 > 0.05)) return null;
-      return { legLen: l1 + l2, thighSign, kneeSign };
+      return { legLen: l1 + l2, thighSign, kneeSign, footRestY: foot0.y };
     })();
     return {
       arms,
@@ -259,6 +259,11 @@ export class AvatarMotion {
       headTop: head[1] + 0.62 * headLen,   // top of the skull (hats excluded; bboxTop covers them)
       head, neck, chin: [head[0], head[1] - 0.5 * headLen, head[2] + 0.35 * headLen],
       chest, bboxTop, bboxBottom,
+      // rest-pose ankle bone height (null when the rig has no leg bones).
+      // bboxBottom is the raw scene box and can sit BELOW the visible soles
+      // (dropped/hidden meshes); framing that needs the real floor of the
+      // BODY uses this instead.
+      footY: legs ? legs.footRestY : null,
       height: Math.max(0.3, bboxTop - Math.min(0, bboxBottom)),  // for walk speed scaling
     };
   }
