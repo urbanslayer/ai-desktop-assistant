@@ -13,14 +13,15 @@
     <string name="chip_mic_muted">mic muted</string>
     <string name="chip_thinking">thinking…</string>
     <string name="chip_hub_offline">hub offline</string>
-    <string name="chip_hub_unauthorized">hub key wrong</string>
+    <string name="chip_hub_unauthorized">@string/hub_key_wrong</string>
     <string name="chip_error_generic">error: %1$s</string>
     <string name="cd_mic">Hold to talk</string>
     <string name="cd_settings">Open settings</string>
+    <string name="hub_key_wrong">Hub key is wrong</string>
     <string name="conn_unknown">hub: —</string>
     <string name="conn_online">hub: online</string>
     <string name="conn_offline">hub: offline</string>
-    <string name="conn_unauthorized">hub: key wrong</string>
+    <string name="conn_unauthorized">@string/hub_key_wrong</string>
     <string name="persona_unknown">—</string>
     <string name="coming_next_update">coming in the next update</string>
 
@@ -101,8 +102,9 @@
     <string name="pin_new_prompt">New PIN (blank clears it)</string>
 
     <!-- Settings: connection (write-only secrets) -->
-    <string name="pref_secret_set">•••• set (blank = unchanged)</string>
-    <string name="pref_secret_unset">not set</string>
+    <string name="pref_secret_set">Set</string>
+    <string name="pref_secret_unset">Not set</string>
+    <string name="pref_secret_dialog_hint">Blank = keep the current key.</string>
     <string name="test_running">testing…</string>
     <string name="test_result">%1$s\n%2$s</string>
 

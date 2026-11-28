@@ -3,11 +3,12 @@
      in code (single source of truth, write-only secrets). -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- No static summary on text rows: ConnectionFragment shows the stored
+         value and the hint only while blank. -->
     <EditTextPreference
         android:key="hub_url"
         android:persistent="false"
-        android:title="@string/pref_hub_url_title"
-        android:summary="@string/pref_hub_url_hint" />
+        android:title="@string/pref_hub_url_title" />
 
     <EditTextPreference
         android:key="hub_key"
@@ -17,8 +18,7 @@
     <EditTextPreference
         android:key="asr_url"
         android:persistent="false"
-        android:title="@string/pref_asr_url_title"
-        android:summary="@string/pref_asr_url_hint" />
+        android:title="@string/pref_asr_url_title" />
 
     <EditTextPreference
         android:key="asr_key"
