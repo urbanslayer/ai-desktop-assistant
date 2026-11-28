@@ -333,18 +333,28 @@ def _commands_line(spec_names) -> str:
 def _music_line(spec_names) -> str:
     """One line while the spotify_* tools are offered (docs/SPOTIFY_NOTES.md,
     docs/TOOLS.md): the Web API steers Spotify Connect devices only — the
-    device named in Settings (default 'Riko') is this desktop's player."""
+    device named in Settings (default 'Riko') is this desktop's player.
+    The tidal_* half (docs/ANDROID.md T1): TIDAL playback is a client-side
+    hand-off (tidal_play → tidal_play_local on the Show), never hub-side."""
     names = [str(n) for n in (spec_names or [])]
     if not any(n.endswith("spotify_play") or "__spotify_play" in n
                for n in names):
-        return ""
-    return ("For music requests use spotify_* tools; the device named Riko "
-            "is the desktop player (spotify_devices shows what is online, "
-            "spotify_play/spotify_transfer pick where it plays). For the "
-            "owner's own playlists (\"my X playlist\") use spotify_play with "
-            "kind=playlist — the owner's library is searched first; "
-            "spotify_playlists lists what they have. Never "
-            "claim you cannot play music while these tools are offered. ")
+        line = ""
+    else:
+        line = ("For music requests use spotify_* tools; the device named Riko "
+                "is the desktop player (spotify_devices shows what is online, "
+                "spotify_play/spotify_transfer pick where it plays). For the "
+                "owner's own playlists (\"my X playlist\") use spotify_play with "
+                "kind=playlist — the owner's library is searched first; "
+                "spotify_playlists lists what they have. Never "
+                "claim you cannot play music while these tools are offered. ")
+    if any(n.endswith("tidal_play") or "__tidal_play" in n for n in names):
+        line += ("For TIDAL requests use tidal_search/tidal_play; TIDAL plays "
+                 "on the owner's TIDAL player app (tidal_play hands the track "
+                 "to an online one — the Echo Show app; if none is online say "
+                 "so plainly and offer the link). Never read a TIDAL url "
+                 "aloud. ")
+    return line
 
 
 def now_iso_static() -> str:

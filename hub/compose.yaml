@@ -38,6 +38,17 @@ services:
       # in env; tokens live in the hub store and never leave it.
       RIKO_SPOTIFY_ACCOUNTS_URL: "${RIKO_SPOTIFY_ACCOUNTS_URL:-}"
       RIKO_SPOTIFY_API_URL: "${RIKO_SPOTIFY_API_URL:-}"
+      # TIDAL (docs/ANDROID.md T1, docs/API.md "TIDAL"): the app credentials
+      # from the TIDAL developer dashboard live ONLY here (riko-hub/.env on
+      # eve) — never in hub settings, never in a GET response or log. The
+      # owner registers the redirect URI http://127.0.0.1:8912/callback in
+      # the dashboard. The *_URL overrides point at the in-repo fake in
+      # tests only; leave them empty for the real TIDAL hosts.
+      RIKO_TIDAL_CLIENT_ID: "${RIKO_TIDAL_CLIENT_ID:-}"
+      RIKO_TIDAL_CLIENT_SECRET: "${RIKO_TIDAL_CLIENT_SECRET:-}"
+      RIKO_TIDAL_AUTH_URL: "${RIKO_TIDAL_AUTH_URL:-}"
+      RIKO_TIDAL_API_URL: "${RIKO_TIDAL_API_URL:-}"
+      RIKO_TIDAL_LOGIN_URL: "${RIKO_TIDAL_LOGIN_URL:-}"
       # Weather (docs/API.md "Weather"): the weather tool needs no key (it
       # calls Open-Meteo directly). RIKO_LOCATION is a default home place
       # (e.g. "Gloucester, UK") until the owner picks one on the Settings
