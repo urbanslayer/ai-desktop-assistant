@@ -285,6 +285,8 @@ class KioskVoiceRoutingTest {
                 assertNotNull("the kiosk always builds its pane", p)
                 assertEquals(AvatarPane.State.NAME, p!!.state)
                 assertNull(a.avatarPane())
+                p.attachForTest(AvatarPane.State.LOADING)
+                assertNotNull("a starting pane still gets clips (gate wait)", a.avatarPane())
                 p.attachForTest(AvatarPane.State.LIVE)
                 assertEquals(p, a.avatarPane())
                 p.attachForTest(AvatarPane.State.PORTRAIT)

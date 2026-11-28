@@ -434,11 +434,16 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     /**
      * A3 voice routing: her reply/greeting clips go THROUGH the page (she
      * lip-syncs, bubbles, performs the reply actions — docs/ANDROID.md)
-     * exactly while the pane is LIVE. Null in every other state (off,
-     * loading, portrait/name fallback) → KioskSession keeps MediaPlayer.
+     * whenever the pane is running: LIVE plays at once, LOADING lets
+     * KioskSession's gate wait catch the page as it comes up (a greeting
+     * that fires mid-load otherwise misses her mouth). Null when off /
+     * loading never finished / portrait-name fallback → KioskSession keeps
+     * MediaPlayer (its await fails on those states immediately).
      */
     override fun avatarPane(): AvatarPane? =
-        avatarView?.takeIf { it.state == AvatarPane.State.LIVE }
+        avatarView?.takeIf {
+            it.state == AvatarPane.State.LIVE || it.state == AvatarPane.State.LOADING
+        }
 
     override fun onConnection(state: String) {
         connection = state
