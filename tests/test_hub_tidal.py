@@ -73,13 +73,17 @@ class FakeChannel:
     """Stand-in for clients_hub (the Spotify/desktop-tool tests drive
     specs directly with a ctx dict; tidal_play reads ctx['clients'])."""
 
-    def __init__(self, specs=(), dispatch_out=None):
+    def __init__(self, specs=(), dispatch_out=None, records=None):
         self._specs = list(specs)
+        self._records = list(records or [])
         self.dispatch_out = dispatch_out or {"ok": True, "result": {}}
         self.dispatched = []
 
     def online_tool_specs(self):
         return list(self._specs)
+
+    def online_clients(self):
+        return list(self._records)
 
     def dispatch(self, spec, args, needs_approval=False, summary="",
                  wait_seconds=0):
@@ -89,10 +93,10 @@ class FakeChannel:
         return self.dispatch_out
 
 
-def play_local_spec(default=""):
-    return SimpleNamespace(name="show__tidal_play_local",
+def play_local_spec(default="", client_id="show-1"):
+    return SimpleNamespace(name=f"{client_id.split('-')[0]}__tidal_play_local",
                            display="tidal_play_local", risk="act",
-                           client_id="show-1", permission_override="",
+                           client_id=client_id, permission_override="",
                            permission_default=default)
 
 
@@ -550,3 +554,94 @@ def test_tidal_play_accepts_playlist_uuid(hub_app):
     assert out["playing"] is True
     assert channel.dispatched[0]["args"]["kind"] == "playlist"
     assert channel.dispatched[0]["args"]["id"] == PL_ID
+
+
+# ── round T3: WHICH device plays (docs/ANDROID.md 'Which device plays') ────
+
+def _two_clients(show_recent=True):
+    pc = play_local_spec("always", client_id="pc-1")
+    show = play_local_spec("always", client_id="show-1")
+    records = [
+        {"client_id": "pc-1", "name": "Riko PC", "kind": "desktop",
+         "seconds_since_seen": 30.0},
+        {"client_id": "show-1", "name": "Kitchen Show", "kind": "android",
+         "seconds_since_seen": 5.0 if show_recent else 90.0},
+    ]
+    return pc, show, records
+
+
+def _play_with(hub, specs, records=(), source="", args=None):
+    channel = FakeChannel(specs=specs, records=records)
+    spec = specs_by_name(hub, {}, channel)["tidal_play"]
+    ctx = ctx_for(channel)
+    if source:
+        ctx["source"] = source
+    out = spec.run(args or {"query_or_id": "halo"}, ctx)
+    return channel, out
+
+
+def test_tidal_play_targets_the_turns_own_client(hub_app):
+    app, _client = hub_app
+    pc, show, records = _two_clients()
+    # source == the client_id of the device the chat came from; the Show
+    # is more recently active, the turn's device still wins
+    channel, out = _play_with(app.state.tidal_hub, [show, pc], records,
+                              source="pc-1")
+    assert channel.dispatched[0]["spec"].client_id == "pc-1"
+    assert out["playing"] is True
+    assert "Riko PC" in out["line"]           # the result names the device
+    assert "http" not in out["line"]
+    assert out["device"] == "Riko PC"
+    # source == the client KIND matches the same way (desktop chat)
+    channel2, _ = _play_with(app.state.tidal_hub, [show, pc], records,
+                             source="desktop")
+    assert channel2.dispatched[0]["spec"].client_id == "pc-1"
+    channel3, _ = _play_with(app.state.tidal_hub, [show, pc], records,
+                             source="android")
+    assert channel3.dispatched[0]["spec"].client_id == "show-1"
+
+
+def test_tidal_play_targets_the_named_device(hub_app):
+    app, _client = hub_app
+    pc, show, records = _two_clients()
+    channel, out = _play_with(
+        app.state.tidal_hub, [pc, show], records,
+        args={"query_or_id": "halo", "device": "my PC"})
+    assert channel.dispatched[0]["spec"].client_id == "pc-1"
+    assert "Riko PC" in out["line"]
+    channel2, _ = _play_with(
+        app.state.tidal_hub, [pc, show], records,
+        args={"query_or_id": "halo", "device": "on the Show"})
+    assert channel2.dispatched[0]["spec"].client_id == "show-1"
+    # the turn's own device still outranks a nameless request
+    channel3, _ = _play_with(app.state.tidal_hub, [pc, show], records,
+                             source="show-1")
+    assert channel3.dispatched[0]["spec"].client_id == "show-1"
+
+
+def test_tidal_play_falls_back_to_most_recent_then_first(hub_app):
+    app, _client = hub_app
+    pc, show, records = _two_clients()
+    channel, out = _play_with(app.state.tidal_hub, [pc, show], records)
+    assert channel.dispatched[0]["spec"].client_id == "show-1"  # most active
+    pc2, show2, records2 = _two_clients(show_recent=False)
+    channel2, _ = _play_with(app.state.tidal_hub, [pc2, show2], records2)
+    assert channel2.dispatched[0]["spec"].client_id == "pc-1"
+    # a channel without online_clients (old double): registration order wins
+    channel3, out3 = _play_with(app.state.tidal_hub, [pc, show])
+    assert channel3.dispatched[0]["spec"].client_id == "pc-1"
+    assert out3["playing"] is True
+    # a named device that is OFFLINE falls through the chain, it never fails
+    channel4, out4 = _play_with(
+        app.state.tidal_hub, [pc, show], records,
+        args={"query_or_id": "halo", "device": "the TV"})
+    assert channel4.dispatched[0]["spec"].client_id == "show-1"
+    assert out4["playing"] is True
+
+
+def test_tidal_play_spec_offers_the_device_argument(hub_app):
+    app, _client = hub_app
+    spec = specs_by_name(app.state.tidal_hub)["tidal_play"]
+    props = spec.parameters["properties"]
+    assert "device" in props and spec.parameters["required"] == ["query_or_id"]
+    assert "device" in spec.description.lower()

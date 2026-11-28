@@ -281,6 +281,23 @@ desktop:
                          # (Soloist: loopback WebSocket; spotifyd: D-Bus/
                          # MPRIS; both silent no-ops when unavailable)
 
+  tidal_hifi:            # TIDAL on THIS PC (docs/ANDROID.md round T3): the
+                         # client tool tidal_play_local plays through the
+                         # owner's TIDAL Hi-Fi app over its local API
+                         # (play-by-id; the app is started through its
+                         # installed .desktop entry when closed, then waited
+                         # for up to 15 s). Registered ONLY when TIDAL
+                         # Hi-Fi is installed; her voice ducks it via the
+                         # app's MPRIS player (its Volume is read-write —
+                         # exact level restored after she stops speaking).
+                         # Example values shown — leave them out to use the
+                         # app's OWN config (~/.config/tidal-hifi/
+                         # config.json, read-only; needs API + MPRIS
+                         # enabled in TIDAL Hi-Fi's settings, 9.0.0+).
+    enabled: true        # false = never offer the tool on this PC
+    # host: 127.0.0.1    # override the app's apiSettings.hostname
+    # port: 47836        # override the app's apiSettings.port
+
   # Ears: how you talk to her.
   #   push_to_talk = the classic: hold Space, the 'listening…' pill shows,
   #                  release to send.

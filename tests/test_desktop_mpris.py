@@ -353,6 +353,35 @@ def test_duck_skips_our_own_mpris_name():
     assert ours.volume == 0.8
 
 
+def test_duck_covers_tidal_hifi_and_respects_playing_gate():
+    """docs/ANDROID.md round T3: TIDAL Hi-Fi's MPRIS Volume is read-write
+    and bridged to the web player (9.0.1 mprisService.ts), so the shared
+    MprisDuck ducks it like the others — but ONLY while it plays locally;
+    a TIDAL Connect session held by a phone must stay unducked (bug B)."""
+    from riko.music.spotifyd import MPRIS_PLAYERS, MprisDuck
+
+    assert "tidal-hifi" in MPRIS_PLAYERS   # the app's own mpris-service name
+
+    class Props:
+        def __init__(self, status="Playing", volume=0.64):
+            self.status, self.volume, self.sets = status, volume, []
+
+        def Get(self, iface, key):
+            return self.status if key == "PlaybackStatus" else self.volume
+
+        def Set(self, iface, key, value):
+            self.sets.append(float(value))
+            self.volume = float(value)
+
+    playing, paused = Props(), Props(status="Paused")
+    duck = MprisDuck(0.25, bus={"tidal-hifi": playing, "spotify": paused})
+    duck.duck()
+    assert playing.sets and abs(playing.volume - 0.64 * 0.25) < 1e-9
+    assert paused.sets == []               # local + active only
+    duck.restore()
+    assert abs(playing.volume - 0.64) < 1e-9   # exact level, not a default
+
+
 # ── hub snapshot art_url (the hub side of the contract) ──────────────────────
 
 def test_hub_snapshot_picks_largest_https_art():

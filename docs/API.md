@@ -1460,17 +1460,21 @@ the JSON only (same convention as the spotify_* tools).
 ### TIDAL tools (hub side)
 
 - `tidal_search(query, kind?)` — risk `read`; returns `{results, line}`.
-- `tidal_play(query_or_id, kind?)` — risk `act`; a bare digits id resolves
-  as track/album/artist, a UUID as playlist; anything else takes the best
-  search hit (alternatives are named in the result). Both tools are LISTED
-  while tools are on but only **OFFERED while configured** (availability =
-  the .env credentials, like the spotify_* tools).
+- `tidal_play(query_or_id, kind?, device?)` — risk `act`; a bare digits id
+  resolves as track/album/artist, a UUID as playlist; anything else takes
+  the best search hit (alternatives are named in the result). `device` is
+  what the owner NAMED for playback ("my PC", "the Show") — pass it
+  through verbatim; the matching registered player wins over the automatic
+  choice. Both tools are LISTED while tools are on but only **OFFERED
+  while configured** (availability = the .env credentials, like the
+  spotify_* tools).
 
-### `tidal_play_local` — client tool contract (round T2, the Android Show)
+### `tidal_play_local` — client tool contract (round T2, the Android Show; round T3, the desktop's TIDAL Hi-Fi)
 
 An app that CAN play TIDAL registers, over the *Client tool channel*
 (see below), a tool named exactly **`tidal_play_local`** (so the model-
-facing name is `android__tidal_play_local`), risk `act`, description e.g.
+facing name is `android__tidal_play_local` on the Show and
+`desktop__tidal_play_local` on the PC), risk `act`, description e.g.
 "Open this TIDAL item in the TIDAL app on this device", parameters — the
 five fields the hub sends, all strings:
 
@@ -1486,13 +1490,19 @@ five fields the hub sends, all strings:
 Registration SHOULD carry `permission_default: "always"` for
 `tidal_play_local` (starting music the owner just asked for is not a
 surprise; an owner-set permission still wins — otherwise the call asks the
-device for approval first). `tidal_play` picks the FIRST online client that
-registered the tool, dispatches `{kind,id,url,title,artist}` and waits for
-the result. Outcomes the model sees (spoken line never contains a URL):
+device for approval first). `tidal_play` dispatches `{kind,id,url,title,
+artist}` to ONE online client and waits for the result. **Which client
+plays (round T3):** the client the turn came from (the chat request's
+source/client tag, matched against client_id / kind / name), else a
+device the request NAMED (`device` argument, "my PC" / "the Show"), else
+the most recently active client, else the first registration — and the
+result's `line` names the device that played. Outcomes the model sees
+(spoken line never contains a URL):
 
 - nobody registered it → `playing:false, player_online:false` + "No TIDAL
   player is online (the Echo Show app plays TIDAL)" + the `link` field;
-- the client answered ok → `playing:true, player_online:true`;
+- the client answered ok → `playing:true, player_online:true` (+ the
+  device name in `player`/`device`);
 - the client refused/failed/timed out → `playing:false,
   player_online:true` + the plain error.
 
@@ -1500,6 +1510,20 @@ The client plays by handing `url`/`id` to the installed TIDAL app
 (deep link or media-session `playFromMediaId` — T2 picks the mechanism on
 device); transport and now-playing come from the Show's media session, not
 from these tools.
+
+**The desktop's TIDAL Hi-Fi (round T3, `riko/music/tidal_hifi.py`):**
+registered only when TIDAL Hi-Fi is installed (its `.desktop` entry
+exists; `desktop.tidal_hifi.enabled: false` hides it). The client plays
+by-id over the app's own local API (`POST /player/play/<kind>/<id>`,
+spec = its swagger at tag 9.0.1; host/port come from the app's own config,
+a `desktop.tidal_hifi` host/port override wins); a closed app is launched
+through the safe `.desktop` launcher and waited for ≤ 15 s. The result
+VERIFIES the effect — it reads `GET /current` ~2 s later and only then
+says "Playing …" in one plain line; `kind:"artist"` is a plain refusal
+carrying its link. While she speaks the app ducks under her voice (its
+MPRIS Volume is read-write and bridged to the web player; the API's
+`PUT /player/volume` is the fallback when MPRIS is off), restoring the
+exact prior level.
 
 ## Touch reactions (docs/TOUCH.md)
 

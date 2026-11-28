@@ -2231,6 +2231,11 @@ def create_app(data_dir, api_key: str | None = None,
             defer_speech = False
         ctx = {"persona": pid, "events": events, "log": store.log_tool,
                "status": tools_status, "clients": clients_hub,
+               # the chat request's source/client tag ("desktop",
+               # "android", an app id, …): round T3's tidal_play target
+               # selection picks the player of the device the turn came
+               # from FIRST (docs/ANDROID.md T3).
+               "source": str(source or ""),
                "speak_client": defer_speech,
                "deferred": [],       # spotify_play tokens deferred this turn
                "deadline": time.monotonic()
