@@ -11,6 +11,8 @@ data class Persona(
     val keywords: List<String>,
     val greeting: String,
     val voiceVersion: Int,
+    /** A3: bump the avatar file → the pane re-downloads (docs/ANDROID.md). */
+    val avatarVersion: Int = 0,
 ) {
     companion object {
         fun from(o: JSONObject) = Persona(
@@ -19,6 +21,7 @@ data class Persona(
             keywords = o.optJSONArray("keywords").toStringList(),
             greeting = o.optString("greeting"),
             voiceVersion = o.optInt("voice_version", 0),
+            avatarVersion = o.optInt("avatar_version", 0),
         )
     }
 }

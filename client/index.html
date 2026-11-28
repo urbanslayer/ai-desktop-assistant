@@ -203,6 +203,12 @@ import { solveHopLegs } from './js/legs.js';
     // desktop.py opens this page with ?desktop=1: see-through background, no click-to-start,
     // and the whole body in frame. In a normal browser it looks like it always did.
     const DESKTOP = new URLSearchParams(location.search).has('desktop');
+    // The Android kiosk pane (docs/ANDROID.md A3) opens this SAME page with
+    // ?android=1 from the app's loopback viewer server: fixed fit framing,
+    // no zoom/scroll gestures, no roam/walk, no limb grab, devicePixelRatio
+    // capped at 1, a frame-rate cap, and a tighter texture budget. With the
+    // flag absent every behaviour below is exactly as it was on desktop.
+    const ANDROID = new URLSearchParams(location.search).has('android');
     // Headless visual QA hook (?capture=2,10,30): POST a PNG of the canvas to
     // /capture?t=<sec> and the pose metrics (window.rikoMeasure) to
     // /measure?t=<sec> that many seconds after she woke up. Nothing else
@@ -253,7 +259,7 @@ import { solveHopLegs } from './js/legs.js';
     // (420x680, headroom 160, scale 1.335; Jahoda 2048^2 vs 1024 cap, full
     // frame + head close-ups) are indistinguishable — the face is ~60 px,
     // far below the mip actually sampled. ?texmax=0 restores native sizes.
-    const TEXMAX = Math.max(0, Math.round(+(new URLSearchParams(location.search).get('texmax') ?? 1024) || 0));
+    const TEXMAX = Math.max(0, Math.round(+(new URLSearchParams(location.search).get('texmax') ?? (ANDROID ? 512 : 1024)) || 0));
     // Expression-sequence QA (harness --exprseq): every N seconds hold the
     // next registered expression at weight 1 (all others pinned to 0), POST
     // a tagged frame + the live influence vector. Proves pruning did not
@@ -344,19 +350,21 @@ import { solveHopLegs } from './js/legs.js';
     const bodyH = () => Math.max(1, viewH() - BUBBLE_HEADROOM);
 
     // ── Scene ──
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: DESKTOP, preserveDrawingBuffer: !!CAPTURE });
-    renderer.setPixelRatio(devicePixelRatio);
+    const renderer = new THREE.WebGLRenderer({ antialias: !ANDROID, alpha: DESKTOP || ANDROID, preserveDrawingBuffer: !!CAPTURE });
+    // Android pane (docs/ANDROID.md A3): the Show reports dpr 1 anyway, but
+    // any future 2× device must still render at CSS pixels, not 4× the pixels.
+    renderer.setPixelRatio(ANDROID ? 1 : devicePixelRatio);
     renderer.setSize(viewW(), viewH());
     document.body.prepend(renderer.domElement);
 
     const scene = new THREE.Scene();
-    if (DESKTOP) renderer.setClearColor(0x000000, 0);  // fully transparent around her
+    if (DESKTOP || ANDROID) renderer.setClearColor(0x000000, 0);  // transparent: the host (window / app pane) shows around her
     else scene.background = new THREE.Color(0xffffff);
     const camera = new THREE.PerspectiveCamera(30, viewW() / viewH(), 0.1, 20);
     const light = new THREE.DirectionalLight(0xffffff, Math.PI);
     light.position.set(1, 1, 1);
     scene.add(light);
-    if (DESKTOP) scene.add(new THREE.AmbientLight(0xffffff, 0.6));  // no white room to bounce off, so lift the shadows
+    if (DESKTOP || ANDROID) scene.add(new THREE.AmbientLight(0xffffff, 0.6));  // no white room to bounce off, so lift the shadows
 
     // The size the renderer + camera are framed for right now. The render
     // loop compares the live canvas size against this EVERY frame (the
@@ -589,6 +597,12 @@ import { solveHopLegs } from './js/legs.js';
     controls.maxDistance = 6;
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;  // lower = longer glide
+    if (ANDROID) {
+      // Fixed framing in the pane (docs/ANDROID.md A3): no drag-orbit, no
+      // pinch/scroll zoom — the camera is the fit framing and stays there.
+      controls.enabled = false;
+      renderer.domElement.style.touchAction = 'none';
+    }
     addEventListener('contextmenu', (e) => e.preventDefault());
 
     // ── Gesture-aware framing: fit her whole body AND the wave/think
@@ -1275,6 +1289,10 @@ import { solveHopLegs } from './js/legs.js';
 
     // pointer capture phase (runs BEFORE the roam strip-drag handler)
     addEventListener('pointerdown', (e) => {
+      // Android phase 1: no limb grab / pat / poke (docs/ANDROID.md A3) —
+      // a pane touch must never start a grab, and never reaches the camera
+      // either (OrbitControls is disabled in this mode).
+      if (ANDROID) return;
       if (e.button !== 0 || !vrm || !motion.rig) return;
       // The speech bubble covers the top of the window with pointer-events
       // while she talks (live bug: pats/grabs on her head or raised hands
@@ -4775,8 +4793,8 @@ import { solveHopLegs } from './js/legs.js';
       try {
         audioCtx.resume().then(warmUpSink, warmUpSink);
       } catch { warmUpSink(); }
-      if (DESKTOP) console.log(`Riko page ready, viewport ${innerWidth}x${innerHeight}`);
-      setInterval(checkForVoice, DESKTOP ? 150 : 250);
+      if (DESKTOP || ANDROID) console.log(`Riko page ready, viewport ${innerWidth}x${innerHeight}`);
+      setInterval(checkForVoice, (DESKTOP || ANDROID) ? 150 : 250);
       if (TIMING) {
         setTimeout(() => fetch('/timeline', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -4784,7 +4802,7 @@ import { solveHopLegs } from './js/legs.js';
         }).catch(() => {}), TIMING * 1000);
       }
     }
-    if (DESKTOP || CAPTURE) begin();  // capture mode: no click available in a headless run
+    if (DESKTOP || CAPTURE || ANDROID) begin();  // capture/Android: no click available
     if (TOUCH_SPEC) {
       // Spec times are anchored to the moment the avatar exists (attach can
       // lag page load by a few hundred ms; the harness budgets for that).
@@ -4803,7 +4821,22 @@ import { solveHopLegs } from './js/legs.js';
 
     // ── Every frame ──
     const clock = new THREE.Clock();
-    renderer.setAnimationLoop(() => {
+    // Android low-memory mode (docs/ANDROID.md A3): cap the frame rate —
+    // 30 fps while something moves, ~15 fps when idle. Frames are skipped
+    // BEFORE getDelta(), so dt still spans the real elapsed time and every
+    // dt-based decay/speed stays correct at the lower rate.
+    let lastPaintMs = -1e9;
+    const androidFrameMs = () => {
+      const busy = (vrm && motion.gesture) || (bubble && bubble.classList.contains('show')) ||
+        (voice && !voice.paused && !voice.ended);
+      return busy ? 1000 / 30 : 1000 / 15;
+    };
+    renderer.setAnimationLoop((t) => {
+      if (ANDROID) {
+        const budget = androidFrameMs();
+        if (t - lastPaintMs < budget - 2) return;
+        lastPaintMs = t;
+      }
       const dt = clock.getDelta();
       // size-changed rule (scale.js): re-frame BEFORE this frame renders,
       // whatever the native resize event did or did not do yet.
@@ -4891,6 +4924,45 @@ import { solveHopLegs } from './js/legs.js';
       audioClock.sample(audioCtx.currentTime, performance.now());
       bubblePlacement(T());  // follows her head while she talks (cheap: only when shown)
     });
+
+    // ── Android pane extras (docs/ANDROID.md A3; the flag off → nothing runs) ──
+    if (ANDROID) {
+      // Page-reported fps: the device gate asks "what does the page actually
+      // run at". Count rendered frames, POST a compact report every ~5 s;
+      // the app logs it (tag Riko.avatar).
+      let fpsFrames = 0, fpsAt = performance.now();
+      setInterval(() => {
+        const now = performance.now();
+        const fps = Math.round(((framesRendered - fpsFrames) * 1000) / (now - fpsAt));
+        fpsFrames = framesRendered; fpsAt = now;
+        fetch('/control/fps', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fps }),
+        }).catch(() => {});
+      }, 5000);
+      // Still-portrait fallback: once per attached body, after it settles,
+      // POST a small PNG of the canvas (a fresh render() right before the
+      // readback — preserveDrawingBuffer stays OFF in this mode). The app
+      // caches it per persona; if the live view ever dies (renderer gone /
+      // model won't fit), the pane shows this instead of her name.
+      let snapFor = null;
+      setInterval(() => {
+        if (!vrm || !attachedKey || snapFor === attachedKey || framesRendered < 30) return;
+        snapFor = attachedKey;
+        try {
+          renderer.render(scene, camera);
+          const w = 224;
+          const h = Math.max(1, Math.round(w * (viewH() / Math.max(1, viewW()))));
+          const c = document.createElement('canvas');
+          c.width = w; c.height = h;
+          c.getContext('2d').drawImage(renderer.domElement, 0, 0, w, h);
+          fetch('/control/snapshot', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ persona: attachedKey, png: c.toDataURL('image/png') }),
+          }).catch(() => {});
+        } catch (e) { /* snapshot is best-effort */ }
+      }, 2000);
+    }
   </script>
 </body>
 </html>

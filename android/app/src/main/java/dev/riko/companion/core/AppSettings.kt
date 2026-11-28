@@ -67,6 +67,12 @@ class AppSettings(private val store: KeyValueStore) {
         get() = store.getString(KEY_LAST_CONNECTION, "")
         set(v) = store.putString(KEY_LAST_CONNECTION, v)
 
+    /** A3: why the avatar pane fell back ("" = live / nothing to say).
+     *  Shown under Settings > Avatar. Internal string, never a secret. */
+    var avatarStatus: String
+        get() = store.getString(KEY_AVATAR_STATUS, "")
+        set(v) = store.putString(KEY_AVATAR_STATUS, v)
+
     companion object {
         const val KEY_HUB_URL = "hub_url"
         const val KEY_DEVICE_NAME = "device_name"
@@ -82,6 +88,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_PIN_HASH = "pin_hash"
         const val KEY_CLIENT_ID = "client_id"
         const val KEY_LAST_CONNECTION = "last_connection"
+        const val KEY_AVATAR_STATUS = "avatar_status"
 
         const val DEFAULT_DEVICE_NAME = "Echo Show"
         const val DEFAULT_FOLLOW_UP_SECONDS = 12

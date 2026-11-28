@@ -204,6 +204,61 @@ abstract class KioskLayoutTestBase {
             }
         }
     }
+
+    /**
+     * A3 layout contract (docs/ANDROID.md): the pane is gone at side=off,
+     * sits left/right at avatar_width_pct of the screen otherwise, and hosts
+     * the WebView container + still-portrait + name panel fallback ladder.
+     */
+    @Test
+    fun avatarPaneOffLeftRightKeepsLayoutContract() {
+        blankSettings()
+        Riko.settings.avatarSide = "off"
+        ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                forceLayout(activity)
+                assertEquals(
+                    "side=off must hide the pane",
+                    View.GONE, activity.findViewById<View>(R.id.avatarPane).visibility,
+                )
+            }
+        }
+        for (side in listOf("left", "right")) {
+            Riko.settings.avatarSide = side
+            ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    forceLayout(activity)
+                    val pane = activity.findViewById<View>(R.id.avatarPane)
+                    val row = activity.findViewById<ViewGroup>(R.id.contentRow)
+                    assertEquals("side=$side must show the pane", View.VISIBLE, pane.visibility)
+                    assertEquals(
+                        "side=$side pane position",
+                        if (side == "right") 1 else 0,
+                        row.indexOfChild(pane),
+                    )
+                    val expected = activity.resources.displayMetrics.widthPixels *
+                        Riko.settings.avatarWidthPct / 100
+                    assertEquals(
+                        "pane width must be avatar_width_pct of the screen",
+                        expected.toDouble(), pane.measuredWidth.toDouble(), 2.0,
+                    )
+                    // A3 fallback ladder pieces, before any persona arrives:
+                    assertNotNull(activity.findViewById<View>(R.id.avatarWebHost))
+                    assertNotNull(activity.findViewById<View>(R.id.avatarPortrait))
+                    assertEquals(
+                        "name panel carries the pane until she loads",
+                        View.VISIBLE,
+                        activity.findViewById<View>(R.id.avatarNamePanel).visibility,
+                    )
+                    assertEquals(
+                        "no WebView before a persona/hub",
+                        View.GONE,
+                        activity.findViewById<View>(R.id.avatarWebHost).visibility,
+                    )
+                }
+            }
+        }
+    }
 }
 
 /** The owner's device: Echo Show 5 1st gen — 960x480 landscape, ~mdpi. */

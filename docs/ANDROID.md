@@ -141,6 +141,22 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
 - The page talks to its host through the same HTTP routes `riko/viewer.py` serves (`/next`, `/control/…`,
   audio root, avatar file…). A3 implements the needed subset in-app (loopback server or a JS bridge —
   the child decides after reading `riko/viewer.py` and the page's fetches) and documents it here.
+- **Seam decision (A3, implemented):** the page's contract is POST-heavy (`/say`, `/done`, `/control/*`,
+  JSON bodies; `shouldInterceptRequest` cannot see POST bodies), so `WebViewAssetLoader` alone cannot
+  carry it. The app instead runs `avatar/ViewerServer.kt`: a tiny HTTP/1.1 server bound to
+  `127.0.0.1:0` (random port) inside the app process that serves the copied assets and replicates
+  viewer.py's routes byte-compatible: `GET /` (the page), static files under the asset root,
+  `GET /settings` (the pane geometry + persona as `INIT_FIT_KEY` settings), `GET /avatar.vrm?v=id:ver`
+  (503 until cached), `GET /audio/<name>` (only app-staged clips), `GET /animations.json`,
+  `GET /next?r=1` (`{events, audio}`, popped once, `r` marks the AUDIO-ready gate), `POST /say`,
+  `POST /done?clip=<name>` (viewer.py tolerance: unparseable body = plain `ended`; a `clip` from a
+  replaced/stopped clip is ignored), and `POST /control/<cmd>` (`body-capabilities` reaches the app,
+  everything else answers `{ok:true}`). Per-launch token: WebView loads `/?android=1&t=<token>` once;
+  the response sets an `rtk` cookie and every later request (fetch + audio element) must present the
+  token (cookie or `?t=`) or it gets 401 — nothing else on the device can drive the pane. Path
+  traversal outside the asset/audio roots is refused (404). Clip completion is synchronous:
+  `KioskSession` blocks on `playClip()` exactly like the desktop's play_audio blocks the worker, so
+  push-to-talk stays held while she speaks.
 - Android mode: `?android=1` (or the existing desktop flag set) = fixed framing, no zoom/scroll gestures,
   no roam/walk, no touch-limb grab in phase 1 (pats may come later), device pixel ratio capped at 1, frame
   rate capped (30, 20 when idle), and morph-target pruning for low RAM. The active persona's VRM is
@@ -149,8 +165,14 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   amplitude envelope — A3 decides from the page code).
 - Memory gate on the real device: total PSS of the app (`dumpsys meminfo dev.riko.companion`) and the
   WebView renderer under 350 MB with the owner's active avatar; if a model cannot fit, the pane shows the
-  persona's still portrait instead (rendered once on the PC side, or the hub's avatar thumbnail if one
-  exists) and says why in Settings.
+  persona's still portrait instead and says why in Settings. A3 decisions by measurement: textures are
+  downscaled page-side before GPU upload (`?texmax=`, default 512 px on Android — the vendored loader
+  resizes on the CPU thread), morph targets are pruned to the 12 visemes + the blendshapes the
+  director/animations use, and the still portrait is captured by the page itself (one fresh render +
+  canvas `drawImage`/`toDataURL` after the body settles, POSTed to `/control/snapshot` into app files) — so a
+  model that loads but renders too slowly for this device still leaves a good portrait behind. The pane
+  state machine is LIVE → (load timeout / renderer crash) PORTRAIT → NAME; a WebView renderer crash
+  (`onRenderProcessGone`) never kills the app: the pane recreates the WebView once, then falls back.
 
 ### Photo frame page (A4)
 

@@ -30,6 +30,9 @@
     <string name="page_more">More</string>
     <string name="page_more_body">More pages coming.\n\nDashboards, the photo frame and widgets arrive in later rounds (docs/ANDROID.md A4–A6).</string>
     <string name="avatar_frame_hint">avatar</string>
+    <string name="avatar_portrait_desc">Still portrait of the active persona</string>
+    <string name="pref_avatar_status_title">Avatar pane</string>
+    <string name="pref_avatar_status_live">Live (the page shows her)</string>
 
     <!-- Permissions -->
     <string name="mic_rationale">Riko needs the microphone so you can hold the button and talk to her.</string>

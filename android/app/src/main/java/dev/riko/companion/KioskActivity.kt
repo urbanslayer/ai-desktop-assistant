@@ -14,8 +14,11 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.viewpager2.widget.ViewPager2
 import dev.riko.companion.audio.MicRecorder
+import dev.riko.companion.avatar.AvatarPane
+import dev.riko.companion.core.AppSettings
 import dev.riko.companion.core.PinHash
 import dev.riko.companion.databinding.ActivityKioskBinding
+import dev.riko.companion.hub.HubClient
 import dev.riko.companion.kiosk.KioskLockdown
 import dev.riko.companion.pages.PageHost
 import dev.riko.companion.pages.PageRegistry
@@ -41,6 +44,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     private var personaName = ""
 
     @Volatile
+    private var personaId = ""
+
+    @Volatile
+    private var personaVersion = "0"
+
+    var avatarView: AvatarPane? = null
+        private set
+
+    @Volatile
     private var connection = ""
 
     @Volatile
@@ -60,6 +72,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         }
 
         setupPager()
+        setupAvatarPane()
         applyAvatarPane()
         wireBottomStrip()
         binding.gearBtn.setOnClickListener { openSettingsFromLongPress() }
@@ -88,6 +101,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
 
     override fun onDestroy() {
         session.stop()
+        avatarView?.release()
+        avatarView = null
         Riko.player.stop()
         super.onDestroy()
     }
@@ -196,20 +211,48 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
 
     private class PageVH(view: View) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view)
 
-    // ── avatar pane (placeholder content; A3 swaps it) ──────
+    // ── avatar pane (A3: the shared client page in ONE WebView) ──
+
+    private fun setupAvatarPane() {
+        avatarView = AvatarPane(
+            applicationContext,
+            AvatarPane.Views(
+                binding.avatarPane,
+                binding.avatarNamePanel,
+                binding.avatarPersonaName,
+                binding.avatarPortrait,
+                binding.avatarWebHost,
+            ),
+            object : AvatarPane.Bridge {
+                override fun hubConfigured(): Boolean = Riko.settings.hubUrl.isNotEmpty()
+                override fun hub(): HubClient =
+                    HubClient(Riko.settings.hubUrl) { Riko.secure.hubKey }
+
+                override fun onBodyChanged(actions: List<String>, expressions: List<String>) {
+                    // the hub prompt learns her real gesture library on the
+                    // next registration (docs/API.md body field)
+                    session.refreshNow()
+                }
+
+                override fun onSayFromPage(text: String) = session.sayFromPage(text)
+            },
+        )
+        avatarView?.setPersona(personaId, personaVersion, personaName)
+    }
 
     private fun applyAvatarPane() {
         val side = Riko.settings.avatarSide
         val pane = binding.avatarPane
         val row = binding.contentRow
-        if (side == dev.riko.companion.core.AppSettings.AVATAR_OFF) {
+        if (side == AppSettings.AVATAR_OFF) {
             pane.visibility = View.GONE
+            avatarView?.onSideChanged(AppSettings.AVATAR_OFF)
             return
         }
         pane.visibility = View.VISIBLE
-        if (row.indexOfChild(pane) != (if (side == dev.riko.companion.core.AppSettings.AVATAR_RIGHT) 1 else 0)) {
+        if (row.indexOfChild(pane) != (if (side == AppSettings.AVATAR_RIGHT) 1 else 0)) {
             row.removeView(pane)
-            row.addView(pane, if (side == dev.riko.companion.core.AppSettings.AVATAR_RIGHT) 1 else 0)
+            row.addView(pane, if (side == AppSettings.AVATAR_RIGHT) 1 else 0)
         }
         // Pane width = avatar_width_pct of the screen (layout contract).
         val pct = Riko.settings.avatarWidthPct
@@ -218,6 +261,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         lp.width = width * pct / 100
         pane.layoutParams = lp
         binding.avatarPersonaName.text = personaName.ifEmpty { getString(R.string.avatar_frame_hint) }
+        avatarView?.onSideChanged(side)
     }
 
     // ── bottom strip: bubble, chip, hold-to-talk ────────────
@@ -347,8 +391,16 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
 
     override fun onPersona(name: String, personaId: String) {
         personaName = name
+        this.personaId = personaId
         personaListeners.toList().forEach { it(name) }
         binding.avatarPersonaName.text = name.ifEmpty { getString(R.string.avatar_frame_hint) }
+        avatarView?.setPersona(personaId, personaVersion, name)
+    }
+
+    /** A3: avatar_version arrives with the state refresh (docs/ANDROID.md). */
+    override fun onPersonaVersion(version: Int) {
+        personaVersion = version.toString()
+        avatarView?.setPersona(personaId, personaVersion, personaName)
     }
 
     override fun onConnection(state: String) {

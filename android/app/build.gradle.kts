@@ -85,6 +85,42 @@ val exportApks by tasks.registering(Copy::class) {
     includeEmptyDirs = false
 }
 
+// A3 (docs/ANDROID.md): the avatar pane hosts the SAME page as the desktop —
+// copy client/ into the assets at build time (gitignored; never duplicated
+// in git) under "page/", the subset the WebView needs, and fail the build if
+// an entry file is missing so a broken copy can never ship silently.
+val copyClientPage by tasks.registering(Sync::class) {
+    val clientDir = rootProject.layout.projectDirectory.dir("../client")
+    from(clientDir.dir("js")) {
+        include("*.js")
+        into("js")
+    }
+    from(clientDir.dir("vendor")) { into("vendor") }
+    from(clientDir.file("index.html")) { into("") }
+    into(layout.projectDirectory.dir("src/main/assets/page"))
+    inputs.dir(clientDir.dir("js"))
+    inputs.dir(clientDir.dir("vendor"))
+    inputs.file(clientDir.file("index.html"))
+    doLast {
+        val page = layout.projectDirectory.dir("src/main/assets/page").asFile
+        listOf(
+            "index.html",
+            "js/voice_gate.js",
+            "vendor/three/build/three.module.js",
+            "vendor/three-vrm/three-vrm.module.min.js",
+        ).forEach { rel ->
+            val f = File(page, rel)
+            if (!f.isFile || f.length() == 0L) {
+                throw GradleException("client page copy incomplete: page/$rel missing")
+            }
+        }
+    }
+}
+
+tasks.matching {
+    it.name == "preBuild" || it.name == "preDebugBuild" || it.name == "preReleaseBuild"
+}.configureEach { dependsOn(copyClientPage) }
+
 tasks.matching { it.name == "assembleDebug" || it.name == "assembleRelease" }
     .configureEach { finalizedBy(exportApks) }
 
@@ -97,3 +133,6 @@ tasks.withType(Test::class).configureEach {
         systemProperty("riko.probe.key", project.findProperty("probeKey")?.toString() ?: "")
     }
 }
+
+// AvatarAssetsTest checks the copied page, so every test run needs it first.
+tasks.withType(Test::class).configureEach { dependsOn(copyClientPage) }
