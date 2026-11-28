@@ -2,7 +2,7 @@
 // no DOM, no three. Run: cd client && /usr/bin/node --test js/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pruneMorphs, packedMorphBytes } from './morphprune.js';
+import { pruneMorphs, packedMorphBytes, shareIdenticalGeometries } from './morphprune.js';
 
 // ── fixtures ───────────────────────────────────────────────────────────────
 
@@ -303,4 +303,60 @@ test('out-of-range bind index stays a no-op', () => {
 test('pruneMorphs survives an expression-less / scene-less input', () => {
   assert.equal(pruneMorphs(null).morphsBefore, 0);
   assert.equal(pruneMorphs({}).morphsBefore, 0);
+});
+
+test('shareIdenticalGeometries re-points content-identical duplicates (Android dedupe)', () => {
+  const gA = makeGeometry(4, 3);
+  const gB = makeGeometry(4, 3);          // identical CONTENT, different object
+  const gC = makeGeometry(4, 2);          // different morph count
+  const mA = makeMesh('body_a', gA);
+  const mB = makeMesh('body_b', gB);
+  const mC = makeMesh('body_c', gC);
+  const root = makeRoot([mA, mB, mC]);
+  const n = shareIdenticalGeometries(root);
+  assert.equal(n, 1);
+  assert.equal(mB.geometry, gA);
+  assert.equal(mA.geometry, gA);
+  assert.equal(mC.geometry, gC);          // not identical -> untouched
+  assert.equal(shareIdenticalGeometries(null), 0);
+});
+
+test('keepPreset drops whole expression families (Android pane budget)', () => {
+  const g = makeGeometry(4, 4);
+  const m = makeMesh('face', g);
+  const pAA = makePreset('aa');
+  pAA.addBind(makeBind([m], 0, 1));
+  const pBlink = makePreset('blink');
+  pBlink.addBind(makeBind([m], 1, 1));
+  const pAngry = makePreset('angry');
+  pAngry.addBind(makeBind([m], 2, 1));
+  const pSad = makePreset('sad');
+  pSad.addBind(makeBind([m], 3, 1));
+  const vrm = makeVRM([m], [pAA, pBlink, pAngry, pSad]);
+  const keptAA = g.morphAttributes.position[0];
+  const keptBlink = g.morphAttributes.position[1];
+
+  const stats = pruneMorphs(vrm, {
+    maxTextureSize: 8192,
+    keepPreset: (n) => /^(aa|ih|ou|ee|oh|blink|blink_lid|happy)$/i.test(String(n || '')),
+  });
+  assert.equal(stats.binds, 2);            // angry/sad binds dropped
+  assert.equal(stats.morphsAfter, 2);
+  assert.deepEqual(g.morphAttributes.position, [keptAA, keptBlink]);
+  assert.equal(pAA.binds[0].index, 0);
+  assert.equal(pBlink.binds[0].index, 1);
+  // dropped presets remap to -1 => setting them is a silent no-op, no crash
+  assert.equal(pAngry.binds[0].index, -1);
+  m.morphTargetInfluences = [0, 0];
+  pAngry.binds[0].applyWeight(1);
+  assert.deepEqual(m.morphTargetInfluences, [0, 0]);
+  // no filter => every bound preset kept (desktop path unchanged)
+  const vrm2 = (() => {
+    const g2 = makeGeometry(4, 4);
+    const m2 = makeMesh('face', g2);
+    const a = makePreset('aa'); a.addBind(makeBind([m2], 0, 1));
+    const b = makePreset('angry'); b.addBind(makeBind([m2], 1, 1));
+    return { scene: makeRoot([m2]), expressionManager: { expressions: [a, b] } };
+  })();
+  assert.equal(pruneMorphs(vrm2, { maxTextureSize: 8192 }).morphsAfter, 2);
 });

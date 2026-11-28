@@ -86,6 +86,14 @@ class ViewerServer(private val host: ViewerHost) {
     private var currentClipUrl: String? = null
     private var doneReason: String? = null
 
+    /** logcat breadcrumbs; plain unit tests have no android.util.Log — swallow. */
+    private inline fun dbg(msg: String) {
+        try {
+            android.util.Log.d("Riko.viewer", msg)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun start() {
         pool.execute {
             while (running.get()) {
@@ -255,6 +263,7 @@ class ViewerServer(private val host: ViewerHost) {
         val cookieOk = headers["cookie"]?.split(';', ';')
             ?.map { it.trim() }?.any { it == "rtk=$token" } == true
         val tokenOk = cookieOk || queryToken == token
+        dbg("$method ${path.take(80)} auth=$tokenOk")
         // Hand the WebView its cookie on the URL-tokened first request only:
         // every later request then authenticates as same-origin traffic.
         val cookie = if (queryToken == token) "rtk=$token; Path=/" else null
@@ -294,14 +303,11 @@ class ViewerServer(private val host: ViewerHost) {
                     else send(out, 200, "audio/wav", bytes, cookie)
                 }
                 else -> {
-                    val p = path.removePrefix("/")
-                    val bytes = if (p.isEmpty() || p == "index.html") {
-                        host.readStatic("index.html")
-                    } else if (!p.contains("..")) {
-                        host.readStatic(p)
-                    } else {
-                        null
+                    val p = when (val raw = path.removePrefix("/")) {
+                        "", "/" -> "index.html"
+                        else -> raw
                     }
+                    val bytes = if (!p.contains("..")) host.readStatic(p) else null
                     if (bytes == null) send(out, 404, "text/plain", "not found".toByteArray(), cookie)
                     else send(out, 200, mimeFor(p), bytes, cookie)
                 }
@@ -372,6 +378,7 @@ class ViewerServer(private val host: ViewerHost) {
         sb.append("\r\n")
         out.write(sb.toString().toByteArray())
         out.write(body)
+        dbg("→ $status ${contentType.substringBefore(';')} ${body.size}B")
     }
 
     companion object {

@@ -92,9 +92,52 @@ function makeMorphBind(primitives, index, weight) {
  * harness use `geometries[i].keptOld[newIndex] === oldIndex` to prove that a
  * pruned influence vector maps back to exactly the unpruned one.
  */
+/**
+ * Android pane memory budget (docs/ANDROID.md A3): PMX-converted rigs ship
+ * the SAME full-body geometry duplicated once per material slot; three.js
+ * keys morph textures by geometry, so every duplicate carries its own packed
+ * morph texture (23x the same ~10 MB). Meshes whose geometry is
+ * content-identical (same attributes, index, morph targets) are re-pointed
+ * at one canonical geometry so the GPU morph/attribute cost collapses to
+ * one copy. Content signature (not object identity) because GLTFLoader may
+ * clone attributes per primitive. Returns the number of meshes re-pointed.
+ */
+export function shareIdenticalGeometries(root) {
+  if (!root || typeof root.traverse !== 'function') return 0;
+  const hash = (arr) => {
+    if (!arr || !arr.length) return '-';
+    let h = 0;
+    const n = arr.length;
+    for (let i = 0; i < 12 && i < n; i++) h = (h * 31 + Math.round(arr[i] * 1000)) | 0;
+    for (let i = Math.max(0, n - 12); i < n; i++) h = (h * 31 + Math.round(arr[i] * 1000)) | 0;
+    return n + ':' + (h >>> 0);
+  };
+  const sigOf = (g) => {
+    const attrs = Object.keys(g.attributes || {}).sort()
+      .map((k) => k + '=' + hash(g.attributes[k] && g.attributes[k].array)).join(';');
+    const morphs = Object.keys(g.morphAttributes || {}).sort()
+      .map((k) => k + '=' + (g.morphAttributes[k] || [])
+        .map((a) => hash(a && a.array)).join('+')).join(';');
+    return [attrs, morphs, g.morphTargetsRelative ? 1 : 0,
+      (g.index && g.index.count) || 0, hash(g.index && g.index.array)].join('#');
+  };
+  const bySig = new Map();
+  const swaps = [];
+  root.traverse((o) => {
+    if (!o || !o.isMesh || !o.geometry || !o.geometry.attributes
+        || !o.geometry.attributes.position) return;
+    const sig = sigOf(o.geometry);
+    const e = bySig.get(sig);
+    if (!e) bySig.set(sig, o.geometry);
+    else if (e !== o.geometry) swaps.push([o, e]);
+  });
+  for (const [mesh, geom] of swaps) mesh.geometry = geom;
+  return swaps.length;
+}
+
 export function pruneMorphs(vrm, opts = {}) {
   const {
-    enabled = true, dropNormals = false, maxTextureSize = 2048,
+    enabled = true, dropNormals = false, maxTextureSize = 2048, keepPreset = null,
   } = opts;
   const stats = {
     enabled, dropNormals, presets: 0, binds: 0, meshes: 0,
@@ -113,8 +156,13 @@ export function pruneMorphs(vrm, opts = {}) {
   const bindsByPreset = [];
   for (const preset of presets) {
     const binds = (preset && (preset.binds || preset._binds)) || [];
-    const morphBinds = binds.filter((b) => b && Array.isArray(b.primitives)
+    let morphBinds = binds.filter((b) => b && Array.isArray(b.primitives)
                                        && Number.isFinite(b.index));
+    // Android pane (docs/ANDROID.md A3): keepPreset drops whole expression
+    // families (everything except visemes/blink) so the packed morph
+    // texture — this device's dominant GPU cost — shrinks further. The
+    // dropped expressions become silent no-ops on that page only.
+    if (keepPreset && !keepPreset(preset && preset.expressionName)) morphBinds = [];
     bindsByPreset.push({ preset, morphBinds, all: binds });
     stats.presets++;
     stats.binds += morphBinds.length;
@@ -215,10 +263,13 @@ export function pruneMorphs(vrm, opts = {}) {
   // geometry (one index space) -> assign in place. When they disagree after
   // remapping, split the bind into per-geometry binds with equal semantics.
   if (enabled) {
-    for (const { preset, morphBinds, all } of bindsByPreset) {
+    for (const { preset, all } of bindsByPreset) {
       const groups = new Map();
       let changed = false;
-      for (const b of morphBinds) {
+      // iterate ALL morph binds (also keepPreset-dropped ones): every bind
+      // must end up remapped or -1, never pointing at a stale old index.
+      for (const b of all) {
+        if (!b || !Array.isArray(b.primitives) || !Number.isFinite(b.index)) continue;
         const byGeo = new Map();
         for (const p of b.primitives) {
           const info = geoInfo.get(p.geometry);

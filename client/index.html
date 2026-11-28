@@ -180,7 +180,7 @@ import { solveHopLegs } from './js/legs.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
              planContextRestore, avatarUrlFor, capTextureImages,
              armFetchBodyGuard } from './js/release.js';
-    import { pruneMorphs, packedMorphBytes } from './js/morphprune.js';
+    import { pruneMorphs, packedMorphBytes, shareIdenticalGeometries } from './js/morphprune.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
@@ -514,10 +514,16 @@ import { solveHopLegs } from './js/legs.js';
       // reach the GPU and never inflate the packed texture three keeps for
       // the whole session. Runs on EVERY attach (startup, persona switch,
       // context-restore re-load) because each loads a fresh, unpruned model.
+      window.__rikoDedupe = ANDROID ? shareIdenticalGeometries(vrm.scene) : 0;
       window.__rikoPruneStats = pruneMorphs(vrm, {
         enabled: PRUNE_MORPHS,
         dropNormals: DROP_MORPH_NORMALS,
         maxTextureSize: renderer.capabilities.maxTextureSize,
+        // 1 GB devices (docs/ANDROID.md A3): lip-sync + blink is the honest
+        // minimum; emotion presets cost ~3x more packed morph texture here.
+        keepPreset: ANDROID
+          ? (n) => /^(aa|ih|ou|ee|oh|blink|blink_lid|blink_l|blink_r|happy)$/i.test(String(n || ''))
+          : null,
       });
       // geometry identity for the expression QA round-trip (kept OUT of the
       // stats object: geometries are circular and must not be serialized):
@@ -4935,9 +4941,21 @@ import { solveHopLegs } from './js/legs.js';
         const now = performance.now();
         const fps = Math.round(((framesRendered - fpsFrames) * 1000) / (now - fpsAt));
         fpsFrames = framesRendered; fpsAt = now;
+        let extra = {};
+        try {
+          if (window.__rikoMemQA) {
+            const q = window.__rikoMemQA();
+            extra = { dedupe: window.__rikoDedupe || 0,
+                      gpuMorphMB: Math.round((q.gpuMorphBytes || 0) / 104857.6) / 10,
+                      gpuTexMB: Math.round((q.gpuTexBytes || 0) / 104857.6) / 10,
+                      morphCount: q.morphCount, prune: q.prune,
+                      textures: q.rendererInfo && q.rendererInfo.textures,
+                      jsHeapMB: q.jsHeap ? Math.round(q.jsHeap.used / 104857.6) / 10 : null };
+          }
+        } catch (e) { /* probe is best-effort */ }
         fetch('/control/fps', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fps }),
+          body: JSON.stringify({ fps, ...extra }),
         }).catch(() => {});
       }, 5000);
       // Still-portrait fallback: once per attached body, after it settles,

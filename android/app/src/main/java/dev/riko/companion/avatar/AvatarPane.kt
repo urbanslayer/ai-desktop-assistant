@@ -1,18 +1,24 @@
 package dev.riko.companion.avatar
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Build
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -298,6 +304,22 @@ class AvatarPane(
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
             setBackgroundColor(Color.TRANSPARENT) // the pane's frame drawable shows around her
             webViewClient = object : WebViewClient() {
+                override fun onReceivedError(
+                    view: WebView,
+                    req: WebResourceRequest,
+                    error: WebResourceError,
+                ) {
+                    Log.w(TAG, "page load error ${error.errorCode} ${error.description} ${req.url}")
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView,
+                    req: WebResourceRequest,
+                    resp: WebResourceResponse,
+                ) {
+                    Log.w(TAG, "page http ${resp.statusCode} ${req.url}")
+                }
+
                 override fun onRenderProcessGone(
                     view: WebView,
                     detail: RenderProcessGoneDetail,
@@ -307,7 +329,12 @@ class AvatarPane(
                     return true // we handle it — do NOT let the system kill the app
                 }
             }
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                    Log.i("Riko.page", "${msg.message()} [${msg.messageLevel()}] ${msg.sourceId()}:${msg.lineNumber()}")
+                    return true
+                }
+            }
         }
         views.webHost.addView(web)
         views.webHost.visibility = View.VISIBLE
@@ -319,6 +346,7 @@ class AvatarPane(
         val s = server ?: return
         createWebView()
         pageLoadedFor = "$personaId:$personaVersion"
+        Log.i(TAG, "loading pane page (vrm=${avatarFile?.name ?: "pending"})")
         web?.loadUrl(s.pageUrl())
     }
 
@@ -336,6 +364,7 @@ class AvatarPane(
     }
 
     private fun destroyWebView() {
+        main.removeCallbacks(budgetCheck)
         web?.let { w ->
             runCatching { w.stopLoading() }
             views.webHost.removeView(w)
@@ -346,9 +375,42 @@ class AvatarPane(
     }
 
     /** Fallback: still portrait for this persona, else the name panel. */
+    // ── memory budget (docs/ANDROID.md A3 device gate) ─────────────────────
+    // One-shot PSS check a minute after the page goes live: if this app plus
+    // its WebView renderer together blow the 350 MB gate, the pane falls back
+    // to the still portrait and Settings explains why. Small rigs stay live.
+    private val budgetCheck = Runnable { checkMemoryBudget() }
+
+    private fun checkMemoryBudget() {
+        if (state != State.LIVE) return
+        val own = Debug.getMemoryInfo(null).totalPss
+        var renderer = -1
+        try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            for (p in am.runningAppProcesses ?: emptyList()) {
+                if (!p.processName.contains("sandboxed", ignoreCase = true)) continue
+                val info = am.getProcessMemoryInfo(intArrayOf(p.pid))
+                info?.firstOrNull()?.let { renderer = (renderer).coerceAtLeast(it.totalPss) }
+                info?.close()
+            }
+        } catch (e: Throwable) {
+            Log.d(TAG, "renderer pss probe failed: ${e.message}")
+        }
+        // Renderer PSS is not always readable from the app (isolated uid);
+        // budget the typical sandboxed renderer footprint when it isn't.
+        val totalKb = own + if (renderer >= 0) renderer else 100_000
+        Log.i(TAG, "memory budget check: app=${own / 1024}MB renderer=" +
+            (if (renderer >= 0) "${renderer / 1024}MB" else "n/a(100MB est)") +
+            " total=${totalKb / 1024}MB")
+        if (totalKb > PSS_BUDGET_KB) {
+            fallback("avatar needs ${totalKb / 1024} MB, over the ${PSS_BUDGET_KB / 1024} MB budget on this device")
+        }
+    }
+
     private fun fallback(reason: String) {
         main.post {
             if (state == State.OFF) return@post
+            main.removeCallbacks(budgetCheck)
             destroyWebView()
             val shot = portraitFileFor(personaId)
             val bitmap = if (shot.isFile) BitmapFactory.decodeFile(shot.absolutePath) else null
@@ -430,7 +492,14 @@ class AvatarPane(
             JSONObject().put("ok", true)
         }
         "fps" -> {
-            Log.i(TAG, "page fps=${body.optInt("fps")}")
+            Log.i(TAG, "page fps=${body.optInt("fps")}" +
+                " gpuMorphMB=${body.opt("gpuMorphMB")}" +
+                " dedupe=${body.opt("dedupe")}" +
+                " gpuTexMB=${body.opt("gpuTexMB")}" +
+                " morphCount=${body.opt("morphCount")}" +
+                " jsHeapMB=${body.opt("jsHeapMB")}" +
+                " textures=${body.opt("textures")}" +
+                " prune=${body.optJSONObject("prune")?.let { "${it.opt("morphsBefore")}->${it.opt("morphsAfter")} packed=${(it.optLong("packedBytesAfter") / 1048576)}MB" }}")
             JSONObject().put("ok", true)
         }
         else -> JSONObject().put("ok", true) // avatar-scale/walk/touch/music: fixed pane, no-ops
@@ -454,6 +523,7 @@ class AvatarPane(
                 if (state != State.LOADING) return@post
                 state = State.LIVE
                 main.removeCallbacks(watchdog)
+                main.postDelayed(budgetCheck, BUDGET_CHECK_DELAY_MS)
                 Riko.settings.avatarStatus = ""
                 Log.i(TAG, "avatar pane live (voiceReady=$ready)")
             }
@@ -468,6 +538,9 @@ class AvatarPane(
         const val TAG = "Riko.avatar"
         private const val AppOff = "off"
         private const val LOAD_TIMEOUT_MS = 90_000L
+        // docs/ANDROID.md A3 device gate: app + WebView renderer PSS budget
+        private const val PSS_BUDGET_KB = 350_000
+        private const val BUDGET_CHECK_DELAY_MS = 60_000L
 
         fun JSONArray?.toStringList(): List<String> {
             if (this == null) return emptyList()

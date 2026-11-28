@@ -107,6 +107,18 @@ class ViewerServerTest {
     }
 
     @Test
+    fun rootServesThePageAsHtml() {
+        server.start()
+        val conn = URL("http://127.0.0.1:${server.port}/?t=${server.token}").openConnection()
+            as HttpURLConnection
+        assertEquals(200, conn.responseCode)
+        assertTrue(
+            "Chromium refuses to render a page it can't see as HTML",
+            conn.contentType.orEmpty().startsWith("text/html"),
+        )
+    }
+
+    @Test
     fun pathTraversalAndMissingStaticsRefuse() {
         server.start()
         assertEquals(404, req("GET", "/../secret.txt?t=${server.token}").first)
