@@ -63,7 +63,15 @@ DEFAULT_BACKEND = "pulseaudio"          # PipeWire serves the PulseAudio protoco
 BACKEND_ALIASES = {"pipewire": "pulseaudio", "pipewire-pulse": "pulseaudio"}
 DEFAULT_DUCK_FRACTION = 0.15            # player volume while she speaks
 OUTPUT_RING = 20                        # spotifyd output lines kept for errors
-MPRIS_PLAYERS = ("spotifyd", "spotify")   # duck-worthy names, in order
+MPRIS_PLAYERS = ("spotifyd", "spotify", "tidal-hifi")
+#     ^ duck-worthy bus names, in order. Names are the players' OWN MPRIS
+#     service names (fixed in their source — spotifyd's export, Spotify's
+#     client, tidal-hifi's mpris-service `name:`), never user-visible
+#     application.name strings. tidal-hifi (docs/ANDROID.md round T3): its
+#     MPRIS Volume is read-write and bridged to the web player in both
+#     directions (9.0.1 mprisService.ts), so duck + exact-restore work like
+#     the others; the local-PLAYING check below keeps a TIDAL Connect
+#     session played from a phone on a remote speaker unducked.
 MPRIS_SELF = "riko"                       # org.mpris.MediaPlayer2.riko = OUR
 #     own export (riko/music/mpris.py): never a duck target — Soloist's WS
 #     volume ducking already handles her player, and ducking the advertised

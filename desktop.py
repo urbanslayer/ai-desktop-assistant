@@ -55,6 +55,7 @@ from riko.music import oauth_local as music_oauth
 from riko.music import mpris as music_mpris
 from riko.music import soloist as music_soloist
 from riko.music import spotifyd as music_spotifyd
+from riko.music import tidal_hifi as music_tidal
 from riko.session import Session
 
 APP_ID = "riko"  # Wayland app_id / X11 class; window rules match on these
@@ -1800,6 +1801,20 @@ def main():
     except Exception as e:  # noqa: BLE001 — read-aloud off must not kill the app
         reading_svc = None
         print(f"[desktop] read-aloud unavailable ({e})", flush=True)
+    # TIDAL on this PC (docs/ANDROID.md round T3): tidal_play_local plays
+    # through the owner's installed TIDAL Hi-Fi app over its local API
+    # (play-by-id). build_pack also feeds the Music phase below — ONE api
+    # instance for tool + duck. Nothing is launched or contacted at
+    # startup: the app is only touched when the tool actually runs.
+    tidal_pack = None
+    try:
+        tidal_pack = music_tidal.build_pack(cfg)
+        if tidal_pack is not None:
+            music_tidal.install(tidal_pack, runtime=runtime, sense=sense,
+                                bridge=browser)
+    except Exception as e:  # noqa: BLE001 — TIDAL off must not kill the app
+        tidal_pack = None
+        print(f"[desktop] TIDAL Hi-Fi unavailable ({e})", flush=True)
     hub_client.start_state_poller()  # notice switches made from the web page or another PC
     session.follow_hub_events()  # hub-fired timer replies reach her like normal turns (docs/TIMERS.md D)
     session.greet_on_start()  # she says hello once when the page is ready (desktop.greet_on_start)
@@ -2566,12 +2581,29 @@ def main():
         music_duck = music_soloist.CompositeDuck(
             music_soloist.SoloistDuck(_duck_fraction, ws=music_player.ws),
             music_spotifyd.MprisDuck(_duck_fraction))
-    if music_player.mode != "off":
+    if music_player.mode == "off" and tidal_pack is not None:
+        # TIDAL Hi-Fi under her voice with desktop.music off (nothing was
+        # wired above): MPRIS when the app exports one — its Volume is
+        # READ-WRITE and bridged to the web player (9.0.1 source) — else
+        # the API duck (PUT /player/volume, exact restore). One player, one
+        # duck owner, always.
+        music_duck = (music_spotifyd.MprisDuck(music_cfg.get(
+            "duck_volume", music_spotifyd.DEFAULT_DUCK_FRACTION))
+            if tidal_pack.app_cfg.get("mpris") else tidal_pack.duck)
+    elif music_player.mode != "off" and tidal_pack is not None \
+            and not tidal_pack.app_cfg.get("mpris"):
+        # the app's MPRIS is off in its OWN settings: the MprisDuck above
+        # cannot see it — chain the API duck next to the music duck
+        # (different players; MprisDuck already covers tidal-hifi when
+        # the app exports MPRIS — never a second duck for it)
+        music_duck = music_tidal.DuckChain(music_duck, tidal_pack.duck)
+    if music_player.mode != "off" or tidal_pack is not None:
         session.on_speak = music_duck.on_speak
         # shutdown with a live duck (she was mid-line when the app closed):
         # restore before the player dies, else the dip is baked into the
         # Connect session and the next playback starts quiet.
         app.aboutToQuit.connect(music_duck.restore_now)
+    if music_player.mode != "off":
         music_listener = music_oauth.OAuthListener(
             hub_client.get(), port=music_cfg.get("oauth_port",
                                                  music_oauth.DEFAULT_PORT))
