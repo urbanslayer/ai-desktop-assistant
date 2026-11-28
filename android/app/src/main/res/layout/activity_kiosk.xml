@@ -113,6 +113,19 @@
         android:gravity="center"
         android:orientation="horizontal" />
 
+    <!-- A5 presence debug line (Settings > Presence > debug): state, fps,
+         motion score, away countdown. Gone unless enabled. -->
+    <TextView
+        android:id="@+id/presenceDebug"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:fontFamily="monospace"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:textColor="#80FFFFFF"
+        android:textSize="10sp"
+        android:visibility="gone" />
+
     <!-- Bottom strip: her last line, the listening chip, the big mic button.
          Mic ≥ 96 dp: the Show's touchscreen is slow (docs/ANDROID.md). -->
     <LinearLayout

@@ -69,6 +69,36 @@ class AppSettings(private val store: KeyValueStore) {
         get() = store.getString(KEY_PIN_HASH, "")
         set(v) = store.putString(KEY_PIN_HASH, v)
 
+    // ── Presence (A5) ───────────────────────────────────────
+    /** Settings > Presence camera on/off. Off = presence off: dashboard
+     *  stays up, camera released, touch/voice only (docs/ANDROID.md). */
+    var presenceCameraOn: Boolean
+        get() = store.getBoolean(KEY_PRESENCE_CAMERA, true)
+        set(v) = store.putBoolean(KEY_PRESENCE_CAMERA, v)
+    /** Quiet period before the photo frame becomes the idle screen.
+     *  Minimum 1 minute so the behaviour can also be watched live. */
+    var presenceAwayMinutes: Int
+        get() = store.getInt(KEY_PRESENCE_AWAY_MIN, DEFAULT_PRESENCE_AWAY_MIN)
+        set(v) = store.putInt(KEY_PRESENCE_AWAY_MIN, v.coerceIn(1, 240))
+    /** Wake greets at most once per this window (0 = always greet). */
+    var presenceGreetCooldownMinutes: Int
+        get() = store.getInt(KEY_PRESENCE_COOLDOWN, DEFAULT_PRESENCE_COOLDOWN)
+        set(v) = store.putInt(KEY_PRESENCE_COOLDOWN, v.coerceIn(0, 720))
+    /** MotionDetector sensitivity 0..1 (low light gets a bigger floor). */
+    var presenceSensitivity: Float
+        get() = store.getString(KEY_PRESENCE_SENS, "")
+            .toFloatOrNull()?.coerceIn(0f, 1f) ?: DEFAULT_PRESENCE_SENSITIVITY
+        set(v) = store.putString(KEY_PRESENCE_SENS, v.coerceIn(0f, 1f).toString())
+    /** Debug line: state + fps + score, small text over the bottom strip. */
+    var presenceDebugLine: Boolean
+        get() = store.getBoolean(KEY_PRESENCE_DEBUG, false)
+        set(v) = store.putBoolean(KEY_PRESENCE_DEBUG, v)
+    /** Wall-clock ms of the last greeting (startup or wake), survives
+     *  restarts — the cooldown must outlive an app restart (docs A5). */
+    var presenceLastGreetingMs: Long
+        get() = store.getString(KEY_PRESENCE_LAST_GREET, "").toLongOrNull() ?: 0L
+        set(v) = store.putString(KEY_PRESENCE_LAST_GREET, v.toString())
+
     // ── Identity ────────────────────────────────────────────
     /** Stable registration id, `android-<8 hex>`, minted on first start. */
     var clientId: String
@@ -105,6 +135,16 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_CLIENT_ID = "client_id"
         const val KEY_LAST_CONNECTION = "last_connection"
         const val KEY_AVATAR_STATUS = "avatar_status"
+        const val KEY_PRESENCE_CAMERA = "presence_camera_on"
+        const val KEY_PRESENCE_AWAY_MIN = "presence_away_minutes"
+        const val KEY_PRESENCE_COOLDOWN = "presence_greet_cooldown_minutes"
+        const val KEY_PRESENCE_SENS = "presence_sensitivity"
+        const val KEY_PRESENCE_DEBUG = "presence_debug_line"
+        const val KEY_PRESENCE_LAST_GREET = "presence_last_greeting_ms"
+
+        const val DEFAULT_PRESENCE_AWAY_MIN = 5
+        const val DEFAULT_PRESENCE_COOLDOWN = 60
+        const val DEFAULT_PRESENCE_SENSITIVITY = 0.5f
 
         const val DEFAULT_DEVICE_NAME = "Echo Show"
         const val DEFAULT_FOLLOW_UP_SECONDS = 12

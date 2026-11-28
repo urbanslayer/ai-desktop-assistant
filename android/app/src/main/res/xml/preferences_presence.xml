@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A5 presence (docs/ANDROID.md "Presence"). Rows are persistent="false":
+     PresenceFragment owns the presence_* keys through AppSettings. The
+     night window is SHARED with the photo frame (frame_night_*) on purpose. -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <SwitchPreferenceCompat
+        android:key="presence_camera_on"
+        android:persistent="false"
+        android:title="@string/pref_presence_camera_title" />
+
+    <ListPreference
+        android:key="presence_away_minutes"
+        android:persistent="false"
+        android:title="@string/pref_presence_away_title"
+        android:entries="@array/presence_away_entries"
+        android:entryValues="@array/presence_away_values" />
+
+    <ListPreference
+        android:key="presence_greet_cooldown_minutes"
+        android:persistent="false"
+        android:title="@string/pref_presence_cooldown_title"
+        android:entries="@array/presence_cooldown_entries"
+        android:entryValues="@array/presence_cooldown_values" />
+
+    <ListPreference
+        android:key="presence_sensitivity"
+        android:persistent="false"
+        android:title="@string/pref_presence_sens_title"
+        android:entries="@array/presence_sens_entries"
+        android:entryValues="@array/presence_sens_values" />
+
+    <Preference
+        android:key="presence_night_hours"
+        android:selectable="false"
+        android:title="@string/pref_presence_night_title"
+        android:summary="@string/pref_presence_night_summary" />
+
+    <SwitchPreferenceCompat
+        android:key="presence_debug_line"
+        android:persistent="false"
+        android:title="@string/pref_presence_debug_title" />
+</PreferenceScreen>

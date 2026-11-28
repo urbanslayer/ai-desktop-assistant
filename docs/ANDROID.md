@@ -259,6 +259,12 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
 > steady, `lowMemory=false`, `rendererDeaths=0`, no lmkd kill, no A3
 > MemoryRule fallback (RGB_565 + inSampleSize + current/next-only budget).
 > Item 0 (avatar column reaching the chip row) is in the same branch.
+> **SMB follow-up (branch `android/a5`):** fetch+cache+decode moved fully
+> into `Dispatchers.IO` (the jcifs socket read on Main was the reported
+> black screen), `Riko.frame` logs, failure status after 3 consecutive
+> misses with backoff, and source rebuild on any config change (password
+> epoch counter). Device-verified against the owner's SMB share: 123 photos
+> listed, load/decode on the IO thread, crossfading, zero failures.
 
 Port of PhotoFrame (local folder via SAF, Nextcloud public share via WebDAV, SMB via jcifs-ng, recursive
 to 8 levels, EXIF orientation, crossfade, interval, shuffle, the three scaling modes, rotation-aware,
@@ -267,6 +273,33 @@ Settings section. It is a normal page AND the idle screen (below). PhotoFrame's 
 boot receiver are not ported (the kiosk shell owns those).
 
 ### Presence (A5)
+
+> **Status 2026-11-28: done on branch `android/a5`.** Pure `PresenceState`
+> (injected clock, effect lists) + `MotionDetector`/`PresenceAnalyzer`
+> (downsampled Y-plane, ≤4 fps, scalar verdicts only — privacy surface
+> asserted by reflection test) + `PresenceManager` (thread-free shell;
+> `CameraPort` seam with a fake that fails on any foreign open/close) +
+> `Camera2Presence`. **Deviation: plain Camera2 instead of CameraX** — the
+> one-YUV-stream use case needs none of the lifecycle graph, CameraX would
+> add ~2 MB APK, and Camera2 hands over the raw Y plane directly. Night
+> decision: presence **reuses the photo frame's `frame_night_*` window** —
+> one shared window, never two that can disagree; the Settings row says so
+> (the shared window is gated by the frame's night-hours switch, default
+> hours 23–07 but off until enabled — the away path was device-verified at
+> 23:30, the night overlay by unit tests only).
+> Shutter closed (Show slider / dark flat stream) is detected as a sticky
+> covered verdict → one-time "Camera covered" chip + touch/voice-only
+> presence (dark frames never counted as permanent absence; a continuing
+> dark stream re-triggers nothing). Device (Show, real HAL): 320×240
+> streams continuously (an `acquireLatestImage`-style drain stalled
+> delivery after ~3 frames on this HAL — the canonical oldest-first drain
+> is the fix), delivery clamped to the lowest advertised fps range,
+> analyzer thread 2.5–4.7 % of one core
+> (≤5 % target), app PSS ~146 MB + 30 MB swap, MemAvailable ~255 MB, no
+> crash/lmkd across 7+ min incl. two settings open/close camera
+> release-reopen cycles; away (1-min test setting) → frame full screen,
+> touch wake → dashboard with no hub greeting (cooldown respected,
+> last-greeting persisted in prefs). 237 unit tests green.
 
 - CameraX `ImageAnalysis` (front camera, ~320×240, ≤ 4 fps, luminance only) → frame-difference motion
   score with an adaptive threshold; optional face check later (no GMS, so a bundled detector only).
@@ -387,7 +420,7 @@ Two layers, each with the least code that does its job:
 | A2 | Always listen (Silero VAD) + wake-word mode phase 1 (name gate port) + mic-muted detection | done, merged 2026-11-28 (device soak: mic thread 14% of a core, no crash) |
 | A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | done, merged 2026-11-28 (Furina has no mouth presets in her VRM) |
 | A4 | Photo frame page (PhotoFrame port) | done 2026-11-28 on branch `android/a4` (page + local/WebDAV/SMB sources, cache, night blanking, Settings section; device-verified on the Show, PSS flat ~340 MB with avatar + frame cycling) |
-| A5 | Presence (camera) + idle/night/greet state machine | planned |
+| A5 | Presence (camera) + idle/night/greet state machine | done 2026-11-28 on branch `android/a5` (pure state machine + Y-plane frame-diff analyzer ≤4 fps on plain Camera2 — no CameraX; away→frame idle screen, greet cooldown, shutter chip; device-verified on the Show, analyzer 2.5–4.7 % of one core) |
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |

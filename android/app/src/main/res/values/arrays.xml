@@ -51,4 +51,29 @@
         <item>16</item><item>17</item><item>18</item><item>19</item>
         <item>20</item><item>21</item><item>22</item><item>23</item>
     </string-array>
+
+    <!-- Presence (A5) -->
+    <string-array name="presence_away_entries">
+        <item>1 minute</item><item>2 minutes</item><item>3 minutes</item>
+        <item>5 minutes</item><item>10 minutes</item><item>15 minutes</item>
+        <item>30 minutes</item><item>60 minutes</item>
+    </string-array>
+    <string-array name="presence_away_values">
+        <item>1</item><item>2</item><item>3</item><item>5</item>
+        <item>10</item><item>15</item><item>30</item><item>60</item>
+    </string-array>
+    <string-array name="presence_cooldown_entries">
+        <item>always greet</item><item>5 minutes</item><item>15 minutes</item>
+        <item>30 minutes</item><item>1 hour</item><item>3 hours</item><item>6 hours</item>
+    </string-array>
+    <string-array name="presence_cooldown_values">
+        <item>0</item><item>5</item><item>15</item><item>30</item>
+        <item>60</item><item>180</item><item>360</item>
+    </string-array>
+    <string-array name="presence_sens_entries">
+        <item>Low (night noise friendly)</item><item>Normal</item><item>High</item>
+    </string-array>
+    <string-array name="presence_sens_values">
+        <item>0.3</item><item>0.5</item><item>0.7</item>
+    </string-array>
 </resources>

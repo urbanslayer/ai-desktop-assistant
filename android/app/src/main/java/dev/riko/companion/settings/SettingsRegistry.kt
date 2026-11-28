@@ -38,6 +38,10 @@ object SettingsRegistry {
             { FrameFragment() },
         ),
         SectionSpec(
+            "presence", R.string.cat_presence, R.string.pref_presence_summary,
+            { PresenceFragment() },
+        ),
+        SectionSpec(
             "kiosk", R.string.cat_kiosk, R.string.pref_keep_screen_on_title,
             { KioskFragment() },
         ),

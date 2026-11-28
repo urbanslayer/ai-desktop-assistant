@@ -59,6 +59,10 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         fun onConnection(state: String) // online | offline | unauthorized | ""
         fun onBusy(busy: Boolean)       // she is thinking/speaking: hold the mic
 
+        /** A5: the startup greeting just played — presence starts its
+         *  greet cooldown from now (persisted). */
+        fun onGreetingShown() {}
+
         /** A3: avatar_version of the active persona (drives the pane cache key). */
         fun onPersonaVersion(version: Int) {}
 
@@ -255,6 +259,29 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         val persona = activePersona ?: return
         if (persona.id.isEmpty()) return
         ProcessOnce.greeted = true
+        // A5 presence: the startup greeting starts the greet cooldown too.
+        post { ui.onGreetingShown() }
+        playGreeting(client, persona)
+    }
+
+    /**
+     * A5 wake greeting (presence): replay the greeting line + voice once the
+     * shell's cooldown allowed it — the cooldown decision lives in the
+     * presence state machine, this only plays what greetIfNeeded plays.
+     */
+    fun greetNow() {
+        io {
+            val persona = activePersona ?: return@io
+            if (persona.id.isEmpty()) return@io
+            try {
+                playGreeting(hub(), persona)
+            } catch (e: Exception) {
+                /* hub down: the wake still happened visually */
+            }
+        }
+    }
+
+    private suspend fun playGreeting(client: HubClient, persona: Persona) {
         post { if (persona.greeting.isNotEmpty()) ui.onBubble(persona.greeting) }
         try {
             val bytes = client.greetingAudio(persona.id, persona.voiceVersion)
