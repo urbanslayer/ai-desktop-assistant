@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import dev.riko.companion.R
 import dev.riko.companion.databinding.PageHomeBinding
 import dev.riko.companion.databinding.PageMoreBinding
@@ -32,24 +33,30 @@ interface PageHost {
 /**
  * One swipeable page. Later rounds add a page by adding its own package plus
  * ONE line in [PageRegistry] (docs/ANDROID.md Architecture).
+ *
+ * [factory] receives the pager's RecyclerView [ViewGroup] as parent and MUST
+ * inflate with `attachToRoot = false`: inflating with a null parent drops the
+ * XML root's LayoutParams and ViewPager2 then kills the process on attach
+ * ("Pages must fill the whole ViewPager2 (use match_parent)"). The adapter
+ * also forces MATCH_PARENT as a second line of defence.
  */
 data class PageSpec(
     val id: String,
     val title: String,
-    val factory: (Context, PageHost) -> View,
+    val factory: (Context, PageHost, ViewGroup) -> View,
 )
 
 object PageRegistry {
     val pages: List<PageSpec> = listOf(
-        PageSpec("home", "Home") { ctx, host -> HomePage.create(ctx, host) },
-        PageSpec("more", "More") { ctx, _ -> MorePage.create(ctx) },
+        PageSpec("home", "Home") { ctx, host, parent -> HomePage.create(ctx, host, parent) },
+        PageSpec("more", "More") { ctx, _, parent -> MorePage.create(ctx, parent) },
     )
 }
 
 /** Home: big clock + date, the persona's name, the hub connection state. */
 object HomePage {
-    fun create(context: Context, host: PageHost): View {
-        val b = PageHomeBinding.inflate(LayoutInflater.from(context))
+    fun create(context: Context, host: PageHost, parent: ViewGroup): View {
+        val b = PageHomeBinding.inflate(LayoutInflater.from(context), parent, false)
         tickClock(b)
 
         // Long-press 1.5 s on the clock (docs/ANDROID.md: a slow touch panel
@@ -136,6 +143,6 @@ object HomePage {
 
 /** A1 placeholder page: proves swiping + the dots work. */
 object MorePage {
-    fun create(context: Context): View =
-        PageMoreBinding.inflate(LayoutInflater.from(context)).root
+    fun create(context: Context, parent: ViewGroup): View =
+        PageMoreBinding.inflate(LayoutInflater.from(context), parent, false).root
 }

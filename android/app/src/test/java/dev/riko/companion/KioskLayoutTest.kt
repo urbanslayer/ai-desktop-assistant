@@ -1,0 +1,215 @@
+package dev.riko.companion
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.recyclerview.widget.RecyclerView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import androidx.viewpager2.widget.ViewPager2
+import dev.riko.companion.pages.PageRegistry
+import dev.riko.companion.settings.SettingsActivity
+import dev.riko.companion.settings.SettingsRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/**
+ * Regression tests for the A1 device crash (Echo Show 5, every launch):
+ * `IllegalStateException: Pages must fill the whole ViewPager2` — pages were
+ * inflated with a null parent, so their RecyclerView LayoutParams defaulted
+ * to WRAP_CONTENT and ViewPager2 threw on attach. The existing unit suite
+ * never laid out the real activity, so nothing caught it.
+ *
+ * These launch KioskActivity for real, force a measure/layout pass, swipe
+ * every registered page, and walk every Settings section.
+ */
+@RunWith(RobolectricTestRunner::class)
+abstract class KioskLayoutTestBase {
+
+    /** First-launch state: blank hub URL, no keys, no PIN. */
+    protected fun blankSettings() {
+        Riko.settings.hubUrl = ""
+        Riko.settings.asrUrl = ""
+        Riko.settings.pinHash = ""
+    }
+
+    /** Robolectric does not lay out windows on its own — drive it manually. */
+    protected fun forceLayout(activity: Activity) {
+        val dm = activity.resources.displayMetrics
+        val specW = View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.EXACTLY)
+        val specH = View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.EXACTLY)
+        val decor = activity.window.decorView
+        decor.measure(specW, specH)
+        decor.layout(0, 0, dm.widthPixels, dm.heightPixels)
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun pagerOf(activity: Activity): ViewPager2 =
+        activity.findViewById(R.id.pager)
+
+    /** The pager's internal RecyclerView (ViewPager2's only direct child). */
+    private fun pagerRv(pager: ViewPager2): RecyclerView =
+        pager.getChildAt(0) as RecyclerView
+
+    /** Every attached page must fill the pager: MATCH_PARENT params + size. */
+    private fun assertPageFillsPager(pager: ViewPager2, position: Int) {
+        val rv = pagerRv(pager)
+        assertTrue("page $position: no child attached", rv.childCount > 0)
+        for (i in 0 until rv.childCount) {
+            val page = rv.getChildAt(i)
+            val lp = page.layoutParams
+            assertNotNull("page $position: null LayoutParams", lp)
+            assertEquals(
+                "page $position: width must be MATCH_PARENT (ViewPager2 crash)",
+                ViewGroup.LayoutParams.MATCH_PARENT, lp!!.width,
+            )
+            assertEquals(
+                "page $position: height must be MATCH_PARENT (ViewPager2 crash)",
+                ViewGroup.LayoutParams.MATCH_PARENT, lp.height,
+            )
+        }
+    }
+
+    /** Launch with mic permission state [granted], laid out, swiping all pages. */
+    private fun launchKioskSwipeAllPages(granted: Boolean) {
+        if (granted) {
+            shadowOf(
+                ApplicationProvider.getApplicationContext<android.app.Application>(),
+            ).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        }
+        ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                forceLayout(activity)
+                val pager = pagerOf(activity)
+                assertEquals(
+                    "adapter item count must match PageRegistry",
+                    PageRegistry.pages.size, pager.adapter!!.itemCount,
+                )
+                assertPageFillsPager(pager, 0)
+                assertEquals(pager.measuredWidth, pagerRv(pager).getChildAt(0).measuredWidth)
+                // Swipe to EVERY registered page, layout after each jump.
+                for (pos in 1 until PageRegistry.pages.size) {
+                    pager.setCurrentItem(pos, false)
+                    forceLayout(activity)
+                    assertEquals(
+                        "pager must have settled on page $pos",
+                        pos, pager.currentItem,
+                    )
+                    assertPageFillsPager(pager, pos)
+                    assertEquals(
+                        "page $pos must fill the pager width",
+                        pager.measuredWidth, pagerRv(pager).getChildAt(0).measuredWidth,
+                    )
+                }
+                // And back to page 0, like the owner swiping back on the device.
+                pager.setCurrentItem(0, false)
+                forceLayout(activity)
+                assertPageFillsPager(pager, 0)
+            }
+        }
+    }
+
+    @Test
+    fun firstLaunchBlankSettingsLaysOutAndSwipesEveryPage() {
+        blankSettings()
+        // Robolectric grants nothing by default: also covers the
+        // missing-RECORD_AUDIO request path on first launch.
+        launchKioskSwipeAllPages(granted = false)
+    }
+
+    @Test
+    fun launchWithMicPermissionDoesNotCrash() {
+        blankSettings()
+        launchKioskSwipeAllPages(granted = true)
+    }
+
+    @Test
+    fun hubUrlSetButUnreachableDoesNotCrashAndPagesStillFill() {
+        blankSettings()
+        // Port 1 on loopback: connection refused fast → the offline path of
+        // the probe/greeting/events loop runs on real IO threads, no server.
+        Riko.settings.hubUrl = "http://127.0.0.1:1"
+        ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                forceLayout(activity)
+                assertPageFillsPager(pagerOf(activity), 0)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+        }
+    }
+
+    @Test
+    fun longPressOnClockWithNoPinOpensSettings() {
+        blankSettings()
+        ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                forceLayout(activity)
+                activity.openSettingsFromLongPress()
+                val started = shadowOf(activity).nextStartedActivity
+                assertNotNull("no PIN set → Settings must start directly", started)
+                assertEquals(
+                    SettingsActivity::class.java.name,
+                    started.component?.className,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun settingsActivityOpensEverySection() {
+        blankSettings()
+        ActivityScenario.launch(SettingsActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                forceLayout(activity)
+                for (spec in SettingsRegistry.sections) {
+                    activity.openSection(spec)
+                    activity.supportFragmentManager.executePendingTransactions()
+                    forceLayout(activity)
+                    val fragment = activity.supportFragmentManager
+                        .findFragmentById(R.id.settingsContainer)
+                    assertNotNull("section ${spec.id} did not attach a fragment", fragment)
+                    assertTrue(
+                        "section ${spec.id} view not laid out",
+                        fragment!!.view!!.width > 0 ||
+                            fragment.view!!.measuredWidth > 0,
+                    )
+                    activity.onBackPressed() // pop back to root
+                    forceLayout(activity)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun micPermissionGrantedStateIsReflected() {
+        blankSettings()
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
+        ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                assertEquals(
+                    PackageManager.PERMISSION_GRANTED,
+                    activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO),
+                )
+                forceLayout(activity)
+            }
+        }
+    }
+}
+
+/** The owner's device: Echo Show 5 1st gen — 960x480 landscape, ~mdpi. */
+@Config(qualifiers = "w960dp-h480dp-land-mdpi")
+class KioskLayoutEchoShowTest : KioskLayoutTestBase()
+
+/** A normal phone, portrait, for the layout contract on other devices. */
+@Config(qualifiers = "w411dp-h891dp-port-xxhdpi")
+class KioskLayoutPhoneTest : KioskLayoutTestBase()

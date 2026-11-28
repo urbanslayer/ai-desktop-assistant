@@ -9,8 +9,12 @@
         <item name="colorAccent">@color/accent</item>
     </style>
 
-    <style name="Theme.Riko.Settings" parent="Theme.AppCompat">
+    <style name="Theme.Riko.Settings" parent="Theme.AppCompat.NoActionBar">
         <item name="android:windowBackground">@color/bg</item>
         <item name="colorAccent">@color/accent</item>
+        <!-- SettingsActivity installs its own Toolbar (a decor action bar
+             would throw), and PreferenceFragmentCompat crashes without
+             preferenceTheme. Both found by the Robolectric tests. -->
+        <item name="preferenceTheme">@style/PreferenceThemeOverlay</item>
     </style>
 </resources>
