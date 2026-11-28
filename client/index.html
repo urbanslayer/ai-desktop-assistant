@@ -180,7 +180,7 @@ import { solveHopLegs } from './js/legs.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
              planContextRestore, avatarUrlFor, capTextureImages,
              armFetchBodyGuard } from './js/release.js';
-    import { pruneMorphs, packedMorphBytes, shareIdenticalGeometries, estimatePackedBytes, androidKeepPreset } from './js/morphprune.js';
+    import { pruneMorphs, packedMorphBytes, estimatePackedBytes, androidKeepPreset } from './js/morphprune.js';
     import {
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
@@ -516,7 +516,6 @@ import { solveHopLegs } from './js/legs.js';
       // reach the GPU and never inflate the packed texture three keeps for
       // the whole session. Runs on EVERY attach (startup, persona switch,
       // context-restore re-load) because each loads a fresh, unpruned model.
-      window.__rikoDedupe = ANDROID ? shareIdenticalGeometries(vrm.scene) : 0;
       // Android expression mode (docs/ANDROID.md A3, owner review 28 Nov):
       // adaptive, not a blanket minimum — estimate the packed morph texture
       // ALL presets would leave (no mutation) and keep them when it fits
@@ -4960,8 +4959,7 @@ import { solveHopLegs } from './js/legs.js';
         try {
           if (window.__rikoMemQA) {
             const q = window.__rikoMemQA();
-            extra = { dedupe: window.__rikoDedupe || 0,
-                      expr: window.__rikoExprMode, exprAllMB: window.__rikoExprAllMB,
+            extra = { expr: window.__rikoExprMode, exprAllMB: window.__rikoExprAllMB,
                       gpuMorphMB: Math.round((q.gpuMorphBytes || 0) / 104857.6) / 10,
                       gpuTexMB: Math.round((q.gpuTexBytes || 0) / 104857.6) / 10,
                       morphCount: q.morphCount, prune: q.prune,

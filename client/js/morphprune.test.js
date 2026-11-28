@@ -2,7 +2,7 @@
 // no DOM, no three. Run: cd client && /usr/bin/node --test js/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pruneMorphs, packedMorphBytes, shareIdenticalGeometries } from './morphprune.js';
+import { pruneMorphs, packedMorphBytes } from './morphprune.js';
 
 // ── fixtures ───────────────────────────────────────────────────────────────
 
@@ -303,22 +303,6 @@ test('out-of-range bind index stays a no-op', () => {
 test('pruneMorphs survives an expression-less / scene-less input', () => {
   assert.equal(pruneMorphs(null).morphsBefore, 0);
   assert.equal(pruneMorphs({}).morphsBefore, 0);
-});
-
-test('shareIdenticalGeometries re-points content-identical duplicates (Android dedupe)', () => {
-  const gA = makeGeometry(4, 3);
-  const gB = makeGeometry(4, 3);          // identical CONTENT, different object
-  const gC = makeGeometry(4, 2);          // different morph count
-  const mA = makeMesh('body_a', gA);
-  const mB = makeMesh('body_b', gB);
-  const mC = makeMesh('body_c', gC);
-  const root = makeRoot([mA, mB, mC]);
-  const n = shareIdenticalGeometries(root);
-  assert.equal(n, 1);
-  assert.equal(mB.geometry, gA);
-  assert.equal(mA.geometry, gA);
-  assert.equal(mC.geometry, gC);          // not identical -> untouched
-  assert.equal(shareIdenticalGeometries(null), 0);
 });
 
 test('keepPreset drops whole expression families (Android pane budget)', () => {
