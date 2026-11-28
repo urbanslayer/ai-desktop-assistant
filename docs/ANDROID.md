@@ -215,13 +215,33 @@ Two layers, each with the least code that does its job:
   adds them under `environment:` in `hub/compose.yaml`, a write-only status in the web Settings (Tidal
   card like Spotify's: configured / connected), and the user login (PKCE, loopback redirect rules as in
   docs/SPOTIFY_NOTES.md) with the refresh token stored hub-side.
-- **Hub round T1:** `tidal_search` / `music_play(service="tidal")` tools that resolve a query to TIDAL
-  track/album/playlist ids, plus favourites/playlists.
+- **Hub round T1:** `tidal_search(query, kind?)` / `tidal_play(query_or_id, kind?)` tools that resolve a
+  query to TIDAL track/album/playlist ids. `tidal_play` hands the resolved `{kind,id,url,title,artist}`
+  to the client tool `tidal_play_local` on an online client (contract: docs/API.md
+  "TIDAL (docs/ANDROID.md T1)"); if no player is online the tool result says so plainly and carries
+  the link. Favourites/playlists ride the PKCE login (refresh token stored hub-side).
 - **Android round T2:** play the resolved id ON the Show — first try handing it to the installed TIDAL app
   (a `tidal.com/track/<id>` link intent, or `playFromSearch`/`playFromMediaId` on its media session through
   layer 2 — test on the device whether the TIDAL app accepts either from another app); only if neither
   works, embed the TIDAL Android Player SDK (more code, its own login, memory next to the avatar).
   Control and now-playing come free from layer 2 either way.
+- **Verified API facts (reviewer probe + official spec, 2026-11-28):**
+  - Spec: TIDAL OpenAPI v1.10.277 — https://tidal-music.github.io/tidal-api-reference/tidal-api-oas.json
+    (base `https://openapi.tidal.com/v2`; auth `https://auth.tidal.com/v1/oauth2/token`; login
+    `https://login.tidal.com/authorize`).
+  - Client credentials: `POST /v1/oauth2/token`, `Authorization: Basic base64(id:secret)` +
+    `grant_type=client_credentials` → `{access_token, expires_in: 14400, scope: "", token_type:
+    "Bearer"}` (verified live).
+  - Search (verified live): `GET /v2/searchResults?filter[query]=…&countryCode=GB
+    &include=tracks,albums,artists,playlists` (JSON:API: ordered ids in `data[0].relationships.<kind>
+    .data`, objects in `included`; included search items carry NO relationships — artist/album names
+    come from the by-id read). The old `GET /searchResults/<query>` path form is 400
+    `INVALID_RESOURCE_ID`; lowercase `searchresults` is 404.
+  - By-id: `GET /v2/tracks/{id}?countryCode=GB&include=artists,albums` with
+    `Accept: application/vnd.api+json` (verified live). Durations are ISO-8601 (`PT3M28S`).
+  - Login scopes (spec `Authorization_Code_PKCE`): user.read playlists.read collection.read
+    entitlements.read playback search.read. Redirect URI must be registered EXACTLY — the hub uses
+    `http://127.0.0.1:8912/callback` (paste-back fallback, like Spotify's 8911 flow).
 
 ### Later rounds
 
@@ -239,7 +259,7 @@ Two layers, each with the least code that does its job:
 | A4 | Photo frame page (PhotoFrame port) | planned |
 | A5 | Presence (camera) + idle/night/greet state machine | planned |
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
-| T1 | Hub: TIDAL credentials, login, search + play tools | planned (credentials created; go in eve's hub .env) |
+| T1 | Hub: TIDAL credentials, login, search + play tools | done, deploy pending (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
 | A7 | On-device openWakeWord "hey <name>" | planned |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |

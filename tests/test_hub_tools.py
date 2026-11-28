@@ -325,6 +325,7 @@ def test_api_tools_lists_builtins(tmp_path):
                        "spotify_play", "spotify_control", "spotify_now_playing",
                        "spotify_devices", "spotify_transfer",
                        "spotify_like_current", "spotify_playlists",
+                       "tidal_search", "tidal_play",
                        "create_animation", "keep_animation",
                        "delete_animation", "list_animations",
                        "adapt_animation", "reading_list"}  # memory round M, timers round H, weather round, music phase 1, reading round R1

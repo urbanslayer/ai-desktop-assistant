@@ -1357,6 +1357,139 @@ within one idle period, and takes one immediate snapshot on hub start
 (`spotify_hub.wake()` still cuts to the fast poll instantly). Late clients
 catch up with `GET /api/spotify/now-playing`.
 
+## TIDAL (docs/ANDROID.md T1)
+
+The hub owns the **one** TIDAL app connection and only reads the catalogue
++ owns the owner's login — nothing here streams audio: **playback happens
+on a client** (round T2: `tidal_play` hands the resolved id to the client
+tool `tidal_play_local`, and the Echo Show app opens the TIDAL app). The
+app's **Client ID + Client Secret live ONLY in the hub's `.env`** (eve:
+`~/AI/Docker/riko-hub/.env`) as `RIKO_TIDAL_CLIENT_ID` /
+`RIKO_TIDAL_CLIENT_SECRET` — never in hub settings, never in a GET, never
+logged. User tokens live in the store under the write-only key
+`tidal_user_tokens` (mirror of the api_key / spotify_tokens rule).
+
+Catalogue reads use **client credentials** (`POST
+https://auth.tidal.com/v1/oauth2/token`, `Authorization: Basic
+base64(id:secret)`, `grant_type=client_credentials` → `expires_in:
+14400`), cached until expiry − 60 s and re-granted on a 401. Search uses
+the verified current form `GET https://openapi.tidal.com/v2/searchResults
+?filter[query]=…&countryCode=XX&include=tracks,albums,artists,playlists`
+(one `searchResults` resource whose `relationships.<kind>.data` arrays
+carry the ordered hit ids; full objects ride in `included` — JSON:API,
+`Accept: application/vnd.api+json`). The older
+`GET /searchResults/<query>` path form is a 400 `INVALID_RESOURCE_ID`.
+Spec: TIDAL OpenAPI v1.10.277 (tidal-music/tidal-api-reference).
+
+Settings block (GET /api/settings projection `tidal` — schema keys only):
+`{country (default "GB"), auth_url, api_url, login_url, redirect_uri
+(blank = built-in defaults / the loopback redirect below)}`.
+`RIKO_TIDAL_AUTH_URL` / `RIKO_TIDAL_API_URL` / `RIKO_TIDAL_LOGIN_URL`
+override the three hosts (tests point them at the in-repo fake server).
+PUT accepts the same keys; `country` must be two letters (422 otherwise);
+anything named like a secret in the PUT body is ignored. Reset drops
+settings but keeps the tokens (logout drops those). `GET /api/settings`
+also carries `tidal_source` and the full `tidal_status` object below.
+
+Login is Authorization Code + PKCE against `https://login.tidal.com/authorize`
+(docs/SPOTIFY_NOTES.md rules: S256, single-use state handshake, the verifier
+never leaves the hub, loopback redirect, paste-back fallback). **Owner
+one-time (TIDAL developer dashboard): register the redirect URI
+`http://127.0.0.1:8912/callback`** (exact match; 8912 = the TIDAL sibling of
+Spotify's 8911 — the hub is headless on eve, so either the desktop app's
+loopback listener or the Settings-page paste-back finishes the login).
+Scopes (from the spec's `Authorization_Code_PKCE` scheme): `user.read
+playlists.read collection.read entitlements.read playback search.read`.
+
+```bash
+curl -s -H "$AUTH" "$HUB/api/tidal/status"
+# {"configured":true,"connected":true,"connected_as":"owner person",
+#  "country":"GB","missing_scopes":[],"token_expires_at":1762400000.0,
+#  "client_token_cached":true,"quota_backoff_s":0,
+#  "default_redirect_uri":"http://127.0.0.1:8912/callback",
+#  "scopes":["user.read","playlists.read","collection.read",
+#            "entitlements.read","playback","search.read"]}
+# booleans/expiry only — a token string NEVER appears in any GET.
+# connected_as comes from GET /users/{id} (user.read) when the token
+# response carried the user id; "" is honest when it did not.
+
+curl -s -H "$AUTH" -X POST "$HUB/api/tidal/login" -d '{}'
+# {"url":"https://login.tidal.com/authorize?…","state":"…",
+#  "redirect_uri":"http://127.0.0.1:8912/callback","expires_in":600}
+# optional body {"redirect_uri":"http://127.0.0.1:8912/callback"}
+# overrides the configured one (a client's own listener). 409 not configured.
+
+curl -s -H "$AUTH" -X POST "$HUB/api/tidal/callback" -d \
+  '{"code":"…","state":"…","redirect_uri":"http://127.0.0.1:8912/callback"}'
+# from a loopback listener; OR the Settings-page paste-back:
+#   {"paste":"http://127.0.0.1:8912/callback?code=…&state=…"}
+# (a bare code or bare query string also parse). State mismatch or a
+# handshake older than 10 min → 400 before any token exchange. Returns the
+# status object.
+
+curl -s -H "$AUTH" -X POST "$HUB/api/tidal/logout"
+# drop the user tokens; catalogue search keeps working (client credentials).
+
+curl -s -H "$AUTH" "$HUB/api/tidal/search?q=…&kind=track"
+# {"results":[{"kind":"track","id":"251380837","title":"I'M THAT GIRL",
+#   "artists":"Beyoncé","album":"RENAISSANCE","duration_s":208,
+#   "explicit":true,"url":"https://tidal.com/tracks/251380837"}, …≤5]}
+# kind: track|album|playlist|artist (default track). Rows are the compact
+# mapping of the real JSON:API payloads (search hits carry no artist names,
+# so the returned rows are enriched with the by-id read). 409 not
+# configured, 429 inside a TIDAL quota back-off (Retry-After honoured, the
+# hub holds every catalog call back until the window passes), 400 with a
+# plain message for 5xx ("TIDAL is unavailable right now…").
+```
+
+`url` is the sharing link `https://tidal.com/<kind-plural>/<id>` (playlist
+ids are UUIDs). Spoken results never read URLs aloud — the link rides in
+the JSON only (same convention as the spotify_* tools).
+
+### TIDAL tools (hub side)
+
+- `tidal_search(query, kind?)` — risk `read`; returns `{results, line}`.
+- `tidal_play(query_or_id, kind?)` — risk `act`; a bare digits id resolves
+  as track/album/artist, a UUID as playlist; anything else takes the best
+  search hit (alternatives are named in the result). Both tools are LISTED
+  while tools are on but only **OFFERED while configured** (availability =
+  the .env credentials, like the spotify_* tools).
+
+### `tidal_play_local` — client tool contract (round T2, the Android Show)
+
+An app that CAN play TIDAL registers, over the *Client tool channel*
+(see below), a tool named exactly **`tidal_play_local`** (so the model-
+facing name is `android__tidal_play_local`), risk `act`, description e.g.
+"Open this TIDAL item in the TIDAL app on this device", parameters — the
+five fields the hub sends, all strings:
+
+```json
+{"type":"object","properties":{
+  "kind":  {"type":"string","enum":["track","album","playlist","artist"]},
+  "id":    {"type":"string","description":"TIDAL id (digits or playlist UUID)"},
+  "url":   {"type":"string","description":"https://tidal.com/<kind>/<id> sharing link"},
+  "title": {"type":"string"},
+  "artist":{"type":"string","description":"artist names, comma separated (may be empty)"}}}
+```
+
+Registration SHOULD carry `permission_default: "always"` for
+`tidal_play_local` (starting music the owner just asked for is not a
+surprise; an owner-set permission still wins — otherwise the call asks the
+device for approval first). `tidal_play` picks the FIRST online client that
+registered the tool, dispatches `{kind,id,url,title,artist}` and waits for
+the result. Outcomes the model sees (spoken line never contains a URL):
+
+- nobody registered it → `playing:false, player_online:false` + "No TIDAL
+  player is online (the Echo Show app plays TIDAL)" + the `link` field;
+- the client answered ok → `playing:true, player_online:true`;
+- the client refused/failed/timed out → `playing:false,
+  player_online:true` + the plain error.
+
+The client plays by handing `url`/`id` to the installed TIDAL app
+(deep link or media-session `playFromMediaId` — T2 picks the mechanism on
+device); transport and now-playing come from the Show's media session, not
+from these tools.
+
 ## Touch reactions (docs/TOUCH.md)
 
 The owner's mouse touches her on the desktop. The PAGE recognises the
