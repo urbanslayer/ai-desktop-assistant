@@ -656,6 +656,44 @@
         editable here. <b>healthy</b> = the service passed its health check within the last
         minute; she may also be told to try again shortly while its GPU is busy.</p>
     </div>
+    <div class="card">
+      <!-- TIDAL (docs/ANDROID.md T1, docs/API.md "TIDAL"): app Client ID +
+           Secret live in the hub's .env on the server — not editable here.
+           The login is Authorization Code + PKCE; the owner registers the
+           redirect URI below in the TIDAL developer dashboard. Playback
+           happens on a client (the Echo Show app), not on the hub. -->
+      <h2>TIDAL <span class="chip" id="td-status">…</span></h2>
+      <p class="hint">Music catalogue search + login for your TIDAL account.
+        The app credentials are the hub server's env vars
+        <code>RIKO_TIDAL_CLIENT_ID</code> / <code>RIKO_TIDAL_CLIENT_SECRET</code>
+        — not editable here. To connect your account, first register the redirect URI
+        <code>http://127.0.0.1:8912/callback</code> in the TIDAL developer
+        dashboard, then press Connect and finish the login in your browser
+        (paste the final address-bar URL below if the page does not load).
+        Tokens live on the hub and are never shown. Riko plays TIDAL on an
+        online TIDAL player app (the Echo Show app, round T2).</p>
+      <div class="row">
+        <div><label>Catalogue country (2-letter code)</label>
+          <input id="td-country" placeholder="GB" maxlength="2"
+                 autocomplete="off"></div>
+      </div>
+      <div style="margin-top:8px; display:flex; gap:8px; flex-wrap:wrap">
+        <button class="btn primary small" id="tdsave">Save TIDAL settings</button>
+        <button class="btn small" id="tdconnect">Connect TIDAL</button>
+        <button class="btn small" id="tddisconnect" hidden>Disconnect</button>
+      </div>
+      <div id="td-connectbox" hidden>
+        <label style="margin-top:8px">1 — open this URL in your browser and log in to TIDAL:</label>
+        <textarea id="td-url" rows="3" readonly></textarea>
+        <label>2 — after approving, the browser lands on a page that may not load;
+          copy the WHOLE address-bar URL and paste it here:</label>
+        <input id="td-paste" placeholder="http://127.0.0.1:8912/callback?code=…&state=…">
+        <button class="btn primary small" id="tdfinish">Finish connect</button>
+      </div>
+      <p class="hint" id="td-connected-as"></p>
+      <div class="err" id="td-err"></div>
+      <div class="hint" id="td-ok"></div>
+    </div>
   </section>
 
   <!-- ──────────────────────────── chat ── -->
@@ -2092,7 +2130,7 @@ $("keysave").onclick = () => setKey($("hubtoken").value.trim());
 $("hubtoken").addEventListener("keydown", (e) => { if (e.key === "Enter") setKey($("hubtoken").value.trim()); });
 $("keyclear").onclick = () => { $("hubtoken").value = ""; setKey(""); };
 document.querySelectorAll("nav button").forEach((b) =>
-  b.onclick = () => { show(b.dataset.tab); if (b.dataset.tab === "settings") { loadSettings(); loadSpotify(); loadTouch(); } });
+  b.onclick = () => { show(b.dataset.tab); if (b.dataset.tab === "settings") { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); } });
 $("psave").onclick = savePersona;
 $("pcancel").onclick = startCreate;
 $("hpick").onchange = loadHistory;
@@ -2202,6 +2240,71 @@ $("spdevices").onclick = async () => {
       };
     });
   } catch (e) { spErr(e); }
+};
+
+/* ── tidal (docs/ANDROID.md T1, docs/API.md "TIDAL") ────────────────── */
+function tdErr(e) { $("td-ok").textContent = ""; $("td-err").textContent = String(e && e.message || e); }
+function tdOk(m) { $("td-err").textContent = ""; $("td-ok").textContent = m; }
+function renderTidalStatus(st) {
+  const missing = st.missing_scopes || [];
+  $("td-status").textContent = st.connected
+    ? "connected" + (missing.length ? " · needs reconnect" : "")
+      + (st.connected_as ? " · " + st.connected_as : "")
+    : (st.configured ? "not connected" : "not configured (.env)");
+  $("tddisconnect").hidden = !st.connected;
+  $("td-connected-as").textContent = st.connected
+    ? ("Logged in" + (st.connected_as ? " as " + st.connected_as : "")
+       + (missing.length
+          ? " · reconnect to allow playlists/collection (Disconnect, then Connect — missing: " + missing.join(", ") + ")"
+          : "")
+       + (st.quota_backoff_s > 0
+          ? " · TIDAL cooldown ~" + Math.ceil(st.quota_backoff_s) + "s" : ""))
+    : "";
+}
+async function refreshTidalStatus() {
+  try { renderTidalStatus(await api("/api/tidal/status")); } catch (e) { /* hub down */ }
+}
+async function loadTidal() {
+  try {
+    const s = await api("/api/settings");
+    const td = s.tidal || {}, def = ((s.defaults || {}).tidal || {});
+    $("td-country").value = td.country === def.country ? "" : (td.country || "");
+    $("td-country").placeholder = def.country || "GB";
+    await refreshTidalStatus();
+  } catch (e) { tdErr(e); }
+}
+$("tdsave").onclick = async () => {
+  const td = {};
+  if ($("td-country").value.trim()) td.country = $("td-country").value.trim();
+  try {
+    await api("/api/settings", { method: "PUT", json: { tidal: td } });
+    tdOk("TIDAL settings saved.");
+    await loadTidal();
+  } catch (e) { tdErr(e); }
+};
+$("tdconnect").onclick = async () => {
+  try {
+    const info = await api("/api/tidal/login", { method: "POST", json: {} });
+    $("td-url").value = info.url;
+    $("td-paste").value = "";
+    $("td-connectbox").hidden = false;
+    tdOk("Open the URL above; on this PC the desktop app may catch the login by itself.");
+  } catch (e) { tdErr(e); }
+};
+$("tdfinish").onclick = async () => {
+  try {
+    const st = await api("/api/tidal/callback", { method: "POST", json: { paste: $("td-paste").value } });
+    $("td-connectbox").hidden = true;
+    renderTidalStatus(st);
+    tdOk("TIDAL connected.");
+  } catch (e) { tdErr(e); }
+};
+$("tddisconnect").onclick = async () => {
+  try {
+    const st = await api("/api/tidal/logout", { method: "POST" });
+    renderTidalStatus(st);
+    tdOk("TIDAL disconnected — catalogue search still works; Connect again to re-link.");
+  } catch (e) { tdErr(e); }
 };
 
 /* ── touch (docs/TOUCH.md "Settings" card) ───────────────────────────── */
@@ -2455,7 +2558,7 @@ $("oadvsave").onclick = async () => {
 };
 
 startCreate();
-poll().then(() => { loadSettings(); loadSpotify(); loadTouch(); });
+poll().then(() => { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); });
 setInterval(poll, 3000);
 eventsLoop();  // tool progress in the chat box; restarts on tab switch too
 </script>

@@ -50,10 +50,12 @@ try:  # package import (repo root: `from hub.server import create_app`)
                              validate_servers as validate_mcp_servers)
     from .toolloop import run_turn
     from . import spotify as _spotify
+    from . import tidal as _tidal
     from .tools import weather as _weather
     from .tools.memory_tools import build_memory_specs
     from .tools.registry import build_hub_specs, hub_tool_info, permission_for, tools_prompt
     from .tools.spotify_tools import build_spotify_specs
+    from .tools.tidal_tools import build_tidal_specs
     from .tools import timers as _timers
     from .tools import animation_tools as _anim_tools
     from .tools import reading_tools as _reading_tools
@@ -82,11 +84,13 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
                             validate_servers as validate_mcp_servers)
     from toolloop import run_turn  # type: ignore[no-redef]
     import spotify as _spotify  # type: ignore[no-redef]
+    import tidal as _tidal  # type: ignore[no-redef]
     from tools import weather as _weather  # type: ignore[no-redef]
     from tools.memory_tools import build_memory_specs  # type: ignore[no-redef]
     from tools.registry import (build_hub_specs, hub_tool_info,  # type: ignore[no-redef]
                                 permission_for, tools_prompt)
     from tools.spotify_tools import build_spotify_specs  # type: ignore[no-redef]
+    from tools.tidal_tools import build_tidal_specs  # type: ignore[no-redef]
     from tools import timers as _timers  # type: ignore[no-redef]
     from tools import animation_tools as _anim_tools  # type: ignore[no-redef]
     from tools import reading_tools as _reading_tools  # type: ignore[no-redef]
@@ -191,6 +195,18 @@ SPOTIFY_DEFAULTS = {
     "deferred_fallback_s": _spotify.DEFERRED_FALLBACK_S,
 }
 
+# TIDAL (docs/ANDROID.md T1, docs/API.md "TIDAL"): owner-facing settings are
+# just the catalogue country + optional host overrides + the redirect URI;
+# the app Client ID/Secret live in the hub's .env (RIKO_TIDAL_CLIENT_ID /
+# RIKO_TIDAL_CLIENT_SECRET) and NEVER enter the database or any GET.
+TIDAL_SETTINGS_DEFAULTS = {
+    "country": "GB",            # catalogue countryCode for all reads
+    "auth_url": "",             # blank = https://auth.tidal.com/v1
+    "api_url": "",              # blank = https://openapi.tidal.com/v2
+    "login_url": "",            # blank = https://login.tidal.com/authorize
+    "redirect_uri": "",         # blank = http://127.0.0.1:8912/callback
+}
+
 # Seed persona: the system prompt copied from character_config.yaml at build
 # time (the Docker image has no access to that file).
 SEED_PERSONA = {
@@ -248,7 +264,7 @@ _REFUSAL_TOOL_HINTS = {
     "focus": ("focus_window",),
     "window": ("focus_window", "open_app"),
     "timer": ("timer",),
-    "music": ("spotify_play",),
+    "music": ("spotify_play", "tidal_play"),
     "reading": ("read_aloud", "reading_control", "reading_status"),
 }
 
@@ -307,6 +323,7 @@ def create_app(data_dir, api_key: str | None = None,
                timers_defaults: dict | None = None,
                location_defaults: dict | None = None,
                spotify_defaults: dict | None = None,
+               tidal_defaults: dict | None = None,
                homelab_defaults: dict | None = None,
                motion_service=None) -> FastAPI:
     """Build the hub app over `data_dir` (SQLite + avatars live there).
@@ -352,6 +369,7 @@ def create_app(data_dir, api_key: str | None = None,
     timers_defaults = dict(timers_defaults or {})
     location_defaults = dict(location_defaults or {})
     spotify_defaults = dict(spotify_defaults or {})
+    tidal_defaults = dict(tidal_defaults or {})
     app = FastAPI(title="riko-hub", version=HUB_VERSION, docs_url=None, redoc_url=None)
     # one chat turn at a time PER PERSONA (docs/TIMERS.md H): a fired timer
     # waits for its own persona's chat to free without blocking the others
@@ -753,6 +771,47 @@ def create_app(data_dir, api_key: str | None = None,
             return err(409, str(e))
         return err(400, str(e))
 
+    # ── tidal settings + hub (docs/ANDROID.md T1, docs/API.md "TIDAL") ──
+    # One TIDAL app: Client ID/Secret from the hub's .env only (never the
+    # database), user tokens in the write-only store key `tidal_user_tokens`
+    # written by the login flow. /api/tidal/status reports booleans and
+    # expiry only. Catalogue reads run on client credentials; playback is a
+    # CLIENT tool (tidal_play_local, round T2).
+    def stored_tidal() -> dict:
+        saved = dict(store.get_json("tidal", {}))
+        for key in ("auth_url", "api_url", "login_url", "redirect_uri"):
+            if key in saved and not str(saved[key] or "").strip():
+                del saved[key]
+        return saved
+
+    def default_tidal() -> dict:
+        merged = dict(TIDAL_SETTINGS_DEFAULTS)
+        for key in TIDAL_SETTINGS_DEFAULTS:
+            env = str(tidal_defaults.get(key) or "").strip()
+            if env:
+                merged[key] = env
+        return merged
+
+    def tidal_settings() -> dict:
+        merged = default_tidal()
+        saved = stored_tidal()
+        for key in TIDAL_SETTINGS_DEFAULTS:
+            if key in saved:
+                merged[key] = saved[key]
+        return merged
+
+    tidal_hub = _tidal.TidalHub(store, events, tidal_settings,
+                                defaults=tidal_defaults,
+                                on_change=bump_state)
+
+    def tidal_error_response(e: Exception) -> JSONResponse:
+        """Route-side mapping of hub/tidal.py errors (docs/API.md)."""
+        if isinstance(e, _tidal.TidalQuota):
+            return err(429, str(e))
+        if isinstance(e, (_tidal.TidalNotConfigured, _tidal.TidalNotConnected)):
+            return err(409, str(e))
+        return err(400, str(e))
+
     # ── timezone setting (docs/TIMERS.md H) — blank = server TZ ─────────
     def stored_timezone() -> str:
         """Saved IANA zone name, '' when unset (unset = server default)."""
@@ -838,6 +897,9 @@ def create_app(data_dir, api_key: str | None = None,
         saved_spotify = stored_spotify()
         spotify_source = {k: ("saved" if k in saved_spotify else "default")
                           for k in SPOTIFY_DEFAULTS}
+        saved_tidal = stored_tidal()
+        tidal_source = {k: ("saved" if k in saved_tidal else "default")
+                        for k in TIDAL_SETTINGS_DEFAULTS}
         saved_touch = stored_touch()
         touch_source = {k: ("saved" if k in saved_touch else "default")
                         for k in TOUCH_SETTINGS_DEFAULTS}
@@ -868,6 +930,12 @@ def create_app(data_dir, api_key: str | None = None,
             "spotify": spotify_settings(),
             "spotify_source": spotify_source,
             "spotify_connected": spotify_hub.connected(),
+            # TIDAL (docs/ANDROID.md T1): schema keys + status booleans —
+            # the Client ID/Secret live in .env and the user tokens in a
+            # separate store key; neither can ever ride along here
+            "tidal": tidal_settings(),
+            "tidal_source": tidal_source,
+            "tidal_status": tidal_hub.status(),
             # motion service (docs/SELF_ANIMATION.md Round M2): state only —
             # configured/healthy, never the key, never the raw health payload
             "motion": motion.status(),
@@ -886,7 +954,8 @@ def create_app(data_dir, api_key: str | None = None,
                          "switch_phrases": list(_brain.DEFAULT_SWITCH_PHRASES),
                          "timezone": default_timezone(),
                          "location": default_location(),
-                         "spotify": default_spotify()},
+                         "spotify": default_spotify(),
+                         "tidal": default_tidal()},
             "llm_source": source,
             "tts_source": tts_source,
             "tools_source": tools_source,
@@ -1616,6 +1685,11 @@ def create_app(data_dir, api_key: str | None = None,
             # tools are on but only OFFERED once Spotify is configured
             # (ToolSpec.available -> toolloop/tool_prompt filtering).
             hub_specs += build_spotify_specs(spotify_hub, tools_cfg)
+            # TIDAL (docs/ANDROID.md T1): listed while tools are on, only
+            # OFFERED once the app credentials are in the hub's .env;
+            # tidal_play hands off to the client tool tidal_play_local
+            hub_specs += build_tidal_specs(tidal_hub, tools_cfg,
+                                           clients_hub)
             # read-aloud round (docs/READ_ALOUD.md): reading_list reads the
             # hub's own owner-wide bookmark store; the read/session tools
             # live on the desktop client
@@ -3337,6 +3411,34 @@ def create_app(data_dir, api_key: str | None = None,
             store.set_json("spotify", saved_sp)
             if sp.get("enabled"):
                 spotify_hub.wake()   # re-check playback right after enabling
+        if "tidal" in body:
+            # TIDAL (docs/ANDROID.md T1): the card edits the country (and,
+            # for tests/self-hosting, optional host overrides). The Client
+            # ID/Secret are .env-only and NEVER written through here.
+            td = body["tidal"]
+            if not isinstance(td, dict):
+                return err(422, "tidal must be an object")
+            saved_td = stored_tidal()
+            if "country" in td:
+                country = str(td["country"] or "").strip().upper()
+                if not country:
+                    saved_td.pop("country", None)   # blank = default GB
+                elif len(country) != 2 or not country.isalpha():
+                    return err(422, "tidal.country must be a 2-letter "
+                                    "country code (e.g. GB)")
+                else:
+                    saved_td["country"] = country
+            for key in ("auth_url", "api_url", "login_url", "redirect_uri"):
+                if key in td:
+                    value = str(td[key] or "").strip()
+                    if value:
+                        if not value.startswith(("http://", "https://")):
+                            return err(422, f"tidal.{key} must be an "
+                                            "http(s) URL")
+                        saved_td[key] = value[:300]
+                    else:
+                        saved_td.pop(key, None)  # blank = built-in default
+            store.set_json("tidal", saved_td)
         bump_state()
         return settings_response()
 
@@ -3379,16 +3481,19 @@ def create_app(data_dir, api_key: str | None = None,
             changed |= store.del_json("location")
         if body.get("spotify"):
             changed |= store.del_json("spotify")   # tokens survive a reset
+        if body.get("tidal"):
+            changed |= store.del_json("tidal")     # tokens survive a reset
         if not (body.get("llm") or body.get("tts") or body.get("tools")
                 or body.get("memory") or body.get("mcp") or body.get("timers")
                 or body.get("switch_phrases") or body.get("timezone")
                 or body.get("location") or body.get("spotify")
+                or body.get("tidal")
                 or body.get("touch") or body.get("reading")
                 or body.get("animations")):
             return err(422, 'set "llm", "tts", "tools", "memory", "mcp", '
                             '"timers", "touch", "reading", "animations", '
-                            '"switch_phrases", "timezone", '
-                            '"location" and/or "spotify" to true')
+                            '"switch_phrases", "timezone", "location", '
+                            '"spotify" and/or "tidal" to true')
         if changed:
             bump_state()
         return settings_response()
@@ -4004,6 +4109,13 @@ def create_app(data_dir, api_key: str | None = None,
                           "description": s.description,
                           "permission": permission_for(s.name, "hub", s.risk,
                                                        permissions)})
+        # TIDAL (docs/ANDROID.md T1): same listing rules as spotify_*
+        for s in build_tidal_specs(tidal_hub, cfg, clients_hub):
+            tools.append({"name": s.name, "display": s.display, "source": "hub",
+                          "risk": s.risk, "available": s.available,
+                          "description": s.description,
+                          "permission": permission_for(s.name, "hub", s.risk,
+                                                       permissions)})
         return {"tools": tools, "settings": cfg, "defaults": default_tools(),
                 "status": tools_status_response(),
                 # online body set (docs/BODY.md §1): what she can do right now
@@ -4153,6 +4265,73 @@ def create_app(data_dir, api_key: str | None = None,
                     "now_playing": snap}
         except _spotify.SpotifyError as e:
             return spotify_error_response(e)
+
+    # ── TIDAL (docs/ANDROID.md T1, docs/API.md "TIDAL") ──────────────────
+    # Catalogue reads run on client credentials (works while logged out);
+    # the login is Authorization Code + PKCE against login.tidal.com with
+    # the loopback redirect http://127.0.0.1:8912/callback the owner
+    # registers in the TIDAL developer dashboard (paste-back fallback, same
+    # rules as docs/SPOTIFY_NOTES.md). Status = booleans/expiry only.
+    @app.get("/api/tidal/status")
+    def get_tidal_status():
+        """{configured, connected, connected_as, country, missing_scopes,
+        token_expires_at, default_redirect_uri, scopes, ...} — never a
+        token, never the Client Secret."""
+        return tidal_hub.status()
+
+    @app.post("/api/tidal/login")
+    async def post_tidal_login(request: Request):
+        """Start the handshake: {url, state, redirect_uri, expires_in}.
+        Optional body {redirect_uri} overrides the configured one (the
+        desktop app's listener); the PKCE verifier stays on the hub."""
+        body: dict = {}
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        try:
+            return tidal_hub.connect_url(str(body.get("redirect_uri") or ""))
+        except _tidal.TidalError as e:
+            return tidal_error_response(e)
+
+    @app.post("/api/tidal/callback")
+    async def post_tidal_callback(request: Request):
+        """Finish the login: {code, state?, redirect_uri?} from a loopback
+        listener (desktop app / Show) or {paste: <full redirected URL>}
+        pasted on the Settings page. Answers with the new status."""
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object")
+        try:
+            return await run_in_threadpool(tidal_hub.connect, body)
+        except _tidal.TidalError as e:
+            return tidal_error_response(e)
+
+    @app.post("/api/tidal/logout")
+    def post_tidal_logout():
+        """Drop the user tokens (the app credentials stay; Connect again to
+        re-link). Catalogue search keeps working — it needs no login."""
+        return tidal_hub.logout()
+
+    @app.get("/api/tidal/search")
+    async def get_tidal_search(request: Request):
+        """{results: [...compact rows...]} — the Settings page / Show
+        preview of hub/tidal.py search. 409 unconfigured, 429 in a TIDAL
+        quota back-off."""
+        q = str(request.query_params.get("q") or "").strip()
+        if not q:
+            return err(422, "q (what to search) is required")
+        kind = str(request.query_params.get("kind") or "track")
+        try:
+            return {"results": await run_in_threadpool(
+                tidal_hub.search, q, kind, 5)}
+        except _tidal.TidalError as e:
+            return tidal_error_response(e)
 
     @app.post("/api/spotify/deferred/{token}/start")
     async def post_spotify_deferred_start(token: str):
@@ -4726,6 +4905,7 @@ def create_app(data_dir, api_key: str | None = None,
     app.state.store = store
     app.state.events = events          # tests: publish/read the same ring
     app.state.motion = motion          # tests: swap the motion service
+    app.state.tidal_hub = tidal_hub    # tests: drive TIDAL directly (T1)
     app.state.brain = brain
     app.state.mcp = mcp_manager
     app.state.persona_lock_for = persona_lock_for  # tests: hold it to force reason=busy
@@ -4862,6 +5042,17 @@ def main():
         "api_url": os.getenv("RIKO_SPOTIFY_API_URL", ""),
         "start": True,
     }
+    # TIDAL (docs/ANDROID.md T1): RIKO_TIDAL_CLIENT_ID / RIKO_TIDAL_CLIENT_SECRET
+    # are the app credentials from the TIDAL developer dashboard and live ONLY
+    # in the hub's .env (never the database, never a GET). The *_URL overrides
+    # point the three hosts at the in-repo fake server in tests.
+    tidal_defaults = {
+        "client_id": os.getenv("RIKO_TIDAL_CLIENT_ID", ""),
+        "client_secret": os.getenv("RIKO_TIDAL_CLIENT_SECRET", ""),
+        "auth_url": os.getenv("RIKO_TIDAL_AUTH_URL", ""),
+        "api_url": os.getenv("RIKO_TIDAL_API_URL", ""),
+        "login_url": os.getenv("RIKO_TIDAL_LOGIN_URL", ""),
+    }
     # Home Assistant (docs/API.md "Home Assistant via MCP"): RIKO_HA_URL is
     # the HA base URL, RIKO_HA_TOKEN the long-lived access token; both set =
     # the built-in 'homeassistant' MCP server is offered. The token never
@@ -4894,7 +5085,8 @@ def main():
                                       "allow_chaining": os.getenv(
                                           "RIKO_TIMER_ALLOW_CHAINING", "")
                                       .strip().lower() in ("1", "true", "yes", "on")},
-                     spotify_defaults=spotify_defaults)
+                     spotify_defaults=spotify_defaults,
+                     tidal_defaults=tidal_defaults)
     host = os.getenv("RIKO_HUB_HOST", "0.0.0.0")
     port = int(os.getenv("RIKO_HUB_PORT", "8002"))
     print(f"[hub] data={data_dir} llm={llm_defaults['base_url'] or '(not configured)'} "
@@ -4903,6 +5095,7 @@ def main():
           f"homeassistant={'on' if mcp_defaults['ha_url'] and mcp_defaults['ha_token'] else '(off)'} "
           f"homelab={'on' if mcp_defaults['ops_url'] and mcp_defaults['ops_key'] else '(off)'} "
           f"motion={motion_defaults['url'] or '(not configured)'} "
+          f"tidal={'on' if tidal_defaults['client_id'] and tidal_defaults['client_secret'] else '(off)'} "
           f"mcp={'on' if mcp_available() else 'unavailable: mcp package not installed'}")
     uvicorn.run(app, host=host, port=port)
 
