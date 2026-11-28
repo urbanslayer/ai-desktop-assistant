@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A4 photo frame (ported from the owner's PhotoFrame app). Every row is
+     persistent="false": FrameFragment owns persistence (frame_* keys in
+     riko_prefs, passwords in riko_secure) — same rule as all other sections. -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <ListPreference
+        android:key="frame_source"
+        android:persistent="false"
+        android:title="@string/pref_frame_source_title"
+        android:entries="@array/frame_source_entries"
+        android:entryValues="@array/frame_source_values" />
+
+    <!-- Local (SAF) source -->
+    <Preference
+        android:key="frame_local_pick"
+        android:selectable="true"
+        android:title="@string/pref_frame_local_pick_title" />
+
+    <!-- Nextcloud public share -->
+    <EditTextPreference
+        android:key="frame_nc_share_url"
+        android:persistent="false"
+        android:title="@string/pref_frame_nc_url_title" />
+
+    <EditTextPreference
+        android:key="frame_nc_password"
+        android:persistent="false"
+        android:dialogTitle="@string/pref_frame_nc_pass_title"
+        android:title="@string/pref_frame_nc_pass_title" />
+
+    <!-- SMB share -->
+    <EditTextPreference
+        android:key="frame_smb_host"
+        android:persistent="false"
+        android:title="@string/pref_frame_smb_host_title" />
+
+    <EditTextPreference
+        android:key="frame_smb_share"
+        android:persistent="false"
+        android:title="@string/pref_frame_smb_share_title" />
+
+    <EditTextPreference
+        android:key="frame_smb_user"
+        android:persistent="false"
+        android:title="@string/pref_frame_smb_user_title" />
+
+    <EditTextPreference
+        android:key="frame_smb_password"
+        android:persistent="false"
+        android:dialogTitle="@string/pref_frame_smb_pass_title"
+        android:title="@string/pref_frame_smb_pass_title" />
+
+    <Preference
+        android:key="frame_smb_browse"
+        android:selectable="true"
+        android:title="@string/pref_frame_smb_browse_title" />
+
+    <!-- Playback (PhotoFrame semantics, frame_* keys) -->
+    <EditTextPreference
+        android:key="frame_interval"
+        android:persistent="false"
+        android:title="@string/pref_frame_interval_title" />
+
+    <SwitchPreferenceCompat
+        android:key="frame_shuffle"
+        android:persistent="false"
+        android:title="@string/pref_frame_shuffle_title" />
+
+    <SwitchPreferenceCompat
+        android:key="frame_scale_fit"
+        android:persistent="false"
+        android:title="@string/pref_frame_fit_title" />
+
+    <SwitchPreferenceCompat
+        android:key="frame_scale_fit_mismatched_only"
+        android:persistent="false"
+        android:title="@string/pref_frame_fit_mismatched_title" />
+
+    <EditTextPreference
+        android:key="frame_refresh_minutes"
+        android:persistent="false"
+        android:title="@string/pref_frame_refresh_title" />
+
+    <!-- Night blanking (PhotoFrame sleep_*) -->
+    <SwitchPreferenceCompat
+        android:key="frame_night_enabled"
+        android:persistent="false"
+        android:title="@string/pref_frame_night_title" />
+
+    <ListPreference
+        android:key="frame_night_start_hour"
+        android:persistent="false"
+        android:title="@string/pref_frame_night_start_title"
+        android:entries="@array/hour_entries"
+        android:entryValues="@array/hour_values" />
+
+    <ListPreference
+        android:key="frame_night_end_hour"
+        android:persistent="false"
+        android:title="@string/pref_frame_night_end_title"
+        android:entries="@array/hour_entries"
+        android:entryValues="@array/hour_values" />
+</PreferenceScreen>

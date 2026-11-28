@@ -34,6 +34,10 @@ object SettingsRegistry {
             { AvatarFragment() },
         ),
         SectionSpec(
+            "frame", R.string.cat_frame, R.string.pref_frame_title,
+            { FrameFragment() },
+        ),
+        SectionSpec(
             "kiosk", R.string.cat_kiosk, R.string.pref_keep_screen_on_title,
             { KioskFragment() },
         ),

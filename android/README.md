@@ -22,6 +22,22 @@ On-device VAD runs on `com.microsoft.onnxruntime:onnxruntime-android` (MIT),
 APIs kept to what 1.17.3 offers so the 32-bit armeabi-v7a build (the owner's
 Echo Show 5) works; `abiFilters` are `armeabi-v7a` + `arm64-v8a`.
 
+## Photo frame dependencies (A4)
+
+The photo-frame page is a port of the owner's PhotoFrame app
+(`PhotoFrame-New/photoframe`) and keeps its SMB stack:
+
+- `eu.agno3.jcifs:jcifs-ng:2.1.10` — SMB2/3 client, **LGPL-2.1** (used as a
+  plain library; no modification, dynamically linked). Pulls in
+  `org.slf4j:slf4j-api:1.7.36` (MIT) and
+  `org.bouncycastle:bcprov-jdk18on:1.76` (MIT-style licence) transitively. Its Kerberos/JNDI code paths reference
+  classes Android lacks, hence the `InvalidPackage` lint disable in
+  `app/build.gradle.kts` (never reached without Kerberos auth).
+- `androidx.exifinterface:exifinterface` (Apache-2.0) — read EXIF
+  orientation on ported photos.
+- WebDAV (Nextcloud public shares) rides the existing OkHttp dependency
+  (Apache-2.0).
+
 ## Build
 
 Requirements: JDK 17+ (the host JDK 21 works; the toolchain targets 17),

@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="@color/bg"
-    android:clipChildren="false"
-    android:orientation="vertical">
+    android:layout_height="match_parent">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/bg"
+        android:clipChildren="false"
+        android:orientation="vertical">
 
     <!-- Row: avatar pane (positioned in code: left / right / gone) + pages.
          A4: no static negative margin here. KioskActivity grows the PANE
@@ -195,4 +199,16 @@
             android:scaleType="fitCenter"
             android:src="@drawable/ic_mic" />
     </LinearLayout>
-</LinearLayout>
+    </LinearLayout>
+
+    <!-- A4: night-blanking overlay (PhotoFrame's sleep blackout). Last child
+         so it covers everything; KioskActivity shows it + drops screen
+         brightness when FrameController.requestBlank(true) fires, and any
+         touch lifts it (docs/ANDROID.md: any touch lights it again). -->
+    <View
+        android:id="@+id/nightOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:visibility="gone" />
+</FrameLayout>

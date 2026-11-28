@@ -40,6 +40,14 @@
             android:label="@string/settings_title"
             android:theme="@style/Theme.Riko.Settings" />
 
+        <!-- A4: SMB folder picker for the photo frame (settings utility,
+             themed like Settings, never a launcher entry). -->
+        <activity
+            android:name=".pages.frame.SmbBrowserActivity"
+            android:exported="false"
+            android:label="@string/smb_browser_title"
+            android:theme="@style/Theme.Riko.Settings" />
+
         <!-- Device-admin receiver: with `adb shell dpm set-device-owner
              dev.riko.companion/.kiosk.KioskAdminReceiver` it becomes device
              owner and Settings can lock the device to Riko (docs/ANDROID.md,

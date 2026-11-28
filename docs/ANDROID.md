@@ -374,7 +374,7 @@ Two layers, each with the least code that does its job:
 | W1 | Hub dashboard proxy for Home Assistant (below) | done, deployed to eve 2026-11-27 (live status: configured + reachable) |
 | A2 | Always listen (Silero VAD) + wake-word mode phase 1 (name gate port) + mic-muted detection | done, merged 2026-11-28 (device soak: mic thread 14% of a core, no crash) |
 | A3 | Avatar pane (WebView, shared client page, low-memory mode, lip-sync, body registration) | done, merged 2026-11-28 (Furina has no mouth presets in her VRM) |
-| A4 | Photo frame page (PhotoFrame port) | planned |
+| A4 | Photo frame page (PhotoFrame port) | implemented 2026-11-28 on branch `android/a4` (page + local/WebDAV/SMB sources, cache, night blanking, Settings section; device memory check pending) |
 | A5 | Presence (camera) + idle/night/greet state machine | planned |
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | planned |
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |

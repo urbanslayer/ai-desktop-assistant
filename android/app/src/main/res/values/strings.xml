@@ -137,4 +137,44 @@
     <!-- Settings: kiosk status -->
     <string name="device_owner_yes">yes — full lockdown available</string>
     <string name="device_owner_no">no — screen pinning only</string>
+
+    <!-- A4 photo frame (ported from PhotoFrame) -->
+    <string name="cat_frame">Photo frame</string>
+    <string name="pref_frame_title">Photo frame</string>
+    <string name="frame_no_source">No photo source yet — pick one in Settings → Photo frame</string>
+    <string name="frame_empty">No photos found in this source</string>
+    <string name="frame_error">Can\'t load photos right now — retrying</string>
+    <string name="frame_idle_button">Show full screen</string>
+    <string name="pref_frame_source_title">Source</string>
+    <string name="pref_frame_local_pick_title">Choose photo folder</string>
+    <string name="pref_frame_local_folder_title">Picked folder</string>
+    <string name="frame_local_none">No folder picked yet</string>
+    <string name="pref_frame_nc_url_title">Nextcloud share link</string>
+    <string name="pref_frame_nc_url_hint">https://…/s/XXXXXXXX</string>
+    <string name="pref_frame_nc_pass_title">Share password</string>
+    <string name="pref_frame_smb_host_title">SMB server</string>
+    <string name="pref_frame_smb_host_hint">nas (or 10.0.0.5)</string>
+    <string name="pref_frame_smb_share_title">Share</string>
+    <string name="pref_frame_smb_share_hint">Photos</string>
+    <string name="pref_frame_smb_user_title">User (empty = guest)</string>
+    <string name="pref_frame_smb_pass_title">Password</string>
+    <string name="pref_frame_smb_browse_title">Browse SMB folder</string>
+    <string name="pref_frame_interval_title">Seconds between photos</string>
+    <string name="pref_frame_shuffle_title">Shuffle order</string>
+    <string name="pref_frame_fit_title">Fit photos to screen (black bars)</string>
+    <string name="pref_frame_fit_mismatched_title">Only fit portrait/landscape mismatches</string>
+    <string name="pref_frame_refresh_title">Minutes between folder re-scans</string>
+    <string name="pref_frame_night_title">Blank screen at night</string>
+    <string name="pref_frame_night_start_title">Night starts</string>
+    <string name="pref_frame_night_end_title">Night ends</string>
+    <string name="secret_set">set</string>
+    <string name="secret_unset">not set</string>
+
+    <!-- A4 SMB folder browser -->
+    <string name="smb_browser_title">SMB folder</string>
+    <string name="smb_browser_pick">Use this folder</string>
+    <string name="smb_browser_connecting">Connecting…</string>
+    <string name="smb_browser_error">Can\'t list this share: %1$s</string>
+    <string name="smb_browser_up">.. (parent)</string>
+    <string name="smb_browser_empty">No subfolders here</string>
 </resources>
