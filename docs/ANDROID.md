@@ -168,8 +168,12 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   (`@color/bg`) and the page paints see-through in Android mode (the `desktop` CSS class path), so she is
   never on a white card — before load, live, or in the still-portrait fallback (fitCenter, dark around
   it). The fit framing shows her head-to-feet centred in the column; feet end above the bubble row.
-- She lip-syncs to her voice the way the desktop does (the page plays the clip, or the app feeds it the
-  amplitude envelope — A3 decides from the page code).
+- She lip-syncs to her voice the way the desktop does: while the pane is LIVE, `KioskActivity.avatarPane()`
+  exposes it and every reply AND greeting clip goes through the page (`viewer.play`: `/next` carries the
+  clip + the say event, the page plays it, the bubble/mic-hold key on its terminal `/done` report);
+  off / loading / portrait-name fallback return null and the app's `MediaPlayer` plays (no lip-sync
+  there — accepted for the fallback ladder). The Android fps post carries `mouthMax {aa,oh}` — the peak
+  viseme weight the motion layer drove since the last report — logged by the app as the lip-sync proof.
 - Edges (owner review: jagged at DPR 1): the WebGL context now requests `antialias: true` on Android too.
   Measured on the device 28 Nov with Jahoda live and MSAA ON: idle fps 15 (= the idle cap, not lower),
   app PSS 378 MB (≈ unchanged vs 379–398 MB with AA off), renderer PSS 85 MB / RSS 121 MB,

@@ -49,6 +49,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     @Volatile
     private var personaVersion = "0"
 
+    // Read from IO threads through avatarPane() (voice routing).
+    @Volatile
     var avatarView: AvatarPane? = null
         private set
 
@@ -428,6 +430,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         personaVersion = version.toString()
         avatarView?.setPersona(personaId, personaVersion, personaName)
     }
+
+    /**
+     * A3 voice routing: her reply/greeting clips go THROUGH the page (she
+     * lip-syncs, bubbles, performs the reply actions — docs/ANDROID.md)
+     * exactly while the pane is LIVE. Null in every other state (off,
+     * loading, portrait/name fallback) → KioskSession keeps MediaPlayer.
+     */
+    override fun avatarPane(): AvatarPane? =
+        avatarView?.takeIf { it.state == AvatarPane.State.LIVE }
 
     override fun onConnection(state: String) {
         connection = state

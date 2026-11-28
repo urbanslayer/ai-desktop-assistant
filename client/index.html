@@ -4955,10 +4955,23 @@ import { solveHopLegs } from './js/legs.js';
       // run at". Count rendered frames, POST a compact report every ~5 s;
       // the app logs it (tag Riko.avatar).
       let fpsFrames = 0, fpsAt = performance.now();
+      // Lip-sync proof for the device gate (docs/ANDROID.md A3): peak viseme
+      // weight the motion layer drove since the last report. A clip played
+      // through the page on a rig WITH viseme presets shows non-zero peaks;
+      // a rig that registers no expressions at all stays at 0 — that is the
+      // measurement, not a bug here.
+      const mouthMax = { aa: 0, ih: 0, ee: 0, oh: 0, ou: 0 };
+      setInterval(() => {
+        const v = motion._vowel;
+        if (!v) return;
+        for (const k of Object.keys(mouthMax)) mouthMax[k] = Math.max(mouthMax[k], v[k] || 0);
+      }, 150);
       setInterval(() => {
         const now = performance.now();
         const fps = Math.round(((framesRendered - fpsFrames) * 1000) / (now - fpsAt));
         fpsFrames = framesRendered; fpsAt = now;
+        const mm = { ...mouthMax };
+        for (const k of Object.keys(mouthMax)) mouthMax[k] = 0;
         let extra = {};
         try {
           if (window.__rikoMemQA) {
@@ -4973,7 +4986,8 @@ import { solveHopLegs } from './js/legs.js';
         } catch (e) { /* probe is best-effort */ }
         fetch('/control/fps', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fps, ...extra }),
+          body: JSON.stringify({ fps, mouthMax: {
+            aa: Math.round(mm.aa * 100) / 100, oh: Math.round(mm.oh * 100) / 100 }, ...extra }),
         }).catch(() => {});
       }, 5000);
       // Still-portrait fallback: once per attached body, after it settles,

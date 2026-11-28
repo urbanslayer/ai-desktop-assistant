@@ -334,7 +334,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
      * viewer.play contract of riko/viewer.py, /next + /done reports); the
      * app's own MediaPlayer remains the fallback for pane=off and failures.
      */
-    private fun playAudio(
+    internal fun playAudio(
         client: HubClient,
         audioUrl: String?,
         text: String = "",

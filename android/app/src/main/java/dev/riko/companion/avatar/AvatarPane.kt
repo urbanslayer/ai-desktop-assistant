@@ -459,6 +459,13 @@ class AvatarPane(
     fun portraitFileFor(id: String): File =
         File(portraitDir, "portrait-${sanitize(id)}.png")
 
+    /** Test seam (KioskVoiceRoutingTest): enter a state, optionally attach a
+     *  running server — without building a WebView. */
+    internal fun attachForTest(newState: State, testServer: ViewerServer? = null) {
+        state = newState
+        if (testServer != null) server = testServer
+    }
+
     private fun sanitize(s: String): String = s.replace(Regex("[^A-Za-z0-9._-]"), "_")
 
     // ── ViewerHost (called on ViewerServer worker threads) ──
@@ -520,7 +527,8 @@ class AvatarPane(
                 " morphCount=${body.opt("morphCount")}" +
                 " jsHeapMB=${body.opt("jsHeapMB")}" +
                 " textures=${body.opt("textures")}" +
-                " prune=${body.optJSONObject("prune")?.let { "${it.opt("morphsBefore")}->${it.opt("morphsAfter")} packed=${(it.optLong("packedBytesAfter") / 1048576)}MB" }}")
+                " prune=${body.optJSONObject("prune")?.let { "${it.opt("morphsBefore")}->${it.opt("morphsAfter")} packed=${(it.optLong("packedBytesAfter") / 1048576)}MB" }}" +
+                " mouthMax=${body.opt("mouthMax")}")
             JSONObject().put("ok", true)
         }
         else -> JSONObject().put("ok", true) // avatar-scale/walk/touch/music: fixed pane, no-ops
