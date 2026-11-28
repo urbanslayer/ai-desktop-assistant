@@ -183,6 +183,26 @@ Riko downloads the official Soloist binary from Spotify on first start and keeps
 fresh (builds expire after 90 days); pair the "Riko" device once from a Spotify app on
 your LAN. Details: [docs/SOLOIST.md](docs/SOLOIST.md).
 
+#### TIDAL on the desktop (TIDAL Hi-Fi)
+
+If you run [TIDAL Hi-Fi](https://github.com/Mastermindzh/tidal-hifi) on the PC (Linux),
+Riko can play TIDAL through it — no extra setup beyond the app itself:
+
+- **Requirements:** TIDAL Hi-Fi **9.0.0+** (older builds have no play-by-id API), with
+  **API** and **MPRIS** both enabled in its own Settings. Riko reads the app's config
+  (`~/.config/tidal-hifi/config.json`) to find its local API host/port and never writes
+  it; `desktop.tidal_hifi` in `character_config.yaml` can override host/port or disable
+  the feature (`enabled: false`).
+- **What she can do:** ask her to play a song, album or playlist "on my PC" and she
+  starts TIDAL Hi-Fi if it's closed, plays the item through the app's local API, and
+  confirms from the app itself ("Playing …" only when the app says it is playing).
+  Artists have no playable id — she offers you the artist link instead. While she
+  speaks, TIDAL ducks under her voice and returns to the exact volume afterwards;
+  her MPRIS media bar shows the track like with any other player.
+- **Which device plays:** when several of your devices can play TIDAL, she answers to
+  the device you asked from ("play X" from the PC plays on the PC; "on the Show"
+  plays on the Show) unless you name a different one.
+
 ### 4. Firefox extension (optional)
 
 `browser-ext/` is the "Riko Helper" MV3 extension (read-only tab awareness plus
