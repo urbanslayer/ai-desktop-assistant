@@ -273,9 +273,10 @@ class Camera2Presence(private val context: Context) : CameraPort {
         /**
          * YUV_420_888 output at most 320x240 (the analyzer downsamples to
          * 80x60 anyway; nothing bigger ever gets a full frame allocated on
-         * this 1 GB box). PREFER 320x240 itself: the Echo Show 1st-gen HAL
-         * delivered exactly one frame and then stalled on 176x144, while it
-         * streams 320x240 reliably.
+         * this 1 GB box). Prefer 320x240 itself — the Show's HAL streams it
+         * as the standard small size and it is what A5 verified on device;
+         * smaller listings had stalled delivery under an `acquireLatestImage`
+         * drain (fixed), but were not re-verified on the HAL.
          */
         fun chooseSize(sizes: Array<Size>): Size? {
             val fits = sizes.filter { it.width in 80..320 && it.height in 60..240 }
