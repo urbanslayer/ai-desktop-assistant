@@ -18,6 +18,12 @@ android {
         versionName = "0.1"
         // APK named riko-android-<versionName> (AGP appends -<buildType>).
         setProperty("archivesBaseName", "riko-android-$versionName")
+        // A2: on-device Silero VAD ships ONNX Runtime natives. The target
+        // device (Echo Show 5, LineageOS 18.1) is 32-bit ARM only; arm64
+        // keeps future phones working. x86 would only bloat the APK.
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -41,6 +47,8 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
+            // A2 listen classes log via android.util.Log on plain JVM tests
+            isReturnDefaultValues = true
         }
     }
     lint {
@@ -62,6 +70,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // Keystore-backed storage for the hub key and the ASR key.
     implementation("androidx.security:security-crypto:1.0.0")
+    // A2: on-device Silero VAD (assets/vad/silero_vad_v6.onnx, MIT — see
+    // android/README.md NOTICE). 1.17.3 still ships armeabi-v7a natives.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.3")
 
     testImplementation("junit:junit:4.13.2")
     // Real org.json on the JVM test classpath (Android's copy is stubbed there).
@@ -70,6 +81,17 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
     testImplementation("org.robolectric:robolectric:4.12.2")
     testImplementation("androidx.test:core:1.5.0")
+    // Real-speech VAD test: the JVM desktop build of ONNX Runtime runs the
+    // same silero_vad_v6.onnx over a real WAV (see RealVadTest). The Android
+    // aar is excluded from the unit-test classpath below so its core classes
+    // cannot shadow these ones.
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.17.3")
+}
+
+// The JVM VAD test must see the desktop onnxruntime, not the Android aar's
+// copy of the same ai.onnxruntime classes.
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.all {
+    exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
 }
 
 // Copy finished APKs to ~/Applications/riko-android/ after assemble (as PhotoFrame does).

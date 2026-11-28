@@ -7,6 +7,21 @@ Google Play Services), but runs on any phone from API 26 up.
 The behaviour contract lives in [`../docs/ANDROID.md`](../docs/ANDROID.md)
 and the hub wire format in [`../docs/API.md`](../docs/API.md).
 
+## Bundled model (VAD, A2)
+
+`app/src/main/assets/vad/silero_vad_v6.onnx` — Silero VAD v6, the same model
+the desktop/stream pipeline uses (shipped with faster-whisper). MIT licence,
+© 2024 Speechbrain / Silero team; upstream:
+https://github.com/snakers4/silero-vad . Committed pinned, checksum:
+
+```
+sha256 4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2
+```
+
+On-device VAD runs on `com.microsoft.onnxruntime:onnxruntime-android` (MIT),
+APIs kept to what 1.17.3 offers so the 32-bit armeabi-v7a build (the owner's
+Echo Show 5) works; `abiFilters` are `armeabi-v7a` + `arm64-v8a`.
+
 ## Build
 
 Requirements: JDK 17+ (the host JDK 21 works; the toolchain targets 17),

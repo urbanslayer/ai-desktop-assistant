@@ -10,7 +10,6 @@ import dev.riko.companion.Riko
 import dev.riko.companion.core.AppSettings
 import dev.riko.companion.hub.HubClient
 import dev.riko.companion.listen.ListenMode
-import dev.riko.companion.listen.ListenPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -98,18 +97,17 @@ class VoiceFragment : PreferenceFragmentCompat() {
                 AppSettings.MODE_PUSH_TO_TALK, AppSettings.MODE_ALWAYS, AppSettings.MODE_WAKE_WORD,
             )
             value = s.listenMode
-            fun noteFor(raw: String): String =
-                if (ListenPolicy.effectiveMode(raw) != ListenPolicy.fromSetting(raw)) {
-                    getString(R.string.mode_fallback_note)
-                } else {
-                    ""
-                }
+            // A2: every mode runs as itself — no more fallback note.
+            fun labelFor(raw: String): String = when (raw) {
+                AppSettings.MODE_ALWAYS -> getString(R.string.mode_always)
+                AppSettings.MODE_WAKE_WORD -> getString(R.string.mode_wake)
+                else -> getString(R.string.mode_ptt)
+            }
 
-            summary = noteFor(s.listenMode)
+            summary = labelFor(s.listenMode)
             setOnPreferenceChangeListener { _, value ->
-                val raw = value as String
-                s.listenMode = raw
-                summary = noteFor(raw)
+                s.listenMode = value as String
+                summary = labelFor(s.listenMode)
                 true
             }
         }
@@ -135,6 +133,44 @@ class VoiceFragment : PreferenceFragmentCompat() {
                 val v = (value as String).toIntOrNull() ?: return@setOnPreferenceChangeListener false
                 s.followUpSeconds = v.coerceIn(0, 120)
                 summary = s.followUpSeconds.toString()
+                true
+            }
+        }
+
+        findPreference<androidx.preference.SwitchPreference>("name_gate_any_persona")?.apply {
+            isChecked = s.nameGateAnyPersona
+            setOnPreferenceChangeListener { _, value ->
+                s.nameGateAnyPersona = value as Boolean
+                true
+            }
+        }
+
+        findPreference<androidx.preference.EditTextPreference>("vad_threshold")?.apply {
+            text = s.vadThreshold.toString()
+            summary = s.vadThreshold.toString()
+            setOnBindEditTextListener {
+                it.inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                    android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            }
+            setOnPreferenceChangeListener { _, value ->
+                val v = (value as String).toFloatOrNull() ?: return@setOnPreferenceChangeListener false
+                if (v < 0.2f || v > 0.9f) return@setOnPreferenceChangeListener false
+                s.vadThreshold = v
+                summary = s.vadThreshold.toString()
+                true
+            }
+        }
+
+        findPreference<androidx.preference.EditTextPreference>("vad_silence_ms")?.apply {
+            text = s.vadSilenceMs.toString()
+            summary = s.vadSilenceMs.toString()
+            setOnBindEditTextListener {
+                it.inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            }
+            setOnPreferenceChangeListener { _, value ->
+                val v = (value as String).toIntOrNull() ?: return@setOnPreferenceChangeListener false
+                s.vadSilenceMs = v
+                summary = s.vadSilenceMs.toString()
                 true
             }
         }

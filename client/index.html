@@ -747,15 +747,30 @@ import { solveHopLegs } from './js/legs.js';
       if (!rig || !(rig.bboxTop > rig.bboxBottom)) return;
       const W = viewW(), H = viewH();
       const halfFovY = Math.tan((camera.fov * Math.PI) / 360);
-      // The task's own anchors: HEAD ~3% below the top, FEET 10% above the
-      // bottom — head means the skull (rig.headTop), not rig.bboxTop, which
-      // covers hats/hair cones (Jahoda's measured 2.6 m and made her 55%).
+      // Owner framing (A2 device check): ~12-16 px of headroom ABOVE THE
+      // RENDERED HAIR TOP, feet ~8-12 px above the pane bottom. The head
+      // top is rig.bboxTop — it already includes the rest-pose hair/hat
+      // pad (the page's own skullTopY rule is headTop + (bboxTop - headTop)),
+      // while rig.headTop is only the skull bone: framing on it pushed real
+      // hair against the pane edge (the owner's device screenshot).
       // NOTE the canvas IS the column: the app ends the pane just above the
-      // status-chip strip (layout contract), so these fractions of the PANE
-      // are what put her feet just above the chips on screen.
-      const bodyTop = rig.headTop > 0.5 ? rig.headTop : rig.bboxTop;
-      const bodyH = Math.max(0.3, bodyTop - rig.bboxBottom);
-      const distH = bodyH / (2 * halfFovY * 0.885);
+      // status-chip strip (layout contract), so these px margins are taken
+      // off the PANE, which is what puts her feet just above the strip.
+      const HAIR_HEADROOM_PX = 14;               // 12..16 px above the hair
+      const ANDROID_FOOT_PX = 10;                // 8..12 px above the bottom
+      // The feet anchor: the raw scene box (bboxBottom) can hang 0.2m+ BELOW
+      // the visible soles (Jahoda: hidden meshes; anchoring on it left a 62px
+      // empty column above the chips on the device). When the probe sees the
+      // bbox far below the ankle bone it is garbage, so frame on the real
+      // foot bone (+ sole allowance). A hem that hangs only slightly below
+      // the soles is a real garment — keep the bbox for it.
+      const soleY = rig.footY != null && rig.bboxBottom < rig.footY - 0.35
+        ? rig.footY - 0.15 : rig.bboxBottom;
+      const bodyTop = rig.bboxTop;
+      const bodyH = Math.max(0.3, bodyTop - soleY);
+      // Size so the full hair→feet extent maps to (H - headroom - foot) px.
+      const visH = Math.max(64, H - HAIR_HEADROOM_PX - ANDROID_FOOT_PX);
+      const distH = (bodyH * H) / (2 * halfFovY * visH);
       // Idle silhouette width — NOT fitMeasure.qa.needW (that is the raised-
       // hand/dance sweep envelope; folding it in here shrunk her to ~55% of
       // the column). Shoulder-driven + generous skirt/cape allowance; the
@@ -764,8 +779,8 @@ import { solveHopLegs } from './js/legs.js';
       const bodyW = Math.max(0.55, (rig.shoulderWidth || 0.32) * 2.6);
       const distW = bodyW / (2 * halfFovY * (W / H) * 0.97);
       const dist = Math.max(distH, distW, 0.8);
-      const yt = feetAnchorTarget(rig.bboxBottom - 0.02, dist, camera.fov, H,
-                                  Math.max(8, Math.round(0.075 * H)));
+      const yt = feetAnchorTarget(soleY - 0.02, dist, camera.fov, H,
+                                  ANDROID_FOOT_PX);
       camera.near = Math.max(0.02, Math.min(0.1, dist * 0.01));
       camera.far = Math.max(20, dist * 6);
       [controls.minDistance, controls.maxDistance] = controlsDistanceBand(dist);
@@ -778,7 +793,10 @@ import { solveHopLegs } from './js/legs.js';
                           scaleShown: 1, canvasH: H };
       console.log(`[android] pane frame ${W}x${H} bodyH=${bodyH.toFixed(3)}`
         + ` dist=${dist.toFixed(3)} (H=${distH.toFixed(3)} W=${distW.toFixed(3)})`
-        + ` yt=${yt.toFixed(3)} ppm=${pixelsPerMetre(H, dist, camera.fov).toFixed(1)}`);
+        + ` yt=${yt.toFixed(3)} ppm=${pixelsPerMetre(H, dist, camera.fov).toFixed(1)}`
+        + ` bbox=[${rig.bboxBottom.toFixed(3)},${rig.bboxTop.toFixed(3)}]`
+        + ` footY=${rig.footY == null ? 'null' : rig.footY.toFixed(3)}`
+        + ` soleY=${soleY.toFixed(3)}`);
     }
 
     // ── Scroll = zoom her (desktop): the PAGE renders the zoom ──────────

@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- All three modes are selectable; `always`/`wake_word` land on
-         push-to-talk with "coming in the next update" until A2. -->
+    <!-- A2: all three modes are real now (Silero VAD on-device + name gate). -->
     <ListPreference
         android:key="listen_mode"
         android:persistent="false"
@@ -20,4 +19,22 @@
         android:key="follow_up_seconds"
         android:persistent="false"
         android:title="@string/pref_follow_up_title" />
+
+    <SwitchPreference
+        android:key="name_gate_any_persona"
+        android:persistent="false"
+        android:title="@string/pref_any_persona_title"
+        android:summary="@string/pref_any_persona_summary" />
+
+    <EditTextPreference
+        android:key="vad_threshold"
+        android:persistent="false"
+        android:title="@string/pref_vad_threshold_title"
+        android:summary="@string/pref_vad_threshold_summary" />
+
+    <EditTextPreference
+        android:key="vad_silence_ms"
+        android:persistent="false"
+        android:title="@string/pref_vad_silence_title"
+        android:summary="@string/pref_vad_silence_summary" />
 </PreferenceScreen>

@@ -13,6 +13,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.viewpager2.widget.ViewPager2
+import dev.riko.companion.audio.AudioFrameSource
 import dev.riko.companion.audio.MicRecorder
 import dev.riko.companion.avatar.AvatarPane
 import dev.riko.companion.core.AppSettings
@@ -20,6 +21,12 @@ import dev.riko.companion.core.PinHash
 import dev.riko.companion.databinding.ActivityKioskBinding
 import dev.riko.companion.hub.HubClient
 import dev.riko.companion.kiosk.KioskLockdown
+import dev.riko.companion.listen.AlwaysListenController
+import dev.riko.companion.listen.ListenController
+import dev.riko.companion.listen.ListenMode
+import dev.riko.companion.listen.ListenPolicy
+import dev.riko.companion.listen.SileroVad
+import dev.riko.companion.listen.VadConfig
 import dev.riko.companion.pages.PageHost
 import dev.riko.companion.pages.PageRegistry
 import dev.riko.companion.settings.SettingsActivity
@@ -36,6 +43,22 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     private lateinit var binding: ActivityKioskBinding
     private lateinit var session: KioskSession
     private val recorder = MicRecorder()
+
+    /**
+     * The controller for always / wake_word (A2); null while push-to-talk
+     * runs — then `recorder` opens the mic per press. One owner of the mic
+     * at a time: applyListenMode() stops the old controller before the next
+     * one starts (voice-input skill: only the reader thread touches the
+     * stream, and stop() joins that thread).
+     */
+    private var listen: ListenController? = null
+
+    /** Dead AudioRecord this process: fall back to push-to-talk for good. */
+    @Volatile
+    private var micDead = false
+
+    /** Guards a controller that finishes loading while Settings changed. */
+    private var listenGen = 0
 
     private val personaListeners = mutableListOf<(String) -> Unit>()
     private val connectionListeners = mutableListOf<(String) -> Unit>()
@@ -93,6 +116,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         super.onStart()
         applyLockScreenFlags()
         applyAvatarPane()
+        applyListenMode()   // (re)build the A2 controller for the current mode
         session.start(lifecycleScope)
     }
 
@@ -103,6 +127,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
 
     override fun onDestroy() {
         session.stop()
+        listen?.stop()
+        listen = null
         avatarView?.release()
         avatarView = null
         Riko.player.stop()
@@ -268,6 +294,88 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
 
     // ── bottom strip: bubble, chip, hold-to-talk ────────────
 
+    /**
+     * A2: (re)build the listen controller after a Settings change. The old
+     * controller is stopped FIRST — its stop() joins the mic reader thread
+     * and releases AudioRecord, so the new one never opens a second stream.
+     * The Silero model load runs off the main thread and a generation
+     * counter drops it if the user changed the mode again meanwhile.
+     */
+    private fun applyListenMode() {
+        val mode = if (micDead) ListenMode.PUSH_TO_TALK
+        else ListenPolicy.effectiveMode(Riko.settings.listenMode)
+        if (listen?.mode == mode) return
+        listen?.stop()
+        listen = null
+        listenGen++
+        if (mode == ListenMode.PUSH_TO_TALK) return
+        if (!micGranted) return   // permission callback calls this again
+        val cfg = VadConfig(
+            threshold = Riko.settings.vadThreshold.toDouble(),
+            silenceMs = Riko.settings.vadSilenceMs.toDouble(),
+        )
+        val gen = listenGen
+        kotlin.concurrent.thread(name = "riko-vad-load") {
+            val built: ListenController? = try {
+                val model = assets.open("vad/silero_vad_v6.onnx").use { it.readBytes() }
+                AlwaysListenController(
+                    mode, AudioFrameSource(),
+                    SileroVad.create(model), cfg, listenCallback,
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("Riko", "VAD load failed: ${e.message}")
+                null
+            }
+            binding.root.post {
+                if (gen != listenGen) {
+                    built?.stop()   // mode changed while loading: drop it
+                    return@post
+                }
+                if (built == null) {
+                    // AudioRecord/model dead: push-to-talk with one message
+                    micDead = true
+                    binding.chip.text = getString(R.string.chip_mic_unavailable)
+                    return@post
+                }
+                listen = try {
+                    built.start()
+                    built
+                } catch (e: Exception) {
+                    micDead = true
+                    binding.chip.text = getString(R.string.chip_mic_unavailable)
+                    null
+                }
+            }
+        }
+    }
+
+    private val listenCallback = object : ListenController.Callback {
+        override fun onClip(pcm16: ByteArray, source: String, voicedSeconds: Double, meanProb: Double) {
+            // vad clips: KioskSession filters on evidence before any status;
+            // ptt taps keep their chips (source decides, never the mode)
+            session.submitClip(pcm16, source, voicedSeconds, meanProb)
+        }
+
+        override fun onClip(pcm16: ByteArray, source: String) {
+            session.submitClip(pcm16, source)
+        }
+
+        override fun onMicError(message: String) {
+            binding.root.post {
+                if (micDead) return@post
+                micDead = true
+                applyListenMode()   // rebuild on push-to-talk
+                binding.chip.text = getString(R.string.chip_mic_unavailable)
+            }
+        }
+
+        override fun onMutedChanged(muted: Boolean) {
+            binding.root.post {
+                binding.micMutedChip.visibility = if (muted) View.VISIBLE else View.GONE
+            }
+        }
+    }
+
     private fun wireBottomStrip() {
         val mic = binding.micBtn
         mic.setOnTouchListener { v, event ->
@@ -295,7 +403,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         binding.chip.text = getString(R.string.chip_listening)
         binding.micBtn.setBackgroundResource(R.drawable.bg_mic_active)
         try {
-            recorder.start()
+            val l = listen
+            if (l != null) l.startPttTap() else recorder.start()
         } catch (e: Exception) {
             binding.chip.text = getString(R.string.chip_mic_muted)
         }
@@ -304,6 +413,14 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     private fun endHold(submit: Boolean) {
         binding.micBtn.setBackgroundResource(R.drawable.bg_mic)
         if (!micGranted || busy) return
+        val l = listen
+        if (l != null) {
+            // hold-to-talk taps the always-listen stream (one mic owner); its
+            // clip is source="ptt": never gated, keeps its chips
+            val pcm = l.stopPttTap()
+            if (submit) session.submitClip(pcm, source = "ptt")
+            return
+        }
         recorder.stop()
         if (submit) {
             val pcm = recorder.pendingPcm
@@ -334,7 +451,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_MIC) {
             micGranted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
-            if (!micGranted) binding.chip.text = getString(R.string.mic_denied)
+            if (!micGranted) {
+                binding.chip.text = getString(R.string.mic_denied)
+            } else {
+                applyListenMode()   // always/wake can finally open the mic
+            }
         }
     }
 
@@ -454,6 +575,10 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui {
     override fun onBusy(busy: Boolean) {
         this.busy = busy
         if (!busy) binding.chip.text = getString(R.string.chip_idle)
+        // A2 echo rule: hold the ears while she thinks/speaks (mic stays
+        // warm); onBusy(false) IS her clip's terminal (page /done or
+        // MediaPlayer end) — the controller resumes after echo_tail_ms
+        listen?.setHeld(busy)
     }
 
     companion object {

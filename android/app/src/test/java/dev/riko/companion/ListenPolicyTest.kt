@@ -10,7 +10,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** A1: push-to-talk is the only implemented mode; the others fall back. */
+/** A2: all three modes run as themselves (VAD + name gate landed). */
 class ListenPolicyTest {
 
     @Test
@@ -20,12 +20,11 @@ class ListenPolicyTest {
     }
 
     @Test
-    fun `always and wake_word fall back to push to talk in A1`() {
-        assertEquals(ListenMode.PUSH_TO_TALK, ListenPolicy.effectiveMode(AppSettings.MODE_ALWAYS))
-        assertEquals(ListenMode.PUSH_TO_TALK, ListenPolicy.effectiveMode(AppSettings.MODE_WAKE_WORD))
-        assertFalse(ListenPolicy.isImplemented(ListenMode.ALWAYS))
-        assertFalse(ListenPolicy.isImplemented(ListenMode.WAKE_WORD))
-        // the requested mode is still remembered for A2:
+    fun `always and wake_word run as themselves in A2`() {
+        assertEquals(ListenMode.ALWAYS, ListenPolicy.effectiveMode(AppSettings.MODE_ALWAYS))
+        assertEquals(ListenMode.WAKE_WORD, ListenPolicy.effectiveMode(AppSettings.MODE_WAKE_WORD))
+        assertTrue(ListenPolicy.isImplemented(ListenMode.ALWAYS))
+        assertTrue(ListenPolicy.isImplemented(ListenMode.WAKE_WORD))
         assertEquals(ListenMode.ALWAYS, ListenPolicy.fromSetting(AppSettings.MODE_ALWAYS))
     }
 

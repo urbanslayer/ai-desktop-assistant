@@ -46,7 +46,7 @@ class SettingsTest {
         s.avatarWidthPct = 2
         assertEquals(AppSettings.MIN_AVATAR_WIDTH_PCT, s.avatarWidthPct)
         s.followUpSeconds = -5
-        assertEquals(1, s.followUpSeconds)
+        assertEquals(0, s.followUpSeconds)   // 0 = window disabled (name_gate rule)
         s.avatarSide = "sideways"
         assertEquals(AppSettings.AVATAR_LEFT, s.avatarSide)
         s.deviceName = "   "
