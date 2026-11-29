@@ -123,3 +123,25 @@ encrypted preferences.
   `adb shell dpm remove-active-admin dev.riko.companion/.kiosk.KioskAdminReceiver`).
 - Screen pinning: the pinning dialog's *Unpin*, or Settings → Kiosk.
 - Worst case: `adb shell am force-stop dev.riko.companion`.
+
+## Bundled models (NOTICE)
+
+`app/src/main/assets/wakeword/` ships the two openWakeWord front-end
+models (from the openWakeWord v0.5.1 release assets,
+github.com/dscripka/openWakeWord):
+
+| file | sha256 |
+|---|---|
+| `melspectrogram.onnx` | `ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f` |
+| `embedding_model.onnx` | `70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f` |
+
+Both are re-implementations of Google's TFHub mel front end and
+`speech_embedding` modules (Apache-2.0, see the openWakeWord README
+"Model description"); the app code port (listen/OwwFrontEnd.kt,
+listen/WakePipeline.kt) follows openWakeWord v0.6.0, Apache-2.0 —
+attribution kept in the source comments.
+
+The per-persona wake-word *heads* are NOT shipped in the APK: the
+openWakeWord pre-trained heads are CC BY-NC-SA 4.0 (non-commercial),
+and Riko trains its own heads on the hub and downloads them at runtime
+(docs/ANDROID.md, "Wake word phase 2 (A7)").
