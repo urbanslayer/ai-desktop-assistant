@@ -110,6 +110,32 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   table).
 - **Wake word phase 2 (A7):** openWakeWord ONNX models on-device (melspectrogram + embedding +
   wake-word head), a trained "hey <name>" model per persona, dropped into the app's files dir.
+  Decisions (2026-11-29):
+  - **One model per persona, phrase "hey <name>"** (hey jahoda / hey furina / hey asuka / hey mochi —
+    the persona's display name). The mel + embedding front end runs once; every persona's head (~200 KB)
+    scores the same embeddings, so "hey Mochi" while Jahoda is active switches to Mochi (same switch
+    path as the name gate), then the utterance goes to her.
+  - **Pipeline on the existing A2 reader thread** (it alone owns AudioRecord): 16 kHz frames feed both
+    Silero (512 samples) and openWakeWord (1280-sample / 80 ms chunks → 32-band mel → 96-d embeddings
+    over a 16-frame window → heads). A detection (score ≥ the Settings threshold, default 0.5, with a
+    2-frame patience and a 2 s refractory) arms a capture: the audio from the wake word's start
+    (pre-roll ring) through VAD end-of-speech becomes the clip. The hey-phrase is stripped from the
+    transcript like the name gate's `hey <name>`; if nothing follows the wake word she answers with a
+    short "yes?" bubble + chime and listens for up to 6 s.
+  - **Composition with the text gate:** listen mode `wake_word` now means "on-device wake word when a
+    model for the active persona is installed, else the A2 text name gate" (Settings shows which is
+    active). Wake-detected clips skip the text gate (already addressed). The follow-up window (12 s
+    after her reply) still accepts speech without the wake word. No audio reaches eve's ASR until a
+    wake word or follow-up window arms it — that is the point of A7 (BACKLOG 8).
+  - **Where models come from:** trained on eve (GPU) by a reproducible job in `tools/wakeword/`
+    (openWakeWord's training recipe: synthetic positives from many TTS voices incl. the persona's own
+    hub voice, the standard negative feature set, adversarial near-names), published by the hub as
+    `GET /api/personas/<id>/wakeword` (ONNX head, ETag; 404 = none) and listed in the persona JSON
+    (`wakeword: {phrase, version}`). The app caches heads in its files dir keyed by version. Front-end
+    models (melspectrogram.onnx, embedding_model.onnx; Apache-2.0, licence in android/README.md) ship
+    in the APK assets. openWakeWord's pre-trained heads are CC BY-NC-SA — never committed or shipped;
+    a test may download one to a scratch dir.
+  - Battery/CPU: front end + 4 heads < 10% of one core extra on the Show (measured like A2).
 
 ### Kiosk / lock screen
 
@@ -443,7 +469,7 @@ Two layers, each with the least code that does its job:
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
-| A7 | On-device openWakeWord "hey <name>" | planned |
+| A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | dispatched |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 
 ### Round A1 scope (basic functionality)
