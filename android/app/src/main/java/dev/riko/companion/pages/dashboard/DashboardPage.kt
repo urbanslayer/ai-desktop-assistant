@@ -116,30 +116,57 @@ class DashboardPage internal constructor(
 
     // ── layout ──────────────────────────────────────────────
 
+    /**
+     * A6b device review: a no-scroll weighted GRID, not a stacked column.
+     * Page 1 (clock + now playing + timers) = clock top-left, now playing
+     * top-right, timers below; every row gets a height weight so the grid
+     * fills the pager down to the dots bar (the old column ended at ~2/3 of
+     * the screen and clipped the transport buttons). No ScrollView: a
+     * ScrollView measures UNSPECIFIED, so the weights would collapse to
+     * wrap-content and overflow — a kiosk dashboard must not need scrolling.
+     */
     private fun buildLayout() {
         tiles = TileLayout.tilesForPage(
             TileLayout.parse(Riko.settings.dashboardTilePages, Riko.settings.dashboardPages),
             pageNumber,
         )
         val column = binding.tileColumn
-        if (TileLayout.CLOCK in tiles) {
-            clockTile = ClockTile(ctx).also { column.addView(it.root) }
-        }
-        if (TileLayout.NOW_PLAYING in tiles) {
-            nowTile = NowPlayingTile(ctx) { button -> onNowButton(button) }
-                .also { column.addView(it.root) }
-        }
-        if (TileLayout.TIMERS in tiles) {
-            timersTile = TimersTile(ctx).also { column.addView(it.root) }
-        }
-        if (TileLayout.HA in tiles) {
-            // Tiles get added under a plain container in rows of two.
-            haContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-                .also { column.addView(it) }
+        val grid = TileLayout.gridForPage(tiles)
+        for ((rowIdx, row) in grid.withIndex()) {
+            val line = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            val rowLp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, row.weight,
+            )
+            if (rowIdx > 0) rowLp.topMargin = ctx.dp(10)
+            column.addView(line, rowLp)
+            for ((i, kind) in row.tiles.withIndex()) {
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                if (i > 0) lp.marginStart = ctx.dp(10)
+                line.addView(tileView(kind, paired = row.tiles.size > 1), lp)
+            }
         }
         renderTimers()
         renderNow()
         renderHa()
+    }
+
+    private fun tileView(kind: String, paired: Boolean): View = when (kind) {
+        TileLayout.CLOCK -> ClockTile(ctx, if (paired) 34f else 46f)
+            .also { clockTile = it }.root
+
+        TileLayout.NOW_PLAYING -> NowPlayingTile(ctx) { button -> onNowButton(button) }
+            .also { nowTile = it }.root
+
+        TileLayout.TIMERS -> TimersTile(ctx).also { timersTile = it }.root
+
+        // HA tiles get added under a plain container in rows of two; the
+        // container stretches so page 2 fills the screen (A6b review item 5).
+        TileLayout.HA -> LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            haContainer = this
+        }
+
+        else -> View(ctx)
     }
 
     // ── poll loop ───────────────────────────────────────────
@@ -201,7 +228,11 @@ class DashboardPage internal constructor(
         }
         val data = timersData ?: return
         val now = System.currentTimeMillis()
-        val rows = visibleTimers(data).map { timerLabel(it) to remainingText(it.dueAtMs, now) }
+        val pending = visibleTimers(data)
+        // A6b: the grid row has a fixed slice of the screen — show at most 2
+        // timers and summarise the rest so the tile can never need scrolling.
+        val rows = pending.take(2).map { timerLabel(it) to remainingText(it.dueAtMs, now) }.toMutableList()
+        if (pending.size > 2) rows += "+${pending.size - 2} more" to ""
         if (rows.isEmpty()) tile.renderMessage(ctx.getString(R.string.dash_no_timers)) else tile.renderRows(rows)
     }
 
@@ -214,8 +245,10 @@ class DashboardPage internal constructor(
             data == null -> {} // no fetch yet: keep the placeholder
             data.source == NowSource.NONE -> {
                 tile.lastArtUrl = ""
-                tile.setArt(null)
-                tile.renderMessage(ctx.getString(R.string.dash_nothing_playing))
+                // A6b review item 3: plain idle wording + note placeholder,
+                // device name small when the hub knows one. Never "Spotify"
+                // with an error-looking art glyph.
+                tile.renderIdle(data.idleDevice)
             }
 
             else -> {
@@ -264,11 +297,18 @@ class DashboardPage internal constructor(
                     HaTileView(ctx, tile, ::onHaAction, tile.let { t -> picPath(t).let { p -> pictureCache[p] } })
                         .root
                 }
-                cards.chunked(2).forEach { row ->
+                // A6b: rows share the page height (weight) and every card
+                // fills its row slice, so page 2 fills the screen like page 1.
+                cards.chunked(2).forEachIndexed { rowIdx, row ->
                     val line = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+                    val rowLp = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+                    )
+                    if (rowIdx > 0) rowLp.topMargin = ctx.dp(10)
                     row.forEach { card ->
                         val lp = card.layoutParams as LinearLayout.LayoutParams
                         lp.width = 0
+                        lp.height = LinearLayout.LayoutParams.MATCH_PARENT
                         lp.weight = 1f
                         lp.marginEnd = ctx.dp(8)
                         line.addView(card, lp)
@@ -278,7 +318,7 @@ class DashboardPage internal constructor(
                         lp.width = LinearLayout.LayoutParams.MATCH_PARENT
                         lp.weight = 0f
                     }
-                    container.addView(line)
+                    container.addView(line, rowLp)
                 }
                 // Media tiles: fetch missing pictures, then re-render once.
                 data.mapNotNull { picPath(it) }
@@ -305,7 +345,14 @@ class DashboardPage internal constructor(
         if (sig == lastRenderSig) return
         lastRenderSig = sig
         container.removeAllViews()
-        container.addView(NoteTile(ctx, ctx.getString(R.string.dash_home_assistant), text).root)
+        // A6b review item 5: the pin-hint/error note FILLS page 2 (it used to
+        // sit as a thin strip at the top with the whole screen empty below).
+        container.addView(
+            NoteTile(ctx, ctx.getString(R.string.dash_home_assistant), text).root,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+            ),
+        )
     }
 
     private fun picPath(tile: HaTile): String? =

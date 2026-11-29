@@ -67,9 +67,12 @@ internal open class TileCard(context: Context, title: String) {
 }
 
 /** Big clock + date line; [render] is called from the page loop (1 s tick). */
-internal class ClockTile(private val context: Context) :
-    TileCard(context, context.getString(R.string.dash_clock)) {
-    private val time = textView(context, 46f, Color.WHITE, bold = true)
+internal class ClockTile(
+    private val context: Context,
+    /** A6b: half-width grid tiles use a smaller face than a full-width one. */
+    timeSizeSp: Float = 46f,
+) : TileCard(context, context.getString(R.string.dash_clock)) {
+    private val time = textView(context, timeSizeSp, Color.WHITE, bold = true)
     private val date = textView(context, 14f, MUTED)
 
     init {
@@ -141,7 +144,7 @@ internal class NowPlayingTile(
 
     init {
         val top = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val artLp = LinearLayout.LayoutParams(context.dp(56), context.dp(56))
+        val artLp = LinearLayout.LayoutParams(context.dp(48), context.dp(48))
         artLp.marginEnd = context.dp(12)
         top.addView(art, artLp)
         val texts = LinearLayout(context).apply {
@@ -164,8 +167,10 @@ internal class NowPlayingTile(
         val prev = mkButton(R.drawable.ic_tile_prev, R.string.cd_prev, "prev")
         val next = mkButton(R.drawable.ic_tile_next, R.string.cd_next, "next")
         for (b in listOf(prev, playPause, next)) {
-            val lp = LinearLayout.LayoutParams(context.dp(44), context.dp(44))
-            lp.topMargin = context.dp(4)
+            // A6b device review: 48 dp minimum touch target (was 44 and the
+            // row clipped below the tile edge on the 960x480 grid).
+            val lp = LinearLayout.LayoutParams(context.dp(48), context.dp(48))
+            lp.topMargin = context.dp(2)
             lp.marginEnd = context.dp(4)
             controls.addView(b, lp)
         }
@@ -178,6 +183,18 @@ internal class NowPlayingTile(
         playPause.setImageResource(if (now.playing) R.drawable.ic_tile_pause else R.drawable.ic_tile_play)
         val enabled = now.source != NowSource.NONE
         for (i in 0 until controls.childCount) controls.getChildAt(i).isEnabled = enabled
+    }
+
+    /**
+     * A6b idle state (nothing playing): music-note placeholder (already the
+     * art's default drawable — never an error glyph), plain 'Nothing playing'
+     * and, when the hub knows one, the device name on the small line.
+     */
+    fun renderIdle(idleDevice: String = "") {
+        title.text = root.context.getString(R.string.dash_nothing_playing)
+        artist.text = idleDevice
+        setArt(null)
+        for (i in 0 until controls.childCount) controls.getChildAt(i).isEnabled = false
     }
 
     fun renderMessage(text: String) {
@@ -212,6 +229,9 @@ internal class HaTileView(
                 row.addView(state)
                 row.addView(
                     Switch(context).apply {
+                        // A6b: 48 dp touch target minimum.
+                        minWidth = context.dp(64)
+                        minHeight = context.dp(48)
                         isChecked = tile.on
                         isEnabled = tile.enabled
                         setOnCheckedChangeListener { _, on ->
@@ -243,6 +263,8 @@ internal class HaTileView(
                         setTextColor(if (tile.enabled) Color.WHITE else MUTED)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                         setBackgroundResource(R.drawable.bg_chip)
+                        gravity = Gravity.CENTER
+                        minHeight = context.dp(48) // A6b touch target minimum
                         setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(6))
                         isEnabled = tile.enabled
                         setOnClickListener { if (tile.enabled) onAction(tile.entityId, action) }
@@ -279,7 +301,7 @@ internal class HaTileView(
                         isEnabled = tile.enabled
                         setOnClickListener { if (tile.enabled) onAction(tile.entityId, action) }
                     }
-                val lp = LinearLayout.LayoutParams(context.dp(40), context.dp(40))
+                val lp = LinearLayout.LayoutParams(context.dp(48), context.dp(48))
                 lp.marginEnd = context.dp(4)
                 row.addView(mk(R.drawable.ic_tile_prev, R.string.cd_prev, "media_previous_track"), lp)
                 row.addView(
@@ -316,6 +338,7 @@ internal class HaTileView(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setBackgroundResource(R.drawable.bg_chip)
             gravity = Gravity.CENTER
+            minHeight = context.dp(48) // A6b touch target minimum
             setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
             isEnabled = tile.enabled
             setOnClickListener { if (tile.enabled) onAction(tile.entityId, action) }
@@ -327,6 +350,8 @@ internal class HaTileView(
 /** Stand-alone note card (pin hint / offline / error on the HA section). */
 internal class NoteTile(context: Context, title: String, text: String) : TileCard(context, title) {
     init {
+        // A6b: when given a weighted (tall) slot, centre the note in it.
+        root.gravity = Gravity.CENTER_VERTICAL
         add(text, 14f, MUTED)
     }
 }

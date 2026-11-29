@@ -89,29 +89,44 @@
                 android:id="@+id/pager"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent" />
-
-            <ImageButton
-                android:id="@+id/gearBtn"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:layout_gravity="top|end"
-                android:layout_margin="10dp"
-                android:alpha="0.55"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/cd_settings"
-                android:scaleType="fitCenter"
-                android:padding="6dp"
-                android:src="@drawable/ic_gear" />
         </FrameLayout>
     </LinearLayout>
 
-    <!-- Page dots -->
+    <!-- A6b: dots row + the settings gear. The gear LIVES HERE (outside the
+         pager) since the dashboard grid fills the pager edge to edge — as an
+         overlay it sat on the clock tile's corner on the device. The leading
+         Space mirrors the gear's footprint so the dots stay screen-centred. -->
     <LinearLayout
-        android:id="@+id/pageDots"
+        android:id="@+id/dotsBar"
         android:layout_width="match_parent"
-        android:layout_height="22dp"
-        android:gravity="center"
-        android:orientation="horizontal" />
+        android:layout_height="48dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <Space
+            android:layout_width="58dp"
+            android:layout_height="match_parent" />
+
+        <LinearLayout
+            android:id="@+id/pageDots"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:orientation="horizontal" />
+
+        <ImageButton
+            android:id="@+id/gearBtn"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="10dp"
+            android:alpha="0.55"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/cd_settings"
+            android:padding="10dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_gear" />
+    </LinearLayout>
 
     <!-- A5 presence debug line (Settings > Presence > debug): state, fps,
          motion score, away countdown. Gone unless enabled. -->

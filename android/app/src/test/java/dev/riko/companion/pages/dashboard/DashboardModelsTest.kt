@@ -117,6 +117,51 @@ class DashboardModelsTest {
     }
 
     @Test
+    fun `empty hub snapshot is nothing playing, not a fake Spotify title`() {
+        // A6b device review: this is the LIVE shape of GET
+        // /api/spotify/now-playing when nothing plays — the old mapping
+        // rendered it as a paused "Spotify" track with an error-looking icon.
+        val idle = SpotifyNow(false, "", "", "", "")
+        val now = chooseNowPlaying(null, idle)
+        assertEquals(NowSource.NONE, now.source)
+        assertEquals("", now.title)
+        assertFalse(now.controlsHub)
+    }
+
+    @Test
+    fun `idle hub snapshot keeps the device name for the small line`() {
+        val idle = SpotifyNow(false, "", "", "", "Living Room Speaker")
+        val now = chooseNowPlaying(null, idle)
+        assertEquals(NowSource.NONE, now.source)
+        assertEquals("Living Room Speaker", now.idleDevice)
+    }
+
+    // ── no-scroll grid plan (A6b) ───────────────────────────
+
+    @Test
+    fun `default page one lays out as clock plus now playing over timers`() {
+        val rows = TileLayout.gridForPage(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING, TileLayout.TIMERS))
+        assertEquals(2, rows.size)
+        assertEquals(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING), rows[0].tiles)
+        assertEquals(listOf(TileLayout.TIMERS), rows[1].tiles)
+        assertTrue("top row must out-size the timer strip", rows[0].weight > rows[1].weight)
+        assertTrue(rows.all { it.weight > 0f })
+    }
+
+    @Test
+    fun `grid plan covers every tile exactly once for any combo`() {
+        // Every subset of the four tile kinds, in the page's KINDS order.
+        val combos = mutableListOf<List<String>>()
+        for (mask in 0 until (1 shl TileLayout.KINDS.size)) {
+            combos += TileLayout.KINDS.filterIndexed { i, _ -> mask and (1 shl i) != 0 }
+        }
+        for (combo in combos) {
+            val planned = TileLayout.gridForPage(combo).flatMap { it.tiles }.sorted()
+            assertEquals("plan must cover $combo exactly once", combo.sorted(), planned)
+        }
+    }
+
+    @Test
     fun `transport buttons map to spotify control actions`() {
         assertEquals("toggle", spotifyActionFor("play_pause"))
         assertEquals("next", spotifyActionFor("next"))
