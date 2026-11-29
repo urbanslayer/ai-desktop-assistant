@@ -90,8 +90,10 @@ class OwwParityTest {
     }
 
     private fun runScores(fixture: Fixture, dump: StringBuilder? = null): Pair<FloatArray, Double> {
-        val mel = File("src/main/assets/wakeword/melspectrogram.onnx")
-        val emb = File("src/main/assets/wakeword/embedding_model.onnx")
+        // A7c: -Driko.oww.mel/-Driko.oww.emb score an alternative front-end
+        // build (e.g. uint8-quantized) against the SAME reference scores.
+        val mel = File(System.getProperty("riko.oww.mel") ?: "src/main/assets/wakeword/melspectrogram.onnx")
+        val emb = File(System.getProperty("riko.oww.emb") ?: "src/main/assets/wakeword/embedding_model.onnx")
         assertTrue("device front-end assets missing", mel.isFile && emb.isFile)
         val front = OwwFrontEnd.create(mel.readBytes(), emb.readBytes(), fixture.initial)
         val head = OwwHead.create(fixture.head, File(headPath!!).readBytes())

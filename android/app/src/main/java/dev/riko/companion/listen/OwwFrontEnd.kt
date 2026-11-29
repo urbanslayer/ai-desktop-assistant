@@ -22,7 +22,9 @@ import java.nio.FloatBuffer
  *  - chunk accumulation / remainder .................. utils.py:409-452
  *  - get_features(n, start_ndx) ...................... utils.py:454-460
  *
- * Thread rule: single consumer (the A2 mic reader thread), like SileroVad.
+ * Thread rule: single consumer — in production the A7c `riko-oww` worker
+ * thread (never the mic reader thread: on armv7 this costs ~56 ms per
+ * 80 ms chunk; docs/ANDROID.md A7).
  */
 class OwwFrontEnd private constructor(
     private val env: OrtEnvironment,
@@ -288,19 +290,25 @@ class OwwFrontEnd private constructor(
 
         /**
          * Build from model bytes (APK assets `wakeword/melspectrogram.onnx`
-         * + `wakeword/embedding_model.onnx`). One intra-op thread, matching
-         * the reference default `ncpu=1` (utils.py:79-81).
-         * [initialEmbeddings] overrides the noise seed (parity test only).
+         * + `wakeword/embedding_model.onnx`). [intraOpThreads] is the ONNX
+         * Runtime intra-op thread count: the reference default is `ncpu=1`
+         * (utils.py:79-81) and A7c measured 1 vs 2 on the Show (see
+         * android/README.md). Graph optimizations are explicitly ENABLE_ALL
+         * (the ORT default; spelled out so the A7c measurement is honest
+         * about what ran). [initialEmbeddings] overrides the noise seed
+         * (parity test only).
          */
         fun create(
             melBytes: ByteArray,
             embeddingBytes: ByteArray,
             initialEmbeddings: List<FloatArray>? = null,
+            intraOpThreads: Int = 1,
         ): OwwFrontEnd {
             val env = OrtEnvironment.getEnvironment()
             val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(1)
+                setIntraOpNumThreads(intraOpThreads.coerceAtLeast(1))
                 setInterOpNumThreads(1)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
             val mel = env.createSession(melBytes, opts)
             val emb = try {

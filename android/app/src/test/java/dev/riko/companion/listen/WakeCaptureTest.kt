@@ -49,17 +49,24 @@ class WakeCaptureTest {
         override var onFire: ((personaId: String, score: Float) -> Unit)? = null
         var frames = 0
         var resets = 0
+        var stopped = 0
+        var lastProb = -1f
         var readerThread: Thread? = null
         val offThread = mutableListOf<String>()
 
-        override fun onFrame(frame: ShortArray) {
+        override fun onFrame(frame: ShortArray, speechProb: Float) {
             val t = Thread.currentThread()
             if (readerThread == null) readerThread = t else if (t != readerThread) offThread += t.name
+            lastProb = speechProb
             frames++
         }
 
         override fun reset() {
             resets++
+        }
+
+        override fun stop() {
+            stopped++
         }
 
         /** the detector fired (reader thread context in the real system) */
