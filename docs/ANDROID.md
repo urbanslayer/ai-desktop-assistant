@@ -152,6 +152,23 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     **The exported ONNX head's final layer is nn.Sigmoid() — its output is already a
     probability; the A7a runtime compares it directly against the head's threshold (no
     extra sigmoid).**
+  - **CPU fix (A7c, landed):** the front end is VAD-gated — Silero's per-frame speech
+    probability (already computed for the segmenter; one scoring, shared) arms the gate at
+    a low 0.2 with 1.5 s hang, and a >=2.5 s raw ring replays the freshest ~1.31 s on arm so
+    a phrase starting before the crossing is still fully scored. openWakeWord scoring moved
+    off the mic reader thread to a dedicated low-priority `riko-oww` worker behind a bounded
+    64-frame queue (non-blocking offer, drop-oldest, logged once per open gate); the reader
+    thread only runs Silero + a PCM copy. ORT session options pinned explicitly (intra-op 1
+    = reference `ncpu=1` semantics — identical scores at 1 vs 2 on the parity fixture —
+    inter-op 1, graph opts ALL). Parity: gated vs ungated max head score 0.9995 vs 0.9995
+    (tolerance 0.05), both fire; a quiet-room stream scores zero mel chunks. Measured
+    2026-11-29 on the Show (4 heads, wake-word mode, quiet room, 216 s of /proc task
+    ticks): **mic thread 14.8%** (A2 baseline 14%), **riko-oww worker 0.05%** (the gate
+    never opened at -54 dBFS ambient), no late chunks, zero ASR requests, PSS 346 MB,
+    MemAvailable min 144 MB, no crash/lmkd — vs 74.5% before. **uint8 dynamic-quantized
+    front-end variants were evaluated and rejected**: full quantization collapses the head
+    score (max 0.11 vs 0.9995) and embedding-only quantization drifts single chunks by
+    0.33 (> 0.05 parity rule) with no host-side speedup — the fp32 Apache-2.0 assets stay.
 
 ### Kiosk / lock screen
 
@@ -485,7 +502,7 @@ Two layers, each with the least code that does its job:
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
-| A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd) |
+| A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd). **A7c fixes it (2026-11-29):** VAD-gated front end (arm 0.2 / 1.5 s hang / 1.31 s ring catch-up) + scoring on a dedicated `riko-oww` worker; measured mic thread 14.8% + worker 0.05% in a quiet room (4 heads incl. asuka@0.50 now shipped), gated-vs-ungated parity |Δ|=0.0000, quantized front-end variants rejected on parity |**CPU target met** |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 
 ### Round A1 scope (basic functionality)

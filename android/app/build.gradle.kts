@@ -114,14 +114,22 @@ configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.all {
     exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
 }
 
-// A7 parity test: the reference hey_jarvis head lives outside the repo
+// A7 parity tests: the reference hey_jarvis head lives outside the repo
 // (CC BY-NC-SA weights are never committed). Pass it with
 // -Driko.oww.head=/path/to/hey_jarvis_v0.1.onnx or RIKO_OWW_HEAD=…;
-// the test skips itself when unset.
+// the tests skip themselves when unset. A7c adds optional front-end model
+// overrides (-Driko.oww.mel/-Driko.oww.emb, RIKO_OWW_MEL/RIKO_OWW_EMB) so a
+// quantized/optimized front-end build can be scored against the same fixture.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    val headValue = providers.systemProperty("riko.oww.head").orNull
-        ?: providers.environmentVariable("RIKO_OWW_HEAD").orNull
-    if (!headValue.isNullOrEmpty()) systemProperty("riko.oww.head", headValue)
+    listOf(
+        "riko.oww.head" to "RIKO_OWW_HEAD",
+        "riko.oww.mel" to "RIKO_OWW_MEL",
+        "riko.oww.emb" to "RIKO_OWW_EMB",
+    ).forEach { (prop, envName) ->
+        val value = providers.systemProperty(prop).orNull
+            ?: providers.environmentVariable(envName).orNull
+        if (!value.isNullOrEmpty()) systemProperty(prop, value)
+    }
 }
 
 // Copy finished APKs to ~/Applications/riko-android/ after assemble (as PhotoFrame does).

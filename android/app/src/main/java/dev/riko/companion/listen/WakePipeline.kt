@@ -5,6 +5,9 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.util.Log
 import java.nio.FloatBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
 /**
@@ -81,7 +84,7 @@ class OwwHead private constructor(
  *    per-label and frame-window based, ours is a wall-clock 2 s window).
  *
  * Pure Kotlin: fake score streams drive it in tests. Not thread-safe by
- * design — the reader thread owns it (voice-input skill rule).
+ * design — the riko-oww worker thread owns it via [OwwScorer] (A7c).
  */
 class WakeDetector(
     val headPersonaIds: List<String>,
@@ -165,39 +168,132 @@ class WakeDetector(
 }
 
 /**
- * What [AlwaysListenController] needs from the wake pipeline on the reader
- * thread (interface so tests can drive fires without ONNX models).
+ * A7c: VAD-gate state machine that decides when the (expensive) openWakeWord
+ * front end may run. Silero's per-frame speech probability (already computed
+ * for segmentation — the gate adds no inference) arms the front end on any
+ * hint of speech and keeps it fed for [hangMs] after speech stops; on the
+ * arm transition the gate hands back its raw-audio ring's last [catchUpMs]
+ * so a "hey <name>" that started BEFORE the probability crossed the (low)
+ * arm threshold is still fully scored.
+ *
+ * Semantics (docs/ANDROID.md A7c):
+ *  - the ring always keeps the last [ringSeconds] (>= 2.5 s) of frames;
+ *  - arm at a LOW probability ([armThreshold] 0.2 — misses nothing speechy,
+ *    noise-only rooms rarely cross it);
+ *  - hang: keep feeding [hangMs] after prob drops below the threshold, so
+ *    the tail of the phrase + trailing chunks finish scoring;
+ *  - catch-up on arm: the last [catchUpMs] of ring audio — >= 1.31 s, enough
+ *    for the 76-frame mel window + 16 head embeddings
+ *    (16*8*160 + 480 samples) — replayed after a front-end reset;
+ *  - the machine is pure and drives from a fake probability stream in tests.
  */
-interface WakeFeed {
-    /** set before start(); called on the reader thread at each fire */
-    var onFire: ((personaId: String, score: Float) -> Unit)?
-    fun onFrame(frame: ShortArray)
-    fun reset()
+class VadWakeGate(
+    val armThreshold: Float = 0.2f,
+    hangMs: Long = 1_500,
+    ringSeconds: Double = 2.5,
+    catchUpMs: Long = 1_350,
+) {
+    sealed interface Action {
+        /** gate closed: nothing reaches the openWakeWord front end */
+        object None : Action
+
+        /** gate just opened: feed [catchUp] (newest last, this frame last)
+         *  after resetting the front-end state, then keep feeding live frames */
+        data class Arm(val catchUp: List<ShortArray>) : Action
+
+        /** gate open (speech or hang window): feed this frame */
+        object Feed : Action
+    }
+
+    val hangFrames = Vad.frameCount(hangMs.toDouble())
+    val catchUpFrames = Vad.frameCount(catchUpMs.toDouble())
+    private val ringCap = max(catchUpFrames + 2, Vad.frameCount(ringSeconds * 1000.0))
+    private val ring = ArrayDeque<ShortArray>()
+    private var hangLeft = 0
+
+    var armed = false
+        private set
+
+    /**
+     * Consume one mic frame + its Silero speech probability. Frames are
+     * COPIED into the ring (the reader reuses its buffer). Cheap: one memcpy
+     * + a couple of comparisons per 32 ms frame.
+     */
+    fun onFrame(frame: ShortArray, prob: Float): Action {
+        ring.addLast(frame.copyOf())
+        while (ring.size > ringCap) ring.removeFirst()
+        if (prob >= armThreshold) {
+            hangLeft = hangFrames
+            if (!armed) {
+                armed = true
+                return Action.Arm(ring.takeLast(catchUpFrames).map { it.copyOf() })
+            }
+            return Action.Feed
+        }
+        if (armed) {
+            hangLeft -= 1
+            if (hangLeft <= 0) armed = false
+            return Action.Feed       // the frame at hang expiry still gets fed
+        }
+        return Action.None
+    }
+
+    /** hold/mode change: closed gate, ring emptied (fresh audio after resume). */
+    fun reset() {
+        armed = false
+        hangLeft = 0
+        ring.clear()
+    }
 }
 
 /**
- * Reader-thread wake pipeline: mic frames → OwwFrontEnd → every head →
- * WakeDetector → fire callbacks. Prediction per chunk mirrors
+ * A7c: the synchronous openWakeWord scoring path — frames → [OwwFrontEnd] →
+ * every head → [WakeDetector] → fires. Prediction per chunk mirrors
  * `Model.predict` (model.py:287-302): on a boundary the newest 16-embedding
  * window is scored; when several windows were produced by one oversized
  * feed, the max over the shifted windows wins.
+ *
+ * NOT thread-safe by design: exactly one consumer — in production the
+ * dedicated low-priority [WakePipeline] worker; tests feed it inline.
+ * On-device the front end costs ~56 ms of the 80 ms chunk budget on the
+ * Show (A7a measurement), which is why it never touches the mic reader
+ * thread and only runs while the [VadWakeGate] is open.
  */
-class WakePipeline(
-    private val frontEnd: OwwFrontEnd,
+interface WakeScorer {
+    /** feed one frame (any length); returns the chunks that fired */
+    fun feed(frame: ShortArray): List<WakeFire>
+
+    /** fresh front-end buffers AND fresh detector warm-up (echo hold / resume) */
+    fun reset()
+
+    /** A7c gate arm: fresh front-end buffers, detector KEEPS its warm-up */
+    fun primeFrontEnd()
+
+    fun close()
+}
+
+/** One fired wake word. */
+data class WakeFire(val personaId: String, val score: Float)
+
+class OwwScorer(
+    val frontEnd: OwwFrontEnd,
     private val heads: List<OwwHead>,
     private val detector: WakeDetector,
-) : WakeFeed {
-    /** set before start(); called on the reader thread at each fire */
-    override var onFire: ((personaId: String, score: Float) -> Unit)? = null
+) : WakeScorer {
+    /** fed to the caller at each scored chunk (raw per-head scores, newest only) */
+    var onChunk: ((Map<String, Float>) -> Unit)? = null
 
+    // timing stats (the A7 budget log; owned by the single consumer thread)
     private var budgetFrames = 0
     private var budgetMs = 0.0
+    var chunks = 0L; private set
+    var lateChunks = 0L; private set
 
-    /** fed 512-sample mic frames on the reader thread */
-    override fun onFrame(frame: ShortArray) {
+    /** Feed one frame (any length; the mic hands over 512-sample frames). */
+    override fun feed(frame: ShortArray): List<WakeFire> {
         val t0 = System.nanoTime()
         val processed = frontEnd.process(frame)
-        if (processed < OwwFrontEnd.CHUNK_SAMPLES) return
+        if (processed < OwwFrontEnd.CHUNK_SAMPLES) return emptyList()
         val windows = processed / OwwFrontEnd.CHUNK_SAMPLES
         val results = HashMap<String, Float>(heads.size)
         for (head in heads) {
@@ -213,35 +309,201 @@ class WakePipeline(
             }
             results[head.personaId] = best
         }
+        onChunk?.invoke(results)
         val fired = detector.update(results)
         val ms = (System.nanoTime() - t0) / 1e6
+        chunks += 1
+        if (ms > CHUNK_BUDGET_MS) lateChunks += 1
         budgetMs += ms
         budgetFrames += 1
         if (budgetFrames >= 25) {                      // ~2 s of audio
             val avg = budgetMs / budgetFrames
-            Log.d(TAG, "wake pipeline: %.1f ms/chunk avg (80 ms budget, %.1f%%)".format(avg, avg / 80.0 * 100.0))
+            Log.d(
+                TAG, "wake pipeline: %.1f ms/chunk avg (80 ms budget, %.1f%%), "
+                    .format(avg, avg / CHUNK_BUDGET_MS * 100.0) +
+                    "late %d/%d".format(lateChunks, chunks),
+            )
             budgetFrames = 0
             budgetMs = 0.0
         }
         if (fired != null) {
             val score = results.getValue(fired)
             Log.i(TAG, "wake word: $fired @ %.2f".format(score))
-            onFire?.invoke(fired, score)
+            return listOf(WakeFire(fired, score))
         }
+        return emptyList()
     }
 
-    /** echo hold started: fresh buffers, like Model.reset (model.py:226-229) */
+    /** fresh front-end buffers AND fresh detector warm-up (echo hold / resume). */
     override fun reset() {
         frontEnd.reset()
         detector.reset()
     }
 
-    fun close() {
+    /** A7c: fresh front-end buffers on each gate arm; the detector KEEPS its
+     *  warm-up so the catch-up replay can score (and fire) immediately. */
+    override fun primeFrontEnd() = frontEnd.reset()
+
+    override fun close() {
         heads.forEach { it.close() }
         frontEnd.close()
     }
 
     companion object {
         private const val TAG = "Riko"
+        private const val CHUNK_BUDGET_MS = 80.0
     }
 }
+
+/**
+ * What [AlwaysListenController] needs from the wake pipeline (interface so
+ * tests can drive fires without ONNX models). A7c: [onFrame] also carries
+ * the Silero speech probability of the SAME frame — the gate decides from it
+ * whether the openWakeWord front end may run (quiet room = front end off).
+ */
+interface WakeFeed {
+    /** set before start(); called on the reader thread at each fire */
+    var onFire: ((personaId: String, score: Float) -> Unit)?
+
+    /** called on the mic reader thread for every live frame */
+    fun onFrame(frame: ShortArray, speechProb: Float)
+
+    fun reset()
+    /** tear the worker down; safe to call once after [onFrame] stopped flowing */
+    fun stop() {}
+}
+
+/**
+ * Reader-thread facade: the mic reader only runs the cheap [VadWakeGate]
+ * state machine and COPIES PCM into a bounded queue; ALL openWakeWord
+ * inference runs on one dedicated low-priority worker thread (A7c rule:
+ * the reader thread must never be late for AudioRecord). Queue overflow
+ * drops the OLDEST frames (stale audio is worthless; real-time audio is
+ * not backpressure-able) and logs once per open gate.
+ *
+ * Fires are computed on the worker but delivered on the NEXT reader frame —
+ * [WakeFeed.onFire] keeps its documented reader-thread contract, and
+ * [AlwaysListenController]'s reader-only arming state stays race-free.
+ */
+class WakePipeline(
+    private val scorer: WakeScorer,
+    private val gate: VadWakeGate = VadWakeGate(),
+    queueCapacityFrames: Int = 64,                    // ~2 s of audio
+) : WakeFeed {
+    override var onFire: ((personaId: String, score: Float) -> Unit)? = null
+
+    private sealed interface Job
+    private class ArmJob(val frames: List<ShortArray>) : Job
+    private class FrameJob(val frame: ShortArray) : Job
+    private object ResetJob : Job
+    private object StopJob : Job
+
+    private val queue = ArrayBlockingQueue<Job>(max(4, queueCapacityFrames))
+    private val pendingFires = ConcurrentLinkedQueue<Pair<String, Float>>()
+    @Volatile private var overflowLogged = false
+    var droppedFrames = 0L; private set
+
+    /** true while the current open gate has already logged an overflow (test seam) */
+    val overflowActive: Boolean get() = overflowLogged
+
+    /** exposed for tests: frames currently queued or being scored */
+    val queueDepth: Int get() = queue.size
+
+    private val worker = Thread({ run() }, "riko-oww").apply {
+        priority = Thread.MIN_PRIORITY                // the kiosk stays responsive
+        isDaemon = true
+    }
+
+    init { worker.start() }
+
+    /** Reader thread: gate + copy + non-blocking offer. Never blocks. */
+    override fun onFrame(frame: ShortArray, speechProb: Float) {
+        when (val action = gate.onFrame(frame, speechProb)) {
+            is VadWakeGate.Action.Arm -> {
+                overflowLogged = false                // one overflow log per open gate
+                offer(ArmJob(action.catchUp))
+            }
+            VadWakeGate.Action.Feed -> offer(FrameJob(frame.copyOf()))
+            VadWakeGate.Action.None -> {}
+        }
+        // deliver worker-computed fires on the reader thread (<= 1 frame late)
+        val fire = onFire
+        if (fire != null) {
+            while (true) {
+                val f = pendingFires.poll() ?: break
+                fire.invoke(f.first, f.second)
+            }
+        }
+    }
+
+    private fun offer(job: Job) {
+        if (queue.offer(job)) return
+        if (!overflowLogged) {                        // log once per open gate
+            Log.w(TAG, "wake worker queue full — dropping oldest audio")
+            overflowLogged = true
+        }
+        droppedFrames += 1
+        queue.poll()                                  // drop oldest, keep real-time
+        queue.offer(job)
+    }
+
+    /** Reader thread (echo hold / resume): fresh gate + fresh scorer. */
+    override fun reset() {
+        gate.reset()
+        queue.removeIf { it is FrameJob || it is ArmJob }
+        pendingFires.clear()
+        overflowLogged = false
+        queue.offer(ResetJob)
+    }
+
+    override fun stop() {
+        queue.offer(StopJob)
+        worker.join(2_000)
+        if (droppedFrames > 0) Log.i(TAG, "wake worker dropped $droppedFrames stale frames")
+    }
+
+    private fun run() {
+        try {
+            while (true) {
+                val job = queue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                when (job) {
+                    is StopJob -> break
+                    is ResetJob -> scorer.reset()
+                    is ArmJob -> {
+                        // A7c: rebuild the sliding windows by replaying the ring;
+                        // the detector keeps its warm-up (see OwwScorer.primeFrontEnd)
+                        scorer.primeFrontEnd()
+                        for (f in job.frames) deliver(scorer.feed(f))
+                    }
+                    is FrameJob -> deliver(scorer.feed(job.frame))
+                }
+            }
+        } catch (e: InterruptedException) {
+            // stopping: nothing to do
+        } catch (e: Exception) {
+            Log.w(TAG, "wake worker died: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun deliver(fires: List<WakeFire>) {
+        for (f in fires) pendingFires.add(f.personaId to f.score)
+    }
+
+    fun close() = scorer.close()
+
+    companion object {
+        private const val TAG = "Riko"
+    }
+}
+
+/**
+ * Production wiring: front end + heads → scorer → gated worker pipeline
+ * (docs/ANDROID.md A7c: the gate keeps the front end off in a quiet room,
+ * the worker keeps it off the mic reader thread).
+ */
+fun createWakePipeline(
+    frontEnd: OwwFrontEnd,
+    heads: List<OwwHead>,
+    detector: WakeDetector,
+    gate: VadWakeGate = VadWakeGate(),
+): WakePipeline = WakePipeline(OwwScorer(frontEnd, heads, detector), gate)

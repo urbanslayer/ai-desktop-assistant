@@ -106,6 +106,7 @@ class AlwaysListenController(
         tailArmed = false
         pttTapping = false
         source.stop()   // joins the reader thread; it alone releases the mic
+        wake?.stop()    // A7c: the openWakeWord worker ends with the controller
     }
 
     /** She started thinking/speaking (true) or her clip hit its terminal. */
@@ -200,11 +201,15 @@ class AlwaysListenController(
             if (muted) return
         }
 
-        // A7: the wake front end runs on this same reader thread — one
-        // stream, one consumer (voice-input skill rule)
-        wake?.onFrame(frame)
+        // A7c: score Silero ONCE per frame. The wake gate decides from the
+        // same probability when the openWakeWord front end may run (quiet
+        // room = front end OFF, A7c CPU fix); the segmenter segments the
+        // frame. One stream, one consumer (voice-input skill rule): the
+        // reader thread only runs the gate + a PCM copy into its queue.
+        val prob = scorer.prob(frame).toDouble()
+        wake?.onFrame(frame, prob.toFloat())
 
-        val end = segmenter.push(frame, scorer.prob(frame).toDouble())
+        val end = segmenter.push(frame, prob)
         // A5 presence: fire once at the START of an utterance (someone is
         // clearly there — don't wait for the clip to finish).
         val speaking = segmenter.speaking()

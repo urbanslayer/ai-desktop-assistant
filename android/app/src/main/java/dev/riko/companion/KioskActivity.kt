@@ -37,6 +37,7 @@ import dev.riko.companion.listen.SileroVad
 import dev.riko.companion.listen.VadConfig
 import dev.riko.companion.listen.WakeDetector
 import dev.riko.companion.listen.WakePipeline
+import dev.riko.companion.listen.createWakePipeline
 import dev.riko.companion.listen.WakeWordStore
 import dev.riko.companion.pages.PageHost
 import dev.riko.companion.pages.PageRegistry
@@ -624,7 +625,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             null
         } else {
             android.util.Log.i("Riko", "wake pipeline: ${loaded.joinToString { it.personaId }}")
-            WakePipeline(
+            createWakePipeline(
                 front, loaded,
                 WakeDetector(
                     loaded.map { it.personaId },
