@@ -603,6 +603,12 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             val r = hub.fetchWakewordHead(id, etag)
             WakeWordStore.HubFetch(r.status, r.etag, r.bytes)
         }
+        // A7b: the threshold travels with the head (wakeword.threshold); the
+        // Settings sensitivity slider offsets from whichever base applies.
+        val offset = Riko.settings.wakeSensitivity
+        val fallback = Riko.settings.wakeThreshold
+        val headThresholds = personas.filter { it.wakeword?.threshold != null }
+            .associate { it.id to WakeDetector.effectiveThreshold(it.wakeword!!.threshold, fallback, offset) }
         val loaded = ArrayList<OwwHead>()
         for ((personaId, head) in heads.toSortedMap()) {
             if (head.manual && !dev.riko.companion.BuildConfig.DEBUG) continue
@@ -622,7 +628,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                 front, loaded,
                 WakeDetector(
                     loaded.map { it.personaId },
-                    threshold = Riko.settings.wakeThreshold,
+                    threshold = WakeDetector.effectiveThreshold(null, fallback, offset),
+                    thresholds = headThresholds,
                 ),
             )
         }

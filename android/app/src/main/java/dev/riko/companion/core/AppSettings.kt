@@ -43,11 +43,19 @@ class AppSettings(private val store: KeyValueStore) {
         get() = store.getString(KEY_VAD_THRESHOLD, "")
             .toFloatOrNull()?.coerceIn(0.2f, 0.9f) ?: DEFAULT_VAD_THRESHOLD
         set(v) = store.putString(KEY_VAD_THRESHOLD, v.coerceIn(0.2f, 0.9f).toString())
-    /** A7: on-device wake-word head score cutoff (docs: 0.5 default). */
+    /** A7: on-device wake-word head score cutoff (docs: 0.5 default).
+     *  A7b: the fallback base for personas whose head ships no threshold. */
     var wakeThreshold: Float
         get() = store.getString(KEY_WAKE_THRESHOLD, "")
             .toFloatOrNull()?.coerceIn(0.2f, 0.9f) ?: DEFAULT_WAKE_THRESHOLD
         set(v) = store.putString(KEY_WAKE_THRESHOLD, v.coerceIn(0.2f, 0.9f).toString())
+    /** A7b: Settings sensitivity slider — offset in [-0.2, +0.2] added to the
+     *  per-head threshold the hub ships (wakeword.threshold), negative hears
+     *  more. 0 = ship default. */
+    var wakeSensitivity: Float
+        get() = store.getString(KEY_WAKE_SENSITIVITY, "")
+            .toFloatOrNull()?.coerceIn(-0.2f, 0.2f) ?: DEFAULT_WAKE_SENSITIVITY
+        set(v) = store.putString(KEY_WAKE_SENSITIVITY, v.coerceIn(-0.2f, 0.2f).toString())
     /** always_listen.silence_ms: this much quiet ends an utterance. */
     var vadSilenceMs: Int
         get() = store.getInt(KEY_VAD_SILENCE_MS, DEFAULT_VAD_SILENCE_MS)
@@ -170,6 +178,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_DASHBOARD_TILES = "dashboard_tile_pages"
         const val KEY_DASHBOARD_REFRESH = "dashboard_refresh_seconds"
         const val KEY_WAKE_THRESHOLD = "wake_word_threshold"
+        const val KEY_WAKE_SENSITIVITY = "wake_word_sensitivity"
 
         const val DEFAULT_DASHBOARD_PAGES = 2
         const val MAX_DASHBOARD_PAGES = 3
@@ -192,6 +201,8 @@ class AppSettings(private val store: KeyValueStore) {
 
         // A7: openWakeWord head threshold (docs/ANDROID.md A7 decisions).
         const val DEFAULT_WAKE_THRESHOLD = 0.5f
+        // A7b: sensitivity offset around the hub-shipped per-head threshold.
+        const val DEFAULT_WAKE_SENSITIVITY = 0f
 
         const val MODE_PUSH_TO_TALK = "push_to_talk"
         const val MODE_ALWAYS = "always"

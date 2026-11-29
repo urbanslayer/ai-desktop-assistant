@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <!-- A2: all three modes are real now (Silero VAD on-device + name gate). -->
     <ListPreference
@@ -38,6 +39,16 @@
         android:persistent="false"
         android:title="@string/pref_wake_threshold_title"
         android:summary="@string/pref_wake_threshold_summary" />
+
+    <!-- A7b: offset around the per-head threshold the hub ships with the
+         wake word head (wakeword.threshold). Raw 0..40 -> -0.20..+0.20. -->
+    <SeekBarPreference
+        android:key="wake_word_sensitivity"
+        android:persistent="false"
+        android:title="@string/pref_wake_sensitivity_title"
+        android:max="40"
+        app:min="0"
+        android:defaultValue="20" />
 
     <EditTextPreference
         android:key="vad_threshold"
