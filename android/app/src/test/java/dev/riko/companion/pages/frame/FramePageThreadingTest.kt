@@ -59,6 +59,7 @@ class FramePageThreadingTest {
     private val lists = AtomicInteger(0)
     private val scheduler = TestCoroutineScheduler()
     private var lastView: View? = null
+    private var lastPage: FramePage? = null
 
     private val host = object : PageHost {
         override fun openSettingsFromLongPress() {}
@@ -95,6 +96,7 @@ class FramePageThreadingTest {
             { true },
         )
         lastView = page.binding.root
+        lastPage = page
         page.binding.root.measure(
             View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY),
@@ -106,6 +108,16 @@ class FramePageThreadingTest {
 
     @org.junit.After
     fun tearDown() {
+        // Flake fix (A6b): the slideshow loop used to outlive the test — an
+        // IO-thread hop handing its result back after Dispatchers.resetMain()
+        // made TestMainDispatcher throw (the intermittent
+        // "Dispatchers.Main is used after resetMain" in configChange...).
+        // Stop the page first, then drain every queued resume on the test
+        // scheduler + looper BEFORE resetting Main.
+        lastPage?.stop()
+        lastPage = null
+        runCatching { scheduler.advanceUntilIdle() }
+        shadowOf(Looper.getMainLooper()).idle()
         Dispatchers.resetMain()
     }
 
