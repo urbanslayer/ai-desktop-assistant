@@ -42,6 +42,10 @@ object SettingsRegistry {
             { PresenceFragment() },
         ),
         SectionSpec(
+            "dashboard", R.string.cat_dashboard, R.string.pref_dash_pages_title,
+            { DashboardFragment() },
+        ),
+        SectionSpec(
             "kiosk", R.string.cat_kiosk, R.string.pref_keep_screen_on_title,
             { KioskFragment() },
         ),

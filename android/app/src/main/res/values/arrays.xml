@@ -76,4 +76,24 @@
     <string-array name="presence_sens_values">
         <item>0.3</item><item>0.5</item><item>0.7</item>
     </string-array>
+
+    <!-- A6 dashboard -->
+    <string-array name="dash_pages_entries">
+        <item>1</item><item>2</item><item>3</item>
+    </string-array>
+    <string-array name="dash_pages_values">
+        <item>1</item><item>2</item><item>3</item>
+    </string-array>
+    <string-array name="dash_refresh_entries">
+        <item>5 seconds</item><item>10 seconds</item><item>30 seconds</item><item>1 minute</item>
+    </string-array>
+    <string-array name="dash_refresh_values">
+        <item>5</item><item>10</item><item>30</item><item>60</item>
+    </string-array>
+    <string-array name="dash_tile_page_entries">
+        <item>Page 1</item><item>Page 2</item><item>Page 3</item>
+    </string-array>
+    <string-array name="dash_tile_page_values">
+        <item>1</item><item>2</item><item>3</item>
+    </string-array>
 </resources>

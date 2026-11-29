@@ -306,6 +306,70 @@ class HubClient(
 
     data class AvatarFetch(val notModified: Boolean, val bytes: ByteArray, val etag: String)
 
+    // ── A6 dashboard routes (docs/API.md Timers / Spotify / Dashboard) ──
+
+    /** GET /api/timers — every recent timer, newest first (docs/API.md). */
+    fun timers(): List<Timer> {
+        val arr = getJson(callClient, "/api/timers").optJSONArray("timers") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(Timer::from)
+        }
+    }
+
+    /**
+     * GET /api/spotify/now-playing. null = 409 (not connected) or 429 (inside
+     * Spotify quota back-off) — both are normal "no snapshot here" answers
+     * (docs/API.md); 401 and every other error still throws.
+     */
+    fun spotifyNowPlaying(): SpotifyNow? =
+        try {
+            SpotifyNow.from(getJson(callClient, "/api/spotify/now-playing"))
+        } catch (e: HubException) {
+            if (e.httpCode == 409 || e.httpCode == 429) null else throw e
+        }
+
+    /**
+     * POST /api/spotify/control {action}. action ∈ play|pause|toggle|next|
+     * previous|seek (docs/API.md); the fresh snapshot in the answer is
+     * ignored — the tile re-reads on the next poll.
+     */
+    fun spotifyControl(action: String) {
+        postJson(callClient, "/api/spotify/control", JSONObject().put("action", action))
+    }
+
+    /** GET /api/dashboard/ha/status — never errors (docs/API.md). */
+    fun dashboardHaStatus(): HaStatus {
+        val o = getJson(callClient, "/api/dashboard/ha/status")
+        return HaStatus(o.optBoolean("configured", false), o.optBoolean("reachable", false))
+    }
+
+    /** GET /api/dashboard/ha/states — pinned entities in pinned order. */
+    fun dashboardHaStates(): List<HaEntity> {
+        val arr = getJson(callClient, "/api/dashboard/ha/states").optJSONArray("entities")
+            ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(HaEntity::from)
+        }
+    }
+
+    /**
+     * POST /api/dashboard/ha/action — one whitelisted action on a PINNED
+     * entity; the answer's fresh `state` item drives the tile at once
+     * (docs/API.md "Dashboard").
+     */
+    fun dashboardHaAction(entityId: String, action: String, value: Double? = null): HaEntity {
+        val body = JSONObject().put("entity_id", entityId).put("action", action)
+        if (value != null) body.put("value", value)
+        return HaEntity.from(postJson(callClient, "/api/dashboard/ha/action", body).optJSONObject("state") ?: JSONObject())
+    }
+
+    /**
+     * GET a hub-root path with the key → bytes (A6 media tile artwork:
+     * `/api/dashboard/ha/picture/<entity_id>`; the same auth + cache-free
+     * GET as the audio path).
+     */
+    fun fetchBytes(pathOrUrl: String): ByteArray = fetchAudio(pathOrUrl)
+
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }

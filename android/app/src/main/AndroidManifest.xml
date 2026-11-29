@@ -51,6 +51,20 @@
             android:label="@string/smb_browser_title"
             android:theme="@style/Theme.Riko.Settings" />
 
+        <!-- A6: media-session watcher for the now-playing tile (docs/ANDROID.md
+             "Music on the Show"). The owner grants it himself:
+             adb shell cmd notification allow_listener
+               dev.riko.companion/dev.riko.companion.media.MediaWatch -->
+        <service
+            android:name=".media.MediaWatch"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <!-- Device-admin receiver: with `adb shell dpm set-device-owner
              dev.riko.companion/.kiosk.KioskAdminReceiver` it becomes device
              owner and Settings can lock the device to Riko (docs/ANDROID.md,

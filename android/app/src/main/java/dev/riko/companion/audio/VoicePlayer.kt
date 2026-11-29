@@ -9,9 +9,14 @@ import java.security.MessageDigest
  * Plays the hub's speech clips through STREAM_MUSIC (docs/ANDROID.md echo
  * rule) and caches the bytes by URL, exactly like the desktop: the first
  * fetch of an audio URL synthesises hub-side, every later one is a file read.
+ *
+ * A6: every real clip runs inside [guard] — a transient MAY_DUCK audio focus
+ * so Android ducks whatever media app plays on the Show (docs/ANDROID.md
+ * "Music on the Show"), released the moment the clip ends.
  */
-class VoicePlayer(private val context: Context) {
+class VoicePlayer(private val context: Context, focus: Focus? = null) {
     private var player: MediaPlayer? = null
+    private val guard = FocusGuard(focus)
 
     /**
      * Fires once a clip reaches a terminal state — completion, error, or a
@@ -42,19 +47,28 @@ class VoicePlayer(private val context: Context) {
     /** Stop anything playing, then speak this file. Off the UI thread it all is anyway. */
     fun play(file: File) {
         stop(notify = false) // a replace is not the old line "finishing"
+        guard.onClipStart() // A6: duck the playing media app while she talks
         try {
             player = MediaPlayer().apply {
                 setAudioStreamType(android.media.AudioManager.STREAM_MUSIC)
                 setDataSource(file.absolutePath)
-                setOnCompletionListener { releaseQuiet(); onFinished?.invoke() }
-                setOnErrorListener { _, _, _ -> releaseQuiet(); onFinished?.invoke(); true }
+                setOnCompletionListener { endClip() }
+                setOnErrorListener { _, _, _ -> endClip(); true }
                 prepare()
                 start()
             }
         } catch (e: Exception) {
             releaseQuiet()
+            guard.onClipEnd()
             onFinished?.invoke() // a clip that cannot play is still a finished line
         }
+    }
+
+    /** One terminal for one started clip: release + give the focus back. */
+    private fun endClip() {
+        releaseQuiet()
+        guard.onClipEnd()
+        onFinished?.invoke()
     }
 
     val isSpeaking: Boolean get() = player?.isPlaying == true
@@ -69,6 +83,7 @@ class VoicePlayer(private val context: Context) {
             it.release()
         }
         player = null
+        if (wasPlaying) guard.onClipEnd() // A6: focus back at the media app
         if (wasPlaying && notify) onFinished?.invoke() // 'stopped' counts as line end
     }
 

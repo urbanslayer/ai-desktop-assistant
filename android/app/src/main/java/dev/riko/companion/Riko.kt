@@ -2,6 +2,7 @@ package dev.riko.companion
 
 import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
+import dev.riko.companion.audio.MediaFocus
 import dev.riko.companion.audio.VoicePlayer
 import dev.riko.companion.core.AppSettings
 import dev.riko.companion.core.FrameSettings
@@ -17,6 +18,10 @@ object Riko {
     lateinit var settings: AppSettings
         private set
 
+    /** Pure-JVM tests (no Robolectric app) read PageRegistry.pages without init. */
+    val isReady: Boolean
+        get() = ::settings.isInitialized
+
     /** A4 photo-frame prefs (frame_* keys in the same plain store). */
     val frame: FrameSettings by lazy { FrameSettings(plainStore) }
 
@@ -25,7 +30,10 @@ object Riko {
         SecureStore(PrefsStore(securePrefs(ctx)))
     }
 
-    val player: VoicePlayer by lazy { VoicePlayer(appContext) }
+    val player: VoicePlayer by lazy {
+        // A6: her clips duck whatever media app plays on the Show.
+        VoicePlayer(appContext, MediaFocus(appContext))
+    }
 
     private lateinit var appContext: Context
     private lateinit var plainStore: dev.riko.companion.core.KeyValueStore

@@ -365,7 +365,8 @@ class FrameAndroidTest {
         // home page (0): the frame must not decode
         assertFalse("frame hidden on home page", FrameController.decodingAllowed())
 
-        pager.setCurrentItem(1, false) // the frame page
+        val frameIdx = activity.pagerPages.indexOfFirst { it.id == "frame" }
+        pager.setCurrentItem(frameIdx, false) // the frame page
         layout()
         assertTrue("frame visible on its own page", FrameController.decodingAllowed())
 
@@ -374,7 +375,7 @@ class FrameAndroidTest {
         assertFalse("frame hidden again when swiped away", FrameController.decodingAllowed())
 
         // night blanking wins over visibility
-        pager.setCurrentItem(1, false)
+        pager.setCurrentItem(frameIdx, false)
         layout()
         FrameController.requestBlank(true)
         assertFalse(FrameController.decodingAllowed())

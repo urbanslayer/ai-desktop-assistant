@@ -6,6 +6,8 @@ import android.os.Looper
 import android.widget.Toast
 import dev.riko.companion.asr.AsrClient
 import dev.riko.companion.asr.Vocabulary
+import dev.riko.companion.audio.FocusGuard
+import dev.riko.companion.audio.MediaFocus
 import dev.riko.companion.audio.VoicePlayer
 import dev.riko.companion.audio.WavEncoder
 import dev.riko.companion.avatar.AvatarPane
@@ -108,6 +110,10 @@ class KioskSession(private val context: Context, private val ui: Ui) {
 
     private fun hub(): HubClient = HubClient(settings.hubUrl) { Riko.secure.hubKey }
     private fun asr(): AsrClient = AsrClient(settings.asrUrl) { Riko.secure.asrKey }
+
+    /** A6: MAY_DUCK focus around the avatar page's clip path (docs/ANDROID.md
+     *  "Music on the Show"); the player fallback carries its own guard. */
+    private val pageFocus by lazy { FocusGuard(MediaFocus(context)) }
 
     /** All suspend work on IO; the scope itself may live on Main. */
     private fun io(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit): Job? =
@@ -479,7 +485,15 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     return@io
                 }
                 if (pane.pageVoiceReady() || pane.awaitVoiceReady(PANE_GATE_WAIT_MS)) {
-                    val report = pane.speak(file, text, emotion, actions)
+                    // A6: the page's clip path takes the same MAY_DUCK focus
+                    // the MediaPlayer fallback does — from clip start to the
+                    // page's /done terminal (speak() blocks until then).
+                    pageFocus.onClipStart()
+                    val report = try {
+                        pane.speak(file, text, emotion, actions)
+                    } finally {
+                        pageFocus.onClipEnd()
+                    }
                     if (report != null) {
                         android.util.Log.d("Riko.avatar", "clip via page: $report")
                         post { ui.onBusy(false); ui.onBubbleVoiceEnd() }

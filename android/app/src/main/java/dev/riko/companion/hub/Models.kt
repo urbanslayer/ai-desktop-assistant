@@ -127,6 +127,78 @@ internal fun JSONArray?.toLongList(): List<Long> {
     return out
 }
 
+/** A6: one of GET /api/timers (docs/API.md "Timers"). */
+data class Timer(
+    val id: Int,
+    val label: String,
+    val prompt: String,
+    /** due_at epoch ms; 0 when the hub sent no parseable time. */
+    val dueAtMs: Long,
+    /** pending | firing | fired | cancelled | failed */
+    val status: String,
+) {
+    companion object {
+        fun from(o: JSONObject): Timer {
+            val due = o.optString("due_at")
+            val ms = try {
+                java.time.Instant.parse(due).toEpochMilli()
+            } catch (e: Exception) {
+                0L
+            }
+            return Timer(
+                id = o.optInt("id", 0),
+                label = o.optString("label"),
+                prompt = o.optString("prompt"),
+                dueAtMs = ms,
+                status = o.optString("status"),
+            )
+        }
+    }
+}
+
+/** A6: GET /api/spotify/now-playing snapshot (docs/API.md "Spotify"). */
+data class SpotifyNow(
+    val playing: Boolean,
+    val track: String,
+    val artists: String,
+    val artUrl: String,
+    val device: String,
+) {
+    companion object {
+        fun from(o: JSONObject) = SpotifyNow(
+            playing = o.optBoolean("playing", false),
+            track = o.optString("track"),
+            artists = o.optString("artists"),
+            artUrl = o.optString("art_url"),
+            device = o.optString("device"),
+        )
+    }
+}
+
+/** A6: one item of GET /api/dashboard/ha/states (docs/API.md "Dashboard"). */
+data class HaEntity(
+    val entityId: String,
+    val name: String,
+    val domain: String,
+    val state: String,
+    val attrs: JSONObject,
+) {
+    companion object {
+        fun from(o: JSONObject) = HaEntity(
+            entityId = o.optString("entity_id"),
+            name = o.optString("name"),
+            domain = o.optString("domain").ifEmpty {
+                o.optString("entity_id").substringBefore('.', "")
+            },
+            state = o.optString("state", "unknown"),
+            attrs = o.optJSONObject("attrs") ?: JSONObject(),
+        )
+    }
+}
+
+/** A6: GET /api/dashboard/ha/status — never errors (docs/API.md). */
+data class HaStatus(val configured: Boolean, val reachable: Boolean)
+
 /**
  * Who speaks a timer turn (docs/ANDROID.md A1 rule): play it on the Show only
  * when `GET /api/clients` shows no embodied desktop online.

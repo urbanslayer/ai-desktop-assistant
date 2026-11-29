@@ -147,6 +147,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         applyListenMode()   // (re)build the A2 controller for the current mode
         session.start(lifecycleScope)
         updateFrameVisibility()
+        refreshPagesIfNeeded()
+        updateDashboardVisibility()
         startPresence()
     }
 
@@ -154,6 +156,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         super.onStop()
         // A4 memory rule: hidden ≠ decodes (docs/ANDROID.md "Photo frame").
         FrameController.frameVisible = false
+        // A6: no page visible → no dashboard poll either.
+        updateDashboardVisibility()
         // A5: screen truly off / settings on top → release the presence camera.
         presenceHandler.removeCallbacks(presenceTicker)
         presence?.onActivityStop()
@@ -227,25 +231,55 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     // ── pager + pages ───────────────────────────────────────
 
     private fun setupPager() {
+        pagerPages = PageRegistry.pages
         binding.pager.adapter = PageAdapter()
         binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
                 updateDots(position)
-                framePageCurrent = PageRegistry.pages.getOrNull(position)?.id == "frame"
+                val id = pagerPages.getOrNull(position)?.id
+                framePageCurrent = id == "frame"
                 updateFrameVisibility()
+                // A6: the dashboard page id drives which page may poll.
+                dashboardPageCurrent = id?.removePrefix("dashboard")?.toIntOrNull() ?: -1
             }
         })
         updateDots(0)
+    }
+
+    /** Snapshot of the page list for the adapter (A6: page count is a setting). */
+    internal var pagerPages = PageRegistry.pages
+
+    /** A6: re-snapshot when Settings changed the dashboard page count. */
+    private fun refreshPagesIfNeeded() {
+        if (PageRegistry.pages.size != pagerPages.size) {
+            binding.pager.setCurrentItem(0, false)
+            setupPager()
+        }
     }
 
     // ── A4 photo frame hooks ────────────────────────────────
 
     private var framePageCurrent = false
 
+    /** A6: which dashboard page (1-based) is currently selected, -1 = none. */
+    private var dashboardPageCurrent = -1
+
     /** The frame page decodes only when visible: current page AND started. */
     private fun updateFrameVisibility() {
         FrameController.frameVisible = framePageCurrent && lifecycle.currentState
             .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+    }
+
+    /** A6: the same rule for the dashboard poll (hidden page → no polling). */
+    private fun updateDashboardVisibility() {
+        dashboardPageCurrent = if (lifecycle.currentState
+                .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+        ) {
+            pagerPages.getOrNull(binding.pager.currentItem)?.id
+                ?.removePrefix("dashboard")?.toIntOrNull() ?: -1
+        } else {
+            -1
+        }
     }
 
     /** Night blanking (PhotoFrame sleep_*): black overlay + brightness off. */
@@ -318,7 +352,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     private inner class PageAdapter : androidx.recyclerview.widget.RecyclerView.Adapter<PageVH>() {
         override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): PageVH {
-            val page = PageRegistry.pages[viewType].factory(
+            val page = pagerPages[viewType].factory(
                 parent.context, this@KioskActivity, parent,
             )
             // Belt and braces: ViewPager2 throws IllegalStateException on attach
@@ -336,7 +370,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             // Pages build themselves in the factory; nothing to rebind in A1.
         }
 
-        override fun getItemCount() = PageRegistry.pages.size
+        override fun getItemCount() = pagerPages.size
         override fun getItemViewType(position: Int) = position
     }
 
@@ -650,6 +684,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     override fun currentConnection() = connection
     override fun currentPersonaName() = personaName
+
+    /** A6: dashboard page [page] polls only while it is the visible page. */
+    override fun dashboardVisible(page: Int): Boolean =
+        dashboardPageCurrent == page && lifecycle.currentState
+            .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
 
     // ── KioskSession.Ui (already on the main thread) ────────
 
