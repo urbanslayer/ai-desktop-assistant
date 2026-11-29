@@ -39,7 +39,7 @@ def event_count(over: np.ndarray, hop_s: float, persistence: int,
 
 
 def pick(npz_path: Path, grid, max_fa: float, persistence: int,
-         refractory_s: float) -> dict:
+         refractory_s: float, ignore_adv: tuple[str, ...] = ()) -> dict:
     meta = json.loads(npz_path.with_suffix(".json").read_text())
     with np.load(npz_path) as z:
         store = {k: z[k] for k in z.files}
@@ -49,12 +49,18 @@ def pick(npz_path: Path, grid, max_fa: float, persistence: int,
 
     recall_keys = sorted(k for k in store if k.startswith(("aug__", "clean__")))
     adv_keys = sorted(k for k in store if k.startswith(("adv_aug__", "adv_clean__")))
+    # --ignore-adv LABEL drops a dir from the constraint (e.g. adv_hub: the
+    # generic piper negative_test mix is false-accept filler, not the curated
+    # near-name adversarial set; its rate is covered by the val FA/h budget)
+    constrained = [k for k in adv_keys
+                   if not any(f"__{lab}" in k for lab in ignore_adv)]
 
     sweep = []
     chosen = None
     for thr in grid:
         fa = event_count(val >= thr, ROW_HOP_S, persistence, refractory_s) / VAL_HOURS
-        adv_bad = {k: float(store[k].max()) for k in adv_keys if store[k].max() >= thr}
+        adv_bad = {k: float(store[k].max()) for k in constrained
+                   if store[k].max() >= thr}
         row = {
             "threshold": round(float(thr), 4),
             "val_false_accepts_per_hour": round(fa, 3),
@@ -74,6 +80,10 @@ def pick(npz_path: Path, grid, max_fa: float, persistence: int,
         "recall_at_default_0.5": {k: round(float((store[k] >= 0.5).mean()), 4)
                                   for k in recall_keys},
         "adversarial_max": {k: round(float(store[k].max()), 4) for k in adv_keys},
+        "adversarial_constrained": constrained,
+        "first_fa_ok_threshold": next(
+            (r["threshold"] for r in sweep
+             if r["val_false_accepts_per_hour"] <= max_fa), None),
         "sweep": sweep,
     }
 
@@ -87,12 +97,16 @@ def main() -> int:
     ap.add_argument("--max-fa", type=float, default=0.5)
     ap.add_argument("--persistence", type=int, default=2)
     ap.add_argument("--refractory-s", type=float, default=1.5)
+    ap.add_argument("--ignore-adv", action="append", default=[],
+                    metavar="LABEL",
+                    help="adversarial dir label reported but not constrained")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
     n = int(round((args.hi - args.lo) / args.step)) + 1
     grid = [args.lo + i * args.step for i in range(n)]
-    results = [pick(Path(p), grid, args.max_fa, args.persistence, args.refractory_s)
+    results = [pick(Path(p), grid, args.max_fa, args.persistence, args.refractory_s,
+                    tuple(args.ignore_adv))
                for p in args.npz]
     text = json.dumps(results, indent=2)
     if args.out:
