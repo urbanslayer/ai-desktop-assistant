@@ -11,7 +11,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:256
 TRAIN=repos/openWakeWord/openwakeword/train.py
 PY=$ROOT/venv/bin/python
 # hub endpoint + key come from the environment (riko-hub .env on this box)
-[ -f "$ROOT/hub.env" ] && . "$ROOT/hub.env"   # RIKO_HUB_URL / RIKO_HUB_KEY
+[ -f "$ROOT/hub.env" ] && { set -a; . "$ROOT/hub.env"; set +a; }   # RIKO_HUB_URL / RIKO_HUB_KEY
 export RIKO_HUB_URL=${RIKO_HUB_URL:-http://127.0.0.1:8002}
 # local TTS through the hub, always
 HUB_TTS="$ROOT/tools/hub_tts.py"
@@ -79,10 +79,11 @@ for cfg in configs/*.yaml; do
     [ -d "$d" ] || continue
     otherargs+=(--recall-dir "other_voice_${d%/}=$d")
   done
+  mdir=models/$pid/$model
   $PY "$ROOT/tools/score_heads.py" --head "$head" --persona "$pid" \
     --melspec frontend/melspectrogram.onnx --embedding frontend/embedding_model.onnx \
-    --recall-dir "piper_heldout=models/$pid/positive_test" \
-    --recall-dir "own_voice_test=models/$pid/positive_test_hubvoice" \
+    --recall-dir "piper_heldout=$mdir/positive_test" \
+    --recall-dir "own_voice_test=$mdir/positive_test_hubvoice" \
     "${otherargs[@]}" \
     --fp-dir "hub_tts_filler=eval/filler" \
     --adversarial-dir "adversarial_own=eval/adversarial/$pid" \

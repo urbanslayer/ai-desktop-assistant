@@ -214,7 +214,8 @@ def main(argv=None) -> int:
         me = personas[pid]
         phrase = cfg["target_phrase"][0]
         name, _ = name_parts(me)
-        mdir = work / "models" / pid
+        # train.py nests everything under output_dir/<model_name>/
+        mdir = work / "models" / pid / str(cfg.get("model_name") or pid)
         if args.step == "positives":
             texts = phrase_texts(phrase, name)
             n = synth_set(hub, me, texts, mdir / "positive_train", "hubvoice")

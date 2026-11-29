@@ -29,7 +29,6 @@ import onnxruntime as ort
 WINDOW_S = 2.0
 SR = 16000
 
-
 def read_wav16k(path: Path) -> np.ndarray:
     with wave.open(str(path), "rb") as w:
         assert w.getframerate() == SR and w.getnchannels() == 1, \
@@ -38,17 +37,23 @@ def read_wav16k(path: Path) -> np.ndarray:
     return data
 
 
-def pad2s(x: np.ndarray) -> np.ndarray:
-    n = int(WINDOW_S * SR)
+def pad_to(x: np.ndarray, n: int) -> np.ndarray:
     if len(x) >= n:
         return x[:n]
     return np.pad(x, (0, n - len(x)))
 
 
 class HeadScorer:
+    ROW_HOP_S = 8 * 128 / SR  # one embedding row per 8 mel frames (64 ms)
+
     def __init__(self, head_path: str, melspec_path: str, embedding_path: str):
         self.head = ort.InferenceSession(head_path, providers=["CPUExecutionProvider"])
         self.head_in = self.head.get_inputs()[0].name
+        w = self.head.get_inputs()[0].shape[0]
+        self.window = int(w)  # head input is (window, 96) embeddings
+        # samples that produce exactly `window` embedding rows (76-frame
+        # embedding windows advancing 8 mel frames each, hop 128 samples)
+        self.clip_samples = ((self.window - 1) * 8 + 76) * 128
         from openwakeword.utils import AudioFeatures
         self.af = AudioFeatures(melspec_model_path=melspec_path,
                                 embedding_model_path=embedding_path,
@@ -58,30 +63,40 @@ class HeadScorer:
     def sigmoid(self, logits: np.ndarray) -> np.ndarray:
         return 1.0 / (1.0 + np.exp(-logits))
 
+    def _rows_scores(self, rows: np.ndarray) -> np.ndarray:
+        """One score per position of a sliding (window, 96) scan over raw
+        embedding rows — the same accounting as openWakeWord's runtime and
+        train.py's validation metric (stride 1, score of the last frame)."""
+        n = len(rows)
+        if n < self.window:
+            rows = np.pad(rows, ((0, self.window - n), (0, 0)))
+        out = []
+        step = 4096
+        for i in range(0, len(rows) - self.window + 1, step):
+            chunk = np.stack([rows[j:j + self.window] for j in
+                              range(i, min(i + step, len(rows) - self.window + 1))])
+            logits = self.head.run(None, {self.head_in:
+                                          chunk.astype(np.float32)})[0]
+            out.append(self.sigmoid(np.asarray(logits).reshape(len(chunk), -1)[:, 0]))
+        return np.concatenate(out)
+
     def clip_scores(self, clips: list[np.ndarray], batch: int = 32) -> np.ndarray:
-        """One score per 2 s clip (feature shape (1,16,96) rows)."""
+        """One score per clip: max over the sliding scan of its embeddings."""
         out = []
         for i in range(0, len(clips), batch):
             x = np.stack(clips[i:i + batch])
-            feats = self.af.embed_clips(x, batch_size=batch)
+            feats = self.af.embed_clips(x, batch_size=batch)  # (B, rows, 96)
             for f in feats:
-                logit = self.head.run(None, {self.head_in:
-                                             f[None,].astype(np.float32)})[0]
-                out.append(float(self.sigmoid(np.asarray(logit).ravel()[0])))
+                out.append(float(self._rows_scores(np.asarray(f)).max()))
         return np.array(out)
 
     def stream_scores(self, x: np.ndarray) -> np.ndarray:
-        """Score sequence over a long clip, one row per 8 mel-frame hop."""
-        if len(x) < 16000:
-            x = np.pad(x, (0, 16000 - len(x)))
-        feats = self.af._get_embeddings(x)  # (N, 16, 96)
-        feats = feats.reshape(-1, 16, 96)
-        out = []
-        for i in range(0, len(feats), 64):
-            b = feats[i:i + 64].astype(np.float32)
-            logits = self.head.run(None, {self.head_in: b})[0]
-            out.append(self.sigmoid(np.asarray(logits).reshape(len(b), -1)[:, 0]))
-        return np.concatenate(out)
+        """Score sequence over a long clip, one row per embedding hop."""
+        if len(x) < self.clip_samples:
+            x = np.pad(x, (0, self.clip_samples - len(x)))
+        rows = np.asarray(self.af._get_embeddings(x))
+        rows = rows.reshape(-1, rows.shape[-1])
+        return self._rows_scores(rows)
 
 
 def event_count(scores: np.ndarray, threshold: float, hop_s: float,
@@ -105,7 +120,7 @@ def score_clips_dir(scorer: HeadScorer, d: Path, threshold: float) -> dict:
     wavs = sorted(d.glob("*.wav"))
     if not wavs:
         return {"clips": 0}
-    clips = [pad2s(read_wav16k(p)) for p in wavs]
+    clips = [pad_to(read_wav16k(p), scorer.clip_samples) for p in wavs]
     s = scorer.clip_scores(clips)
     return {"clips": int(len(s)),
             "recall@thr": float((s >= threshold).mean()),
@@ -113,10 +128,9 @@ def score_clips_dir(scorer: HeadScorer, d: Path, threshold: float) -> dict:
 
 
 def score_long_dir(scorer: HeadScorer, d: Path, threshold: float,
-                   persistence: int, refractory_s: float,
-                   event_hop_s: float = 8 * 0.0200 * 8) -> dict:
+                   persistence: int, refractory_s: float) -> dict:
     """Filler audio: stream every clip, count events, report per hour.
-    Each embedding row advances the mel window by 8 frames (160 ms)."""
+    Each embedding row advances the mel window by 8 frames (64 ms)."""
     wavs = sorted(d.glob("*.wav"))
     total_s, events, max_s = 0.0, 0, 0.0
     frames_over = 0
@@ -128,7 +142,8 @@ def score_long_dir(scorer: HeadScorer, d: Path, threshold: float,
         frames_total += len(s)
         frames_over += int((s >= threshold).sum())
         max_s = max(max_s, float(s.max()) if len(s) else 0.0)
-        events += event_count(s, threshold, 0.160, persistence, refractory_s)
+        events += event_count(s, threshold, HeadScorer.ROW_HOP_S,
+                              persistence, refractory_s)
     hours = total_s / 3600.0
     return {"clips": len(wavs), "audio_hours": round(hours, 3),
             "events": events,
@@ -139,21 +154,17 @@ def score_long_dir(scorer: HeadScorer, d: Path, threshold: float,
 
 def score_validation(scorer: HeadScorer, npy_path: str, threshold: float,
                      hours: float, refractory_s: float) -> dict:
-    feats = np.load(npy_path, mmap_mode="r")
-    n = feats.shape[0]
-    frames_over = 0
-    all_scores = []
-    for i in range(0, n, 2048):
-        b = np.asarray(feats[i:i + 2048]).reshape(-1, 16, 96).astype(np.float32)
-        logits = scorer.head.run(None, {scorer.head_in: b})[0]
-        s = scorer.sigmoid(np.asarray(logits).reshape(len(b), -1)[:, 0])
-        frames_over += int((s >= threshold).sum())
-        all_scores.append(s)
-    s = np.concatenate(all_scores)
-    # rows are ~2 s validation windows, but scored rows advance far slower
-    # than 1/s; openWakeWord's own accounting just divides by the set hours
-    events = event_count(s, threshold, 2.0, 1, refractory_s)
-    return {"val_rows": int(n), "val_hours_assumed": hours,
+    """openWakeWord's own FP accounting: the published validation features are
+    raw embedding rows (one per 64 ms hop); slide the head's window over them
+    with stride 1 and count frames >= threshold per hour of audio (train.py
+    divides the frame count by val_set_hrs=11.3)."""
+    rows = np.load(npy_path)
+    if rows.ndim == 3:  # (N, W, 96) sample layout -> back to raw rows
+        rows = rows.reshape(-1, rows.shape[-1])
+    s = scorer._rows_scores(np.asarray(rows))
+    frames_over = int((s >= threshold).sum())
+    events = event_count(s, threshold, HeadScorer.ROW_HOP_S, 1, refractory_s)
+    return {"val_rows": int(len(rows)), "val_hours_assumed": hours,
             "frames_over_thr": frames_over,
             "val_false_accepts_per_hour_oww_style": round(frames_over / hours, 3),
             "val_events_per_hour": round(events / hours, 3),
@@ -198,7 +209,8 @@ def main(argv=None) -> int:
         wavs = sorted(d.glob("*.wav"))
         if not wavs:
             continue
-        s = scorer.clip_scores([pad2s(read_wav16k(p)) for p in wavs])
+        s = scorer.clip_scores([pad_to(read_wav16k(p), scorer.clip_samples)
+                                for p in wavs])
         order = np.argsort(s)[::-1]
         adv[label] = {"clips": len(s), "max": float(s.max()),
                       "worst": [wavs[i].name for i in order[:5]]}

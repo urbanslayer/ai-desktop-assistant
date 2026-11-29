@@ -136,6 +136,12 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     in the APK assets. openWakeWord's pre-trained heads are CC BY-NC-SA — never committed or shipped;
     a test may download one to a scratch dir.
   - Battery/CPU: front end + 4 heads < 10% of one core extra on the Show (measured like A2).
+  - **Implementation (A7b, landed):** `tools/wakeword/` (README = pinned stack, pipeline, eval
+    numbers, head sha256s). Heads train on eve via openWakeWord v0.6.0's recipe with piper
+    multi-speaker positives + the persona's own hub-voice clips + adversarial near-names, and are
+    evaluated on held-out voices, other personas' hub voices and the published validation features.
+    **The exported ONNX head outputs a raw logit — the A7a runtime must apply sigmoid before
+    comparing with the 0.5 threshold.**
 
 ### Kiosk / lock screen
 
@@ -469,7 +475,7 @@ Two layers, each with the least code that does its job:
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
-| A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | dispatched |
+| A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | A7b landed (heads trained + hub route); A7a in progress |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 
 ### Round A1 scope (basic functionality)

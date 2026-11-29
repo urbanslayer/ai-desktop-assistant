@@ -63,7 +63,23 @@ $PIP numpy tqdm pyyaml scipy soundfile mutagen==1.47.0 torchinfo==1.8.0 \
   torchmetrics==1.2.0 speechbrain==0.5.14 audiomentations==0.33.0 \
   torch-audiomentations==0.11.0 acoustics==0.2.6 pronouncing==0.2.0 \
   onnx onnxruntime webrtcvad piper-phonemize espeak-phonemizer \
-  "pyarrow==14.0.2" datasets==2.14.6 || exit 1
+  deep-phonemizer "pyarrow==14.0.2" datasets==2.14.6 || exit 1
+# torch>=2.6 defaults torch.load to weights_only=True; these pinned 2023
+# packages (deep-phonemizer) load whole-model checkpoints the new way can't
+# unpickle. Trusted sources -> opt out (same reason as the piper sed above).
+sed -i 's/checkpoint = torch.load(checkpoint_path, map_location=device)/checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)/' \
+  venv/lib/python3.10/site-packages/dp/model/model.py
+# openWakeWord's generate_adversarial_texts downloads the DeepPhonemizer
+# checkpoint from an S3 bucket that is now AllAccessDisabled; pre-seed it
+# from a HF mirror and verify the upstream-published sha256.
+DP_RES=repos/openWakeWord/openwakeword/resources
+DP_PT=$DP_RES/en_us_cmudict_forward.pt
+DP_SHA=c2e1fb223d7e027bf7b33052540c6f71d19db6d7fd87ab8671152b8b114501c2
+if [ ! -s "$DP_PT" ] || [ "$(sha256sum "$DP_PT" | cut -d' ' -f1)" != "$DP_SHA" ]; then
+  wget -q -O "$DP_PT" \
+    "https://huggingface.co/TaterTotterson/DeepPhonemizer/resolve/main/en_us_cmudict_forward.pt" \
+    && echo "$DP_SHA  $DP_PT" | sha256sum -c - || { rm -f "$DP_PT"; log "WARN dp checkpoint"; }
+fi
 # tflite export only (openWakeWord's convert_onnx_to_tflite); best-effort —
 # we only ship the ONNX head, so failures here are logged, not fatal
 $PIP "tensorflow-cpu==2.16.2" || log "WARN tensorflow-cpu failed (tflite export unavailable; ONNX still fine)"
