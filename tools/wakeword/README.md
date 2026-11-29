@@ -99,13 +99,15 @@ it; it travels with the head (`wakeword.threshold` in the persona JSON).
 | jahoda (hey_jahoda)     | ✅ | 0.52 | 0.177 | 0.70 / 0.54 | 0.98 / 0.80 | 0.8–0.9 | 0.52 | `d089ba3ecd6c` |
 | nicole (hey_mochi)      | ✅ | 0.30 | 0.354 | 0.90 / 0.66 | 1.00 / 0.90 | 0.7–0.9 | 0.23 | `5e45d7525dff` |
 | riko (hey_furina)       | ✅ | 0.40 | 0.442 | 0.85 / 0.74 | 0.98 / 1.00 | 0.7–0.9 | 0.23 | `d692caa41646` |
-| asuka (hey_asuka)       | ❌ | —    | 0.354 @0.5 | 0.81 / 0.69 | 1.00 / 1.00 | 0.5–0.9 | **0.87** | `e88ab21fe8d8` |
+| asuka (hey_asuka)       | ✅ | 0.50 | 0.354 | 0.81 / 0.69 | 1.00 / 1.00 | 0.5–0.9 | **0.87** (bare name) | `e88ab21fe8d8` |
 
-* **asuka does not ship**: her curated adversarial set contains her bare
-  first name (trained as a negative), and the head scores a clean own-voice
-  bare "Asuka" at 0.87 — above every threshold in [0.3, 0.7]. She keeps the
-  text name gate until a retrain pushes the bare name down; recall/FA would
-  otherwise have been fine.
+* **asuka ships at 0.5 (A7c, owner-side decision).** Run #3 had held her back:
+  her curated adversarial set contains her bare first name (trained as a
+  negative), and the head scores a clean own-voice bare "Asuka" at 0.87 —
+  above every threshold in [0.3, 0.7]. The reviewer/owner decision is that
+  triggering on the bare name is **acceptable** (the text name gate already
+  answers to a bare "Asuka"), so she ships at 0.5 with the bare name scoring
+  as a wake-up, not a misfire. FA/h 0.354 @0.5, recall 0.81 aug / 1.00 clean.
 * The adversarial max column is the curated near-name set in the persona's
   own hub voice (other personas' wake phrases, bare own name, "hey
   Johanna/Jada/Godota/Furniture/Mocha"), clean or augmented, whichever is
