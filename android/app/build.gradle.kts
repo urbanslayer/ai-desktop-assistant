@@ -114,6 +114,16 @@ configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.all {
     exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
 }
 
+// A7 parity test: the reference hey_jarvis head lives outside the repo
+// (CC BY-NC-SA weights are never committed). Pass it with
+// -Driko.oww.head=/path/to/hey_jarvis_v0.1.onnx or RIKO_OWW_HEAD=…;
+// the test skips itself when unset.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    val headValue = providers.systemProperty("riko.oww.head").orNull
+        ?: providers.environmentVariable("RIKO_OWW_HEAD").orNull
+    if (!headValue.isNullOrEmpty()) systemProperty("riko.oww.head", headValue)
+}
+
 // Copy finished APKs to ~/Applications/riko-android/ after assemble (as PhotoFrame does).
 val exportApks by tasks.registering(Copy::class) {
     from(layout.buildDirectory.dir("outputs/apk")) {

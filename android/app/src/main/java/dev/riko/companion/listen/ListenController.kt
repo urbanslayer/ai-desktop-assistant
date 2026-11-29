@@ -54,6 +54,12 @@ interface ListenController {
     /** Release the button: the tapped clip (source "ptt"), may be empty. */
     fun stopPttTap(): ByteArray = ByteArray(0)
 
+    /**
+     * A7: show "yes?" / chime outside — the next utterance is accepted
+     * without a wake word (ms = how long to listen).
+     */
+    fun allowNextUtterance(ms: Long) {}
+
     interface Callback {
         /**
          * A5 presence: VAD just decided a human started talking (reader
@@ -77,5 +83,15 @@ interface ListenController {
 
         /** Mic went digital-silent (>3 s) or signal came back (A2 chip). */
         fun onMutedChanged(muted: Boolean) {}
+
+        /**
+         * A7: an on-device wake-word head fired for this persona (reader
+         * thread — post before touching views). The capture is armed; the
+         * clip that follows is source "wake" (or "wake_follow").
+         */
+        fun onWake(personaId: String, score: Float) {}
+
+        /** A7: the wake phrase had nothing after it — "yes?" + chime time. */
+        fun onWakeNothing(personaId: String) {}
     }
 }

@@ -10,6 +10,7 @@ import dev.riko.companion.Riko
 import dev.riko.companion.core.AppSettings
 import dev.riko.companion.hub.HubClient
 import dev.riko.companion.listen.ListenMode
+import dev.riko.companion.listen.WakeWordStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -145,6 +146,23 @@ class VoiceFragment : PreferenceFragmentCompat() {
             }
         }
 
+        // A7: openWakeWord sensitivity (detector threshold; applied when the
+        // listen controller is next rebuilt — same as the VAD numbers).
+        findPreference<androidx.preference.EditTextPreference>("wake_word_threshold")?.apply {
+            text = s.wakeThreshold.toString()
+            setOnBindEditTextListener {
+                it.inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                    android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            }
+            setOnPreferenceChangeListener { _, value ->
+                val v = (value as String).toFloatOrNull() ?: return@setOnPreferenceChangeListener false
+                if (v < 0.2f || v > 0.9f) return@setOnPreferenceChangeListener false
+                s.wakeThreshold = v
+                summary = s.wakeThreshold.toString()
+                true
+            }
+        }
+
         findPreference<androidx.preference.EditTextPreference>("vad_threshold")?.apply {
             text = s.vadThreshold.toString()
             summary = s.vadThreshold.toString()
@@ -172,6 +190,45 @@ class VoiceFragment : PreferenceFragmentCompat() {
                 s.vadSilenceMs = v
                 summary = s.vadSilenceMs.toString()
                 true
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshWakeStatus()
+    }
+
+    /**
+     * A7: per persona, show whether the on-device openWakeWord head is the
+     * active gate or we fall back to the text name gate. A head is "active"
+     * only when the hub advertises one for the persona AND it is cached; any
+     * other state (no advertisement, hub 404, not synced yet) → text gate.
+     */
+    private fun refreshWakeStatus() {
+        val pref = findPreference<Preference>("wake_word_status") ?: return
+        val app = requireContext().applicationContext
+        val hub = HubClient(Riko.settings.hubUrl) { Riko.secure.hubKey }
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val store = WakeWordStore(java.io.File(app.filesDir, "wakeword"))
+            val cached = runCatching { store.heads() }.getOrDefault(emptyMap())
+            val lines: List<String> = if (!hub.configured) emptyList() else
+                runCatching { hub.personas() }.getOrDefault(emptyList()).map { p ->
+                    val w = p.wakeword
+                    when {
+                        w == null -> "${p.name}: ${app.getString(R.string.wake_gate_text)}"
+                        cached.containsKey(p.id) ->
+                            "${p.name}: ${app.getString(R.string.wake_gate_head, w.phrase)}"
+                        else ->
+                            "${p.name}: ${app.getString(R.string.wake_gate_pending, w.phrase)}"
+                    }
+                }
+            withContext(Dispatchers.Main) {
+                pref.summary = if (lines.isEmpty()) {
+                    app.getString(R.string.wake_gate_none)
+                } else {
+                    lines.joinToString("\n")
+                }
             }
         }
     }
