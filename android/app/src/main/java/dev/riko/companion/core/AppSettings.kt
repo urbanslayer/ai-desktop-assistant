@@ -99,6 +99,26 @@ class AppSettings(private val store: KeyValueStore) {
         get() = store.getString(KEY_PRESENCE_LAST_GREET, "").toLongOrNull() ?: 0L
         set(v) = store.putString(KEY_PRESENCE_LAST_GREET, v.toString())
 
+    // ── Dashboard (A6) ──────────────────────────────────────
+    /** Number of dashboard pages in the pager, 1–3 (docs/ANDROID.md A6). */
+    var dashboardPages: Int
+        get() = store.getInt(KEY_DASHBOARD_PAGES, DEFAULT_DASHBOARD_PAGES)
+            .coerceIn(1, MAX_DASHBOARD_PAGES)
+        set(v) = store.putInt(KEY_DASHBOARD_PAGES, v.coerceIn(1, MAX_DASHBOARD_PAGES))
+    /**
+     * Which dashboard page each tile sits on, stored as
+     * `clock=1;now_playing=1;timers=1;ha=2` (parsed/clamped by
+     * [dev.riko.companion.pages.dashboard.TileLayout]).
+     */
+    var dashboardTilePages: String
+        get() = store.getString(KEY_DASHBOARD_TILES, "")
+        set(v) = store.putString(KEY_DASHBOARD_TILES, v)
+    /** Poll interval for tile data WHILE a dashboard page is visible. */
+    var dashboardRefreshSeconds: Int
+        get() = store.getInt(KEY_DASHBOARD_REFRESH, DEFAULT_DASHBOARD_REFRESH_S)
+            .coerceIn(MIN_DASHBOARD_REFRESH_S, 600)
+        set(v) = store.putInt(KEY_DASHBOARD_REFRESH, v.coerceIn(MIN_DASHBOARD_REFRESH_S, 600))
+
     // ── Identity ────────────────────────────────────────────
     /** Stable registration id, `android-<8 hex>`, minted on first start. */
     var clientId: String
@@ -141,6 +161,14 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_PRESENCE_SENS = "presence_sensitivity"
         const val KEY_PRESENCE_DEBUG = "presence_debug_line"
         const val KEY_PRESENCE_LAST_GREET = "presence_last_greeting_ms"
+        const val KEY_DASHBOARD_PAGES = "dashboard_pages"
+        const val KEY_DASHBOARD_TILES = "dashboard_tile_pages"
+        const val KEY_DASHBOARD_REFRESH = "dashboard_refresh_seconds"
+
+        const val DEFAULT_DASHBOARD_PAGES = 2
+        const val MAX_DASHBOARD_PAGES = 3
+        const val DEFAULT_DASHBOARD_REFRESH_S = 10
+        const val MIN_DASHBOARD_REFRESH_S = 5
 
         const val DEFAULT_PRESENCE_AWAY_MIN = 5
         const val DEFAULT_PRESENCE_COOLDOWN = 60

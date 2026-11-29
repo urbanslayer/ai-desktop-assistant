@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A6 Settings > Dashboard (docs/ANDROID.md "Dashboard widgets"):
+     page count, per-tile page choice and the refresh interval, plus the
+     notification-listener status row for the now-playing tile. -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <ListPreference
+        app:key="dashboard_pages"
+        app:title="@string/pref_dash_pages_title"
+        app:entries="@array/dash_pages_entries"
+        app:entryValues="@array/dash_pages_values"
+        app:defaultValue="2"
+        app:iconSpaceReserved="false" />
+
+    <ListPreference
+        app:key="dash_page_clock"
+        app:title="@string/dash_clock"
+        app:summary="@string/pref_dash_tile_page_title"
+        app:entries="@array/dash_tile_page_entries"
+        app:entryValues="@array/dash_tile_page_values"
+        app:defaultValue="1"
+        app:iconSpaceReserved="false" />
+
+    <ListPreference
+        app:key="dash_page_now_playing"
+        app:title="@string/dash_now_playing"
+        app:summary="@string/pref_dash_tile_page_title"
+        app:entries="@array/dash_tile_page_entries"
+        app:entryValues="@array/dash_tile_page_values"
+        app:defaultValue="1"
+        app:iconSpaceReserved="false" />
+
+    <ListPreference
+        app:key="dash_page_timers"
+        app:title="@string/dash_timers"
+        app:summary="@string/pref_dash_tile_page_title"
+        app:entries="@array/dash_tile_page_entries"
+        app:entryValues="@array/dash_tile_page_values"
+        app:defaultValue="1"
+        app:iconSpaceReserved="false" />
+
+    <ListPreference
+        app:key="dash_page_ha"
+        app:title="@string/dash_home_assistant"
+        app:summary="@string/pref_dash_tile_page_title"
+        app:entries="@array/dash_tile_page_entries"
+        app:entryValues="@array/dash_tile_page_values"
+        app:defaultValue="2"
+        app:iconSpaceReserved="false" />
+
+    <ListPreference
+        app:key="dashboard_refresh_seconds"
+        app:title="@string/pref_dash_refresh_title"
+        app:entries="@array/dash_refresh_entries"
+        app:entryValues="@array/dash_refresh_values"
+        app:defaultValue="10"
+        app:iconSpaceReserved="false" />
+
+    <Preference
+        app:key="media_listener_status"
+        app:title="@string/pref_listener_title"
+        app:iconSpaceReserved="false" />
+</PreferenceScreen>

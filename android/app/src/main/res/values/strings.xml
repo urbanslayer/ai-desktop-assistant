@@ -185,6 +185,30 @@
     <string name="secret_set">set</string>
     <string name="secret_unset">not set</string>
 
+    <!-- A6 dashboard widgets -->
+    <string name="cat_dashboard">Dashboard</string>
+    <string name="dash_clock">Clock</string>
+    <string name="dash_now_playing">Now playing</string>
+    <string name="dash_timers">Timers</string>
+    <string name="dash_home_assistant">Home Assistant</string>
+    <string name="dash_no_timers">No timers</string>
+    <string name="dash_nothing_playing">Nothing playing</string>
+    <string name="dash_ha_offline">Home Assistant offline</string>
+    <string name="dash_ha_pin_hint">Pin Home Assistant entities in the hub web Settings</string>
+    <string name="dash_action_run">Run</string>
+    <string name="dash_action_open">Open</string>
+    <string name="dash_action_close">Close</string>
+    <string name="dash_action_stop">Stop</string>
+    <string name="cd_play_pause">Play or pause</string>
+    <string name="cd_next">Next track</string>
+    <string name="cd_prev">Previous track</string>
+    <string name="pref_dash_pages_title">Dashboard pages</string>
+    <string name="pref_dash_refresh_title">Refresh every</string>
+    <string name="pref_dash_tile_page_title">On page</string>
+    <string name="pref_listener_title">Media access (notification listener)</string>
+    <string name="listener_granted">granted — the now-playing tile sees local media</string>
+    <string name="listener_not_granted">not granted — on the device, with adb:\nadb shell cmd notification allow_listener dev.riko.companion/dev.riko.companion.media.MediaWatch</string>
+
     <!-- A4 SMB folder browser -->
     <string name="smb_browser_title">SMB folder</string>
     <string name="smb_browser_pick">Use this folder</string>

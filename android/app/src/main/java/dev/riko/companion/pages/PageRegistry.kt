@@ -34,6 +34,13 @@ interface PageHost {
      * idle screen (the entry point the A5 presence page drives).
      */
     fun showFrameAsIdleScreen() {}
+
+    /**
+     * A6: is dashboard page [page] (1-based) the current page while the shell
+     * is started? A dashboard page polls ONLY while this is true
+     * (docs/ANDROID.md "Dashboard widgets" — a hidden page does nothing).
+     */
+    fun dashboardVisible(page: Int): Boolean = true
 }
 
 /**
@@ -53,13 +60,36 @@ data class PageSpec(
 )
 
 object PageRegistry {
-    val pages: List<PageSpec> = listOf(
-        PageSpec("home", "Home") { ctx, host, parent -> HomePage.create(ctx, host, parent) },
-        PageSpec("frame", "Photo frame") { _, host, parent ->
+    /**
+     * home, then [Settings] dashboard pages 1..N (A6, 1–3 — more dashboard
+     * pages = more swipes), then the photo frame, then More. Reads live
+     * settings so KioskLayoutTest and the shell see the same list; the shell
+     * snapshots it for the adapter and rebuilds when the size changes.
+     */
+    val pages: List<PageSpec>
+        get() = pagesFor(
+            if (dev.riko.companion.Riko.isReady) {
+                dev.riko.companion.Riko.settings.dashboardPages
+            } else {
+                dev.riko.companion.core.AppSettings.DEFAULT_DASHBOARD_PAGES
+            },
+        )
+
+    fun pagesFor(dashboardPages: Int): List<PageSpec> = buildList {
+        add(PageSpec("home", "Home") { ctx, host, parent -> HomePage.create(ctx, host, parent) })
+        for (p in 1..dashboardPages.coerceIn(1, dev.riko.companion.core.AppSettings.MAX_DASHBOARD_PAGES)) {
+            add(
+                PageSpec(
+                    "dashboard$p",
+                    "Dashboard $p",
+                ) { _, host, parent -> dev.riko.companion.pages.dashboard.DashboardPage.create(host, parent, p) },
+            )
+        }
+        add(PageSpec("frame", "Photo frame") { _, host, parent ->
             dev.riko.companion.pages.frame.FramePage.create(host, parent)
-        },
-        PageSpec("more", "More") { ctx, _, parent -> MorePage.create(ctx, parent) },
-    )
+        })
+        add(PageSpec("more", "More") { ctx, _, parent -> MorePage.create(ctx, parent) })
+    }
 }
 
 /** Home: big clock + date, the persona's name, the hub connection state. */
