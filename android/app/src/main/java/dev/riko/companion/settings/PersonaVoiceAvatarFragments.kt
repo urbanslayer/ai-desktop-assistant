@@ -148,6 +148,8 @@ class VoiceFragment : PreferenceFragmentCompat() {
 
         // A7: openWakeWord sensitivity (detector threshold; applied when the
         // listen controller is next rebuilt — same as the VAD numbers).
+        // A7b: this is the FALLBACK base; heads that ship wakeword.threshold
+        // use theirs + the slider offset below.
         findPreference<androidx.preference.EditTextPreference>("wake_word_threshold")?.apply {
             text = s.wakeThreshold.toString()
             setOnBindEditTextListener {
@@ -159,6 +161,24 @@ class VoiceFragment : PreferenceFragmentCompat() {
                 if (v < 0.2f || v > 0.9f) return@setOnPreferenceChangeListener false
                 s.wakeThreshold = v
                 summary = s.wakeThreshold.toString()
+                true
+            }
+        }
+
+        // A7b: sensitivity slider = offset [-0.2, +0.2] around each head's
+        // trained threshold (raw seekbar 0..40 -> (v-20)/100).
+        findPreference<androidx.preference.SeekBarPreference>("wake_word_sensitivity")?.apply {
+            value = (s.wakeSensitivity * 100).toInt() + 20
+            summary = getString(
+                R.string.pref_wake_sensitivity_summary,
+                "%+.2f".format(s.wakeSensitivity),
+            )
+            setOnPreferenceChangeListener { _, value ->
+                s.wakeSensitivity = ((value as Int) - 20) / 100f
+                summary = getString(
+                    R.string.pref_wake_sensitivity_summary,
+                    "%+.2f".format(s.wakeSensitivity),
+                )
                 true
             }
         }

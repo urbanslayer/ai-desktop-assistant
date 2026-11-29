@@ -103,6 +103,11 @@ STATIC_DIR = _HERE / "static"
 DEFAULT_AVATAR = _HERE / "assets" / "default_avatar.vrm"
 MAX_AVATAR_BYTES = 200 * 1024 * 1024  # 200 MB
 GLTF_MAGIC = b"glTF"
+# Wake word heads (docs/ANDROID.md A7): tiny openWakeWord ONNX classifiers
+# (~200 KB); the cap is generous headroom. An ONNX ModelProto always opens
+# with protobuf field 1 (ir_version, varint) = byte 0x08.
+MAX_WAKWORD_BYTES = 8 * 1024 * 1024
+ONNX_FIRST_BYTE = b"\x08"
 
 # Voice round (docs/VOICE.md)
 MAX_REFERENCE_BYTES = 20 * 1024 * 1024          # reference clip upload cap
@@ -345,6 +350,11 @@ def create_app(data_dir, api_key: str | None = None,
     audio_dir.mkdir(parents=True, exist_ok=True)
     voices_dir = data_dir / "voices"  # stored per-persona reference clips
     voices_dir.mkdir(parents=True, exist_ok=True)
+    # wake word heads (docs/ANDROID.md A7): one ONNX per persona, uploaded by
+    # tools/wakeword, served by GET /api/personas/{id}/wakeword
+    wakewords_dir = data_dir / "wakewords"
+    wakewords_dir.mkdir(parents=True, exist_ok=True)
+    wakeword_sha_cache: dict[Path, tuple[tuple, str]] = {}
 
     store = Store(data_dir / "hub.db")
     if not store.list_personas():  # first start on an empty data dir: seed Riko
@@ -1016,16 +1026,67 @@ def create_app(data_dir, api_key: str | None = None,
 
     def public_persona(persona: dict | None) -> dict | None:
         """Persona as the API shows it: voice.has_reference is read-only and
-        derived from the stored clip on disk."""
+        derived from the stored clip on disk; `wakeword` is present only when
+        a trained head is stored (docs/ANDROID.md A7)."""
         if not persona:
             return persona
         out = dict(persona)
         out["voice"] = dict(persona.get("voice") or {})
         out["voice"]["has_reference"] = reference_path(out["id"]).exists()
+        ww = wakeword_field(out)
+        if ww is not None:
+            out["wakeword"] = ww
         return out
 
     def reference_path(persona_id: str) -> Path:
         return voices_dir / f"{persona_id}.wav"
+
+    # ── wake word heads (docs/ANDROID.md A7) ───────────────────────────
+    def wakeword_path(persona_id: str) -> Path:
+        return wakewords_dir / f"{persona_id}.onnx"
+
+    def wakeword_thr_path(persona_id: str) -> Path:
+        """A7b sidecar: the detection threshold that ships with the head
+        (docs/API.md 'Wake word' — wakeword.threshold)."""
+        return wakewords_dir / f"{persona_id}.threshold"
+
+    def wakeword_threshold(persona_id: str) -> float | None:
+        try:
+            v = float(wakeword_thr_path(persona_id).read_text().strip())
+        except (OSError, ValueError):
+            return None
+        return v if 0.0 < v < 1.0 else None
+
+    def wakeword_sha(persona_id: str) -> str | None:
+        """sha256 hex of the stored head, or None when absent. Cached on
+        (mtime, size) so the persona list never rehashes per request."""
+        path = wakeword_path(persona_id)
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        key = (st.st_mtime_ns, st.st_size)
+        cached = wakeword_sha_cache.get(path)
+        if cached and cached[0] == key:
+            return cached[1]
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        wakeword_sha_cache[path] = (key, digest)
+        return digest
+
+    def wakeword_phrase(persona: dict) -> str:
+        """'hey <display name>' — the phrase the head was trained on
+        (tools/wakeword/README.md)."""
+        return "hey " + " ".join(str(persona.get("name") or "").lower().split())
+
+    def wakeword_field(persona: dict) -> dict | None:
+        sha = wakeword_sha(persona["id"])
+        if sha is None:
+            return None
+        field: dict[str, object] = {"phrase": wakeword_phrase(persona), "version": sha[:12]}
+        thr = wakeword_threshold(persona["id"])
+        if thr is not None:
+            field["threshold"] = thr
+        return field
 
     def err(status: int, detail: str) -> JSONResponse:
         return JSONResponse({"detail": detail}, status_code=status)
@@ -1255,6 +1316,8 @@ def create_app(data_dir, api_key: str | None = None,
         doomed_timers = store.find_open_timers(persona_id)
         fact_ids = store.delete_persona(persona_id)
         (avatars_dir / f"{persona_id}.vrm").unlink(missing_ok=True)
+        wakeword_path(persona_id).unlink(missing_ok=True)
+        wakeword_thr_path(persona_id).unlink(missing_ok=True)
         reference_path(persona_id).unlink(missing_ok=True)
         delete_message_audio(message_ids)
         delete_persona_audio(persona_id)
@@ -1304,6 +1367,60 @@ def create_app(data_dir, api_key: str | None = None,
         persona = store.bump_avatar(persona_id)
         bump_state()
         return public_persona(persona)
+
+    # ── wake word head (docs/ANDROID.md A7): trained on eve's GPU by
+    # tools/wakeword, uploaded here, pulled by the Android app. ETag is the
+    # sha256 of the bytes, so the app can cache heads keyed by version. ──
+    @app.get("/api/personas/{persona_id}/wakeword")
+    def get_wakeword(persona_id: str, request: Request):
+        persona = persona_or_404(persona_id)
+        if not persona:
+            return err(404, f"no persona '{persona_id}'")
+        sha = wakeword_sha(persona_id)
+        if sha is None:
+            return err(404, "no wake word model for this persona")
+        etag = f'"{sha}"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag})
+        return FileResponse(wakeword_path(persona_id),
+                            media_type="application/octet-stream",
+                            headers={"ETag": etag})
+
+    @app.put("/api/personas/{persona_id}/wakeword")
+    async def put_wakeword(persona_id: str, file: UploadFile = File(...),
+                           threshold: str | None = Form(default=None)):
+        """Admin upload (same bearer auth as the avatar upload). Replaces the
+        head; the version/ETag is the content sha, so no DB bump is needed.
+        A7b: optional `threshold` form field (float in (0,1)) travels with the
+        head and appears in the persona JSON as wakeword.threshold; omitted =
+        drop any previous threshold (fresh head = fresh threshold decision)."""
+        persona = persona_or_404(persona_id)
+        if not persona:
+            return err(404, f"no persona '{persona_id}'")
+        thr: float | None = None
+        if threshold is not None and str(threshold).strip() != "":
+            try:
+                thr = float(threshold)
+            except ValueError:
+                return err(400, "threshold must be a number")
+            if not 0.0 < thr < 1.0:
+                return err(400, "threshold must be inside (0, 1)")
+        data = await file.read(MAX_WAKWORD_BYTES + 1)
+        if len(data) > MAX_WAKWORD_BYTES:
+            return err(400, f"wake word model is over {MAX_WAKWORD_BYTES} bytes")
+        if len(data) < 16 or not data.startswith(ONNX_FIRST_BYTE):
+            return err(400, "file is not an ONNX model")
+        path = wakeword_path(persona_id)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        thr_path = wakeword_thr_path(persona_id)
+        if thr is None:
+            thr_path.unlink(missing_ok=True)
+        else:
+            thr_path.write_text(f"{thr}")
+        bump_state()
+        return public_persona(store.get_persona(persona_id))
 
     @app.post("/api/active")
     async def post_active(request: Request):

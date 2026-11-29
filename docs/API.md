@@ -49,6 +49,11 @@ curl -s -H "Authorization: Bearer$KEY" $HUB/api/state
   "tts_voice": "",
   "avatar_version": 1,
   "has_avatar": true,
+  "wakeword": {                    // only present when a head is stored (A7)
+    "phrase": "hey riko",          // what the head was trained to hear
+    "version": "9f2c1ab37d04",     // short sha256 of the ONNX bytes
+    "threshold": 0.425             // A7b: detection cutoff for this head
+  },
   "voice": {
     "mode": "design",              // design | clone | off
     "description": "A proud, sharp teenage girl…",
@@ -79,6 +84,14 @@ curl -s -H "Authorization: Bearer$KEY" $HUB/api/state
   cache the bytes by `(persona, v)`; when it grows, old audio is stale.
 * `avatar_version` — integer, +1 on every avatar upload. **Cache avatars by
   `id` + `avatar_version`** (see *Avatars*).
+* `wakeword` — **absent when the persona has no on-device wake word head.**
+  When present: `phrase` is `"hey <display name>"` (lowercased) and `version`
+  is the first 12 hex chars of the head's sha256. **Cache the ONNX head by
+  `id` + `version`** (see *Wake word head*). `threshold` (A7b) is the float
+  detection cutoff the head was evaluated at; the head's output is already a
+  sigmoid probability, so clients fire when score >= `threshold`. **Absence of
+  `threshold` (older head) means the client falls back to its own configured
+  threshold.**
 * `emotes` — when true the hub instructs the model to open every reply with
   an emotion tag and hands you the parsed emotion as structured metadata (see
   *Emotion tags*). Default **true**, including for personas that existed
@@ -194,9 +207,11 @@ history (your cursor may then jump *backwards*; if
 | `POST /api/personas` | create |
 | `GET /api/personas/{id}` | fetch one |
 | `PUT /api/personas/{id}` | edit |
-| `DELETE /api/personas/{id}` | delete (+ its messages and avatar) |
+| `DELETE /api/personas/{id}` | delete (+ its messages, avatar and wake word head) |
 | `GET /api/personas/{id}/avatar` | download `.vrm` |
 | `PUT /api/personas/{id}/avatar` | upload `.vrm` (multipart) |
+| `GET /api/personas/{id}/wakeword` | download the openWakeWord ONNX head (ETag; `404` = none) |
+| `PUT /api/personas/{id}/wakeword` | upload the ONNX head (multipart, admin) |
 | `POST /api/active` | switch active persona |
 | `GET /api/history` | read transcript (paged by id, `after`/`before`) |
 | `DELETE /api/history` | clear a persona's transcript |
@@ -340,6 +355,33 @@ glTF magic (`glTF`) or you get `400`. On success the Persona comes back with
 ```bash
 curl -s -X PUT -H "$AUTH" -F 'file=@asuka.vrm;type=model/gltf-binary' \
   $HUB/api/personas/asuka/avatar
+```
+
+### GET /api/personas/{id}/wakeword · PUT /api/personas/{id}/wakeword
+
+The persona's on-device wake word head (docs/ANDROID.md A7): a small
+openWakeWord ONNX classifier for `"hey <display name>"`, trained on eve's GPU
+by `tools/wakeword/` and uploaded there.
+
+GET streams the bytes: `Content-Type: application/octet-stream`, strong
+`ETag: "<sha256 of the bytes>"`. `304` on a matching `If-None-Match`; `404`
+when the persona has no head (the Persona JSON then has no `wakeword` field).
+**Cache rule:** keep the file keyed by `(id, wakeword.version)`; when the
+persona's `wakeword.version` changes, re-download.
+
+PUT (multipart field `file`, optional multipart field `threshold` — a float
+in (0, 1) that ships with the head as `wakeword.threshold`, A7b; max 8 MB,
+bytes must open like an ONNX
+ModelProto) replaces the head — same bearer auth as the avatar upload; the
+trained heads are build artifacts, never in git. The Persona comes back with
+the new `wakeword: {phrase, version[, threshold]}`. A PUT without `threshold`
+drops any previously stored threshold. Deleting the persona deletes its head.
+
+```bash
+curl -s -o hey-jahoda.onnx -D - -H "$AUTH" $HUB/api/personas/jahoda/wakeword
+curl -s -X PUT -H "$AUTH" -F 'file=@hey-jahoda.onnx;type=application/octet-stream' \
+  -F 'threshold=0.425' \
+  $HUB/api/personas/jahoda/wakeword
 ```
 
 ### POST /api/active

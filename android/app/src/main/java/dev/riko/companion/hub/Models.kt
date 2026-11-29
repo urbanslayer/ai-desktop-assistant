@@ -5,6 +5,20 @@ import org.json.JSONObject
 
 /** Parsed hub objects — fields exactly as docs/API.md defines them. */
 
+/** JSON double → Float, null unless finite and strictly inside (0, 1). */
+internal fun org.json.JSONObject.optDoubleOrNull(key: String): Float? {
+    if (this === JSONObject.NULL || !has(key) || isNull(key)) return null
+    val o = opt(key)
+    if (o === JSONObject.NULL) return null
+    val d = when (o) {
+        is Number -> o.toDouble()
+        is String -> o.trim().toDoubleOrNull()
+        else -> optDouble(key, Double.NaN)
+    } ?: Double.NaN
+    if (!d.isFinite() || d <= 0.0 || d >= 1.0) return null
+    return d.toFloat()
+}
+
 data class Persona(
     val id: String,
     val name: String,
@@ -31,14 +45,18 @@ data class Persona(
             wakeword = o.optJSONObject("wakeword")?.let { w ->
                 val phrase = w.optString("phrase")
                 val version = w.optString("version")
-                if (phrase.isNotEmpty() && version.isNotEmpty()) WakewordMeta(phrase, version) else null
+                if (phrase.isNotEmpty() && version.isNotEmpty())
+                    WakewordMeta(phrase, version, w.optDoubleOrNull("threshold"))
+                else null
             },
         )
     }
 }
 
-/** A7: persona JSON `wakeword` advertisement (docs/ANDROID.md A7). */
-data class WakewordMeta(val phrase: String, val version: String)
+/** A7: persona JSON `wakeword` advertisement (docs/ANDROID.md A7). A7b adds
+ * `threshold` — the per-head detection threshold the trainer picked; absent
+ * (or out of (0,1)) means the client uses its own configured threshold. */
+data class WakewordMeta(val phrase: String, val version: String, val threshold: Float? = null)
 
 data class StateSnapshot(
     val version: Int,

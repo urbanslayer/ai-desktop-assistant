@@ -117,7 +117,9 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     path as the name gate), then the utterance goes to her.
   - **Pipeline on the existing A2 reader thread** (it alone owns AudioRecord): 16 kHz frames feed both
     Silero (512 samples) and openWakeWord (1280-sample / 80 ms chunks → 32-band mel → 96-d embeddings
-    over a 16-frame window → heads). A detection (score ≥ the Settings threshold, default 0.5, with a
+    over a 16-frame window → heads). A detection (head probability ≥ that head's threshold — the
+    hub's `wakeword.threshold` when present else the Settings fallback — plus the Settings
+    sensitivity offset, with a
     2-frame patience and a 2 s refractory) arms a capture: the audio from the wake word's start
     (pre-roll ring) through VAD end-of-speech becomes the clip. The hey-phrase is stripped from the
     transcript like the name gate's `hey <name>`; if nothing follows the wake word she answers with a
@@ -131,11 +133,25 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     (openWakeWord's training recipe: synthetic positives from many TTS voices incl. the persona's own
     hub voice, the standard negative feature set, adversarial near-names), published by the hub as
     `GET /api/personas/<id>/wakeword` (ONNX head, ETag; 404 = none) and listed in the persona JSON
-    (`wakeword: {phrase, version}`). The app caches heads in its files dir keyed by version. Front-end
+    (`wakeword: {phrase, version, threshold}` — the per-head detection threshold
+    from `tools/wakeword/pick_threshold.py`; a client falls back to its local
+    threshold when the field is absent). The app caches heads in its files dir
+    keyed by version. Front-end
     models (melspectrogram.onnx, embedding_model.onnx; Apache-2.0, licence in android/README.md) ship
     in the APK assets. openWakeWord's pre-trained heads are CC BY-NC-SA — never committed or shipped;
     a test may download one to a scratch dir.
-  - Battery/CPU: front end + 4 heads < 10% of one core extra on the Show (measured like A2).
+  - Battery/CPU: measured 2026-11-29 on the Show (3 heads + front end, wake-word mode, 3 min of
+    /proc task ticks): mic thread 74.5% of one core — far above the 14% (A2) + 10% target; the mel +
+    embedding front end dominates (avg 56 ms per 80 ms chunk, 3/123 chunks late, no drops; pipeline
+    idle in push-to-talk). Device is wall-powered; owner live-test decides whether A7c must optimise
+    (skip scoring during VAD silence / move off the reader thread).
+  - **Implementation (A7b, landed):** `tools/wakeword/` (README = pinned stack, pipeline, eval
+    numbers, head sha256s). Heads train on eve via openWakeWord v0.6.0's recipe with piper
+    multi-speaker positives + the persona's own hub-voice clips + adversarial near-names, and are
+    evaluated on held-out voices, other personas' hub voices and the published validation features.
+    **The exported ONNX head's final layer is nn.Sigmoid() — its output is already a
+    probability; the A7a runtime compares it directly against the head's threshold (no
+    extra sigmoid).**
 
 ### Kiosk / lock screen
 
@@ -469,7 +485,7 @@ Two layers, each with the least code that does its job:
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
-| A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | dispatched |
+| A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd) |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 
 ### Round A1 scope (basic functionality)

@@ -59,6 +59,29 @@ class HubWakewordTest {
         assertNull("wrong type -> text gate", list[3].wakeword)
     }
 
+    // ── A7b: the trained threshold travels with the head ───────────────
+
+    @Test
+    fun `wakeword threshold parses when valid and drops when junk`() {
+        server.enqueue(
+            json(
+                """
+                [{"id": "a", "name": "A", "wakeword": {"phrase": "hey a", "version": "v1", "threshold": 0.425}},
+                 {"id": "b", "name": "B", "wakeword": {"phrase": "hey b", "version": "v1"}},
+                 {"id": "c", "name": "C", "wakeword": {"phrase": "hey c", "version": "v1", "threshold": 1.5}},
+                 {"id": "d", "name": "D", "wakeword": {"phrase": "hey d", "version": "v1", "threshold": "0.3"}},
+                 {"id": "e", "name": "E", "wakeword": {"phrase": "hey e", "version": "v1", "threshold": 0}}]
+                """.trimIndent(),
+            ),
+        )
+        val list = client.personas()
+        assertEquals(0.425f, list[0].wakeword!!.threshold!!, 1e-6f)
+        assertNull("absent threshold -> local fallback", list[1].wakeword!!.threshold)
+        assertNull("out-of-range threshold -> local fallback", list[2].wakeword!!.threshold)
+        assertEquals("stringified number still parses", 0.3f, list[3].wakeword!!.threshold!!, 1e-6f)
+        assertNull("0 is not a probability cutoff", list[4].wakeword!!.threshold)
+    }
+
     @Test
     fun `head fetch returns bytes and etag, sends If-None-Match when known`() {
         server.enqueue(

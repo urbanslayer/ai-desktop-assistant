@@ -17,7 +17,8 @@ class WakeDetectorTest {
         threshold: Float = 0.5f,
         patience: Int = 2,
         refractoryMs: Long = 2_000,
-    ) = WakeDetector(heads, threshold, patience, refractoryMs, nowMs = { now })
+    ) = WakeDetector(heads, threshold, patience = patience,
+                     refractoryMs = refractoryMs, nowMs = { now })
 
     private fun feed(d: WakeDetector, scores: Map<String, Float>): String? = d.update(scores)
 
@@ -106,5 +107,50 @@ class WakeDetectorTest {
         // detector still functional after the cap
         feed(d, mapOf("a" to 0.9f))
         assertEquals("a", feed(d, mapOf("a" to 0.9f)))
+    }
+
+    // ── A7b: per-persona thresholds that ship with the heads ──────────
+
+    @Test
+    fun `per-head threshold overrides the global one`() {
+        val d = WakeDetector(
+            listOf("a", "b"), threshold = 0.5f,
+            thresholds = mapOf("a" to 0.3f), nowMs = { now },
+        )
+        val hot = mapOf("a" to 0.35f, "b" to 0.35f)
+        // 5 hot chunks: warm-up keeps them silent, patience lands on the 6th
+        repeat(5) { assertNull("warm-up must stay silent", feed(d, hot)) }
+        // 0.35 >= a's 0.3 (warm-up done, patience neighbour hot) but < b's 0.5
+        assertEquals("a", feed(d, hot))
+        // b alone with the same stream never fires
+        val b = WakeDetector(
+            listOf("b"), threshold = 0.5f,
+            thresholds = mapOf("a" to 0.3f), nowMs = { now },
+        )
+        repeat(30) { assertNull("b keeps the global 0.5", feed(b, hot)) }
+    }
+
+    @Test
+    fun `patience uses the head's own threshold`() {
+        val d = WakeDetector(
+            listOf("a"), threshold = 0.5f,
+            thresholds = mapOf("a" to 0.4f), nowMs = { now },
+        )
+        repeat(6) { feed(d, mapOf("a" to 0.1f)) }
+        // the patience neighbour at 0.45 passes a's 0.4 but not the global 0.5
+        assertNull(feed(d, mapOf("a" to 0.45f)))
+        assertEquals("a", feed(d, mapOf("a" to 0.45f)))
+    }
+
+    @Test
+    fun `effectiveThreshold prefers hub threshold and applies the offset`() {
+        // hub threshold present: base = hub value, offset shifts it
+        assertEquals(0.4f, WakeDetector.effectiveThreshold(0.45f, 0.5f, -0.05f), 1e-6f)
+        assertEquals(0.5f, WakeDetector.effectiveThreshold(0.45f, 0.6f, 0.05f), 1e-6f)
+        // hub threshold absent: fallback base + offset
+        assertEquals(0.45f, WakeDetector.effectiveThreshold(null, 0.5f, -0.05f), 1e-6f)
+        // clamp to [0.2, 0.9]
+        assertEquals(0.2f, WakeDetector.effectiveThreshold(0.3f, 0.5f, -0.2f), 1e-6f)
+        assertEquals(0.9f, WakeDetector.effectiveThreshold(0.8f, 0.5f, 0.2f), 1e-6f)
     }
 }

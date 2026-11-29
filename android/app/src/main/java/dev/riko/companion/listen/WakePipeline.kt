@@ -67,7 +67,8 @@ class OwwHead private constructor(
 /**
  * Detection state machine over per-chunk head scores — the semantics of
  * openWakeWord `Model.predict` (v0.6.0 model.py:280-386) with the
- * docs/ANDROID.md A7 decisions (threshold 0.5, patience 2, refractory 2 s):
+ * docs/ANDROID.md A7 decisions (threshold 0.5 — A7b: per-head thresholds
+ * travel with the heads via `wakeword.threshold`; patience 2, refractory 2 s):
  *
  *  - warm-up: raw scores are reported 0.0 while fewer than 5 chunks were
  *    reported (model.py:330-333);
@@ -85,6 +86,9 @@ class OwwHead private constructor(
 class WakeDetector(
     val headPersonaIds: List<String>,
     val threshold: Float = 0.5f,
+    /** A7b: per-persona thresholds shipped with the heads (wakeword.threshold).
+     * A persona missing here falls back to [threshold]. */
+    val thresholds: Map<String, Float> = emptyMap(),
     val patience: Int = 2,
     val refractoryMs: Long = 2_000,
     private val nowMs: () -> Long = System::currentTimeMillis,
@@ -97,11 +101,15 @@ class WakeDetector(
     private val states = headPersonaIds.associateWith { HeadState() }
     private var refractoryUntil = 0L
 
+    /** A7b: effective cutoff for one head. */
+    private fun thresholdFor(personaId: String): Float = thresholds[personaId] ?: threshold
+
     /** One prediction chunk of raw per-head scores; returns the fired head. */
     fun update(raw: Map<String, Float>): String? {
         var fired: String? = null
         var firedScore = 0f
         for ((personaId, st) in states) {
+            val thr = thresholdFor(personaId)
             val score = raw[personaId] ?: 0f
             val warmUp = st.raw.size                         // length BEFORE append
             st.raw.addLast(score)                            // model.py:362-363
@@ -116,9 +124,9 @@ class WakeDetector(
             // in docs/ANDROID.md states the documented intent, so raw wins.
             if (reported != 0f && patience > 1) {
                 val recent = lastN(st.raw, patience)
-                if (recent.size < patience || recent.any { it < threshold }) reported = 0f
+                if (recent.size < patience || recent.any { it < thr }) reported = 0f
             }
-            if (reported >= threshold && reported > firedScore) {
+            if (reported >= thr && reported > firedScore) {
                 fired = personaId
                 firedScore = reported
             }
@@ -141,6 +149,18 @@ class WakeDetector(
 
     companion object {
         const val REPORT_BUFFER_MAX = 30               // model.py:198 deque(maxlen=30)
+
+        /**
+         * A7b: effective cutoff for one head = the hub-supplied per-head
+         * `wakeword.threshold` when present (else the locally configured
+         * fallback), shifted by the Settings sensitivity offset
+         * [-0.2, +0.2] and clamped to [0.2, 0.9]. Pure — unit-tested.
+         */
+        fun effectiveThreshold(
+            hubThreshold: Float?,
+            fallbackThreshold: Float,
+            sensitivityOffset: Float,
+        ): Float = ((hubThreshold ?: fallbackThreshold) + sensitivityOffset).coerceIn(0.2f, 0.9f)
     }
 }
 
