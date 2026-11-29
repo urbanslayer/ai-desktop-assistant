@@ -43,6 +43,18 @@ class AlwaysListenController(
     private val scorer: FrameScorer,
     private val cfg: VadConfig,
     private val callback: ListenController.Callback,
+    /**
+     * A7: the on-device wake-word pipeline, set in wake_word mode when at
+     * least one persona head loaded. NO audio reaches ASR unless a wake
+     * word armed the capture or the follow-up window is open (docs:
+     * A7 decisions); with no head the A2 text-name-gate behavior stays.
+     */
+    private val wake: WakeFeed? = null,
+    /** The session's follow-up window (gateWindow): A2 composition. */
+    private val followUpOpen: () -> Boolean = { false },
+    /** "yes?" listen window after a wake word with nothing after it. */
+    private val wakeListenMs: Long = 6_000,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) : ListenController, FrameSource.Listener {
 
     private val segmenter = Segmenter(
@@ -76,6 +88,12 @@ class AlwaysListenController(
     // ptt tap buffer (written by the reader, swapped out from the UI thread)
     private val pttBuffer = ByteArrayOutputStream()
     private val pttLock = Any()
+
+    // ── A7 wake-word capture arming (reader-thread only) ──
+    private var armed = false
+    private var lastWakePersona = ""
+    @Volatile
+    private var listenUntilMs = 0L
 
     override fun start() {
         running = true
@@ -128,6 +146,7 @@ class AlwaysListenController(
             tail.clear()
             scorer.reset()
             segmenter.reset()
+            wake?.reset()          // A7: fresh warm-up when the ears close
         }
         lastHeld = held
 
@@ -146,6 +165,9 @@ class AlwaysListenController(
                 tail.clear()
                 scorer.reset()
                 segmenter.reset()
+                wake?.reset()      // A7: the resume gets fresh detector state
+                armed = false
+                listenUntilMs = 0
                 segmenter.prime(primed.takeLast(segmenter.preRoll + segmenter.needSpeech))
             }
             return
@@ -178,23 +200,110 @@ class AlwaysListenController(
             if (muted) return
         }
 
+        // A7: the wake front end runs on this same reader thread — one
+        // stream, one consumer (voice-input skill rule)
+        wake?.onFrame(frame)
+
         val end = segmenter.push(frame, scorer.prob(frame).toDouble())
         // A5 presence: fire once at the START of an utterance (someone is
         // clearly there — don't wait for the clip to finish).
         val speaking = segmenter.speaking()
         if (speaking && !lastSpeech) callback.onSpeechStart()
         lastSpeech = speaking
+        expireListenWindow()
+        if (wake != null && mode == ListenMode.WAKE_WORD) {
+            if (end != null) routeWakeSegment(end)
+            return
+        }
         if (end == null) return
         if (end.audio == null) {
             // a cough blip or a door: the noise filter never even sees it
             Log.d(TAG, "segment dropped: only %.2fs voiced".format(end.voicedSeconds))
         } else {
-            val pcm = ByteArray(end.audio.size * 2)
-            val bb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
-            for (s in end.audio) bb.putShort(s)
-            Log.d(TAG, "segment %.2fs (%.2fs voiced @ %.2f)".format(end.seconds, end.voicedSeconds, end.meanProb))
-            callback.onClip(pcm, "vad", end.voicedSeconds, end.meanProb)
+            callback.onClip(pcmOf(end), "vad", end.voicedSeconds, end.meanProb)
         }
+    }
+
+    /** A7: segments in wake_word mode reach ASR only armed or window-open. */
+    private fun routeWakeSegment(end: SegmentEnd) {
+        val now = clock()
+        when {
+            armed -> {
+                armed = false
+                if (end.audio == null) {
+                    Log.i(TAG, "wake armed, only %.2fs voiced — nothing followed"
+                        .format(end.voicedSeconds))
+                    callback.onWakeNothing(lastWakePersona)
+                    listenUntilMs = now + wakeListenMs
+                } else {
+                    Log.i(TAG, "wake clip: %.2fs (%.2fs voiced)".format(end.seconds, end.voicedSeconds))
+                    callback.onClip(pcmOf(end), "wake", end.voicedSeconds, end.meanProb)
+                }
+            }
+            listenUntilMs > 0 && now < listenUntilMs -> {
+                listenUntilMs = 0
+                if (end.audio == null) {
+                    Log.d(TAG, "post-wake blip dropped: %.2fs voiced".format(end.voicedSeconds))
+                } else {
+                    callback.onClip(pcmOf(end), "wake_follow", end.voicedSeconds, end.meanProb)
+                }
+            }
+            followUpOpen() -> {
+                // A2 composition: the session's follow-up window is open,
+                // the gate there re-accepts and restarts it
+                if (end.audio == null) {
+                    Log.d(TAG, "segment dropped: only %.2fs voiced".format(end.voicedSeconds))
+                } else {
+                    callback.onClip(pcmOf(end), "vad", end.voicedSeconds, end.meanProb)
+                }
+            }
+            else -> {
+                Log.i(TAG, "segment ignored (not armed): %.2fs voiced".format(end.voicedSeconds))
+            }
+        }
+    }
+
+    /** wake detector fired (reader thread): arm the capture or ask "yes?" */
+    private fun onWakeFired(personaId: String, score: Float) {
+        lastWakePersona = personaId
+        callback.onWake(personaId, score)
+        if (segmenter.speaking()) {
+            armed = true
+            listenUntilMs = 0
+            Log.i(TAG, "wake: capture armed through VAD end")
+        } else {
+            // the phrase finished (and closed its segment) with nothing after
+            callback.onWakeNothing(personaId)
+            listenUntilMs = clock() + wakeListenMs
+            Log.i(TAG, "wake: nothing after the phrase — listening %.0fs"
+                .format(wakeListenMs / 1000.0))
+        }
+    }
+
+    /** "yes?" listen window expired with no utterance. */
+    private fun expireListenWindow() {
+        val until = listenUntilMs
+        if (until > 0 && clock() >= until) {
+            listenUntilMs = 0
+            Log.i(TAG, "post-wake listen window closed unheard")
+        }
+    }
+
+    /** Session-side "yes?" was shown: take the next utterance without a
+     *  wake word (the 6 s listen window). */
+    override fun allowNextUtterance(ms: Long) {
+        listenUntilMs = clock() + ms
+    }
+
+    private fun pcmOf(end: SegmentEnd): ByteArray {
+        val pcm = ByteArray(end.audio!!.size * 2)
+        val bb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        for (s in end.audio!!) bb.putShort(s)
+        return pcm
+    }
+
+    init {
+        wake?.onFire = ::onWakeFired
     }
 
     override fun onError(message: String) {

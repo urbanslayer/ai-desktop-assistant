@@ -43,6 +43,11 @@ class AppSettings(private val store: KeyValueStore) {
         get() = store.getString(KEY_VAD_THRESHOLD, "")
             .toFloatOrNull()?.coerceIn(0.2f, 0.9f) ?: DEFAULT_VAD_THRESHOLD
         set(v) = store.putString(KEY_VAD_THRESHOLD, v.coerceIn(0.2f, 0.9f).toString())
+    /** A7: on-device wake-word head score cutoff (docs: 0.5 default). */
+    var wakeThreshold: Float
+        get() = store.getString(KEY_WAKE_THRESHOLD, "")
+            .toFloatOrNull()?.coerceIn(0.2f, 0.9f) ?: DEFAULT_WAKE_THRESHOLD
+        set(v) = store.putString(KEY_WAKE_THRESHOLD, v.coerceIn(0.2f, 0.9f).toString())
     /** always_listen.silence_ms: this much quiet ends an utterance. */
     var vadSilenceMs: Int
         get() = store.getInt(KEY_VAD_SILENCE_MS, DEFAULT_VAD_SILENCE_MS)
@@ -164,6 +169,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_DASHBOARD_PAGES = "dashboard_pages"
         const val KEY_DASHBOARD_TILES = "dashboard_tile_pages"
         const val KEY_DASHBOARD_REFRESH = "dashboard_refresh_seconds"
+        const val KEY_WAKE_THRESHOLD = "wake_word_threshold"
 
         const val DEFAULT_DASHBOARD_PAGES = 2
         const val MAX_DASHBOARD_PAGES = 3
@@ -183,6 +189,9 @@ class AppSettings(private val store: KeyValueStore) {
         // character_config.yaml desktop.always_listen defaults (A2 parity).
         const val DEFAULT_VAD_THRESHOLD = 0.5f
         const val DEFAULT_VAD_SILENCE_MS = 800
+
+        // A7: openWakeWord head threshold (docs/ANDROID.md A7 decisions).
+        const val DEFAULT_WAKE_THRESHOLD = 0.5f
 
         const val MODE_PUSH_TO_TALK = "push_to_talk"
         const val MODE_ALWAYS = "always"

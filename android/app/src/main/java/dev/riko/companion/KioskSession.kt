@@ -65,6 +65,9 @@ class KioskSession(private val context: Context, private val ui: Ui) {
          *  greet cooldown from now (persisted). */
         fun onGreetingShown() {}
 
+        /** A7: "yes?" — the wake phrase had nothing after it (bubble+chime). */
+        fun onYesPrompt() {}
+
         /** A3: avatar_version of the active persona (drives the pane cache key). */
         fun onPersonaVersion(version: Int) {}
 
@@ -99,6 +102,15 @@ class KioskSession(private val context: Context, private val ui: Ui) {
      */
     @Volatile
     private var gateWindow = FollowWindow(AppSettings.DEFAULT_FOLLOW_UP_SECONDS.toDouble())
+
+    /**
+     * A7: true while the activity runs a controller WITH an on-device wake
+     * pipeline (heads loaded). The controller then pre-gates every emitted
+     * segment — the text gate must not double-gate it. False (no head for
+     * any persona) keeps the A2 name-text gate as the only gate.
+     */
+    @Volatile
+    var wakeActive = false
 
     @Volatile
     private var eventsLast = 0L
@@ -341,16 +353,17 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     private suspend fun runTurn(pcm16: ByteArray, source: String, voicedSeconds: Double, meanProb: Double) {
         post { ui.onBusy(true) }
         val isVad = source == "vad"
+        val isWake = source == "wake" || source == "wake_follow"
         if (source == "ptt" && WavEncoder.secondsOf(pcm16.size) < WavEncoder.MIN_SECONDS) {
             post { ui.onChip(str(R.string.chip_clip_too_short)) }
             return
         }
         if (pcm16.isEmpty() || pcm16.all { it == 0.toByte() }) {
-            if (!isVad) post { ui.onChip(str(R.string.chip_mic_muted)) }
+            if (!isVad && !isWake) post { ui.onChip(str(R.string.chip_mic_muted)) }
             return
         }
         val wav = WavEncoder.encode(pcm16)
-        if (!isVad) post { ui.onChip(str(R.string.chip_thinking)) }
+        if (!isVad && !isWake) post { ui.onChip(str(R.string.chip_thinking)) }
         val prompt = Vocabulary.prompt(
             activePersona?.name ?: "", personaNames, settings.vocabulary,
         )
@@ -358,6 +371,14 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         val fixes = ArrayList<String>()
         val heard = Corrections.apply(heard0.text, fixes)
         fixes.forEach { android.util.Log.i("Riko", "[asr] corrected $it") }
+        if (isWake) {
+            // A7: the on-device head ALREADY filtered and addressed — no
+            // evidence filter, no text gate. Strip "hey <name>" from the
+            // pre-roll clip; an emptied transcript means the caller said
+            // only the phrase: "yes?" + chime + 6 s listen (docs/ANDROID.md).
+            runWakeTurn(heard, source)
+            return
+        }
         if (isVad) {
             // evidence noise filter BEFORE any status (docs/ANDROID.md A2):
             // ignored utterances are logcat-only, never a chip, never a bubble
@@ -379,6 +400,50 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         sendText(heard, voice = true)
     }
 
+    /** A7: transcript of a wake-armed clip ("wake") or the post-"yes?"
+     *  follow-up ("wake_follow") — addressed by construction. */
+    private suspend fun runWakeTurn(heard: String, source: String) {
+        val active = activePersona
+        val names = if (active != null) {
+            NameGate.personaNames(
+                active.name, active.keywords, aliasesForActive()[active.id] ?: emptyList(),
+            )
+        } else personaNames
+        val stripped = NameGate.stripVocative(heard, names)
+        if (TranscriptFilter.emptyReason(stripped) != null) {
+            if (source == "wake") {
+                android.util.Log.i("Riko", "[wake] phrase only — yes? + 6 s listen")
+                post { ui.onYesPrompt() }
+            } else {
+                android.util.Log.i("Riko", "[wake] follow-up unheard: \"$heard\"")
+            }
+            return
+        }
+        gateWindow.restart()
+        post { ui.onChip(str(R.string.chip_thinking)) }
+        onHeardByUi(stripped)
+        sendText(stripped, voice = true)
+    }
+
+    /**
+     * A7: the on-device head for this persona fired. If it is NOT the active
+     * persona, switch to her first (same rule as the text gate's mention of
+     * another persona); the armed clip is submitted independently.
+     */
+    fun onWakeAddressed(personaId: String) {
+        val active = activePersona
+        if (active != null && personaId != active.id && settings.nameGateAnyPersona) {
+            android.util.Log.i("Riko", "[wake] addressed $personaId: switching from ${active.id}")
+            gateWindow.close()
+            switchPersona(personaId) { ok, message ->
+                if (!ok) toast(message)
+            }
+        }
+    }
+
+    /** A7: the follow-up window right now (the controller's composition hook). */
+    fun followUpOpen(): Boolean = gateWindow.isOpen()
+
     /**
      * The wake-word gate on the final transcript (name_gate.py semantics):
      * the active persona's name / keyword / alias anywhere opens it; a
@@ -389,6 +454,12 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     private suspend fun nameGateAccepts(text: String): Boolean {
         if (ListenPolicy.effectiveMode(settings.listenMode) != ListenMode.WAKE_WORD) {
             gateWindow.restart()   // always mode: every filtered segment is a turn
+            return true
+        }
+        if (wakeActive) {
+            // A7: an on-device head fired (or the follow-up window was open)
+            // before this clip was even submitted — addressed by the HEAD.
+            gateWindow.restart()
             return true
         }
         val active = activePersona

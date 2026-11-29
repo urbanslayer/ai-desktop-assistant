@@ -158,6 +158,28 @@ class HubClient(
         StateSnapshot.from(postJson(callClient, "/api/active", JSONObject().put("persona", personaId)))
 
     /**
+     * A7 (docs/ANDROID.md): `GET /api/personas/<id>/wakeword` → the trained
+     * head ONNX, ETag-cached; 404 means the persona has no head. Raw status
+     * is returned instead of throwing so the cache layer can branch on
+     * 200/304/404; transport errors still throw HubException.
+     */
+    class WakewordFetch(val status: Int, val etag: String?, val bytes: ByteArray?)
+
+    fun fetchWakewordHead(personaId: String, etag: String?): WakewordFetch {
+        val builder = Request.Builder().url(url("/api/personas/$personaId/wakeword")).get()
+            .authorize()
+        if (etag != null) builder.header("If-None-Match", etag)
+        execute(callClient, builder.build(), check = false).use { resp ->
+            return when {
+                resp.code == 304 -> WakewordFetch(304, etag, null)
+                resp.code == 404 -> WakewordFetch(404, null, null)
+                !resp.isSuccessful -> throw classify(resp.code, detailOf(resp.body?.string()))
+                else -> WakewordFetch(200, resp.header("ETag"), resp.body?.bytes())
+            }
+        }
+    }
+
+    /**
      * POST /api/chat. `voice: true` marks speech-recognition text
      * (docs/API.md). May take minutes on tool turns → chatClient.
      */

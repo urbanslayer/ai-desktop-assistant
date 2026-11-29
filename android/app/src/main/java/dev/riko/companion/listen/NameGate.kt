@@ -26,6 +26,28 @@ object NameGate {
     /** Words that open a direct address ('hey Furina ...') — name_gate.py. */
     val VOCATIVES = setOf("hey", "hi", "hello", "yo", "ok", "okay", "oh", "oi", "excuse", "psst")
 
+    /**
+     * A7: strip the addressed phrase ("hey <name>") from a wake-word clip's
+     * transcript before it goes to the chat (docs/ANDROID.md: the pre-roll
+     * ships the wake word inside the clip). Removes the first
+     * vocative(+name) pair — or a leading bare name — and returns the rest;
+     * returns the text unchanged when no address is at the front.
+     */
+    fun stripVocative(text: String, names: List<String>): String {
+        val parts = text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (parts.isEmpty() || names.isEmpty()) return text
+        val low = parts.map { t -> tokens(t).firstOrNull() ?: t.lowercase() }
+        fun nameAt(i: Int): Boolean =
+            i < low.size && names.any { wordHit(low[i], it.lowercase()) }
+        val cut = when {
+            low[0] in VOCATIVES && nameAt(1) -> 2                       // "hey jarvis ..."
+            nameAt(0) && parts.size > 1 -> 1                            // "jarvis ..."
+            else -> 0
+        }
+        if (cut == 0) return text
+        return parts.subList(cut, parts.size).joinToString(" ").trim()  // "" if phrase-only
+    }
+
     /** Lowercase, punctuation-insensitive word tokens ('what's' stays one). */
     fun tokens(text: String): List<String> =
         Regex("[a-z0-9]+(?:['’\\-][a-z0-9]+)*").findAll(text.lowercase()).map { it.value }.toList()
