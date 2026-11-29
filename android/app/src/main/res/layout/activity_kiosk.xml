@@ -10,11 +10,11 @@
         android:clipChildren="false"
         android:orientation="vertical">
 
-    <!-- Row: avatar pane (positioned in code: left / right / gone) + pages.
-         A4: no static negative margin here. KioskActivity grows the PANE
-         only (ColumnLayout.applyPaneHeight) down to just above the bottom
-         strip; the pager keeps its old bounds so pages never slide under
-         the dots row. -->
+    <!-- Row: avatar pane (positioned in code: left / right / gone) + the
+         content column (pager + dots row + floating mic). A4: no static
+         negative margin here. KioskActivity grows the PANE only
+         (applyPaneReach) down to just above the bottom strip; the content
+         column keeps its bounds so pages never slide under anything. -->
     <LinearLayout
         android:id="@+id/contentRow"
         android:layout_width="match_parent"
@@ -79,53 +79,94 @@
             </LinearLayout>
         </LinearLayout>
 
+        <!-- A6c content column (owner review of the A6b device screenshots):
+             the mic button and the settings gear NEVER sit over the avatar,
+             so they live HERE, in the column beside her, at its OUTER bottom
+             corner. Pane left/off → mic at the screen's right edge; pane
+             right → mirrored to the left (KioskActivity.applyMicCorner flips
+             the mic gravity and the dots-row order together). The dashboard
+             grid reserves only this corner: its bottom row ends before the
+             mic edge + 8 dp, the rows above use the full width. -->
         <FrameLayout
-            android:id="@+id/pageHost"
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1">
-
-            <androidx.viewpager2.widget.ViewPager2
-                android:id="@+id/pager"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent" />
-        </FrameLayout>
-    </LinearLayout>
-
-    <!-- A6b: dots row + the settings gear. The gear LIVES HERE (outside the
-         pager) since the dashboard grid fills the pager edge to edge — as an
-         overlay it sat on the clock tile's corner on the device. The leading
-         Space mirrors the gear's footprint so the dots stay screen-centred. -->
-    <LinearLayout
-        android:id="@+id/dotsBar"
-        android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <Space
-            android:layout_width="58dp"
-            android:layout_height="match_parent" />
-
-        <LinearLayout
-            android:id="@+id/pageDots"
+            android:id="@+id/contentCol"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_weight="1"
-            android:gravity="center"
-            android:orientation="horizontal" />
+            android:clipChildren="false">
 
-        <ImageButton
-            android:id="@+id/gearBtn"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:layout_marginEnd="10dp"
-            android:alpha="0.55"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="@string/cd_settings"
-            android:padding="10dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_gear" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:orientation="vertical">
+
+                <!-- A6c: the pager fills the content column from the top
+                     down to the slim dots row — no full-width mic band. -->
+                <androidx.viewpager2.widget.ViewPager2
+                    android:id="@+id/pager"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <!-- A6c slim dots row (32 dp): the page dots stay centred
+                     between the gear and the mic footprint (micSpace mirrors
+                     the floating 96 dp button + 12 dp margin). The gear
+                     keeps its 48 dp touch target and overflows the slim row
+                     by 8 dp above/below (clipChildren=false); the pages' own
+                     12 dp bottom padding keeps it clear of every tile.
+                     KioskActivity mirrors the order with the pane side. -->
+                <LinearLayout
+                    android:id="@+id/dotsBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="32dp"
+                    android:clipChildren="false"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <ImageButton
+                        android:id="@+id/gearBtn"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:layout_marginStart="4dp"
+                        android:alpha="0.55"
+                        android:background="?attr/selectableItemBackgroundBorderless"
+                        android:contentDescription="@string/cd_settings"
+                        android:padding="10dp"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/ic_gear" />
+
+                    <LinearLayout
+                        android:id="@+id/pageDots"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:gravity="center"
+                        android:orientation="horizontal" />
+
+                    <Space
+                        android:id="@+id/micSpace"
+                        android:layout_width="108dp"
+                        android:layout_height="match_parent" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Mic ≥ 96 dp (docs/ANDROID.md touch spec): floats over the
+                 content column's outer bottom corner — over the dashboard
+                 corner the grid reserves, over the full-bleed photo frame
+                 (accepted), and hidden while the idle full-screen frame
+                 runs. It can never reach the avatar column. -->
+            <ImageButton
+                android:id="@+id/micBtn"
+                android:layout_width="96dp"
+                android:layout_height="96dp"
+                android:layout_gravity="bottom|end"
+                android:layout_marginEnd="12dp"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_mic"
+                android:contentDescription="@string/cd_mic"
+                android:padding="24dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_mic" />
+        </FrameLayout>
     </LinearLayout>
 
     <!-- A5 presence debug line (Settings > Presence > debug): state, fps,
@@ -141,8 +182,10 @@
         android:textSize="10sp"
         android:visibility="gone" />
 
-    <!-- Bottom strip: her last line, the listening chip, the big mic button.
-         Mic ≥ 96 dp: the Show's touchscreen is slow (docs/ANDROID.md). -->
+    <!-- Bottom strip (FROZEN contract): her last line + the status chips,
+         under the avatar column — the pane reaches down to just above the
+         chip row (applyPaneReach). The mic LEFT this strip in A6c so it can
+         float inside the content column instead of the screen corner. -->
     <LinearLayout
         android:id="@+id/bottomStrip"
         android:layout_width="match_parent"
@@ -216,16 +259,6 @@
                     android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
-
-        <ImageButton
-            android:id="@+id/micBtn"
-            android:layout_width="96dp"
-            android:layout_height="96dp"
-            android:background="@drawable/bg_mic"
-            android:contentDescription="@string/cd_mic"
-            android:padding="24dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_mic" />
     </LinearLayout>
     </LinearLayout>
 

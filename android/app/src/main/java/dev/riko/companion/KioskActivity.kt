@@ -43,7 +43,9 @@ import dev.riko.companion.settings.SettingsActivity
  * HOME+MAIN+LAUNCHER, singleTask, show-over-lock + turn-screen-on,
  * immersive sticky, keep-screen-on while the setting says so.
  * Layout contract (A3 keeps it): avatar pane left/right/gone at
- * `avatar_width_pct` + ViewPager2 + bottom strip (bubble, chip, mic).
+ * `avatar_width_pct` + content column (ViewPager2 down to the slim dots
+ * row, floating mic at the column's outer bottom corner — A6c, never over
+ * the pane) + bottom strip (bubble, chip).
  */
 class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     PresenceManager.Listener {
@@ -249,12 +251,19 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     /** Snapshot of the page list for the adapter (A6: page count is a setting). */
     internal var pagerPages = PageRegistry.pages
 
-    /** A6: re-snapshot when Settings changed the dashboard page count. */
+    /** A6: re-snapshot when Settings changed the dashboard page count.
+     *  A6c: a pane-side flip also rebuilds the pages — dashboard pages
+     *  reserve the mic corner on their bottom row and the frame page flips
+     *  its idle-screen button, both read `avatar_side` at build time. */
+    private var lastGridSide = ""
+
     private fun refreshPagesIfNeeded() {
-        if (PageRegistry.pages.size != pagerPages.size) {
+        val side = Riko.settings.avatarSide
+        if (PageRegistry.pages.size != pagerPages.size || side != lastGridSide) {
             binding.pager.setCurrentItem(0, false)
             setupPager()
         }
+        lastGridSide = side
     }
 
     // ── A4 photo frame hooks ────────────────────────────────
@@ -304,8 +313,12 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             )
             binding.avatarPane.visibility = View.GONE
             binding.bottomStrip.visibility = View.GONE
+            // A6c: the mic floats inside the content column now — the idle
+            // full-screen frame hides it explicitly (the photo owns the screen).
+            binding.micBtn.visibility = View.GONE
         } else {
             binding.bottomStrip.visibility = View.VISIBLE
+            binding.micBtn.visibility = View.VISIBLE
             applyAvatarPane()
             binding.avatarPane.post { applyPaneReach() }
         }
@@ -409,6 +422,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         val side = Riko.settings.avatarSide
         val pane = binding.avatarPane
         val row = binding.contentRow
+        applyMicCorner(side)
         if (side == AppSettings.AVATAR_OFF) {
             pane.visibility = View.GONE
             avatarView?.onSideChanged(AppSettings.AVATAR_OFF)
@@ -431,14 +445,48 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     }
 
     /**
+     * A6c (owner review of the A6b device screenshots): the mic and the
+     * gear live in the CONTENT column, never over the pane. The mic floats
+     * at the column's OUTER bottom corner — pane left/off → the screen's
+     * right edge, pane right → mirrored to the left — and the gear flips
+     * to the opposite end of the dots row, so the page dots stay centred
+     * between the gear and the mic footprint (mirrored with the side).
+     */
+    private fun applyMicCorner(side: String) {
+        val micRight = side != AppSettings.AVATAR_RIGHT
+        val micLp = binding.micBtn.layoutParams as android.widget.FrameLayout.LayoutParams
+        val gravity = android.view.Gravity.BOTTOM or
+            (if (micRight) android.view.Gravity.END else android.view.Gravity.START)
+        if (micLp.gravity != gravity) {
+            micLp.gravity = gravity
+            binding.micBtn.layoutParams = micLp
+        }
+        val bar = binding.dotsBar
+        val gear = binding.gearBtn
+        val micSpace = binding.micSpace
+        if ((bar.indexOfChild(gear) == 0) == micRight) return
+        bar.removeView(gear)
+        bar.removeView(micSpace)
+        if (micRight) {
+            bar.addView(gear, 0)
+            bar.addView(micSpace, 2)
+        } else {
+            bar.addView(micSpace, 0)
+            bar.addView(gear, 2)
+        }
+    }
+
+    /**
      * A4 layout contract (owner device review, 28 Nov): the pane is a
      * FULL-height column — it must reach down to just above the status-chip
      * row, not stop at the pages row (on the 960x480 Show it ended ~90 px
      * above the chips). A negative bottom margin extends the pane over the
-     * dots row and the bubble; clipChildren=false lets it draw there, and
-     * dots/chips/mic draw ON TOP of her column (dots may graze her lower
-     * edge — never the other way). Re-applied whenever the strip relayouts
-     * (a long reply grows the bubble and pushes the chips down).
+     * bottom strip; clipChildren=false lets it draw there. A6c: the dots,
+     * gear and mic moved INTO the content column beside her column, so
+     * nothing but the bubble/chip block can ever cover her (dots may graze
+     * her lower edge where the column overlaps the strip — never the other
+     * way). Re-applied whenever the strip relayouts (a long reply grows
+     * the bubble and pushes the chips down).
      */
     fun applyPaneReach() {
         val pane = binding.avatarPane

@@ -57,6 +57,15 @@ class DashboardPage internal constructor(
     private var nowTile: NowPlayingTile? = null
     private var haContainer: LinearLayout? = null
 
+    /**
+     * A6c: floating-mic keep-out for bottom-row content (96 dp mic + 8 dp
+     * clearance). MUST be declared before the `init` block below — Kotlin
+     * runs initializers in declaration order, and a later `= true` here
+     * silently overwrote what buildLayout() had computed.
+     */
+    private var micRight = true
+    private var micInset = 0
+
     private var timersData: List<Timer>? = null
     private var timersError: String? = null
     private var nowData: NowPlaying? = null
@@ -124,12 +133,22 @@ class DashboardPage internal constructor(
      * the screen and clipped the transport buttons). No ScrollView: a
      * ScrollView measures UNSPECIFIED, so the weights would collapse to
      * wrap-content and overflow — a kiosk dashboard must not need scrolling.
+     * A6c (owner review of the A6b screenshots): the pager now fills the
+     * content column down to the slim dots row and the mic floats at the
+     * column's outer bottom corner, so ONLY the bottom grid row ends short
+     * — it stops before the mic edge + 8 dp on the mic's side; the rows
+     * above use the full width. The HA container is exempt as a whole
+     * (its rows live inside it): [renderHa] insets the LAST HA row.
      */
     private fun buildLayout() {
         tiles = TileLayout.tilesForPage(
             TileLayout.parse(Riko.settings.dashboardTilePages, Riko.settings.dashboardPages),
             pageNumber,
         )
+        // A6c: the floating mic's keep-out on the bottom row (mic 96 dp +
+        // 8 dp clearance; the mic's own 12 dp margin matches the page's).
+        micRight = Riko.settings.avatarSide != dev.riko.companion.core.AppSettings.AVATAR_RIGHT
+        micInset = ctx.dp(96) + ctx.dp(8)
         val column = binding.tileColumn
         val grid = TileLayout.gridForPage(tiles)
         for ((rowIdx, row) in grid.withIndex()) {
@@ -138,6 +157,10 @@ class DashboardPage internal constructor(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, row.weight,
             )
             if (rowIdx > 0) rowLp.topMargin = ctx.dp(10)
+            val haRow = row.tiles == listOf(TileLayout.HA)
+            if (rowIdx == grid.lastIndex && !haRow) {
+                if (micRight) rowLp.marginEnd = micInset else rowLp.marginStart = micInset
+            }
             column.addView(line, rowLp)
             for ((i, kind) in row.tiles.withIndex()) {
                 val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
@@ -150,8 +173,12 @@ class DashboardPage internal constructor(
         renderHa()
     }
 
+    /** A6c: floating-mic keep-out for the bottom grid row (see buildLayout). */
+    private fun applyMicInset(lp: LinearLayout.LayoutParams): LinearLayout.LayoutParams =
+        if (micRight) lp.apply { marginEnd = micInset } else lp.apply { marginStart = micInset }
+
     private fun tileView(kind: String, paired: Boolean): View = when (kind) {
-        TileLayout.CLOCK -> ClockTile(ctx, if (paired) 34f else 46f)
+        TileLayout.CLOCK -> ClockTile(ctx, if (paired) 40f else 52f)
             .also { clockTile = it }.root
 
         TileLayout.NOW_PLAYING -> NowPlayingTile(ctx) { button -> onNowButton(button) }
@@ -299,12 +326,15 @@ class DashboardPage internal constructor(
                 }
                 // A6b: rows share the page height (weight) and every card
                 // fills its row slice, so page 2 fills the screen like page 1.
-                cards.chunked(2).forEachIndexed { rowIdx, row ->
+                val rows = cards.chunked(2)
+                rows.forEachIndexed { rowIdx, row ->
                     val line = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
                     val rowLp = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
                     )
                     if (rowIdx > 0) rowLp.topMargin = ctx.dp(10)
+                    // A6c: only the LAST HA row ends before the floating mic.
+                    if (rowIdx == rows.lastIndex) applyMicInset(rowLp)
                     row.forEach { card ->
                         val lp = card.layoutParams as LinearLayout.LayoutParams
                         lp.width = 0
@@ -347,10 +377,11 @@ class DashboardPage internal constructor(
         container.removeAllViews()
         // A6b review item 5: the pin-hint/error note FILLS page 2 (it used to
         // sit as a thin strip at the top with the whole screen empty below).
+        // A6c: it IS the bottom row then — keep it out of the mic corner.
         container.addView(
             NoteTile(ctx, ctx.getString(R.string.dash_home_assistant), text).root,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f,
+            applyMicInset(
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
             ),
         )
     }
