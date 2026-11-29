@@ -38,18 +38,19 @@ def _authed(req: urllib.request.Request, key: str) -> urllib.request.Request:
 def _multipart_body(path: Path, fields: dict[str, str] | None = None) -> tuple[bytes, str]:
     boundary = uuid.uuid4().hex
     ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    body = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; '
-        f'filename="{path.name}"\r\n'
-        f"Content-Type: {ctype}\r\n\r\n"
-    ).encode() + path.read_bytes() + f"\r\n--{boundary}\r\n".encode()
-    parts = [body]
+    parts = [
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; '
+            f'filename="{path.name}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n"
+        ).encode() + path.read_bytes() + b"\r\n"
+    ]
     for name, value in (fields or {}).items():
         parts.append(
             (f"--{boundary}\r\n"
              f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-             f"{value}\r\n--{boundary}\r\n").encode()
+             f"{value}\r\n").encode()
         )
     parts.append(f"--{boundary}--\r\n".encode())
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
