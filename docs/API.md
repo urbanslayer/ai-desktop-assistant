@@ -51,7 +51,8 @@ curl -s -H "Authorization: Bearer$KEY" $HUB/api/state
   "has_avatar": true,
   "wakeword": {                    // only present when a head is stored (A7)
     "phrase": "hey riko",          // what the head was trained to hear
-    "version": "9f2c1ab37d04"      // short sha256 of the ONNX bytes
+    "version": "9f2c1ab37d04",     // short sha256 of the ONNX bytes
+    "threshold": 0.425             // A7b: detection cutoff for this head
   },
   "voice": {
     "mode": "design",              // design | clone | off
@@ -86,7 +87,11 @@ curl -s -H "Authorization: Bearer$KEY" $HUB/api/state
 * `wakeword` — **absent when the persona has no on-device wake word head.**
   When present: `phrase` is `"hey <display name>"` (lowercased) and `version`
   is the first 12 hex chars of the head's sha256. **Cache the ONNX head by
-  `id` + `version`** (see *Wake word head*).
+  `id` + `version`** (see *Wake word head*). `threshold` (A7b) is the float
+  detection cutoff the head was evaluated at; the head's output is already a
+  sigmoid probability, so clients fire when score >= `threshold`. **Absence of
+  `threshold` (older head) means the client falls back to its own configured
+  threshold.**
 * `emotes` — when true the hub instructs the model to open every reply with
   an emotion tag and hands you the parsed emotion as structured metadata (see
   *Emotion tags*). Default **true**, including for personas that existed
@@ -364,14 +369,18 @@ when the persona has no head (the Persona JSON then has no `wakeword` field).
 **Cache rule:** keep the file keyed by `(id, wakeword.version)`; when the
 persona's `wakeword.version` changes, re-download.
 
-PUT (multipart field `file`, max 8 MB, bytes must open like an ONNX
+PUT (multipart field `file`, optional multipart field `threshold` — a float
+in (0, 1) that ships with the head as `wakeword.threshold`, A7b; max 8 MB,
+bytes must open like an ONNX
 ModelProto) replaces the head — same bearer auth as the avatar upload; the
 trained heads are build artifacts, never in git. The Persona comes back with
-the new `wakeword: {phrase, version}`. Deleting the persona deletes its head.
+the new `wakeword: {phrase, version[, threshold]}`. A PUT without `threshold`
+drops any previously stored threshold. Deleting the persona deletes its head.
 
 ```bash
 curl -s -o hey-jahoda.onnx -D - -H "$AUTH" $HUB/api/personas/jahoda/wakeword
 curl -s -X PUT -H "$AUTH" -F 'file=@hey-jahoda.onnx;type=application/octet-stream' \
+  -F 'threshold=0.425' \
   $HUB/api/personas/jahoda/wakeword
 ```
 

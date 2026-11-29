@@ -2,9 +2,10 @@
 
 Runs inside the training venv (needs numpy, onnxruntime, audiomentations; the
 pinned openWakeWord repo must be importable for the *training-domain* augment
-pipeline).  All scores are the RAW head logit: openWakeWord's own training
-metrics threshold the raw logit at 0.5 (sigmoid is NOT applied; sigmoid(0.5) =
-0.622).  The Android runtime (A7a) must use the same semantics: logit >= 0.5.
+pipeline).  The exported head's final layer is nn.Sigmoid(), so every score
+below is already a probability in [0, 1]; the head's own training metrics (and
+the Android runtime, A7a) compare it directly against the threshold — NO extra
+sigmoid (an extra sigmoid collapses everything to ~0.5 — measured).
 
 Eval clips are scored in the SAME domain they were trained in: every clip is
 passed through openwakeword.data.augment_clips (background noise, RIR, gain,
@@ -19,7 +20,7 @@ Metrics written to a JSON report:
   false_accepts        — per --fp-dir: events/hour over segment audio
                          (>= persistence consecutive segments over thr, then a
                          refractory window)
-  adversarial          — max logit over augmented adversarial clips (must be <thr)
+  adversarial          — max head score over augmented adversarial clips (must be <thr)
   validation           — published validation features (N,16,96 windows):
                          frames >= thr per hour (11.3 h assumption, same as
                          train.py) + event/hour with refractory
@@ -42,6 +43,11 @@ VAL_HOURS = 11.3           # train.py assumes 11.3 h for the published val featu
 def set_seed(seed: int) -> None:
     np.random.seed(seed)
     random.seed(seed)
+    try:  # augment_clips runs on torch_audiomentations — its RNG must be pinned too
+        import torch
+        torch.manual_seed(seed)
+    except Exception:
+        pass
 
 
 class HeadScorer:
@@ -56,8 +62,8 @@ class HeadScorer:
                                   embedding_model_path=embedding_path,
                                   inference_framework="onnx", device="cpu", ncpu=4)
 
-    def logits(self, windows: np.ndarray) -> np.ndarray:
-        """windows: (N, window, 96) -> raw logit per window."""
+    def scores(self, windows: np.ndarray) -> np.ndarray:
+        """windows: (N, window, 96) -> head probability per window."""
         out = []
         step = 4096 if not self.static_batch else 1
         for i in range(0, len(windows), step):
@@ -81,16 +87,16 @@ class HeadScorer:
         emb = np.asarray(self.feat.embed_clips(self._i16(clips)))
         emb = np.asarray(emb)
         assert emb.shape[1] == self.window, f"embed rows {emb.shape} != window {self.window}"
-        return self.logits(emb)
+        return self.scores(emb)
 
     def stream(self, samples: np.ndarray) -> np.ndarray:
-        """raw logit per sliding window over a long signal (stride 1 row)."""
+        """head probability per sliding window over a long signal (stride 1 row)."""
         emb = np.asarray(self.feat.embed_clips(self._i16(samples)[None, :]))[0]
         if len(emb) < self.window:
             emb = np.pad(emb, ((0, self.window - len(emb)), (0, 0)))
         windows = np.stack([emb[i:i + self.window]
                             for i in range(len(emb) - self.window + 1)])
-        return self.logits(windows)
+        return self.scores(windows)
 
 
 def event_count(over: np.ndarray, hop_s: float, persistence: int,
@@ -180,7 +186,7 @@ def score_validation(scorer, npy_path: str, thr: float, persistence: int,
     if rows.shape[1] < w:  # shorter than window: pad rows
         rows = np.pad(rows, ((0, 0), (w - rows.shape[1], 0))) if rows.ndim == 2 else rows
     windows = np.stack([rows[i:i + w] for i in range(max(1, len(rows) - w + 1))])
-    s = scorer.logits(windows.astype(np.float32))
+    s = scorer.scores(windows.astype(np.float32))
     over = s >= thr
     events = event_count(over, ROW_HOP_S, persistence, refractory_s)
     return {"val_rows": int(len(rows)),
@@ -221,7 +227,7 @@ def main() -> int:
     scorer = HeadScorer(args.head, args.melspec, args.embedding)
     report = {"persona": args.persona, "head": args.head,
               "threshold": args.threshold, "domain": "augmented (training recipe)",
-              "score": "raw logit; detect when >= threshold"}
+              "score": "head output is a sigmoid probability; detect when >= threshold"}
 
     def dirs(specs):
         for spec in specs:

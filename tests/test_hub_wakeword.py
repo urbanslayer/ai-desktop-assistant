@@ -140,3 +140,56 @@ def test_phrase_follows_display_name(client):
     assert upload(client, pid).status_code == 200
     me = next(x for x in client.get("/api/personas").json() if x["id"] == pid)
     assert me["wakeword"]["phrase"] == "hey grandma lu"
+
+
+# ── A7b: wakeword.threshold travels with the head (docs/API.md) ────────
+
+def upload_thr(client, pid, threshold, data=ONNX_BYTES):
+    return client.put(
+        f"/api/personas/{pid}/wakeword",
+        files={"file": ("head.onnx", data, "application/octet-stream")},
+        data={"threshold": str(threshold)},
+    )
+
+
+def test_upload_with_threshold_ships_in_persona_json(client):
+    pid = add_persona(client, name="Furina")
+    r = upload_thr(client, pid, 0.425)
+    assert r.status_code == 200, r.text
+    assert r.json()["wakeword"] == {"phrase": "hey furina",
+                                    "version": SHA[:12],
+                                    "threshold": 0.425}
+    me = next(x for x in client.get("/api/personas").json() if x["id"] == pid)
+    assert me["wakeword"]["threshold"] == 0.425
+
+
+def test_upload_without_threshold_has_no_threshold_field(client):
+    pid = add_persona(client)
+    assert upload(client, pid).status_code == 200
+    me = next(x for x in client.get("/api/personas").json() if x["id"] == pid)
+    assert "threshold" not in me["wakeword"]
+
+
+def test_reupload_without_threshold_drops_it(client):
+    pid = add_persona(client)
+    assert upload_thr(client, pid, 0.6).status_code == 200
+    assert upload(client, pid).status_code == 200
+    me = next(x for x in client.get("/api/personas").json() if x["id"] == pid)
+    assert "threshold" not in me["wakeword"]
+
+
+@pytest.mark.parametrize("bad", ["0", "1", "1.5", "-0.1", "banana"])
+def test_threshold_out_of_range_rejected(client, bad):
+    pid = add_persona(client)
+    r = upload_thr(client, pid, bad)
+    assert r.status_code == 400
+    assert client.get(f"/api/personas/{pid}/wakeword").status_code == 404
+
+
+def test_delete_persona_removes_threshold_sidecar(client, tmp_path):
+    pid = add_persona(client)
+    assert upload_thr(client, pid, 0.55).status_code == 200
+    sidecar = tmp_path / "hubdata" / "wakewords" / f"{pid}.threshold"
+    assert sidecar.exists()
+    assert client.delete(f"/api/personas/{pid}").status_code == 204
+    assert not sidecar.exists()

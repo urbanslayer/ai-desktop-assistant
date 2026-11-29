@@ -35,7 +35,7 @@ def _authed(req: urllib.request.Request, key: str) -> urllib.request.Request:
     return req
 
 
-def _multipart_body(path: Path) -> tuple[bytes, str]:
+def _multipart_body(path: Path, fields: dict[str, str] | None = None) -> tuple[bytes, str]:
     boundary = uuid.uuid4().hex
     ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
     body = (
@@ -43,16 +43,25 @@ def _multipart_body(path: Path) -> tuple[bytes, str]:
         f'Content-Disposition: form-data; name="file"; '
         f'filename="{path.name}"\r\n'
         f"Content-Type: {ctype}\r\n\r\n"
-    ).encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
-    return body, f"multipart/form-data; boundary={boundary}"
+    ).encode() + path.read_bytes() + f"\r\n--{boundary}\r\n".encode()
+    parts = [body]
+    for name, value in (fields or {}).items():
+        parts.append(
+            (f"--{boundary}\r\n"
+             f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+             f"{value}\r\n--{boundary}\r\n").encode()
+        )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
 def upload_head(base_url: str, key: str, persona_id: str, onnx_path: Path,
-                timeout: int = 60) -> dict:
-    """Upload one head; returns the persona JSON the hub answered with.
-    Raises RuntimeError on any mismatch or non-2xx status."""
+                threshold: float | None = None, timeout: int = 60) -> dict:
+    """Upload one head (+ optional A7b detection threshold); returns the
+    persona JSON the hub answered with. Raises RuntimeError on mismatch."""
     base = base_url.rstrip("/")
-    data, ctype = _multipart_body(onnx_path)
+    fields = {} if threshold is None else {"threshold": f"{threshold}"}
+    data, ctype = _multipart_body(onnx_path, fields)
     url = f"{base}/api/personas/{persona_id}/wakeword"
     req = urllib.request.Request(url, data=data, method="PUT")
     req.add_header("Content-Type", ctype)
@@ -70,6 +79,13 @@ def upload_head(base_url: str, key: str, persona_id: str, onnx_path: Path,
         raise RuntimeError(
             f"upload {persona_id}: persona JSON version "
             f"{ww.get('version')!r} != local sha256 prefix {sha[:12]!r}")
+    if threshold is not None and ww.get("threshold") is None:
+        raise RuntimeError(
+            f"upload {persona_id}: hub did not store threshold {threshold}")
+    if threshold is not None and abs(float(ww["threshold"]) - threshold) > 1e-6:
+        raise RuntimeError(
+            f"upload {persona_id}: hub threshold {ww['threshold']} "
+            f"!= requested {threshold}")
 
     # re-fetch the bytes and check ETag + content against the local file
     grep = urllib.request.Request(url)
@@ -94,8 +110,9 @@ def main(argv=None) -> int:
     ap.add_argument("--key", default="", help="hub key (default $RIKO_HUB_KEY)")
     ap.add_argument("--models-dir", default="",
                     help="root that relative HEAD=PATH entries resolve against")
-    ap.add_argument("heads", nargs="+", metavar="PERSONA_ID=HEAD.onnx",
-                    help="one per persona to upload")
+    ap.add_argument("heads", nargs="+", metavar="PERSONA_ID=HEAD.onnx[:THRESHOLD]",
+                    help="one per persona to upload; optional :THRESHOLD "
+                         "suffix (float in (0,1)) ships with the head (A7b)")
     args = ap.parse_args(argv)
 
     base = args.url or os.environ.get("RIKO_HUB_URL", "")
@@ -105,8 +122,12 @@ def main(argv=None) -> int:
     failures = 0
     for spec in args.heads:
         if "=" not in spec:
-            raise SystemExit(f"bad entry {spec!r}, want PERSONA_ID=HEAD.onnx")
+            raise SystemExit(f"bad entry {spec!r}, want PERSONA_ID=HEAD.onnx[:THRESHOLD]")
         pid, path = spec.split("=", 1)
+        threshold = None
+        head_part, sep, thr_part = path.rpartition(":")
+        if sep and _looks_like_float(thr_part):
+            path, threshold = head_part, float(thr_part)
         p = Path(path)
         if not p.is_absolute() and args.models_dir:
             p = Path(args.models_dir) / p
@@ -115,15 +136,24 @@ def main(argv=None) -> int:
             failures += 1
             continue
         try:
-            persona = upload_head(base, key, pid, p)
+            persona = upload_head(base, key, pid, p, threshold=threshold)
         except RuntimeError as e:
             print(f"{pid}: FAILED ({e})")
             failures += 1
             continue
         print(f"{pid}: uploaded {p.name} "
               f"version={persona['wakeword']['version']} "
-              f"phrase={persona['wakeword']['phrase']!r}")
+              f"phrase={persona['wakeword']['phrase']!r} "
+              f"threshold={persona['wakeword'].get('threshold')}")
     return 1 if failures else 0
+
+
+def _looks_like_float(s: str) -> bool:
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
 
 
 if __name__ == "__main__":

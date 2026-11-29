@@ -119,16 +119,32 @@ class FakeHub(BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         m = re.search(r"filename=\"([^\"]+)\"", body[:2000].decode("latin1"))
         assert m, "no multipart filename in PUT body"
-        assert self.headers["Content-Type"].startswith("multipart/form-data")
-        data = body[body.index(b"\r\n\r\n") + 4: body.rindex(b"\r\n--")]
+        ctype = self.headers["Content-Type"]
+        assert ctype.startswith("multipart/form-data")
+        # proper split on the boundary (A7b: a `threshold` field may follow
+        # the file part)
+        boundary = ("--" + ctype.split("boundary=")[1]).encode()
+        data, threshold = None, None
+        for part in body.split(boundary)[1:]:
+            if part.startswith(b"--"):          # closing delimiter
+                continue
+            head, _, payload = part.partition(b"\r\n\r\n")
+            payload = payload.removesuffix(b"\r\n")
+            if b"filename=" in head:
+                data = payload
+            elif b'name="threshold"' in head:
+                threshold = payload.decode()
+        assert data is not None, "no file part in PUT body"
         pid = self.path.split("/")[3]
         if self.code != 200:
             return self._json(self.code, {"detail": "nope"}, allow_put=True)
         self.stored[pid] = data
         sha = hashlib.sha256(data).hexdigest()
-        self._json(200, {"id": pid,
-                         "wakeword": {"phrase": "hey x", "version": sha[:12]},
-                         "_sha": sha}, allow_put=True)
+        ww: dict[str, object] = {"phrase": "hey x", "version": sha[:12]}
+        if threshold is not None:
+            ww["threshold"] = float(threshold)
+        self._json(200, {"id": pid, "wakeword": ww, "_sha": sha},
+                   allow_put=True)
 
     def do_GET(self):
         if not self._auth_ok():
@@ -172,6 +188,18 @@ def test_upload_head_roundtrip(fake_hub, tmp_path):
     assert persona["wakeword"]["version"] == \
         hashlib.sha256(ONNX_BYTES).hexdigest()[:12]
     assert FakeHub.stored["jahoda"] == ONNX_BYTES
+    assert "threshold" not in persona["wakeword"]
+
+
+def test_upload_head_with_threshold(fake_hub, tmp_path):
+    # A7b: the threshold rides in the same multipart PUT and comes back in
+    # the persona JSON; upload_head verifies the echo.
+    head = tmp_path / "hey_nicole.onnx"
+    head.write_bytes(ONNX_BYTES)
+    persona = upload_heads.upload_head(fake_hub, "kitten", "nicole", head,
+                                       threshold=0.425)
+    assert persona["wakeword"]["threshold"] == 0.425
+    assert FakeHub.stored["nicole"] == ONNX_BYTES
 
 
 def test_upload_head_auth_failure(fake_hub, tmp_path):

@@ -1045,6 +1045,18 @@ def create_app(data_dir, api_key: str | None = None,
     def wakeword_path(persona_id: str) -> Path:
         return wakewords_dir / f"{persona_id}.onnx"
 
+    def wakeword_thr_path(persona_id: str) -> Path:
+        """A7b sidecar: the detection threshold that ships with the head
+        (docs/API.md 'Wake word' — wakeword.threshold)."""
+        return wakewords_dir / f"{persona_id}.threshold"
+
+    def wakeword_threshold(persona_id: str) -> float | None:
+        try:
+            v = float(wakeword_thr_path(persona_id).read_text().strip())
+        except (OSError, ValueError):
+            return None
+        return v if 0.0 < v < 1.0 else None
+
     def wakeword_sha(persona_id: str) -> str | None:
         """sha256 hex of the stored head, or None when absent. Cached on
         (mtime, size) so the persona list never rehashes per request."""
@@ -1070,7 +1082,11 @@ def create_app(data_dir, api_key: str | None = None,
         sha = wakeword_sha(persona["id"])
         if sha is None:
             return None
-        return {"phrase": wakeword_phrase(persona), "version": sha[:12]}
+        field: dict[str, object] = {"phrase": wakeword_phrase(persona), "version": sha[:12]}
+        thr = wakeword_threshold(persona["id"])
+        if thr is not None:
+            field["threshold"] = thr
+        return field
 
     def err(status: int, detail: str) -> JSONResponse:
         return JSONResponse({"detail": detail}, status_code=status)
@@ -1301,6 +1317,7 @@ def create_app(data_dir, api_key: str | None = None,
         fact_ids = store.delete_persona(persona_id)
         (avatars_dir / f"{persona_id}.vrm").unlink(missing_ok=True)
         wakeword_path(persona_id).unlink(missing_ok=True)
+        wakeword_thr_path(persona_id).unlink(missing_ok=True)
         reference_path(persona_id).unlink(missing_ok=True)
         delete_message_audio(message_ids)
         delete_persona_audio(persona_id)
@@ -1370,12 +1387,24 @@ def create_app(data_dir, api_key: str | None = None,
                             headers={"ETag": etag})
 
     @app.put("/api/personas/{persona_id}/wakeword")
-    async def put_wakeword(persona_id: str, file: UploadFile = File(...)):
+    async def put_wakeword(persona_id: str, file: UploadFile = File(...),
+                           threshold: str | None = Form(default=None)):
         """Admin upload (same bearer auth as the avatar upload). Replaces the
-        head; the version/ETag is the content sha, so no DB bump is needed."""
+        head; the version/ETag is the content sha, so no DB bump is needed.
+        A7b: optional `threshold` form field (float in (0,1)) travels with the
+        head and appears in the persona JSON as wakeword.threshold; omitted =
+        drop any previous threshold (fresh head = fresh threshold decision)."""
         persona = persona_or_404(persona_id)
         if not persona:
             return err(404, f"no persona '{persona_id}'")
+        thr: float | None = None
+        if threshold is not None and str(threshold).strip() != "":
+            try:
+                thr = float(threshold)
+            except ValueError:
+                return err(400, "threshold must be a number")
+            if not 0.0 < thr < 1.0:
+                return err(400, "threshold must be inside (0, 1)")
         data = await file.read(MAX_WAKWORD_BYTES + 1)
         if len(data) > MAX_WAKWORD_BYTES:
             return err(400, f"wake word model is over {MAX_WAKWORD_BYTES} bytes")
@@ -1385,6 +1414,11 @@ def create_app(data_dir, api_key: str | None = None,
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_bytes(data)
         tmp.replace(path)
+        thr_path = wakeword_thr_path(persona_id)
+        if thr is None:
+            thr_path.unlink(missing_ok=True)
+        else:
+            thr_path.write_text(f"{thr}")
         bump_state()
         return public_persona(store.get_persona(persona_id))
 
