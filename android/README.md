@@ -145,3 +145,10 @@ The per-persona wake-word *heads* are NOT shipped in the APK: the
 openWakeWord pre-trained heads are CC BY-NC-SA 4.0 (non-commercial),
 and Riko trains its own heads on the hub and downloads them at runtime
 (docs/ANDROID.md, "Wake word phase 2 (A7)").
+
+A7c evaluated uint8 dynamic-quantized (weight-only, biases excluded)
+derivatives of both front-end models above — they would inherit the
+same Apache-2.0 licence. They are NOT shipped: full quantization
+collapses the hey_jarvis fixture head score (max 0.11 vs 0.9995) and
+embedding-only quantization drifts single chunks by 0.33 (> the 0.05
+parity rule), with no speedup on the dev host. The fp32 originals stay.
