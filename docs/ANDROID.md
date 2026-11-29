@@ -161,21 +161,39 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   no roam/walk, no touch-limb grab in phase 1 (pats may come later), device pixel ratio capped at 1, frame
   rate capped (30, 15 when idle), and morph-target pruning for low RAM. The active persona's VRM is
   fetched from `GET /api/personas/<id>/avatar` (ETag cached) and reloaded on persona switch.
-- Pane layout (owner review, 28 Nov): the pane is a **full-height column** on the chosen side
-  (`avatar_side`, width = `avatar_width_pct` of the screen, default 32) spanning screen top to just above
-  the bottom strip (`contentRow` carries a `-22dp` bottom margin over the page-dots row; the dots may sit
-  over the column's lower edge — never over her). Its background is the app's dark theme colour
-  (`@color/bg`) and the page paints see-through in Android mode (the `desktop` CSS class path), so she is
-  never on a white card — before load, live, or in the still-portrait fallback (fitCenter, dark around
-  it). The page frames her for the column (`androidFrame()` under `?android=1`): the skull→feet span
-  ~88.5% of the pane height, feet rest 7.5% above the pane's bottom edge — the pane ends just above
-  the status-chip strip (layout contract, FROZEN: the bubble/chip block lives under her; the strip
-  occupies the rest of the screen), so on the 960x480 Show she fills the whole usable column:
-  Jahoda measured skull y=12, feet y=299 centred in the 0..324 pane (hat pixels graze y=0, nothing
-  cropped; Asuka feet y=302); the chip row sits at 412 below the pane edge. Re-applied on every resize and persona
-  (re-)attach; the width-fit fallback uses the shoulder-driven idle silhouette (NOT the raised-hand
-  envelope — that shrunk her to 55%), so a narrow column never crops her and a wide one still gets
-  the full-height fill.
+- Pane layout (owner review, 28 Nov; **content-column contract added 29 Nov, A6c**): the pane is a
+  **full-height column** on the chosen side (`avatar_side`, width = `avatar_width_pct` of the screen,
+  default 32) spanning screen top to just above the bottom strip — a negative bottom margin applied in
+  `KioskActivity.applyPaneReach` (no static margin in the XML) reaches the pane over the strip down to
+  just above the status-chip row; the pager keeps its own bounds so pages never slide under anything.
+  Its background is the app's dark theme colour (`@color/bg`) and the page paints see-through in Android
+  mode (the `desktop` CSS class path), so she is never on a white card — before load, live, or in the
+  still-portrait fallback (fitCenter, dark around it). The page frames her for the column
+  (`androidFrame()` under `?android=1`): the skull→feet span ~88.5% of the pane height, feet rest 7.5%
+  above the pane's bottom edge — the pane ends just above the status-chip strip (layout contract,
+  FROZEN: the bubble/chip block lives under her; the strip occupies the rest of the screen; the status
+  chips stay under her too). Re-applied on every resize and persona (re-)attach; the width-fit fallback
+  uses the shoulder-driven idle silhouette (NOT the raised-hand envelope — that shrunk her to 55%), so
+  a narrow column never crops her and a wide one still gets the full-height fill. The A6b on-device
+  measurements (Jahoda skull y=12, feet y=299 in the 0..324 pane, chip row at 412 on the 960x480 Show)
+  predate A6c — the strip lost the mic button, so the column grew slightly and `androidFrame` re-fits
+  automatically on the resize; A6c device screenshots re-measure.
+- Controls vs the avatar (A6c contract, owner review of the A6b screenshots — the mic sat on her legs
+  with the pane on the right): **nothing but her speech bubble may ever cover the avatar.** The ≥96 dp
+  mic button and the settings gear live inside the **content column** (`contentCol`), at its OUTER
+  bottom corner: pane left/off → mic at the screen's right edge (as before); pane right → mirrored to
+  the screen's left edge (`KioskActivity.applyMicCorner` flips the mic gravity and mirrors the dots-row
+  order together). The gear sits beside the page dots inside the slim 32 dp dots row at the bottom of
+  the content column — never over the pane — with a `micSpace` (108 dp = mic + margin) mirroring the
+  mic footprint so the dots stay centred between the gear and the mic. The gear keeps its 48 dp touch
+  target and overflows the slim row by 8 dp above/below (`clipChildren=false`); the pages' own 12 dp
+  bottom padding keeps it clear of every tile. The pager fills the content column from the top down to
+  that dots row — no full-width mic band. The dashboard grid keeps the A6b weighted no-scroll plan and
+  reserves ONLY the mic corner: the bottom row of tiles ends before the mic's edge + 8 dp (the HA page
+  insets its last inner row), the rows above use the full width; clock text and now-playing art/
+  controls scale up into the freed height. Non-dashboard pages respect the corner too (the frame page's
+  idle-screen button parks in the opposite corner); the full-bleed photo may bleed under the floating
+  mic, and the idle full-screen frame hides the mic entirely.
 - She lip-syncs to her voice the way the desktop does: while the pane runs, `KioskActivity.avatarPane()`
   exposes it (LIVE plays at once, LOADING rides the 20 s voice-gate wait so a greeting that fires
   mid-load still reaches her mouth) and every reply AND greeting clip goes through the page

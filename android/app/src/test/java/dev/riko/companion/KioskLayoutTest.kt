@@ -305,8 +305,77 @@ abstract class KioskLayoutTestBase {
                     )
                     assertTrue(
                         "pages row must still end at the dots row (pager unchanged)",
-                        topInWindow(row) + row.height <= topInWindow(dots) + gap,
+                        topInWindow(activity.findViewById(R.id.pager)) +
+                            activity.findViewById<View>(R.id.pager).height <= topInWindow(dots) + gap,
                     )
+                }
+            }
+        }
+    }
+
+    /**
+     * A6c layout contract (docs/ANDROID.md "Pane layout", owner review of
+     * the A6b device screenshots): the mic floats in the CONTENT column's
+     * outer bottom corner — screen right with the pane left, mirrored with
+     * the pane right — the gear rides the dots row on the opposite end,
+     * and neither ever intersects the avatar pane column. The idle
+     * full-screen frame hides the floating mic (the photo owns the screen).
+     */
+    @Test
+    fun micAndGearFollowTheContentColumnPerSide() {
+        fun box(v: View): android.graphics.Rect {
+            val loc = IntArray(2)
+            v.getLocationInWindow(loc)
+            return android.graphics.Rect(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+        }
+        fun overlap(a: android.graphics.Rect, b: android.graphics.Rect): Boolean =
+            minOf(a.right, b.right) > maxOf(a.left, b.left) &&
+                minOf(a.bottom, b.bottom) > maxOf(a.top, b.top)
+        for (side in listOf("left", "right")) {
+            blankSettings()
+            Riko.settings.avatarSide = side
+            ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    forceLayout(activity)
+                    forceLayout(activity)
+                    val dp = activity.resources.displayMetrics.density
+                    val mic = activity.findViewById<View>(R.id.micBtn)
+                    val gear = activity.findViewById<View>(R.id.gearBtn)
+                    val pane = activity.findViewById<View>(R.id.avatarPane)
+                    val col = box(activity.findViewById(R.id.contentCol))
+                    val micR = box(mic)
+                    val gearR = box(gear)
+                    val paneR = box(pane)
+                    assertEquals("side=$side: mic must be visible on the dashboard",
+                        View.VISIBLE, mic.visibility)
+                    // Inside the content column, at its outer bottom corner.
+                    assertTrue("side=$side: mic $micR outside the content column $col",
+                        micR.left >= col.left && micR.right <= col.right && micR.bottom <= col.bottom)
+                    if (side == "right") {
+                        assertTrue("side=$side: mic $micR not at the column's left edge",
+                            micR.left - col.left <= (14 * dp).toInt())
+                        assertTrue("side=$side: gear $gearR not at the column's right edge",
+                            col.right - gearR.right <= (4 * dp).toInt())
+                    } else {
+                        assertTrue("side=$side: mic $micR not at the column's right edge",
+                            col.right - micR.right <= (14 * dp).toInt())
+                        assertTrue("side=$side: gear $gearR not at the column's left edge",
+                            gearR.left - col.left <= (16 * dp).toInt())
+                    }
+                    assertTrue("side=$side: mic $micR not bottom-anchored",
+                        col.bottom - micR.bottom <= (10 * dp).toInt())
+                    // Never over the avatar (the whole point of A6c).
+                    assertTrue("side=$side: mic $micR covers the pane $paneR", !overlap(micR, paneR))
+                    assertTrue("side=$side: gear $gearR covers the pane $paneR", !overlap(gearR, paneR))
+                    // Idle full-screen frame: mic goes away, comes back.
+                    activity.showFrameAsIdleScreen()
+                    forceLayout(activity)
+                    assertEquals("side=$side: idle frame must hide the mic",
+                        View.GONE, mic.visibility)
+                    dev.riko.companion.pages.frame.FrameController.applyIdleScreen(false)
+                    forceLayout(activity)
+                    assertEquals("side=$side: leaving the idle frame must show the mic again",
+                        View.VISIBLE, mic.visibility)
                 }
             }
         }

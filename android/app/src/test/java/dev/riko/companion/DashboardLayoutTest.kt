@@ -6,7 +6,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageButton
 import android.widget.Switch
-import android.widget.TextView
 import androidx.viewpager2.widget.ViewPager2
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -19,13 +18,16 @@ import org.robolectric.annotation.Config
 import org.robolectric.android.controller.ActivityController
 
 /**
- * A6b device-review layout suite (Echo Show 5: 960x480, avatar pane docked
- * on either side): every dashboard tile must be FULLY visible inside the
- * page — nothing clipped, nothing under the avatar pane, the mic button or
- * the gear — the grid must FILL the page height (no empty bottom band), the
- * page must need NO scrolling, and every control must be a >= 48 dp target.
- * Plus the same no-clip/no-overlap rules on a 1280x800 tablet (LineageOS /
- * FireOS targets), where the grid just scales up.
+ * A6c device-review layout suite (Echo Show 5: 960x480, avatar pane docked
+ * on either side; plus a 1280x800 tablet): every dashboard tile must be
+ * FULLY visible inside the page — nothing clipped, nothing over the avatar
+ * pane, the floating mic, the gear or the dots row. The mic and the gear
+ * live INSIDE the content column (A6c contract, docs/ANDROID.md "Pane
+ * layout"): mic at the column's outer bottom corner (pane left → screen
+ * right, pane right → screen left), gear beside the page dots on the
+ * opposite end. The grid fills the column down to the slim dots row (no
+ * empty bottom band, no scrolling) and reserves only the mic corner on its
+ * bottom row. Every control stays a >= 48 dp target.
  */
 @RunWith(RobolectricTestRunner::class)
 // 195dpi = the real Echo Show 5 density; mdpi would hide text-vs-slot
@@ -71,6 +73,57 @@ class DashboardLayoutTest {
         return controller to layout
     }
 
+    /** A6c: the mic + gear sit in the content column's bottom band, on the
+     *  two sides of the dots row, and NEVER over the avatar pane. */
+    private fun assertMicAndGearInContentColumn(activity: KioskActivity, side: String) {
+        val dp = activity.resources.displayMetrics.density
+        val mic = activity.findViewById<View>(R.id.micBtn)
+        val gear = activity.findViewById<View>(R.id.gearBtn)
+        val pane = activity.findViewById<View>(R.id.avatarPane)
+        val col = ownRect(activity.findViewById(R.id.contentCol))
+        val bar = ownRect(activity.findViewById(R.id.dotsBar))
+        val micR = ownRect(mic)
+        val gearR = ownRect(gear)
+        val paneR = ownRect(pane)
+
+        // Nothing but the bubble/chip block may ever cover her (contract 1).
+        assertTrue("side=$side: mic $micR sits over the pane $paneR", overlapArea(micR, paneR) == 0L)
+        assertTrue("side=$side: gear $gearR sits over the pane $paneR", overlapArea(gearR, paneR) == 0L)
+
+        // Both live inside the content column, mic ≥ 96 dp (spec line 98).
+        val tol = 2
+        assertTrue("side=$side: mic $micR outside content column $col",
+            micR.left >= col.left - tol && micR.right <= col.right + tol &&
+                micR.top >= col.top - tol && micR.bottom <= col.bottom + tol)
+        assertTrue("side=$side: gear $gearR outside content column $col",
+            gearR.left >= col.left - tol && gearR.right <= col.right + tol)
+        assertTrue("side=$side: mic ${micR.width()}x${micR.height()} < 96 dp",
+            micR.width() >= (96 * dp).toInt() - tol && micR.height() >= (96 * dp).toInt() - tol)
+
+        // Mic at the OUTER bottom corner: screen-right edge with the pane on
+        // the left, screen-left edge (mirrored) with the pane on the right.
+        if (side == "right") {
+            assertTrue("side=$side: mic $micR not at the column's left edge $col",
+                micR.left - col.left <= (14 * dp).toInt())
+            assertTrue("side=$side: gear $gearR not opposite the mic (col $col)",
+                gearR.right >= col.right - (4 * dp).toInt())
+        } else {
+            assertTrue("side=$side: mic $micR not at the column's right edge $col",
+                col.right - micR.right <= (14 * dp).toInt())
+            assertTrue("side=$side: gear $gearR not opposite the mic (col $col)",
+                gearR.left <= col.left + (16 * dp).toInt())
+        }
+        // Mic bottom-anchored, gear riding the dots row's centre line.
+        assertTrue("side=$side: mic $micR not bottom-anchored in $col",
+            col.bottom - micR.bottom <= (10 * dp).toInt())
+        val barMid = (bar.top + bar.bottom) / 2
+        val gearMid = (gearR.top + gearR.bottom) / 2
+        assertTrue("side=$side: gear $gearR not centred on the dots row $bar",
+            kotlin.math.abs(gearMid - barMid) <= 2)
+        // Gear and mic never touch each other (dots row belongs to the dots).
+        assertTrue("side=$side: mic $micR overlaps gear $gearR", overlapArea(micR, gearR) == 0L)
+    }
+
     private fun assertGridFillsScreenNoScroll(side: String) {
         val (controller, layout) = launch(side)
         val activity = controller.get()
@@ -80,12 +133,17 @@ class DashboardLayoutTest {
             val pane = activity.findViewById<View>(R.id.avatarPane)
             val mic = activity.findViewById<View>(R.id.micBtn)
             val gear = activity.findViewById<View>(R.id.gearBtn)
+            val dotsBar = activity.findViewById<View>(R.id.dotsBar)
+            val dots = activity.findViewById<View>(R.id.pageDots)
             val dp = activity.resources.displayMetrics.density
+
+            assertMicAndGearInContentColumn(activity, side)
 
             for (pageIdx in 0..4) {
                 pager.setCurrentItem(pageIdx, false)
                 layout()
                 layout() // a side re-order only settles after the first pass
+                assertMicAndGearInContentColumn(activity, side)
                 val rv = pager.getChildAt(0) as ViewGroup
                 assertTrue("page $pageIdx must have an attached view", rv.childCount > 0)
                 val page = rv.getChildAt(0)
@@ -93,9 +151,14 @@ class DashboardLayoutTest {
                 val pr = rectOf(pager)
                 val chipRect = rectOf(activity.findViewById(R.id.bottomStrip))
                 val paneRect = rectOf(pane)
+                val micRect = ownRect(mic)
+                val gearRect = ownRect(gear)
+                val dotsRect = ownRect(dots)
+                val pageId = activity.pagerPages.getOrNull(pageIdx)?.id
+                val framePage = pageId == "frame"
 
-                // The page lives inside the pager, never under the mic strip
-                // or into the avatar pane's column.
+                // The page lives inside the pager, never under the dots row,
+                // the chips or the avatar pane's column.
                 assertTrue(
                     "side=$side page=$pageIdx: viewport $scroll runs under the chips $chipRect",
                     scroll.bottom <= chipRect.top + 1,
@@ -118,6 +181,14 @@ class DashboardLayoutTest {
                     if (leaf.visibility != View.VISIBLE || leaf.width == 0 || leaf.height == 0) continue
                     val vis = rectOf(leaf)
                     val own = ownRect(leaf)
+                    // A6c: the mic floats INSIDE the pager area, so only what
+                    // the page actually PAINTS (tiles, texts, controls — a
+                    // view with content or a background) may not touch it;
+                    // transparent full-page wrappers necessarily span the
+                    // corner without covering anything.
+                    val paints = leaf is android.widget.TextView ||
+                        leaf is android.widget.ImageView || leaf.isClickable ||
+                        (leaf !== page && leaf.background != null)
                     // 1) Nothing clipped: the visible rect must equal the view's
                     //    own bounds (the old Now playing tile sliced its rows).
                     assertTrue(
@@ -131,15 +202,31 @@ class DashboardLayoutTest {
                         own.left >= scroll.left - 1 && own.right <= scroll.right + 1 &&
                             own.top >= scroll.top - 1 && own.bottom <= scroll.bottom + 1,
                     )
-                    // 3) Never over the mic button or the gear.
-                    assertTrue(
-                        "side=$side page=$pageIdx: $own overlaps the mic ${rectOf(mic)}",
-                        overlapArea(own, rectOf(mic)) == 0L,
-                    )
-                    assertTrue(
-                        "side=$side page=$pageIdx: $own overlaps the gear ${rectOf(gear)}",
-                        overlapArea(own, rectOf(gear)) == 0L,
-                    )
+                    // 3) Nothing the page paints over the mic, the gear or
+                    //    the dots — EXCEPT the full-bleed photo itself
+                    //    (A6c contract 4: the mic may float over the photo;
+                    //    the idle full-screen frame hides the mic). The gear
+                    //    band may graze the pager's empty bottom padding by
+                    //    design (48 dp target in the slim 32 dp row) — no
+                    //    PAINTED content may sit under it. (The full-bleed
+                    //    photo is exempt from BOTH floating controls.)
+                    if (paints && !framePage) {
+                        assertTrue(
+                            "side=$side page=$pageIdx: $own " +
+                                "[${leaf.javaClass.simpleName}] overlaps the mic $micRect",
+                            overlapArea(own, micRect) == 0L,
+                        )
+                        assertTrue(
+                            "side=$side page=$pageIdx: $own overlaps the gear $gearRect",
+                            overlapArea(own, gearRect) == 0L,
+                        )
+                    }
+                    if (paints) {
+                        assertTrue(
+                            "side=$side page=$pageIdx: $own overlaps the page dots $dotsRect",
+                            overlapArea(own, dotsRect) == 0L,
+                        )
+                    }
                     if (pane.visibility == View.VISIBLE && pane.width > 0) {
                         assertTrue(
                             "side=$side page=$pageIdx: $own slips into the pane column $paneRect",
@@ -175,6 +262,15 @@ class DashboardLayoutTest {
                     "side=$side page=$pageIdx: grid fills only ${column.height} of ${page.height}",
                     column.height >= page.height - 2 * ((12 * dp).toInt() + 2),
                 )
+                // A6c: no reserved mic band either — the grid bottom comes to
+                // within 40 dp of the dots row (the A6b grid stopped ~150 px
+                // above it and left a full-width dead zone).
+                val dotsTop = ownRect(dotsBar).top
+                assertTrue(
+                    "side=$side page=$pageIdx: grid bottom ${ownRect(column).bottom} to dots " +
+                        "row $dotsTop is an empty band",
+                    ownRect(column).bottom >= dotsTop - (40 * dp).toInt(),
+                )
                 // Tile cards never overlap each other.
                 val cards = mutableListOf<View>()
                 for (i in 0 until column.childCount) {
@@ -202,20 +298,51 @@ class DashboardLayoutTest {
 
     @Test
     @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
-    fun `grid scales up sensibly on a 1280x800 tablet`() = assertGridFillsScreenNoScroll("left")
+    fun `grid scales up sensibly on a 1280x800 tablet with the pane on the left`() =
+        assertGridFillsScreenNoScroll("left")
 
     @Test
-    fun `gear sits outside the pager so it overlaps no tile`() {
-        val (controller, layout) = launch("left")
-        val activity = controller.get()
-        try {
-            layout()
-            val gear = rectOf(activity.findViewById<View>(R.id.gearBtn))
-            val pager = rectOf(activity.findViewById<View>(R.id.pager))
-            assertTrue("gear $gear must not overlap the pager $pager", overlapArea(gear, pager) == 0L)
-            assertTrue("gear must be tappable size", gear.width() >= 48 && gear.height() >= 48)
-        } finally {
-            activity.finish()
+    @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
+    fun `grid scales up sensibly on a 1280x800 tablet with the pane on the right`() =
+        assertGridFillsScreenNoScroll("right")
+
+    @Test
+    fun `gear sits in the dots row beside the dots and overlaps no tile`() {
+        for (side in listOf("left", "right")) {
+            val (controller, layout) = launch(side)
+            val activity = controller.get()
+            try {
+                layout()
+                val gear = activity.findViewById<View>(R.id.gearBtn)
+                val gearR = ownRect(gear) // 48 dp target overflows the 32 dp row by design
+                val pager = rectOf(activity.findViewById<View>(R.id.pager))
+                val bar = ownRect(activity.findViewById(R.id.dotsBar))
+                val dots = ownRect(activity.findViewById(R.id.pageDots))
+                assertTrue("side=$side: gear $gearR must sit below the pager",
+                    gearR.centerY() > pager.bottom - 1)
+                assertTrue("side=$side: gear must be tappable size",
+                    gearR.width() >= (48 * activity.resources.displayMetrics.density).toInt() - 2 &&
+                        gearR.height() >= (48 * activity.resources.displayMetrics.density).toInt() - 2)
+                // Gear rides the dots row and touches the dots' column band,
+                // never the mic footprint side (A6c: beside the dots, inside
+                // the content column, opposite the floating mic).
+                val midY = (gearR.top + gearR.bottom) / 2
+                assertTrue("side=$side: gear $gearR not on the dots row band $bar",
+                    midY in bar.top..bar.bottom)
+                val mic = ownRect(activity.findViewById<View>(R.id.micBtn))
+                val gearRight = (gearR.left + gearR.right) / 2
+                val micRight = (mic.left + mic.right) / 2
+                val dotsMid = (dots.left + dots.right) / 2
+                if (side == "right") {
+                    assertTrue("side=$side: gear must sit right of the dots ($dots) and mic ($mic)",
+                        gearRight > dotsMid && gearRight > micRight)
+                } else {
+                    assertTrue("side=$side: gear must sit left of the dots ($dots) and mic ($mic)",
+                        gearRight < dotsMid && gearRight < micRight)
+                }
+            } finally {
+                activity.finish()
+            }
         }
     }
 }

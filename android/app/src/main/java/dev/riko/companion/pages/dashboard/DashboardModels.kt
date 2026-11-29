@@ -58,8 +58,11 @@ object TileLayout {
      * side-by-side list; [weight] sizes the row against the page height.
      * Clock + Now playing share the tall top row (clock left, now playing
      * right — the old stacked column clipped the transport buttons); the
-     * short Timers strip stays compact so the grid still fills 960x480 with
-     * the pane docked and the dots bar + mic reserved at the bottom.
+     * short Timers strip stays compact so the grid fills the taller A6c
+     * pager (content column down to the slim dots row) without stretching
+     * one-line tiles. The caller reserves the floating-mic corner on the
+     * bottom row (DashboardPage.buildLayout) — the weights know nothing
+     * about it.
      */
     data class GridRow(val tiles: List<String>, val weight: Float)
 

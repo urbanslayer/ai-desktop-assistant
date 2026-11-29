@@ -144,7 +144,9 @@ internal class NowPlayingTile(
 
     init {
         val top = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val artLp = LinearLayout.LayoutParams(context.dp(48), context.dp(48))
+        // A6c: the grid reaches the dots row now, so the art/controls scale
+        // up into the freed height (was 48 dp on the half-height A6b tile).
+        val artLp = LinearLayout.LayoutParams(context.dp(72), context.dp(72))
         artLp.marginEnd = context.dp(12)
         top.addView(art, artLp)
         val texts = LinearLayout(context).apply {
@@ -167,9 +169,9 @@ internal class NowPlayingTile(
         val prev = mkButton(R.drawable.ic_tile_prev, R.string.cd_prev, "prev")
         val next = mkButton(R.drawable.ic_tile_next, R.string.cd_next, "next")
         for (b in listOf(prev, playPause, next)) {
-            // A6b device review: 48 dp minimum touch target (was 44 and the
-            // row clipped below the tile edge on the 960x480 grid).
-            val lp = LinearLayout.LayoutParams(context.dp(48), context.dp(48))
+            // A6b device review: 48 dp minimum touch target; A6c scales the
+            // row up to 56 dp now that the tile owns the freed bottom band.
+            val lp = LinearLayout.LayoutParams(context.dp(56), context.dp(56))
             lp.topMargin = context.dp(2)
             lp.marginEnd = context.dp(4)
             controls.addView(b, lp)

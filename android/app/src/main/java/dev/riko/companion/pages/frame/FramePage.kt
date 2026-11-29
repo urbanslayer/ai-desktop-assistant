@@ -71,6 +71,19 @@ class FramePage internal constructor(
         // "Show full screen as idle screen" — the A5 hook, reachable today:
         // A5 only needs to call FrameController.applyIdleScreen(true) later.
         binding.frameIdleButton.setOnClickListener { host.showFrameAsIdleScreen() }
+        // A6c: the floating mic owns the content column's OUTER bottom corner
+        // (the photo may bleed under it, but a button may not hide under it)
+        // — park the button in the opposite corner. The pages are rebuilt
+        // when the side changes (KioskActivity.refreshPagesIfNeeded).
+        val buttonLp = binding.frameIdleButton.layoutParams
+            as android.widget.FrameLayout.LayoutParams
+        buttonLp.gravity = android.view.Gravity.BOTTOM or
+            if (Riko.settings.avatarSide == dev.riko.companion.core.AppSettings.AVATAR_RIGHT) {
+                android.view.Gravity.END
+            } else {
+                android.view.Gravity.START
+            }
+        binding.frameIdleButton.layoutParams = buttonLp
         binding.root.addOnAttachStateChangeListener(
             object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) = start()
