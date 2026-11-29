@@ -144,7 +144,7 @@ class DashboardModelsTest {
         assertEquals(2, rows.size)
         assertEquals(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING), rows[0].tiles)
         assertEquals(listOf(TileLayout.TIMERS), rows[1].tiles)
-        assertTrue("top row must out-size the timer strip", rows[0].weight > rows[1].weight)
+        assertTrue("top row must out-size the timer strip", rows[0].weight > rows[1].weight * 1.5)
         assertTrue(rows.all { it.weight > 0f })
     }
 

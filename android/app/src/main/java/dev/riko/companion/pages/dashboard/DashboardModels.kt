@@ -67,14 +67,16 @@ object TileLayout {
         val rest = KINDS.filter { it in tiles }.toMutableList()
         val rows = mutableListOf<GridRow>()
         if (CLOCK in rest && NOW_PLAYING in rest) {
-            rows += GridRow(listOf(CLOCK, NOW_PLAYING), 1.25f)
+            rows += GridRow(listOf(CLOCK, NOW_PLAYING), 1.75f)
             rest -= setOf(CLOCK, NOW_PLAYING)
         }
         for (kind in rest) {
             val weight = when (kind) {
-                TIMERS -> 0.5f
+                // 0.8 keeps the strip tall enough for its header + ~4 body
+                // rows at 480 px (0.5 clipped 'No timers' on the device).
+                TIMERS -> 0.8f
                 CLOCK -> 0.8f
-                else -> 1f
+                else -> 1.05f
             }
             rows += GridRow(listOf(kind), weight)
         }

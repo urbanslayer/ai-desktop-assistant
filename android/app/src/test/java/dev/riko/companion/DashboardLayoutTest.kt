@@ -28,7 +28,9 @@ import org.robolectric.android.controller.ActivityController
  * FireOS targets), where the grid just scales up.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(qualifiers = "w960dp-h480dp-land-mdpi")
+// 195dpi = the real Echo Show 5 density; mdpi would hide text-vs-slot
+// clipping that the device shows (sp text scales with density).
+@Config(qualifiers = "w960dp-h480dp-land-195dpi")
 class DashboardLayoutTest {
 
     private fun rectOf(v: View): Rect = Rect().also { v.getGlobalVisibleRect(it) }
