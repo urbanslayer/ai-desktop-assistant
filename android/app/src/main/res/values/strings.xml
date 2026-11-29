@@ -29,7 +29,7 @@
     <!-- Pages -->
     <string name="page_home">Home</string>
     <string name="page_more">More</string>
-    <string name="page_more_body">More pages coming.\n\nDashboards, the photo frame and widgets arrive in later rounds (docs/ANDROID.md A4–A6).</string>
+    <string name="page_more_body">More pages coming.\n\nWeather and more widgets arrive in later rounds (docs/ANDROID.md).</string>
     <string name="avatar_frame_hint">avatar</string>
     <string name="avatar_portrait_desc">Still portrait of the active persona</string>
     <string name="pref_avatar_status_title">Avatar pane</string>
@@ -204,7 +204,7 @@
     <string name="cd_prev">Previous track</string>
     <string name="pref_dash_pages_title">Dashboard pages</string>
     <string name="pref_dash_refresh_title">Refresh every</string>
-    <string name="pref_dash_tile_page_title">On page</string>
+    <string name="pref_dash_tile_page_title">%s</string>
     <string name="pref_listener_title">Media access (notification listener)</string>
     <string name="listener_granted">granted — the now-playing tile sees local media</string>
     <string name="listener_not_granted">not granted — on the device, with adb:\nadb shell cmd notification allow_listener dev.riko.companion/dev.riko.companion.media.MediaWatch</string>
