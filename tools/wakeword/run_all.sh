@@ -82,6 +82,7 @@ for cfg in configs/*.yaml; do
   mdir=models/$pid/$model
   $PY "$ROOT/tools/score_heads.py" --head "$head" --persona "$pid" \
     --melspec frontend/melspectrogram.onnx --embedding frontend/embedding_model.onnx \
+    --oww-repo repos/openWakeWord --bg-dir data/audioset_16k --rir-dir data/mit_rirs \
     --recall-dir "piper_heldout=$mdir/positive_test" \
     --recall-dir "own_voice_test=$mdir/positive_test_hubvoice" \
     "${otherargs[@]}" \
