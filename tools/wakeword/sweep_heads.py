@@ -72,11 +72,14 @@ def score_clip_stream_max(scorer, signals: np.ndarray) -> np.ndarray:
 
 def _pad_batch(b: np.ndarray, total_length: int) -> np.ndarray:
     b = np.asarray(b)
+    if b.dtype == np.int16:  # augment yields int16 — keep the scale sane
+        b = b.astype(np.float32) / 32767.0
+    b = b.astype(np.float32)
     if b.shape[1] != total_length:
         z = np.zeros((len(b), total_length), dtype=np.float32)
         z[:, :b.shape[1]] = b[:, :total_length]
         b = z
-    return b.astype(np.float32)
+    return b
 
 
 def score_dir_device(scorer, augment_clips, d: Path, total_length: int,

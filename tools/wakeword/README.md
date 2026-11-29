@@ -83,17 +83,44 @@ output at 0.5 directly. The Android runtime (A7a) must compare the head output
 against 0.5 with NO extra sigmoid (an extra sigmoid collapses scores to ~0.5
 and makes every frame look like a hit — measured).
 
-## Results (2026-11-29 run, openWakeWord v0.6.0, 5000/1000 samples, 30k steps)
+## Results (run #3, 2026-11-29: openWakeWord v0.6.0, 5000/1000 samples, 30k steps, per-persona thresholds)
 
-| persona | head sha256 | size | recall piper | recall own hub voice | recall other hub voices | val FA/h | hub-TTS filler FA/h | adversarial max |
+Scoring is device-style: each clip is scored over sliding 5 s windows after
+1.5 s of lead-in silence (`sweep_heads.py`), per-clip max over 2 augmented
+variants. **aug** = openWakeWord's train-time augmentations (noise/RIR/pitch);
+**clean** = raw hub-TTS clips — closer to a quiet room. False accepts are
+events (2 consecutive windows ≥ threshold, 1.5 s refractory) over the 11.3 h
+published validation negatives. The chosen threshold is the LOWEST in
+[0.3, 0.7] keeping val FA ≤ 0.5/h AND every curated adversarial clip below
+it; it travels with the head (`wakeword.threshold` in the persona JSON).
+
+| persona (head) | ship | threshold | FA/h @thr | recall aug piper / own voice | recall clean piper / own voice | recall other hub voices (clean) | adversarial max (own-voice set) | head sha256 |
 |---|---|---|---|---|---|---|---|---|
-| jahoda  | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| riko (Furina)  | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| asuka   | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| nicole (Mochi) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| jahoda (hey_jahoda)     | ✅ | 0.52 | 0.177 | 0.70 / 0.54 | 0.98 / 0.80 | 0.8–0.9 | 0.52 | `d089ba3ecd6c` |
+| nicole (hey_mochi)      | ✅ | 0.30 | 0.354 | 0.90 / 0.66 | 1.00 / 0.90 | 0.7–0.9 | 0.23 | `5e45d7525dff` |
+| riko (hey_furina)       | ✅ | 0.40 | 0.442 | 0.85 / 0.74 | 0.98 / 1.00 | 0.7–0.9 | 0.23 | `d692caa41646` |
+| asuka (hey_asuka)       | ❌ | —    | 0.354 @0.5 | 0.81 / 0.69 | 1.00 / 1.00 | 0.5–0.9 | **0.87** | `e88ab21fe8d8` |
 
-Targets (docs/ANDROID.md A7): recall ≥ 0.8 @ 0.5, false accepts ≤ 0.5/h,
-adversarials < 0.5. Full per-run JSON: `reports/<persona>.json` on eve.
+* **asuka does not ship**: her curated adversarial set contains her bare
+  first name (trained as a negative), and the head scores a clean own-voice
+  bare "Asuka" at 0.87 — above every threshold in [0.3, 0.7]. She keeps the
+  text name gate until a retrain pushes the bare name down; recall/FA would
+  otherwise have been fine.
+* The adversarial max column is the curated near-name set in the persona's
+  own hub voice (other personas' wake phrases, bare own name, "hey
+  Johanna/Jada/Godota/Furniture/Mocha"), clean or augmented, whichever is
+  higher. The generic piper `negative_test` mix is reported by the picker
+  (`--ignore-adv adv_hub`) but not constrained — it is false-accept filler
+  already covered by the FA/h budget.
+* Recall targets: ≥ 0.8 was met on clean clips by all shipped heads and on
+  augmented piper voices by nicole and riko; augmented own-voice recall is
+  0.54–0.74 (the augmentations are harsher than the device mic path). Jahoda
+  ships on FA + adversarial with recall 0.70 aug / 0.98 clean — owner
+  live-test decides.
+* Upload: `tools/wakeword/upload_heads.py PID=HEAD.onnx:THRESHOLD` (multipart
+  PUT + JSON + byte/ETag verification). Full per-sweep JSON:
+  `reports/thresholds.json` + `reports/scores/*.npz` on eve. Heads are never
+  committed.
 
 ## Local unit tests (no GPU, no network)
 
