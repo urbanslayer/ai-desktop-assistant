@@ -31,8 +31,13 @@ import dev.riko.companion.presence.RikoChip
 import dev.riko.companion.listen.ListenController
 import dev.riko.companion.listen.ListenMode
 import dev.riko.companion.listen.ListenPolicy
+import dev.riko.companion.listen.OwwFrontEnd
+import dev.riko.companion.listen.OwwHead
 import dev.riko.companion.listen.SileroVad
 import dev.riko.companion.listen.VadConfig
+import dev.riko.companion.listen.WakeDetector
+import dev.riko.companion.listen.WakePipeline
+import dev.riko.companion.listen.WakeWordStore
 import dev.riko.companion.pages.PageHost
 import dev.riko.companion.pages.PageRegistry
 import dev.riko.companion.pages.frame.FrameController
@@ -517,12 +522,13 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
      * The Silero model load runs off the main thread and a generation
      * counter drops it if the user changed the mode again meanwhile.
      */
-    private fun applyListenMode() {
+    private fun applyListenMode(force: Boolean = false) {
         val mode = if (micDead) ListenMode.PUSH_TO_TALK
         else ListenPolicy.effectiveMode(Riko.settings.listenMode)
-        if (listen?.mode == mode) return
+        if (!force && listen?.mode == mode) return
         listen?.stop()
         listen = null
+        session.wakeActive = false
         listenGen++
         if (mode == ListenMode.PUSH_TO_TALK) return
         if (!micGranted) return   // permission callback calls this again
@@ -531,12 +537,20 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             silenceMs = Riko.settings.vadSilenceMs.toDouble(),
         )
         val gen = listenGen
+        val wakeLoaded = java.util.concurrent.atomic.AtomicBoolean(false)
         kotlin.concurrent.thread(name = "riko-vad-load") {
             val built: ListenController? = try {
                 val model = assets.open("vad/silero_vad_v6.onnx").use { it.readBytes() }
+                // A7: in wake_word mode also load the openWakeWord front end
+                // + per-persona heads (files dir cache; text gate fallback
+                // when none loaded). All of it runs on the reader thread.
+                val wake = if (mode == ListenMode.WAKE_WORD) buildWakePipeline() else null
+                wakeLoaded.set(wake != null)
                 AlwaysListenController(
                     mode, AudioFrameSource(),
                     SileroVad.create(model), cfg, listenCallback,
+                    wake = wake,
+                    followUpOpen = { session.followUpOpen() },
                 )
             } catch (e: Exception) {
                 android.util.Log.w("Riko", "VAD load failed: ${e.message}")
@@ -561,8 +575,60 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                     binding.chip.text = getString(R.string.chip_mic_unavailable)
                     null
                 }
+                session.wakeActive = listen != null && wakeLoaded.get()
             }
         }
+    }
+
+    /**
+     * A7: front end (APK assets, Apache-2.0 openWakeWord) + per-persona
+     * heads (hub → files dir cache; the pretrained openWakeWord heads are
+     * CC BY-NC-SA and never ship). Null = no head anywhere → the caller
+     * keeps the A2 text name gate. A corrupt cached head is dropped with one
+     * log line and the persona falls back to the text gate (docs/ANDROID.md).
+     */
+    private fun buildWakePipeline(): WakePipeline? = try {
+        val front = OwwFrontEnd.create(
+            assets.open("wakeword/melspectrogram.onnx").use { it.readBytes() },
+            assets.open("wakeword/embedding_model.onnx").use { it.readBytes() },
+        )
+        val store = WakeWordStore(java.io.File(filesDir, "wakeword"))
+        val hub = HubClient(Riko.settings.hubUrl) { Riko.secure.hubKey }
+        val personas = if (hub.configured) try { hub.personas() } catch (e: Exception) {
+            android.util.Log.w("Riko", "wakeword sync skipped: ${e.message}"); emptyList()
+        } else emptyList()
+        val advertised = personas.filter { it.wakeword != null }
+            .map { WakeWordStore.Advertised(it.id, it.wakeword!!.phrase, it.wakeword!!.version) }
+        val heads = store.sync(advertised) { id, etag ->
+            val r = hub.fetchWakewordHead(id, etag)
+            WakeWordStore.HubFetch(r.status, r.etag, r.bytes)
+        }
+        val loaded = ArrayList<OwwHead>()
+        for ((personaId, head) in heads.toSortedMap()) {
+            if (head.manual && !dev.riko.companion.BuildConfig.DEBUG) continue
+            try {
+                loaded += OwwHead.create(personaId, head.file.readBytes())
+            } catch (e: Exception) {
+                store.invalidate(personaId, e.message ?: "load failed")
+            }
+        }
+        if (loaded.isEmpty()) {
+            front.close()
+            android.util.Log.i("Riko", "wake_word mode: no persona heads — text name gate fallback")
+            null
+        } else {
+            android.util.Log.i("Riko", "wake pipeline: ${loaded.joinToString { it.personaId }}")
+            WakePipeline(
+                front, loaded,
+                WakeDetector(
+                    loaded.map { it.personaId },
+                    threshold = Riko.settings.wakeThreshold,
+                ),
+            )
+        }
+    } catch (e: Exception) {
+        android.util.Log.w("Riko", "wake pipeline load failed: ${e.message}")
+        null
     }
 
     private val listenCallback = object : ListenController.Callback {
@@ -598,6 +664,36 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                 binding.micMutedChip.visibility = if (muted) View.VISIBLE else View.GONE
             }
         }
+
+        override fun onWake(personaId: String, score: Float) {
+            // A7 (reader thread): a persona's head fired — switch if needed;
+            // the armed capture runs inside the controller.
+            binding.root.post { session.onWakeAddressed(personaId) }
+        }
+
+        override fun onWakeNothing(personaId: String) {
+            binding.root.post { showYesPrompt() }
+        }
+    }
+
+    /** A7: session asks for the "yes?" response (phrase, nothing after). */
+    override fun onYesPrompt() = showYesPrompt()
+
+    private var wakeChime: android.media.MediaPlayer? = null
+
+    /** "yes?" bubble + short chime + 6 s listen for the actual request. */
+    private fun showYesPrompt() {
+        onBubble(getString(R.string.wake_yes))
+        try {
+            wakeChime?.release()
+            wakeChime = android.media.MediaPlayer.create(this, R.raw.wake_chime)?.apply {
+                setOnCompletionListener { mp -> mp.release(); if (wakeChime === mp) wakeChime = null }
+                start()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("Riko", "wake chime: ${e.message}")
+        }
+        listen?.allowNextUtterance(6_000)
     }
 
     private fun wireBottomStrip() {
@@ -774,12 +870,20 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     }
 
     override fun onPersona(name: String, personaId: String) {
-        if (personaId != this.personaId) clearBubbleNow()
+        val changed = personaId != this.personaId
+        if (changed) clearBubbleNow()
         personaName = name
         this.personaId = personaId
         personaListeners.toList().forEach { it(name) }
         binding.avatarPersonaName.text = name.ifEmpty { getString(R.string.avatar_frame_hint) }
         avatarView?.setPersona(personaId, personaVersion, name)
+        if (changed && listen != null &&
+            ListenPolicy.effectiveMode(Riko.settings.listenMode) == ListenMode.WAKE_WORD
+        ) {
+            // A7: heads are per persona and the cache tracks the hub's
+            // advertisements — rebuild the wake pipeline on the new roster.
+            applyListenMode(force = true)
+        }
     }
 
     /** A3: avatar_version arrives with the state refresh (docs/ANDROID.md). */

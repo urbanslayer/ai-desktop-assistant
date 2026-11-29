@@ -26,6 +26,19 @@
         android:title="@string/pref_any_persona_title"
         android:summary="@string/pref_any_persona_summary" />
 
+    <!-- A7: which gate answers each persona (on-device head vs text gate) -->
+    <Preference
+        android:key="wake_word_status"
+        android:persistent="false"
+        android:selectable="false"
+        android:title="@string/pref_wake_status_title" />
+
+    <EditTextPreference
+        android:key="wake_word_threshold"
+        android:persistent="false"
+        android:title="@string/pref_wake_threshold_title"
+        android:summary="@string/pref_wake_threshold_summary" />
+
     <EditTextPreference
         android:key="vad_threshold"
         android:persistent="false"

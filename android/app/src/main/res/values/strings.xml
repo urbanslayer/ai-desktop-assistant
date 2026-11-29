@@ -9,6 +9,7 @@
     <string name="chip_idle">ready</string>
     <string name="chip_listening">listening…</string>
     <string name="chip_heard_nothing">heard nothing</string>
+    <string name="wake_yes">yes?</string>
     <string name="chip_clip_too_short">too short</string>
     <string name="chip_mic_muted">mic muted</string>
     <string name="chip_mic_unavailable">mic unavailable — hold the button to talk</string>
@@ -138,6 +139,13 @@
     <string name="mode_fallback_note">coming in the next update — Riko stays push-to-talk</string>
     <string name="pref_any_persona_title">Answer any persona by name</string>
     <string name="pref_any_persona_summary">Saying another persona\'s name switches to her first, then she hears the sentence.</string>
+    <string name="pref_wake_status_title">Wake-word gate</string>
+    <string name="pref_wake_threshold_title">Wake-word sensitivity (0.2–0.9)</string>
+    <string name="pref_wake_threshold_summary">Score needed before the wake word counts (default 0.5). Lower hears more, false-accepts more.</string>
+    <string name="wake_gate_text">text name gate</string>
+    <string name="wake_gate_head">on-device: \"%1$s\"</string>
+    <string name="wake_gate_pending">on-device: \"%1$s\" (not synced yet)</string>
+    <string name="wake_gate_none">text name gate (no hub)</string>
     <string name="pref_vad_threshold_title">VAD sensitivity (0.2–0.9)</string>
     <string name="pref_vad_threshold_summary">Speech-probability cutoff. Default 0.5 — lower hears more, higher ignores more.</string>
     <string name="pref_vad_silence_title">End-of-speech silence (ms)</string>
