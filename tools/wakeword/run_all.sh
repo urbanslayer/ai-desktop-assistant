@@ -48,12 +48,12 @@ for cfg in configs/*.yaml; do
 
   log "==== persona $pid: augment + feature extraction ===="
   health_watch
-  nice -n 19 $PY "$TRAIN" --training_config "$cfg" --augment_clips \
+  nice -n 19 $PY "$TRAIN" --training_config "$cfg" --augment_clips --overwrite \
     || { log "WARN augment failed for $pid"; continue; }
 
   log "==== persona $pid: train head (steps from config) ===="
   health_watch
-  model=$(awk -F'"' '/^model_name:/ {print $2}' "$cfg")
+  model=$(grep '^model_name:' "$cfg" | tr -d '"' | awk '{print $2}')
   nice -n 19 $PY "$TRAIN" --training_config "$cfg" --train_model \
     && log "trained models/$pid/$model.onnx" \
     || log "WARN train_model exit nonzero for $pid (onnx may still be valid)"
@@ -69,7 +69,7 @@ log "==== scoring heads ===="
 mkdir -p reports
 for cfg in configs/*.yaml; do
   pid=$(basename "$cfg" .yaml)
-  model=$(awk -F'"' '/^model_name:/ {print $2}' "$cfg")
+  model=$(grep '^model_name:' "$cfg" | tr -d '"' | awk '{print $2}')
   head=models/$pid/$model.onnx
   [ -f "$head" ] || { log "skip eval $pid (no head)"; continue; }
   # recall on voices never used in training: my phrase in each other persona's

@@ -62,8 +62,8 @@ $PIP -e ./repos/openWakeWord
 $PIP numpy tqdm pyyaml scipy soundfile mutagen==1.47.0 torchinfo==1.8.0 \
   torchmetrics==1.2.0 speechbrain==0.5.14 audiomentations==0.33.0 \
   torch-audiomentations==0.11.0 acoustics==0.2.6 pronouncing==0.2.0 \
-  onnx onnxruntime webrtcvad piper-phonemize espeak-phonemizer \
-  deep-phonemizer "pyarrow==14.0.2" datasets==2.14.6 || exit 1
+  onnx==1.15.0 onnxruntime webrtcvad piper-phonemize espeak-phonemizer \
+  deep-phonemizer "protobuf==4.25.9" "pyarrow==14.0.2" datasets==2.14.6 || exit 1
 # torch>=2.6 defaults torch.load to weights_only=True; these pinned 2023
 # packages (deep-phonemizer) load whole-model checkpoints the new way can't
 # unpickle. Trusted sources -> opt out (same reason as the piper sed above).

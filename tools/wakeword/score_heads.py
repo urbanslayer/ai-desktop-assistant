@@ -49,8 +49,9 @@ class HeadScorer:
     def __init__(self, head_path: str, melspec_path: str, embedding_path: str):
         self.head = ort.InferenceSession(head_path, providers=["CPUExecutionProvider"])
         self.head_in = self.head.get_inputs()[0].name
-        w = self.head.get_inputs()[0].shape[0]
-        self.window = int(w)  # head input is (window, 96) embeddings
+        shp = self.head.get_inputs()[0].shape  # (batch, window, 96)
+        self.static_batch = shp[0] == 1
+        self.window = int(shp[1] if self.static_batch else shp[0])
         # samples that produce exactly `window` embedding rows (76-frame
         # embedding windows advancing 8 mel frames each, hop 128 samples)
         self.clip_samples = ((self.window - 1) * 8 + 76) * 128
@@ -72,11 +73,17 @@ class HeadScorer:
             rows = np.pad(rows, ((0, self.window - n), (0, 0)))
         out = []
         step = 4096
+        static_batch = getattr(self, "static_batch", False)
         for i in range(0, len(rows) - self.window + 1, step):
             chunk = np.stack([rows[j:j + self.window] for j in
                               range(i, min(i + step, len(rows) - self.window + 1))])
-            logits = self.head.run(None, {self.head_in:
-                                          chunk.astype(np.float32)})[0]
+            chunk = chunk.astype(np.float32)
+            if static_batch:  # ONNX export fixed batch=1
+                logits = np.concatenate([
+                    np.asarray(self.head.run(None, {self.head_in: chunk[k:k + 1]})[0])
+                    for k in range(len(chunk))])
+            else:
+                logits = self.head.run(None, {self.head_in: chunk})[0]
             out.append(self.sigmoid(np.asarray(logits).reshape(len(chunk), -1)[:, 0]))
         return np.concatenate(out)
 

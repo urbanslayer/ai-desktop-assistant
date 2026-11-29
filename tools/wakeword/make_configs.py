@@ -30,9 +30,9 @@ AUDIOSET_TAR = "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main
 
 # Training size knobs for A7b (eve GPU): a middle ground between the notebook
 # demo (1k) and full-scale (20k+). 4 personas run sequentially.
-N_SAMPLES = 5000
-N_SAMPLES_VAL = 1000
-STEPS = 30000
+N_SAMPLES = 10000       # openWakeWord example config default (their docs: min 20k, 100k+ best)
+N_SAMPLES_VAL = 2000
+STEPS = 50000           # openWakeWord example config default
 TARGET_FALSE_POSITIVES_PER_HOUR = 0.3
 TTS_BATCH_SIZE = 32  # keep piper's VRAM well under the 8 GB cap
 
@@ -96,7 +96,7 @@ def build_config(persona: dict, all_personas: list[dict], work_root: str,
         "background_paths_duplication_rate": [1],
         "false_positive_validation_data_path":
             f"{work_root}/data/{VALIDATION_FEATURES_FILE}",
-        "augmentation_rounds": 1,
+        "augmentation_rounds": 2,   # 2x augmented diversity without extra TTS cost
         "feature_data_files": {
             "ACAV100M_sample": f"{work_root}/data/{NEGATIVE_FEATURES_FILE}",
         },
