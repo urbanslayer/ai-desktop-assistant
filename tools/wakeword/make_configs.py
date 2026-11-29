@@ -30,10 +30,13 @@ AUDIOSET_TAR = "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main
 
 # Training size knobs for A7b (eve GPU): a middle ground between the notebook
 # demo (1k) and full-scale (20k+). 4 personas run sequentially.
-N_SAMPLES = 10000       # openWakeWord example config default (their docs: min 20k, 100k+ best)
+N_SAMPLES = 20000       # openWakeWord docs: minimum 20k recommended for strong recall
 N_SAMPLES_VAL = 2000
 STEPS = 50000           # openWakeWord example config default
 TARGET_FALSE_POSITIVES_PER_HOUR = 0.3
+# 1500 (oww default) drives val FP to ~0 but caps recall ~0.55 on our data
+# budget; 300 keeps FP under the 0.5/hr target while letting recall climb.
+MAX_NEGATIVE_WEIGHT = 300
 TTS_BATCH_SIZE = 32  # keep piper's VRAM well under the 8 GB cap
 
 # Near-miss phrases that must NOT wake a persona (docs/ANDROID.md A7 spec).
@@ -108,7 +111,7 @@ def build_config(persona: dict, all_personas: list[dict], work_root: str,
         "model_type": "dnn",
         "layer_size": 32,
         "steps": STEPS,
-        "max_negative_weight": 1500,
+        "max_negative_weight": MAX_NEGATIVE_WEIGHT,
         "target_false_positives_per_hour": TARGET_FALSE_POSITIVES_PER_HOUR,
         # extra (not consumed by openWakeWord itself): where the persona's own
         # hub-voice clips live; the run script copies them into the positive/

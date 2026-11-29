@@ -140,8 +140,9 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     numbers, head sha256s). Heads train on eve via openWakeWord v0.6.0's recipe with piper
     multi-speaker positives + the persona's own hub-voice clips + adversarial near-names, and are
     evaluated on held-out voices, other personas' hub voices and the published validation features.
-    **The exported ONNX head outputs a raw logit — the A7a runtime must apply sigmoid before
-    comparing with the 0.5 threshold.**
+    **The exported ONNX head outputs a raw logit; openWakeWord's metrics (and the
+    hub-trained heads here) threshold it at `logit >= 0.5`, i.e. `sigmoid >= 0.622`.
+    The A7a runtime must use that same threshold semantics.**
 
 ### Kiosk / lock screen
 

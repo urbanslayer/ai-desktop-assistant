@@ -78,8 +78,10 @@ venv/bin/python tools/upload_heads.py --models-dir $PWD/models \
   stay below 0.5 (`score_heads.py` reports the max + worst clips).
 
 The exported ONNX head outputs a **raw logit** (openWakeWord exports the
-bare model for n_classes=1) — run `sigmoid(x) >= 0.5`. The Android runtime
-(A7a) must apply sigmoid too.
+bare model for n_classes=1). openWakeWord's own training metrics threshold the
+RAW LOGIT at 0.5 — sigmoid is not applied. The Android runtime (A7a) must use
+the same semantics: `logit >= 0.5`, which is `sigmoid >= 0.622`. Scoring with
+`sigmoid >= 0.5` (i.e. `logit >= 0`) admits almost every frame — measured.
 
 ## Results (2026-11-29 run, openWakeWord v0.6.0, 5000/1000 samples, 30k steps)
 

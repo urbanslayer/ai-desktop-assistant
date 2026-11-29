@@ -1,7 +1,10 @@
 """Evaluate trained openWakeWord heads (the openWakeWord way + real hub TTS).
 
 Runs inside the training venv (needs numpy, onnxruntime; frontend models from
-the openWakeWord release, Apache-2.0). All scores are sigmoid(head(features)).
+the openWakeWord release, Apache-2.0). All scores are the RAW head logit:
+openWakeWord's own training metrics threshold the raw logit at 0.5 (sigmoid
+is NOT applied; sigmoid(0.5) = 0.622).  The Android runtime (A7a) must use
+the same semantics: logit >= 0.5  <=>  sigmoid >= 0.622.
 
 Metrics written to a JSON report:
   recall@thr           — per --recall-dir: a clip counts as detected when its
@@ -84,7 +87,7 @@ class HeadScorer:
                     for k in range(len(chunk))])
             else:
                 logits = self.head.run(None, {self.head_in: chunk})[0]
-            out.append(self.sigmoid(np.asarray(logits).reshape(len(chunk), -1)[:, 0]))
+            out.append(np.asarray(logits, dtype=np.float32).reshape(len(chunk), -1)[:, 0])
         return np.concatenate(out)
 
     def clip_scores(self, clips: list[np.ndarray], batch: int = 32) -> np.ndarray:
