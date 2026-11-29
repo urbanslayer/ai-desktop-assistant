@@ -13,6 +13,12 @@ data class Persona(
     val voiceVersion: Int,
     /** A3: bump the avatar file → the pane re-downloads (docs/ANDROID.md). */
     val avatarVersion: Int = 0,
+    /**
+     * A7 (docs/ANDROID.md): the hub advertises `wakeword: {phrase, version}`
+     * when a trained head exists; ABSENT (or malformed) means no head — the
+     * persona keeps the text name gate. Missing-field-tolerant by contract.
+     */
+    val wakeword: WakewordMeta? = null,
 ) {
     companion object {
         fun from(o: JSONObject) = Persona(
@@ -22,9 +28,17 @@ data class Persona(
             greeting = o.optString("greeting"),
             voiceVersion = o.optInt("voice_version", 0),
             avatarVersion = o.optInt("avatar_version", 0),
+            wakeword = o.optJSONObject("wakeword")?.let { w ->
+                val phrase = w.optString("phrase")
+                val version = w.optString("version")
+                if (phrase.isNotEmpty() && version.isNotEmpty()) WakewordMeta(phrase, version) else null
+            },
         )
     }
 }
+
+/** A7: persona JSON `wakeword` advertisement (docs/ANDROID.md A7). */
+data class WakewordMeta(val phrase: String, val version: String)
 
 data class StateSnapshot(
     val version: Int,
