@@ -52,6 +52,36 @@ object TileLayout {
     /** The tiles of one page, in KINDS order. */
     fun tilesForPage(layout: Map<String, Int>, page: Int): List<String> =
         KINDS.filter { layout[it] == page }
+
+    /**
+     * A6b no-scroll grid plan (device review): rows top-to-bottom, each row a
+     * side-by-side list; [weight] sizes the row against the page height.
+     * Clock + Now playing share the tall top row (clock left, now playing
+     * right — the old stacked column clipped the transport buttons); the
+     * short Timers strip stays compact so the grid still fills 960x480 with
+     * the pane docked and the dots bar + mic reserved at the bottom.
+     */
+    data class GridRow(val tiles: List<String>, val weight: Float)
+
+    fun gridForPage(tiles: List<String>): List<GridRow> {
+        val rest = KINDS.filter { it in tiles }.toMutableList()
+        val rows = mutableListOf<GridRow>()
+        if (CLOCK in rest && NOW_PLAYING in rest) {
+            rows += GridRow(listOf(CLOCK, NOW_PLAYING), 1.75f)
+            rest -= setOf(CLOCK, NOW_PLAYING)
+        }
+        for (kind in rest) {
+            val weight = when (kind) {
+                // 0.8 keeps the strip tall enough for its header + ~4 body
+                // rows at 480 px (0.5 clipped 'No timers' on the device).
+                TIMERS -> 0.8f
+                CLOCK -> 0.8f
+                else -> 1.05f
+            }
+            rows += GridRow(listOf(kind), weight)
+        }
+        return rows
+    }
 }
 
 // ── timers ──────────────────────────────────────────────────
@@ -105,6 +135,8 @@ data class NowPlaying(
     val playing: Boolean = false,
     /** LOCAL: MediaWatch transport; HUB: POST /api/spotify/control. */
     val artUrl: String = "",
+    /** For the idle state: the hub's last device name, shown small (may be blank). */
+    val idleDevice: String = "",
 ) {
     val controlsLocal: Boolean get() = source == NowSource.LOCAL
     val controlsHub: Boolean get() = source == NowSource.HUB
@@ -128,8 +160,11 @@ fun chooseNowPlaying(local: LocalMedia?, hub: SpotifyNow?): NowPlaying {
             NowPlaying(NowSource.HUB, hub.track, hub.artists, true, hub.artUrl)
         localIdle ->
             NowPlaying(NowSource.LOCAL, local!!.title, local.artist, false)
-        hubIdle ->
-            NowPlaying(NowSource.HUB, hub!!.track.ifBlank { hub.device.ifBlank { "Spotify" } }, "", false)
+        // A6b device review: an empty hub snapshot (nothing playing, no track,
+        // no device — the live shape of GET /api/spotify/now-playing when idle)
+        // is "nothing playing", NOT a fabricated "Spotify" title. The device
+        // name (when the hub knows one) rides along for the small idle line.
+        hubIdle -> NowPlaying(NowSource.NONE, idleDevice = hub!!.device)
         hubKnown -> NowPlaying(NowSource.HUB, hub!!.track, hub.artists, false, hub.artUrl)
         else -> NowPlaying(NowSource.NONE)
     }

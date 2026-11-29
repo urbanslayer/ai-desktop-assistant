@@ -249,6 +249,44 @@ class DashboardPageTest {
     }
 
     @Test
+    fun `live empty hub snapshot shows nothing playing, never Spotify`() {
+        // The real idle shape of GET /api/spotify/now-playing (A6b review):
+        // must NOT render a "Spotify" title with the art placeholder.
+        val fetcher = FakeFetcher(hubResult = SpotifyNow(false, "", "", "", ""))
+        buildPage(1, FakeHost(), fetcher)
+        advance(200)
+        assertTrue("expected idle wording, got ${texts()}", texts().any { it == "Nothing playing" })
+        assertTrue("no fabricated track title expected: ${texts()}", texts().none { it == "Spotify" })
+    }
+
+    @Test
+    fun `idle hub snapshot shows the hub device name small`() {
+        val fetcher = FakeFetcher(hubResult = SpotifyNow(false, "", "", "", "Kitchen"))
+        buildPage(1, FakeHost(), fetcher)
+        advance(200)
+        assertTrue(texts().any { it == "Nothing playing" })
+        assertTrue(texts().any { it == "Kitchen" })
+    }
+
+    @Test
+    fun `playing without art keeps the note placeholder`() {
+        val fetcher = FakeFetcher(hubResult = SpotifyNow(true, "Hub Song", "Hub Artist", "", "Kitchen"))
+        val p = buildPage(1, FakeHost(), fetcher)
+        advance(200)
+        assertTrue(texts().any { it == "Hub Song" })
+        // The art view must hold a real placeholder drawable (the music
+        // note), not a null/error image.
+        var art: android.widget.ImageView? = null
+        fun walk(v: android.view.View) {
+            if (v is android.widget.ImageView && v.scaleType == android.widget.ImageView.ScaleType.CENTER_CROP) art = v
+            if (v is android.view.ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+        walk(p.binding.root)
+        org.junit.Assert.assertNotNull("now-playing art view missing", art)
+        org.junit.Assert.assertNotNull("placeholder drawable expected", art!!.drawable)
+    }
+
+    @Test
     fun `local session owns the control buttons when it plays`() {
         val fetcher = FakeFetcher(localResult = LocalMedia("S", "A", playing = true, "fm.player"))
         val p = buildPage(1, FakeHost(), fetcher)
