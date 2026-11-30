@@ -49,7 +49,7 @@ def test_fts5_is_available_and_new_db_is_current(tmp_path):
     # The contract pins this: python:3.12-slim's sqlite3 must have FTS5, and
     # the tests run on the same interpreter the hub ships with.
     s = Store(tmp_path / "hub.db")
-    assert s.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
     assert s.fts_enabled is True
     tables = {r[0] for r in s.db.execute("SELECT name FROM sqlite_master")}
     assert {"facts", "facts_fts"} <= tables
@@ -93,7 +93,7 @@ def test_old_v5_database_migrates(tmp_path):
     db.close()
 
     s = Store(path)
-    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 12
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 13
     assert s.fts_enabled and s.get_persona("riko")["name"] == "Riko"
     assert s.recent_messages("riko", 10)[0]["content"] == "old question"
     assert s.recent_messages("riko", 10)[0]["memory_writes"] == []  # legacy row
@@ -217,6 +217,9 @@ def test_persona_notes_are_private_until_the_persona_dies(tmp_path):
     r = client.post("/api/chat", json={"text": "what game am I making?", "source": "web",
                                        "persona": other["id"]})
     assert r.status_code == 200 and r.json()["persona"] == other["id"]
+    # round M2 (docs/CONVERSATION_MEMORY.md): unpinned facts reach the turn
+    # through the volatile recall block in the post-history system message
+    # — system_text() looks at both system halves (tests/conftest.py)
     sys_msg = system_text(llm.chat_requests[-1]["messages"])
     assert "Starburst 1200" in sys_msg       # user fact: shared across personas
     assert "koi pond" not in sys_msg         # riko's private note stays private
@@ -311,26 +314,55 @@ def test_memory_off_removes_block_and_tools(tmp_path):
 def test_prompt_block_ordering_budget_and_usage(tmp_path):
     client, llm = llm_client(tmp_path, [{"content": "ok"}])
     client.post("/api/memory", json={"text": "PINNED: allergic to peanuts", "pinned": True})
-    for i in range(40):
-        client.post("/api/memory", json={"text": f"filler fact number {i} " + "x" * 90})
+    # distinct-enough fillers (dedup merges near-identical texts on purpose,
+    # so template sentences with one swapped word would silently collapse)
+    for pool in (
+            "guitar strings amplifier encore melody frets solo setlist tone strap",
+            "boots trailmap ridge summit thermos sunrise switchback granite scree",
+            "sushi wasabi ginger chopsticks counter salmon uni tamago nori",
+            "piano scales arpeggio pedal rehearsal concert grand tuning bench",
+            "tomatoes compost pruning seedlings greenhouse slugs harvest beds",
+            "carbon frame clipless cadence hills bibshorts drivetrain turbo trainer",
+            "halyard jib mainsheet tackline fender outboard marina tide gusting",
+            "kiln glaze bisque wheel clay terracotta raku trimming footring",
+            "zugzwang fianchetto zwischenzug en passant castling queenside promotion",
+            "croissant laminated brioche levain proofing oven stone baguette"):
+        client.post("/api/memory", json={"text": pool})
     client.post("/api/memory", json={"text": "the cat Miso sleeps on the keyboard"})
     client.post("/api/chat", json={"text": "where does the cat sleep?", "source": "web"})
-    sys_msg = system_text(llm.chat_requests[-1]["messages"])
-    assert "What you remember" in sys_msg
-    assert "PINNED: allergic to peanuts" in sys_msg
-    lines = [l for l in sys_msg.splitlines() if l.startswith("- ")]
-    assert lines[0].startswith("- PINNED")             # pinned first
-    assert any("keyboard" in l for l in lines[1:4])    # then the FTS match
-    assert len(lines) < 42                             # budget clipped the fillers
+    msgs = llm.chat_requests[-1]["messages"]
+    # round M2 + the lat1 cache layout (docs/API.md "Prompt cache layout"):
+    # pinned facts (stable) live in the system PREFIX (msgs[0]); the FTS hit
+    # rides the volatile recall block — the LAST section of the post-history
+    # system message, right before the user turn
+    prefix_msg = msgs[0]["content"]
+    assert "What you remember" in prefix_msg
+    assert "PINNED: allergic to peanuts" in prefix_msg
+    assert "keyboard" not in prefix_msg                # unpinned: not in the prefix
+    assert msgs[-1] == {"role": "user", "content": "where does the cat sleep?"}
+    volatile = msgs[-2]["content"]
+    recall = volatile[volatile.rindex("What you remember"):]
+    assert any("keyboard" in l for l in recall.splitlines())
     facts = {f["text"]: f for f in facts_of(client, limit=100)}
     assert facts["PINNED: allergic to peanuts"]["use_count"] == 1
     assert facts["the cat Miso sleeps on the keyboard"]["use_count"] == 1
-    # a tiny budget keeps pinned but shrinks the block
+    # a tiny recall budget shrinks the volatile block (keyword hit survives,
+    # the filler facts fall off)
+    n0 = len([l for l in recall.splitlines() if l.startswith("- ")])
+    assert n0 > 5                                   # everything fits in 1500
+    client.put("/api/settings", json={"memory": {"recall_budget_tokens": 100}})
+    client.post("/api/chat", json={"text": "and where does the cat nap?", "source": "web"})
+    msgs2 = llm.chat_requests[-1]["messages"]
+    vol2 = msgs2[-2]["content"]
+    recall2 = vol2[vol2.rindex("What you remember"):]
+    n1 = len([l for l in recall2.splitlines() if l.startswith("- ")])
+    assert 0 < n1 < n0
+    assert any("keyboard" in l for l in recall2.splitlines())
+    # pinned in the prefix are governed by prompt_budget_tokens
     client.put("/api/settings", json={"memory": {"prompt_budget_tokens": 120}})
     client.post("/api/chat", json={"text": "again", "source": "web"})
-    sys2 = system_text(llm.chat_requests[-1]["messages"])
-    assert "PINNED: allergic to peanuts" in sys2
-    assert len([l for l in sys2.splitlines() if l.startswith("- ")]) < len(lines)
+    prefix3 = llm.chat_requests[-1]["messages"][0]["content"]
+    assert "PINNED: allergic to peanuts" in prefix3   # pinned survives budget cuts
 
 
 def test_prompt_block_absent_without_facts(tmp_path):
@@ -351,9 +383,23 @@ def test_settings_memory_defaults_save_reset(tmp_path):
     r = client.put("/api/settings", json={"memory": {"enabled": False,
                                                      "auto_remember": False,
                                                      "prompt_budget_tokens": 250}})
-    assert r.json()["memory"] == {"enabled": False, "prompt_budget_tokens": 250,
+    assert r.json()["memory"] == {**MEMORY_DEFAULTS, "enabled": False,
+                                  "prompt_budget_tokens": 250,
                                   "auto_remember": False}
-    assert set(client.get("/api/settings").json()["memory_source"].values()) == {"saved"}
+    src = client.get("/api/settings").json()["memory_source"]
+    assert all(v == "saved" for k, v in src.items()
+               if k in ("enabled", "auto_remember", "prompt_budget_tokens"))
+    assert all(v == "default" for k, v in src.items()
+               if k not in ("enabled", "auto_remember", "prompt_budget_tokens"))
+    # round M2 knobs validate with the same discipline
+    assert client.put("/api/settings",
+                      json={"memory": {"recent_messages": 2}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"memory": {"summaries": "yes"}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"memory": {"episode_gap_minutes": 45,
+                                       "reflect": False,
+                                       "embedder": "none"}}).status_code == 200
     assert client.put("/api/settings",
                       json={"memory": {"prompt_budget_tokens": 50}}).status_code == 422
     assert client.put("/api/settings",

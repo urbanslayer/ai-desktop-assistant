@@ -272,6 +272,15 @@
         permissions live in the Tools permission table.</p>
       <div class="err" id="memerr"></div>
     </div>
+    <div class="card" style="margin-top:14px">
+      <h2>Conversations <span class="chip" id="epcount"></span></h2>
+      <p class="hint" id="epstatus"></p>
+      <div id="eplist"></div>
+      <div class="row" style="margin-top:8px"><button class="btn" id="epreload">Reload</button></div>
+      <p class="hint">She splits chats into episodes after a quiet gap and writes a short summary of
+        each in the background; summaries feed her recall, and lasting facts are copied into Memory.
+        Titles and summaries are yours to fix — edits survive re-summarising.</p>
+    </div>
   </section>
 
   <!-- ──────────────────────────── timers ── -->
@@ -1356,7 +1365,31 @@ async function loadMemory() {
       `<p class="hint">nothing remembered yet — tell her something worth keeping</p>`;
     $("memerr").textContent = "";
   } catch (e) { $("memerr").textContent = e.message; }
+  loadEpisodes();
 }
+/* ── episodes (round M2, docs/CONVERSATION_MEMORY.md) ── */
+async function loadEpisodes() {
+  try {
+    const st = await api("/api/memory/status");
+    const e = st.episodes || {}, w = st.worker || {}, emb = st.embedder || {};
+    $("epstatus").textContent =
+      `${e.total || 0} episodes · ${e.summarised || 0} summarised` +
+      (e.pending ? ` · ${e.pending} queued` : "") +
+      ` · summariser ${w.running ? "running" : "idle"}` +
+      ` · embeddings ${emb.enabled ? (emb.ready ? "ready" : "loading") : "off"}`;
+    const h = await api("/api/memory/episodes?limit=30");
+    $("epcount").textContent = h.total + (h.total === 1 ? "" : "s");
+    $("eplist").innerHTML = h.episodes.map((x) =>
+      `<div class="msg" style="margin:6px 0">` +
+      `<div><b>${esc(x.title || "(untitled)")}</b>` +
+      (x.status === "open" ? ' <span class="chip">ongoing</span>' : "") + `</div>` +
+      (x.summary ? `<div>${esc(x.summary)}</div>` : "") +
+      `<div class="meta">#${x.id} · ${esc((x.started_at || "").slice(0, 16))}` +
+      (x.error ? ` · ⚠ ${esc(x.error)}` : "") + `</div></div>`).join("") ||
+      `<p class="hint">no conversations segmented yet — they appear as chats go quiet</p>`;
+  } catch (e) { $("memerr").textContent = e.message; }
+}
+$("epreload").onclick = loadEpisodes;
 $("mscope").onchange = () => { memFilter = $("mscope").value; loadMemory(); };
 $("msearch").oninput = () => { memQuery = $("msearch").value.trim(); loadMemory(); };
 $("memreload").onclick = loadMemory;

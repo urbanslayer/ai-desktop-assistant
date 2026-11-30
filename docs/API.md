@@ -1211,9 +1211,63 @@ Import takes that shape (`{"facts": […], "replace"?}`): new ids are
 assigned, persona scopes must exist, one bad entry rejects the whole import,
 `replace: true` wipes first → `{"imported": n, "replaced": m}`.
 
+## Conversation memory round M2 (docs/CONVERSATION_MEMORY.md)
+
+The chat prompt now sends the **recent window** — the last
+`min(memory.recent_messages, llm.max_history)` messages (default 16) —
+instead of the raw `max_history` slice. When the open conversation is
+longer than the window, the open episode's **rolling summary** rides as a
+system message before the window, so summary + window cover the whole open
+thread. Query-relevant facts and past-episode summaries reach the turn
+through the **recall block** ("What you remember"), ranked hybrid
+(semantic cosine over CPU `fastembed` `bge-small-en-v1.5` vectors + FTS5
+keyword + small recency/use bonus) and sent as the LAST section of the
+post-history volatile system message (see *Prompt cache layout*) — the
+stable prefix, pinned facts included, stays byte-identical between turns,
+and `POST /api/chat/prewarm` leads with the same window (§ *Chat prewarm*).
+
+A background worker (one per app instance, started only by the real hub)
+segments threads into **episodes** at `memory.episode_gap_minutes` gaps,
+summarises closed ones oldest-first, keeps the open episode's rolling
+summary, extracts lasting facts (≤ 5 per episode, dedup, `source =
+episode:<id>:<date>`) and re-embeds stale vectors — throttled, never
+during a live turn. Settings live under `memory.*`
+(`recent_messages`, `recall_budget_tokens`, `episode_gap_minutes`,
+`summaries`, `reflect`, `embedder`; `embedder: "none"` turns vectors off
+and recall falls back to FTS5 + recency).
+
+### GET /api/memory/status
+
+`{worker: {running}, episodes: {total, summarised, pending}, backfill:
+{running, done, total}, embedder: {model, ready, enabled[, error]}
+[, last_error]}` — no secrets, model names only. The web Memory tab
+renders this above the Episodes list.
+
+### GET /api/memory/episodes?persona=&limit=&offset= → `{episodes, total}`
+
+Newest-first page of episodes (title, summary, status `open`/`closed`,
+timestamps, per-row `error`). `limit` clamps to 1–200; unknown persona →
+`422`. `GET /api/memory/episodes/{id}` returns one row (`404` when gone).
+Episodes are read-only over HTTP this round — searches go through the
+`recall` tool / the recall block (round-M2 deviations are listed in
+docs/CONVERSATION_MEMORY.md).
+
+### POST /api/chat/debug-prompt → `{sections, messages, …}`
+
+Body `{text, persona?}` (`text` required → `422`). Reports what a turn
+WOULD send: `window_size`, `max_history`, `window_messages` and
+`sections` est_tokens per part (`prefix_tokens`, `summary_tokens`,
+`window_tokens`, `recall_tokens`, `user_tokens`) plus the `messages` list
+the turn leads with (prefix approximation + real window + real recall
+block + the probe text). Complements `GET /api/prompt/breakdown` (which
+owns the stable-prefix/tools per-block view) — neither sends anything.
+
 ```bash
 curl -s -H "$AUTH" $HUB/api/memory | jq '.facts[] | [.id, .scope, .text]'
 curl -s -X DELETE -H "$AUTH" "$HUB/api/memory?scope=user&confirm=yes"
+curl -s -H "$AUTH" $HUB/api/memory/status | jq .episodes
+curl -s -H "$AUTH" -H 'content-type: application/json' \
+     -d '{"text":"hi"}' $HUB/api/chat/debug-prompt | jq .sections
 ```
 
 ## Timers (one-shot scheduled turns, docs/TIMERS.md)

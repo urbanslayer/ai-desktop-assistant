@@ -87,3 +87,38 @@ stays as a hard upper cap (the window uses min(recent_messages, max_history)).
 - Live, after deploy: `debug-prompt` for a short message shows ≤ ~8k tokens total (report the parts);
   backfill completes over the real history (report counts and time; it must not disturb live turns);
   radiance log shows the first-call prompt size for a real turn (owner's live test).
+
+## Implementation notes (as merged, hub/m2)
+
+Deviations from the contract above, all deliberate:
+
+- **Recall placement merged with the lat1 cache layout** (docs/API.md
+  "Prompt cache layout", merged at 356de50): the recall block is the LAST
+  section of the single post-history VOLATILE system message (body/presence,
+  hints, clock, recall), not a separate message of its own. Still after the
+  history, still right before the newest user message, still outside the
+  cached prefix; pinned facts + memory instruction ride the stable prefix,
+  and `POST /api/chat/prewarm` + `GET /api/prompt/breakdown` lead with the
+  SAME window + pinned prefix byte-for-byte (test_prewarm_uses_the_memory_window).
+- `POST /api/chat/debug-prompt` (body `{text, persona?}`) instead of
+  `GET /api/chat/debug-prompt?…`: it adds the real window/recall parts, the
+  per-section token estimate and the full `messages` list on top of the
+  lat1 `GET /api/prompt/breakdown` (which owns the stable-prefix/tools
+  per-block view). It approximates the non-memory parts of the system
+  prefix (persona prompt + pinned block only).
+- Episodes routes are READ-ONLY this round: `GET /api/memory/episodes`
+  (persona/limit/offset paging; no `q` search param — retrieval lives in
+  the recall path) and `GET /api/memory/episodes/{id}`. `PUT/DELETE
+  /api/memory/episodes/{id}`, `/resummarise`, the `recall_conversation`
+  tool and the web episode EDIT are deferred (web tab shows the list +
+  status line); schema/worker already support re-summarising (an episode
+  with both `title` and `summary` cleared re-queues itself).
+- Worker LLM calls pause by SKIPPING the tick while a chat turn is in
+  flight (retry next tick) rather than blocking inside it — same effect
+  (never during a turn, never blocks one), simpler shutdown. Thread is
+  per-app and only started by the real hub (`worker_start`); tests drive
+  `tick()` directly.
+- `memory.status` adds `worker.running` and `embedder.enabled` to the
+  contracted shape; the embedder error text appears only when set.
+- Schema `user_version` 13 (episodes table + FTS5, `facts.embedding/
+  embed_model/source/source_message_id`, `episodes.*`), migrated in place.
