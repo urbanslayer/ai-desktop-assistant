@@ -214,17 +214,20 @@ def test_persona_notes_are_private_until_the_persona_dies(tmp_path):
         "name": "Mia", "system_prompt": "You are Mia.", "greeting": "hi"}).json()
     client.post("/api/memory", json={"text": "riko-only note about a koi pond",
                                      "scope": "persona:riko"})
-    r = client.post("/api/chat", json={"text": "what game am I making?", "source": "web",
+    r = client.post("/api/chat", json={"text": "what do you know about Starburst 1200?",
+                                       "source": "web",
                                        "persona": other["id"]})
     assert r.status_code == 200 and r.json()["persona"] == other["id"]
     # round M2 (docs/CONVERSATION_MEMORY.md): unpinned facts reach the turn
     # through the volatile recall block in the post-history system message
-    # — system_text() looks at both system halves (tests/conftest.py)
+    # — system_text() looks at both system halves (tests/conftest.py).
+    # LAT2: the query names the fact (content-word keyword hit) — recall is
+    # relevance-floored now, no more "everything about anything".
     sys_msg = system_text(llm.chat_requests[-1]["messages"])
     assert "Starburst 1200" in sys_msg       # user fact: shared across personas
     assert "koi pond" not in sys_msg         # riko's private note stays private
     # switch back: the note is visible again
-    client.post("/api/chat", json={"text": "about the fish?", "source": "web"})
+    client.post("/api/chat", json={"text": "about the koi pond?", "source": "web"})
     assert "koi pond" in system_text(llm.chat_requests[-1]["messages"])
     # deleting riko takes her notes, keeps the user facts
     d = client.delete("/api/personas/riko")
@@ -328,28 +331,45 @@ def test_prompt_block_ordering_budget_and_usage(tmp_path):
             "zugzwang fianchetto zwischenzug en passant castling queenside promotion",
             "croissant laminated brioche levain proofing oven stone baguette"):
         client.post("/api/memory", json={"text": pool})
-    client.post("/api/memory", json={"text": "the cat Miso sleeps on the keyboard"})
-    client.post("/api/chat", json={"text": "where does the cat sleep?", "source": "web"})
+    # LAT2 floor: only the facts about sleeping pets enter the block (the
+    # pools share no word with the query and no embedder is loaded); long
+    # lines keep the budget test meaningful. Created cat-last so equal FTS
+    # scores tie-break to it by id (newest first) — the cat fact must lead.
+    client.post("/api/memory", json={
+        "text": "the dog Rex sleeps on the grey sofa beside the tall living "
+                "room window whenever the household goes quiet"})
+    client.post("/api/memory", json={
+        "text": "the hamster Biscuit sleeps under the warm heat lamp in the "
+                "corner of the kitchen behind the small cereal boxes"})
+    client.post("/api/memory", json={
+        "text": "the cat Miso sleeps on the keyboard in the studio after every "
+                "long recording session and never moves when woken"})
+    client.post("/api/chat", json={"text": "who sleeps where?", "source": "web"})
     msgs = llm.chat_requests[-1]["messages"]
     # round M2 + the lat1 cache layout (docs/API.md "Prompt cache layout"):
-    # pinned facts (stable) live in the system PREFIX (msgs[0]); the FTS hit
-    # rides the volatile recall block — the LAST section of the post-history
+    # pinned facts (stable) live in the system PREFIX (msgs[0]); the FTS hits
+    # ride the volatile recall block — the LAST section of the post-history
     # system message, right before the user turn
     prefix_msg = msgs[0]["content"]
     assert "What you remember" in prefix_msg
     assert "PINNED: allergic to peanuts" in prefix_msg
     assert "keyboard" not in prefix_msg                # unpinned: not in the prefix
-    assert msgs[-1] == {"role": "user", "content": "where does the cat sleep?"}
+    assert msgs[-1] == {"role": "user", "content": "who sleeps where?"}
     volatile = msgs[-2]["content"]
     recall = volatile[volatile.rindex("What you remember"):]
     assert any("keyboard" in l for l in recall.splitlines())
     facts = {f["text"]: f for f in facts_of(client, limit=100)}
+    cat_fact = next(t for t in facts if "keyboard" in t)
+    assert facts[cat_fact]["use_count"] == 1
     assert facts["PINNED: allergic to peanuts"]["use_count"] == 1
-    assert facts["the cat Miso sleeps on the keyboard"]["use_count"] == 1
-    # a tiny recall budget shrinks the volatile block (keyword hit survives,
-    # the filler facts fall off)
-    n0 = len([l for l in recall.splitlines() if l.startswith("- ")])
-    assert n0 > 5                                   # everything fits in 1500
+    # LAT2: the floor caps the block at what the query is about — the
+    # keyword hits only, not every stored fact
+    lines0 = [l for l in recall.splitlines() if l.startswith("- ")]
+    n0 = len(lines0)
+    assert n0 == 3
+    assert "keyboard" in lines0[0]                 # equal FTS hits: newest id first
+    # a tiny recall budget shrinks the volatile block (best keyword hit
+    # survives, the others fall off)
     client.put("/api/settings", json={"memory": {"recall_budget_tokens": 100}})
     client.post("/api/chat", json={"text": "and where does the cat nap?", "source": "web"})
     msgs2 = llm.chat_requests[-1]["messages"]

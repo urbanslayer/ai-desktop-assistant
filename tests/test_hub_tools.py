@@ -347,7 +347,8 @@ def test_chat_tool_roundtrip_log_and_events(tmp_path, searxng, wx_offline):
         call_step("web_search", {"query": "tokyo weather"}),
         {"content": f"{L}happy{R} It is 21 C and sunny in Tokyo today!"},
     ], searxng=searxng)
-    res = client.post("/api/chat", json={"text": "weather in tokyo?"}).json()
+    res = client.post("/api/chat", json={
+        "text": "search the web for the weather in tokyo?"}).json()
     assert res["reply"] == "It is 21 C and sunny in Tokyo today!"
     assert res["emotion"] == "happy"
     assert res["tools_used"] == [
@@ -359,7 +360,10 @@ def test_chat_tool_roundtrip_log_and_events(tmp_path, searxng, wx_offline):
     tool_msgs = [m for m in second if m["role"] == "tool"]
     assert len(tool_msgs) == 1 and tool_msgs[0]["tool_call_id"] == "c1"
     assert "untrusted" in tool_msgs[0]["content"] and "21 C and sunny" in tool_msgs[0]["content"]
-    assert llm.chat_requests[0]["tools"][0]["function"]["name"] == "web_search"
+    # LAT2 cache order: the ALWAYS core set leads, gated groups append
+    names0 = [t["function"]["name"] for t in llm.chat_requests[0]["tools"]]
+    assert names0[0] == "get_time"
+    assert "web_search" in names0
     # system prompt advertises the tools + the current date
     assert "can call these tools" in system_text(llm.chat_requests[0]["messages"])
     # tool log got the full entry
@@ -492,7 +496,8 @@ def test_tools_rejected_falls_back_and_reports(tmp_path, searxng):
 def test_never_permission_not_offered(tmp_path, searxng):
     client, llm = llm_client(tmp_path, [{"content": "ok"}], searxng=searxng)
     client.put("/api/settings", json={"tools": {"permissions": {"get_time": "never"}}})
-    client.post("/api/chat", json={"text": "hi"})
+    # LAT2: web_search is gated with the web group -> message about it
+    client.post("/api/chat", json={"text": "search the web for cat facts"})
     offered = [t["function"]["name"] for t in llm.chat_requests[0]["tools"]]
     assert "get_time" not in offered and "web_search" in offered
 

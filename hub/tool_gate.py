@@ -74,7 +74,12 @@ PACK_TRIGGERS: dict[str, frozenset] = {
 }
 
 # tokens too generic to identify a pack on their own when they arrive via a
-# pack's tool NAMES (getFirewallRules contributes "rule", not "get")
+# pack's tool NAMES (getFirewallRules contributes "rule", not "get"). This is
+# common-English/CLI vocabulary: "what time is it" must NOT pull in the
+# proxmox pack just because it carries a get_node_time tool (live incident,
+# round LAT2: reason keyword:time + 4 turns of stickiness -> 78 tools).
+# Only PACK_TRIGGERS / server names / host aliases (the explicit vocab) may
+# carry a generic word into a pack's triggers.
 _TOOL_TOKEN_STOP = frozenset({
     "get", "set", "list", "show", "view", "call", "run", "read", "write",
     "add", "new", "create", "del", "delete", "remove", "update", "edit",
@@ -82,7 +87,20 @@ _TOOL_TOKEN_STOP = frozenset({
     "mcp", "server", "name", "names", "id", "ids", "the", "for", "and",
     "with", "from", "this", "that", "one", "two", "raw", "full", "simple",
     "start", "stop", "restart", "enable", "disable", "apply", "save",
+    # LAT2: generic nouns/verbs seen harvested off real MCP tool names
+    "time", "date", "day", "days", "week", "hour", "check", "value",
+    "state", "config", "logs", "log", "user", "users", "data", "file",
+    "files", "job", "jobs", "task", "tasks", "target", "targets",
+    "entry", "entries", "item", "items", "type", "types", "group",
+    "groups", "page", "pages", "guest", "guests", "device", "devices",
+    "current", "next", "last", "first", "network", "port", "ports",
+    "poll", "find", "search", "test", "available", "settings",
 })
+# a tool-name token must be at least this distinctive to count at all
+# (short tokens like 'time', 'node', 'jobs' are generic English; the words
+# that genuinely identify a pack — proxmox terms, haproxy, vzdump — are
+# longer and live in the explicit vocab or are distinctive enough here)
+_MIN_TOOL_TOKEN_LEN = 5
 
 
 def default_gating(server: str) -> str:
@@ -136,37 +154,49 @@ def match_pack(texts: list[str], tokens: frozenset | set,
 
 
 def pack_vocab(server: str, tool_names: list[str] | None,
-               extra_vocab: list[str] | None) -> tuple[frozenset, frozenset]:
-    """(tokens, phrases) that identify a message as being about `server`'s
-    pack: the per-pack vocab (when known), the pack's own distinctively-named
-    tools, and the hub's homelab host aliases (a message naming a known
-    machine is plausibly about its admin pack — over-offering one pack is
-    cheap, missing the one the owner means is not)."""
+               extra_vocab: list[str] | None) -> tuple[frozenset, frozenset, frozenset]:
+    """(tokens, phrases, strong_tokens) that identify a message as being
+    about `server`'s pack: the per-pack vocab (when known), the pack's own
+    distinctively-named tools, and the hub's homelab host aliases (a message
+    naming a known machine is plausibly about its admin pack — over-offering
+    one pack is cheap, missing the one the owner means is not).
+
+    `strong_tokens` is the EXPLICIT half (pack vocab + server name + host
+    aliases). Tool-name tokens are harvested on top of it (LAT2: only
+    distinctive ones — length >= _MIN_TOOL_TOKEN_LEN and off the generic-
+    English stoplist) and may offer a pack for the turn, but only a strong
+    hit starts the sticky window — a token harvested off a tool name is too
+    weak to keep 31 schemas alive for 4 more turns."""
     base = PACK_TRIGGERS.get(str(server or "").lower(), frozenset())
     tokens: set[str] = set(base) | {str(server or "").lower()}
     phrases: set[str] = {p for p in base if " " in p}
     tokens -= phrases
+    strong: set[str] = set(tokens)
     for name in tool_names or []:
         for tok in re.split(r"[^a-z0-9]+", str(name).lower()):
-            if len(tok) >= 4 and tok not in _TOOL_TOKEN_STOP \
+            if len(tok) >= _MIN_TOOL_TOKEN_LEN and tok not in _TOOL_TOKEN_STOP \
                     and not tok.isdigit():
                 tokens.add(tok)
     for alias in extra_vocab or []:
         alias = str(alias or "").strip().lower()
         if alias:
             tokens.add(alias)
-    return frozenset(tokens), frozenset(phrases)
+            strong.add(alias)
+    return frozenset(tokens), frozenset(phrases), frozenset(strong)
 
 
 @dataclasses.dataclass
 class PackEntry:
-    """One MCP pack as seen by the gate: its server name, effective gating,
-    trigger vocab and the model-facing tool names it carries."""
+    """One gated tool group as seen by the gate: its key (an MCP server
+    name or `hub:<group>`), effective gating, trigger vocab and the
+    model-facing tool names it carries. `strong_tokens` (explicit vocab,
+    not harvested off tool names) is what may start the sticky window."""
     server: str
     gating: str
     tokens: frozenset
     phrases: frozenset
     names: tuple[str, ...] = ()      # model-facing tool names of this pack
+    strong_tokens: frozenset = frozenset()
 
 
 @dataclasses.dataclass
@@ -231,11 +261,24 @@ class PackGate:
                     res.gated_out[e.server] = "gating: never"
                     continue
                 hit = match_pack(texts, e.tokens, e.phrases)
-                if hit and record:
-                    hits[e.server] = (turn, now)
                 if hit:
-                    res.offered[e.server] = hit
-                    continue
+                    # stickiness only from a REAL keyword hit (LAT2): the
+                    # token must come from the explicit vocab, not from a
+                    # word harvested off a tool name (reason `toolname:`)
+                    tok = hit.split(":", 1)[1]
+                    strong = (hit.startswith("phrase:")
+                              or tok in e.strong_tokens
+                              or not e.strong_tokens)
+                    if strong and record:
+                        hits[e.server] = (turn, now)
+                    res.offered[e.server] = hit if strong else \
+                        "toolname:" + tok
+                    if strong:
+                        continue
+                    # a harvested-only hit offers for THIS turn only and
+                    # does not read the sticky window (nothing sticky yet)
+                    if not hits.get(e.server):
+                        continue
                 sticky = hits.get(e.server)
                 if sticky is not None:
                     age_turns = turn - sticky[0]
@@ -276,9 +319,132 @@ def pack_entries(servers: list[dict], specs: list,
         if not server or server in seen or server not in by_server:
             continue
         seen.add(server)
-        tokens, phrases = pack_vocab(server, names.get(server), extra_vocab)
+        tokens, phrases, strong = pack_vocab(server, names.get(server),
+                                             extra_vocab)
         entries.append(PackEntry(server=server,
                                  gating=effective_gating(cfg),
                                  tokens=tokens, phrases=phrases,
-                                 names=tuple(by_server[server])))
+                                 names=tuple(by_server[server]),
+                                 strong_tokens=strong))
+    return entries
+
+
+# ── hub built-in tool groups (round LAT2) ─────────────────────────────────
+# Measured live: the ALWAYS hub set alone is ~4.2k tokens of schemas; the
+# niche groups (music/reading/animation/web) add thousands more on EVERY
+# turn, even "what time is it". Same rule as the MCP packs: a persona gets
+# the core every turn (clock, weather, memory, timers — the tools every
+# turn may need), and a niche group only when the message (or the sticky
+# window) is about it. Client tools are NEVER gated — say/emote/expression,
+# desktop_*, read_aloud and the music handoffs are the persona's own body and
+# are offered every turn (pre-acts and fired timers carry no trigger vocab);
+# `hub_group_for`'s client-side fragments exist for breakdown attribution
+# only. Unknown hub tools stay core, never silently gated out.
+
+# offered every turn, in this exact order (deterministic prefix for the
+# prompt cache, docs/API.md "Prompt cache layout")
+HUB_CORE_TOOLS = (
+    "get_time", "weather", "remember", "recall", "forget_fact",
+    "timer", "list_timers", "cancel_timer",
+)
+
+# group key -> (client-facing order, model-facing names of the hub tools in
+# it). `hub_group_for` extends this to client tools by name fragment.
+HUB_TOOL_GROUPS: dict[str, tuple[str, ...]] = {
+    "music": ("spotify_play", "spotify_control", "spotify_now_playing",
+              "spotify_devices", "spotify_transfer", "spotify_like_current",
+              "spotify_playlists", "tidal_search", "tidal_play"),
+    "reading": ("reading_list",),
+    "animation": ("create_animation", "generate_animation", "keep_animation",
+                  "delete_animation", "list_animations", "adapt_animation"),
+    "web": ("web_search", "fetch_page"),
+}
+HUB_GROUP_ORDER = tuple(HUB_TOOL_GROUPS)
+
+# group trigger vocab: what a message must contain for the group to be
+# offered (over-offering one small group is cheap)
+HUB_GROUP_TRIGGERS: dict[str, tuple[frozenset, frozenset]] = {
+    "music": (frozenset({
+        "play", "playing", "song", "songs", "music", "spotify", "tidal",
+        "playlist", "playlists", "album", "albums", "artist", "artists",
+        "track", "tracks", "pause", "resume", "skip", "volume", "radio",
+        "listen", "band", "singer", "tune", "tunes", "loop", "soundtrack",
+    }), frozenset({
+        "put on", "turn up", "turn down", "some music", "next song",
+        "keep playing", "my playlist", "my playlists", "more music",
+        "anything else playing",
+    })),
+    "reading": (frozenset({
+        "read", "reads", "reading", "book", "books", "chapter", "chapters",
+        "novel", "novels", "story", "stories", "fiction", "bookmark",
+        "bookmarks", "audiobook", "narrator",
+    }), frozenset({
+        "read to me", "read me", "keep reading", "where did we stop",
+        "what am i reading", "continue reading", "resume reading",
+    })),
+    "animation": (frozenset({
+        "dance", "dances", "dancing", "wave", "waves", "waving",
+        "animation", "animations", "gesture", "gestures", "spin", "spins",
+        "spinning", "spun", "twirl", "twirls", "twirling", "pirouette",
+        "waltz", "turnaround", "cartwheel", "cartwheels", "somersault",
+        "bow", "bows", "curtsy", "pose", "poses", "choreography", "move",
+        "moves",
+    }), frozenset({
+        "strike a pose", "invent a move", "make up a dance", "new dance",
+        "turn around",
+    })),
+    "web": (frozenset({
+        "search", "searches", "google", "googleed", "web", "website",
+        "websites", "internet", "news", "lookup", "research", "price",
+        "prices", "wiki", "article", "articles", "blog", "github",
+    }), frozenset({
+        "look up", "look up the", "find out", "on the web", "search for",
+        "google for", "latest news", "what happened",
+    })),
+}
+
+# name fragments that route a CLIENT tool into a hub group (model-facing
+# names look like `<kind>__<name>`, e.g. `show__tidal_play_local`)
+_HUB_GROUP_FRAGMENTS = {
+    "music": ("spotify", "tidal", "music", "playback"),
+    "reading": ("read_aloud", "reading",),
+    "animation": ("animation",),
+    "web": (),
+}
+
+
+def hub_group_for(name: str) -> str:
+    """The hub tool group a tool name belongs to ('' = always-offered
+    core). Hub tool names match exactly; client tools match by name
+    fragment FOR ATTRIBUTION ONLY (GET /api/prompt/breakdown's by_pack) —
+    gating never classifies client tools, they are offered every turn.
+    Anything unknown stays core (never silently gated out)."""
+    name = str(name or "")
+    if name in HUB_TOOL_GROUPS.get("web", ()):
+        return "web"
+    for group, names in HUB_TOOL_GROUPS.items():
+        if name in names:
+            return group
+    low = name.lower()
+    for group, frags in _HUB_GROUP_FRAGMENTS.items():
+        if any(frag in low for frag in frags):
+            return group
+    return ""
+
+
+def hub_group_entries(group_names: dict[str, list[str]]) -> list[PackEntry]:
+    """PackEntry rows for the hub tool groups that currently have tools
+    (gating: relevant — same semantics as the homelab packs, incl. the
+    sticky window). `group_names` maps group key -> model-facing names.
+    Every trigger is explicit vocab, so any hit may start stickiness."""
+    entries: list[PackEntry] = []
+    for group in HUB_GROUP_ORDER:
+        names = [n for n in group_names.get(group) or [] if n]
+        if not names:
+            continue
+        tokens, phrases = HUB_GROUP_TRIGGERS[group]
+        entries.append(PackEntry(server=f"hub:{group}", gating="relevant",
+                                 tokens=tokens, phrases=phrases,
+                                 names=tuple(names),
+                                 strong_tokens=tokens))
     return entries
