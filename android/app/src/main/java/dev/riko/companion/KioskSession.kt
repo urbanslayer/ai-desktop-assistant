@@ -13,6 +13,7 @@ import dev.riko.companion.audio.WavEncoder
 import dev.riko.companion.avatar.AvatarPane
 import dev.riko.companion.core.AppSettings
 import dev.riko.companion.core.ClientId
+import dev.riko.companion.core.Diag
 import dev.riko.companion.core.Prewarm
 import dev.riko.companion.hub.ChatResult
 import dev.riko.companion.hub.HubClient
@@ -191,9 +192,11 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                 // one line per real dispatch (>=30 s apart per source): the
                 // reviewer needs to see the latency seam fire in logcat
                 android.util.Log.i("Riko", "[prewarm] $source")
+                Diag.event("prewarm", "dispatch source=$source persona=${persona ?: "-"}")
                 hub().prewarm(persona, source)
             } catch (e: Exception) {
                 /* fire-and-forget: never let a prewarm fail a turn */
+                Diag.event("prewarm", "failed source=$source err=${e.javaClass.simpleName}")
             }
         }
     })
@@ -379,12 +382,17 @@ class KioskSession(private val context: Context, private val ui: Ui) {
      */
     fun submitClip(pcm16: ByteArray, source: String, voicedSeconds: Double = 0.0, meanProb: Double = 0.0) {
         io {
+            Diag.event("turn", "start source=$source bytes=${pcm16.size} voiced=%.2fs".format(voicedSeconds))
             try {
                 runTurn(pcm16, source, voicedSeconds, meanProb)
             } catch (e: HubException) {
+                Diag.event("turn", "error source=$source kind=${e.kind}")
                 post { ui.onChip(e.chipText()) }
+                pushUiState("idle")
             } catch (e: Exception) {
+                Diag.event("turn", "error source=$source err=${e.javaClass.simpleName}")
                 post { ui.onChip(str(R.string.chip_error_generic).format(e.message ?: "error")) }
+                pushUiState("idle")
             } finally {
                 post { ui.onBusy(false) }
             }
@@ -396,19 +404,44 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         val isVad = source == "vad"
         val isWake = source == "wake" || source == "wake_follow"
         if (source == "ptt" && WavEncoder.secondsOf(pcm16.size) < WavEncoder.MIN_SECONDS) {
+            Diag.event("turn", "dropped: ptt clip too short")
             post { ui.onChip(str(R.string.chip_clip_too_short)) }
             return
         }
         if (pcm16.isEmpty() || pcm16.all { it == 0.toByte() }) {
+            Diag.event("turn", "dropped: empty/silent clip source=$source")
             if (!isVad && !isWake) post { ui.onChip(str(R.string.chip_mic_muted)) }
             return
         }
         val wav = WavEncoder.encode(pcm16)
-        if (!isVad && !isWake) post { ui.onChip(str(R.string.chip_thinking)) }
+        if (!isVad && !isWake) {
+            post { ui.onChip(str(R.string.chip_thinking)) }
+            // A7d: the page mirrors it — her thinking expression from the
+            // moment the released clip is in flight (owner: no feedback for
+            // 30+ s while the hub LLM warms up).
+            pushUiState("thinking")
+        }
+        if (isWake) pushUiState("thinking")   // no indicator for VAD-only turns
         val prompt = Vocabulary.prompt(
             activePersona?.name ?: "", personaNames, settings.vocabulary,
         )
-        val heard0 = asr().transcribe(wav, prompt)
+        Diag.event("asr", "start bytes=${wav.size} source=$source")
+        val asrT0 = System.currentTimeMillis()
+        val heard0 = try {
+            asr().transcribe(wav, prompt)
+        } catch (e: Exception) {
+            Diag.event(
+                "asr",
+                "end fail ms=${System.currentTimeMillis() - asrT0} " +
+                    "err=${(e as? HubException)?.kind ?: e.javaClass.simpleName}",
+            )
+            throw e
+        }
+        Diag.event(
+            "asr",
+            "end ok ms=${System.currentTimeMillis() - asrT0} chars=${heard0.text.length} " +
+                "segments=${heard0.segments.size}",
+        )
         val fixes = ArrayList<String>()
         val heard = Corrections.apply(heard0.text, fixes)
         fixes.forEach { android.util.Log.i("Riko", "[asr] corrected $it") }
@@ -426,14 +459,18 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             val why = NoiseFilter.reason(heard, heard0.segments, voicedSeconds, meanProb)
             if (why != null) {
                 android.util.Log.i("Riko", "[asr] vad segment ignored ($why): \"$heard\"")
+                Diag.event("asr", "vad ignored reason=$why chars=${heard.length}")
                 return
             }
             if (!nameGateAccepts(heard)) {
                 android.util.Log.i("Riko", "[asr] ignored (no name): \"$heard\"")
+                Diag.event("namegate", "reject chars=${heard.length}")
                 return
             }
         } else if (TranscriptFilter.emptyReason(heard) != null) {
+            Diag.event("asr", "ptt transcript empty after filter")
             post { ui.onChip(str(R.string.chip_heard_nothing)) }
+            pushUiState("idle")
             return
         }
         if (isVad) post { ui.onChip(str(R.string.chip_thinking)) }
@@ -454,12 +491,20 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         if (TranscriptFilter.emptyReason(stripped) != null) {
             if (source == "wake") {
                 android.util.Log.i("Riko", "[wake] phrase only — yes? + 6 s listen")
+                Diag.event("wake", "turn: phrase only — yes? + listen window")
                 post { ui.onYesPrompt() }
             } else {
                 android.util.Log.i("Riko", "[wake] follow-up unheard: \"$heard\"")
+                Diag.event("wake", "turn: follow-up unheard chars=${heard.length}")
+                // A7d (owner: PTT "didn't respond" with no sign of life):
+                // the wake-follow slot was spent on an unheard utterance —
+                // say so instead of dying silently.
+                post { ui.onChip(str(R.string.chip_didnt_catch)) }
+                pushUiState("idle")
             }
             return
         }
+        Diag.event("wake", "turn accepted chars=${stripped.length} name not required")
         gateWindow.restart()
         post { ui.onChip(str(R.string.chip_thinking)) }
         onHeardByUi(stripped)
@@ -495,12 +540,14 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     private suspend fun nameGateAccepts(text: String): Boolean {
         if (ListenPolicy.effectiveMode(settings.listenMode) != ListenMode.WAKE_WORD) {
             gateWindow.restart()   // always mode: every filtered segment is a turn
+            Diag.event("namegate", "accept path=always-mode")
             return true
         }
         if (wakeActive) {
             // A7: an on-device head fired (or the follow-up window was open)
             // before this clip was even submitted — addressed by the HEAD.
             gateWindow.restart()
+            Diag.event("namegate", "accept path=wake-head (name not required)")
             return true
         }
         val active = activePersona
@@ -547,12 +594,25 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     /** The single chat path: POST /api/chat, bubble shows `reply`, play audio. */
     suspend fun sendText(text: String, voice: Boolean) {
         val client = hub()
+        Diag.event("chat", "start chars=${text.length} voice=$voice")
+        val chatT0 = System.currentTimeMillis()
         val result: ChatResult = try {
             client.chat(text, voice)
         } catch (e: HubException) {
+            Diag.event(
+                "chat",
+                "end fail ms=${System.currentTimeMillis() - chatT0} kind=${e.kind}",
+            )
             post { ui.onChip(e.chipText()) }
+            pushUiState("idle")
             return
         }
+        Diag.event(
+            "chat",
+            "end ok ms=${System.currentTimeMillis() - chatT0} switched=${result.switched} " +
+                "audio=${result.audioUrl != null}",
+        )
+        pushUiState("speaking")
         if (result.switched) {
             // the switch posts onPersona (which clears the bubble) on main;
             // show the new reply AFTER it, or the clear wipes a fresh line

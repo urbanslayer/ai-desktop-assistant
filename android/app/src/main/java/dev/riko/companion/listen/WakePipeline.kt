@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.util.Log
+import dev.riko.companion.core.Diag
 import java.nio.FloatBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -104,8 +105,8 @@ class WakeDetector(
     private val states = headPersonaIds.associateWith { HeadState() }
     private var refractoryUntil = 0L
 
-    /** A7b: effective cutoff for one head. */
-    private fun thresholdFor(personaId: String): Float = thresholds[personaId] ?: threshold
+    /** A7b: effective cutoff for one head. (A7d: public for the diag log line.) */
+    fun thresholdFor(personaId: String): Float = thresholds[personaId] ?: threshold
 
     /** One prediction chunk of raw per-head scores; returns the fired head. */
     fun update(raw: Map<String, Float>): String? {
@@ -310,6 +311,16 @@ class OwwScorer(
             results[head.personaId] = best
         }
         onChunk?.invoke(results)
+        // A7d: every above-noise head score into the rolling diag log (the
+        // 0.3 floor keeps quiet-room noise off the disk; 0.02 lines, no text).
+        results.forEach { (personaId, score) ->
+            if (score >= 0.3f) {
+                Diag.event(
+                    "wake",
+                    "score persona=$personaId score=%.3f thr=%.2f".format(score, detector.thresholdFor(personaId)),
+                )
+            }
+        }
         val fired = detector.update(results)
         val ms = (System.nanoTime() - t0) / 1e6
         chunks += 1
@@ -440,6 +451,7 @@ class WakePipeline(
         if (queue.offer(job)) return
         if (!overflowLogged) {                        // log once per open gate
             Log.w(TAG, "wake worker queue full — dropping oldest audio")
+            Diag.event("wake", "worker queue full — dropping oldest audio")
             overflowLogged = true
         }
         droppedFrames += 1
@@ -482,6 +494,7 @@ class WakePipeline(
             // stopping: nothing to do
         } catch (e: Exception) {
             Log.w(TAG, "wake worker died: ${e.javaClass.simpleName}: ${e.message}")
+            Diag.event("wake", "worker died: ${e.javaClass.simpleName}")
         }
     }
 

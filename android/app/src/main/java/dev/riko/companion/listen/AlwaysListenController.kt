@@ -3,6 +3,7 @@ package dev.riko.companion.listen
 import android.util.Log
 import dev.riko.companion.audio.FrameSource
 import dev.riko.companion.audio.frameDbfs
+import dev.riko.companion.core.Diag
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -82,6 +83,7 @@ class AlwaysListenController(
     private var lastSpeech = false
     private var silenceAccumMs = 0.0
     private var hbFrames = 0
+    private var hbCycles = 0
     private var hbPeak = -120.0
     private val tail = ArrayDeque<ShortArray>()
 
@@ -95,9 +97,23 @@ class AlwaysListenController(
     @Volatile
     private var listenUntilMs = 0L
 
+    /**
+     * A7d fix: the fire is computed on the oww worker and delivered on the
+     * NEXT reader frame — under load (continuous speech = the gate stays
+     * open, A7c CPU caveat) the worker can lag long enough that the whole
+     * "hey <name> <request>" segment has already CLOSED before the fire
+     * arrives. The old code then answered that fire with "yes?" and silently
+     * dropped the segment that contained the actual request: the owner's
+     * "wake word does nothing" (docs/ANDROID.md A7d). Keep the last unarmed
+     * dropped segment so a late fire can replay it instead.
+     */
+    private var lastDroppedEnd: SegmentEnd? = null
+    private var lastDroppedAtMs = 0L
+
     override fun start() {
         running = true
         errorReported = false
+        Diag.event("listen", "start mode=$mode wake=${wake != null}")
         source.start(this)
     }
 
@@ -105,12 +121,14 @@ class AlwaysListenController(
         running = false
         tailArmed = false
         pttTapping = false
+        Diag.event("listen", "stop mode=$mode")
         source.stop()   // joins the reader thread; it alone releases the mic
         wake?.stop()    // A7c: the openWakeWord worker ends with the controller
     }
 
     /** She started thinking/speaking (true) or her clip hit its terminal. */
     override fun setHeld(busy: Boolean) {
+        Diag.event("listen", if (busy) "hold on (thinking/speaking)" else "hold off (echo tail)")
         if (busy) {
             held = true
             tailArmed = false
@@ -148,6 +166,7 @@ class AlwaysListenController(
             scorer.reset()
             segmenter.reset()
             wake?.reset()          // A7: fresh warm-up when the ears close
+            lastDroppedEnd = null  // A7d: audio before her voice is stale
         }
         lastHeld = held
 
@@ -169,6 +188,7 @@ class AlwaysListenController(
                 wake?.reset()      // A7: the resume gets fresh detector state
                 armed = false
                 listenUntilMs = 0
+                lastDroppedEnd = null
                 segmenter.prime(primed.takeLast(segmenter.preRoll + segmenter.needSpeech))
             }
             return
@@ -180,6 +200,11 @@ class AlwaysListenController(
         if (db > hbPeak) hbPeak = db
         if (hbFrames >= 100) {   // ~3.2 s at 32 ms/frame: keep the VAD visible
             Log.d(TAG, "vad alive: %d frames, peak %.1f dBFS".format(hbFrames, hbPeak))
+            hbCycles += 1
+            if (hbCycles >= 9) { // ~30 s: one line in the rolling diag log
+                Diag.event("vad", "alive frames=$hbFrames peak=%.1f dBFS".format(hbPeak))
+                hbCycles = 0
+            }
             hbFrames = 0; hbPeak = -120.0
         }
         if (db > cfg.muteDbfs) {
@@ -187,6 +212,7 @@ class AlwaysListenController(
             if (muted) {
                 muted = false
                 Log.i(TAG, "mic signal back — resuming segmentation")
+                Diag.event("mic", "signal back — segmentation resumed")
                 callback.onMutedChanged(false)
             }
         } else {
@@ -195,6 +221,8 @@ class AlwaysListenController(
                 muted = true
                 segmenter.reset()   // pause segmenting; the mic stays warm
                 Log.i(TAG, "mic muted (digital silence %.1fs) — pausing segmentation"
+                    .format(silenceAccumMs))
+                Diag.event("mic", "muted (digital silence %.1fs) — segmentation paused"
                     .format(silenceAccumMs))
                 callback.onMutedChanged(true)
             }
@@ -225,6 +253,7 @@ class AlwaysListenController(
             // a cough blip or a door: the noise filter never even sees it
             Log.d(TAG, "segment dropped: only %.2fs voiced".format(end.voicedSeconds))
         } else {
+            Diag.event("vad", "segment sent %.2fs (%.2fs voiced)".format(end.seconds, end.voicedSeconds))
             callback.onClip(pcmOf(end), "vad", end.voicedSeconds, end.meanProb)
         }
     }
@@ -235,13 +264,17 @@ class AlwaysListenController(
         when {
             armed -> {
                 armed = false
+                lastDroppedEnd = null
                 if (end.audio == null) {
                     Log.i(TAG, "wake armed, only %.2fs voiced — nothing followed"
+                        .format(end.voicedSeconds))
+                    Diag.event("wake", "armed segment: only %.2fs voiced — nothing followed"
                         .format(end.voicedSeconds))
                     callback.onWakeNothing(lastWakePersona)
                     listenUntilMs = now + wakeListenMs
                 } else {
                     Log.i(TAG, "wake clip: %.2fs (%.2fs voiced)".format(end.seconds, end.voicedSeconds))
+                    Diag.event("wake", "clip sent %.2fs (%.2fs voiced)".format(end.seconds, end.voicedSeconds))
                     callback.onClip(pcmOf(end), "wake", end.voicedSeconds, end.meanProb)
                 }
             }
@@ -249,7 +282,10 @@ class AlwaysListenController(
                 listenUntilMs = 0
                 if (end.audio == null) {
                     Log.d(TAG, "post-wake blip dropped: %.2fs voiced".format(end.voicedSeconds))
+                    Diag.event("wake", "post-wake blip dropped: %.2fs voiced".format(end.voicedSeconds))
                 } else {
+                    Diag.event("wake", "follow-up clip sent %.2fs (%.2fs voiced)"
+                        .format(end.seconds, end.voicedSeconds))
                     callback.onClip(pcmOf(end), "wake_follow", end.voicedSeconds, end.meanProb)
                 }
             }
@@ -259,11 +295,20 @@ class AlwaysListenController(
                 if (end.audio == null) {
                     Log.d(TAG, "segment dropped: only %.2fs voiced".format(end.voicedSeconds))
                 } else {
+                    Diag.event("vad", "follow-up-window segment sent %.2fs (%.2fs voiced)"
+                        .format(end.seconds, end.voicedSeconds))
                     callback.onClip(pcmOf(end), "vad", end.voicedSeconds, end.meanProb)
                 }
             }
             else -> {
                 Log.i(TAG, "segment ignored (not armed): %.2fs voiced".format(end.voicedSeconds))
+                Diag.event("wake", "segment ignored (not armed): %.2fs voiced".format(end.voicedSeconds))
+                if (end.audio != null) {
+                    // A7d: keep it — a wake fire arriving within LATE_FIRE_REPLAY_MS
+                    // of this drop replays it instead of asking "yes?" again.
+                    lastDroppedEnd = end
+                    lastDroppedAtMs = now
+                }
             }
         }
     }
@@ -275,13 +320,32 @@ class AlwaysListenController(
         if (segmenter.speaking()) {
             armed = true
             listenUntilMs = 0
+            lastDroppedEnd = null
             Log.i(TAG, "wake: capture armed through VAD end")
+            Diag.event("wake", "fire persona=$personaId score=%.2f — armed through VAD end".format(score))
         } else {
-            // the phrase finished (and closed its segment) with nothing after
-            callback.onWakeNothing(personaId)
-            listenUntilMs = clock() + wakeListenMs
-            Log.i(TAG, "wake: nothing after the phrase — listening %.0fs"
-                .format(wakeListenMs / 1000.0))
+            val dropped = lastDroppedEnd
+            val late = dropped != null && clock() - lastDroppedAtMs <= LATE_FIRE_REPLAY_MS
+            if (late && dropped != null) {
+                // A7d: the fire was computed while this segment (the whole
+                // "hey <name> <request>") was still open but arrived after it
+                // closed unheard — send it now as the wake clip.
+                lastDroppedEnd = null
+                listenUntilMs = 0
+                Log.i(TAG, "wake: late fire — replaying the just-dropped segment (%.2fs voiced)"
+                    .format(dropped.voicedSeconds))
+                Diag.event("wake", "fire persona=$personaId score=%.2f late — replaying dropped %.2fs voiced"
+                    .format(score, dropped.voicedSeconds))
+                callback.onClip(pcmOf(dropped), "wake", dropped.voicedSeconds, dropped.meanProb)
+            } else {
+                // the phrase finished (and closed its segment) with nothing after
+                callback.onWakeNothing(personaId)
+                listenUntilMs = clock() + wakeListenMs
+                Log.i(TAG, "wake: nothing after the phrase — listening %.0fs"
+                    .format(wakeListenMs / 1000.0))
+                Diag.event("wake", "fire persona=$personaId score=%.2f — nothing after phrase, "
+                    .format(score) + "listening %.0fs".format(wakeListenMs / 1000.0))
+            }
         }
     }
 
@@ -291,6 +355,7 @@ class AlwaysListenController(
         if (until > 0 && clock() >= until) {
             listenUntilMs = 0
             Log.i(TAG, "post-wake listen window closed unheard")
+            Diag.event("wake", "post-wake listen window closed unheard")
         }
     }
 
@@ -315,6 +380,7 @@ class AlwaysListenController(
         if (errorReported) return
         errorReported = true
         Log.w(TAG, "dead mic: $message")
+        Diag.event("mic", "error: $message")
         callback.onMicError(message)
     }
 
@@ -326,5 +392,9 @@ class AlwaysListenController(
 
     companion object {
         private const val TAG = "Riko"
+
+        /** A7d: how fresh a dropped unarmed segment must be for a late fire
+         *  to replay it as the wake clip (covers worker lag + fire delivery). */
+        const val LATE_FIRE_REPLAY_MS = 3_000L
     }
 }

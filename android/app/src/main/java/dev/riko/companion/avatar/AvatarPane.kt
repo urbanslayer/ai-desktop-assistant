@@ -42,7 +42,7 @@ import java.util.concurrent.Executors
  * A WebView renderer crash (onRenderProcessGone) recreates the WebView once,
  * then falls back.
  */
-class AvatarPane(
+open class AvatarPane(
     private val context: Context,
     private val views: Views,
     private val bridge: Bridge,
@@ -69,9 +69,16 @@ class AvatarPane(
 
     enum class State { OFF, LOADING, LIVE, PORTRAIT, NAME }
 
+    /** A7d: every pane-state transition lands in the rolling diag log. */
     @Volatile
     var state = State.OFF
-        private set
+        private set(value) {
+            val old = field
+            if (old != value) {
+                field = value
+                dev.riko.companion.core.Diag.event("pane", "state $old -> $value")
+            }
+        }
 
     @Volatile
     var reportedActions: List<String>? = null
@@ -298,7 +305,7 @@ class AvatarPane(
         server?.pushEvent(JSONObject().put("type", "heard").put("text", text))
     }
 
-    fun pushStatus(stateName: String) {
+    open fun pushStatus(stateName: String) {
         server?.pushEvent(JSONObject().put("type", "status").put("state", stateName))
     }
 

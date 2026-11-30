@@ -261,4 +261,54 @@ class WakeCaptureTest {
         assertNull(wake.readerThread?.let { if (wake.offThread.isNotEmpty()) it else null })
         c.stop()
     }
+
+    // ── A7d late-fire replay (owner: "she wouldn't respond on the wake word") ──
+
+    @Test
+    fun `late fire replays the just-dropped segment instead of answering yes`() {
+        controller().start()
+        quiet(10)
+        speech(20)
+        quiet(30)                       // whole "hey <name> <request>" closes unarmed
+        assertEquals(0, rec.clips.size)
+        assertEquals(0, rec.wakes.size)
+        wake.fire("p1", 0.9f)           // the worker delivered it after the close
+        quiet(5)
+        assertEquals(listOf("p1" to 0.9f), rec.wakes)
+        assertEquals("the request segment must ride out as the wake clip", 1, rec.clips.size)
+        assertEquals("wake", rec.clips[0].first)
+        assertEquals("no yes? when the request itself is there", 0, rec.wakeNothing.size)
+        c.stop()
+    }
+
+    @Test
+    fun `late fire too old falls back to the yes prompt`() {
+        controller().start()
+        quiet(10)
+        speech(20)
+        quiet(30)
+        now += AlwaysListenController.LATE_FIRE_REPLAY_MS + 500
+        wake.fire("p1")
+        quiet(5)
+        assertEquals(0, rec.clips.size)
+        assertEquals(listOf("p1"), rec.wakeNothing)
+        c.stop()
+    }
+
+    @Test
+    fun `dropped segment goes stale when her voice starts`() {
+        controller().start()
+        quiet(10)
+        speech(20)
+        quiet(30)                       // a dropped segment is pending
+        c.setHeld(true)                 // she starts answering — audio is stale
+        quiet(1)                        // transition lands on the reader thread
+        c.setHeld(false)
+        quiet(20)                       // echo tail drains, resume resets
+        wake.fire("p1")
+        quiet(5)
+        assertEquals("pre-hold audio must not replay", 0, rec.clips.size)
+        assertEquals(listOf("p1"), rec.wakeNothing)
+        c.stop()
+    }
 }

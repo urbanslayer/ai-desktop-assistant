@@ -42,6 +42,9 @@ object Riko {
         appContext = context.applicationContext
         plainStore = PrefsStore(appContext.getSharedPreferences("riko_prefs", Context.MODE_PRIVATE))
         settings = AppSettings(plainStore)
+        // A7d: rolling listen-pipeline event log (files/diag/riko-events.log)
+        dev.riko.companion.core.Diag.log =
+            dev.riko.companion.core.DiagLog(java.io.File(appContext.filesDir, "diag"))
     }
 
     private fun securePrefs(context: Context) = try {

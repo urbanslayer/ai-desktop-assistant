@@ -169,6 +169,51 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     front-end variants were evaluated and rejected**: full quantization collapses the head
     score (max 0.11 vs 0.9995) and embedding-only quantization drifts single chunks by
     0.33 (> 0.05 parity rule) with no host-side speedup — the fp32 Apache-2.0 assets stay.
+  - **Diagnostics + wake-path fixes (A7d, landed 2026-11-30):** owner report — "she wouldn't respond
+    on the wake word setting, and push to talk didn't really respond either until i tried to refresh
+    the app", and logcat had already rotated (~1 min buffer) so the device evidence was gone.
+    - `core/DiagLog` writes an app-private rolling event log, `files/diag/riko-events.log`
+      (512 KB × 3 files total, plain text, ISO-Z timestamps + category). It records state
+      transitions and outcomes ONLY — listen start/mode, VAD alive heartbeat (~every 30 s with the
+      peak dBFS), mic mute/return/error, head scores ≥ 0.3 (persona, score, effective threshold),
+      wake fire/armed/late-replay/yes?, follow-up windows, segment sends (seconds, voiced seconds —
+      never transcript text, never audio), namegate verdicts (paths + char counts), ASR/chat
+      start/end with latency + chars (never the transcript), prewarm dispatches, pane-state
+      transitions, app start. `sanitize()` strips URLs and key/token/Bearer material so a hub URL
+      pasted into a message can never write its key to disk. Read without root:
+      `adb shell run-as dev.riko.companion cat files/diag/riko-events.log`.
+    - **Late-fire race fixed:** the fire is computed on the `riko-oww` worker and delivered on the
+      NEXT reader frame; with continuous speech the gate stays open and the worker can lag enough
+      that the whole "hey <name> <request>" segment CLOSED before the fire arrived — the controller
+      then answered "yes?" and silently dropped the segment holding the request (exactly the owner
+      symptom). The last unarmed dropped segment is now kept for `LATE_FIRE_REPLAY_MS` (3 s) and a
+      fire arriving after the close replays it as the wake clip instead; it is cleared whenever the
+      audio goes stale (echo hold starts, tail-resume primes, a segment routes while armed).
+    - **Feedback while waiting:** PTT/wake turns push `thinking` to the page (her thinking
+      expression) and the `thinking…` chip the moment the clip is submitted; the page mirrors
+      `speaking`/`idle` from the shell. An unheard post-"yes?" follow-up now answers
+      `didn't catch that` instead of silence. A PTT press/release while a turn is in flight shows
+      `still thinking…` (was: silently swallowed) and the tap is ALWAYS stopped first — the old
+      early return while busy left `pttTapping` latched with the tap buffer growing.
+    - **Stuck-turn self-heal:** a busy flag that never sees its terminal (page never POSTs /done,
+      renderer kill) kept the ears held and the PTT dead until an app refresh — that is what
+      "refresh the app" fixed. `onBusy(true)` now arms a 180 s watchdog that forces the release,
+      shows `no answer — reset` and stops a wedged clip.
+    - Tests: `DiagLogTest` (line format, rotation bounds, no-secrets rule), `WakeCaptureTest`
+      late-fire replay trio, `WakeFollowCaptureTest` (opt-in head: recorded fixture → real
+      pipeline/worker/gate/controller → wake clip → window-open follow-up segment),
+      `WakeEndToEndTest` (wake clip → ASR → chat with the name NOT required, didn't-catch chip,
+      hub-failure chip + log lines, diag chain reconstructable from disk), `BusyFeedbackTest`
+      (still-thinking chip, watchdog self-heal).
+    - **Device check (2026-11-30, Echo Show 5):** installed `-r`, no uninstall/clear. The diag log
+      captured app start (mode/avatar/bubble), `mode change` lines both directions when switching
+      wake word → push to talk → wake word through the Settings UI, wake pipeline start with all
+      four heads + thresholds, `controller up`, `vad alive` heartbeats (peak ≈ −58 dBFS, quiet
+      room) and pane transitions; 54 lines on disk, zero matches for http/key/token/192.168 (the
+      no-secrets rule holds on device). Process never restarted. Idle CPU unchanged from A7c:
+      `riko-mic` 15.2 % of one core (A7c 14.8 %), `riko-oww` 0.0 % (gate closed in silence),
+      PSS 321 MB. End state left on **wake word** — the owner's symptom — so a retry writes
+      score/fire/replay lines to the log.
 
 ### Kiosk / lock screen
 
@@ -534,6 +579,7 @@ Two layers, each with the least code that does its job:
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
 | A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd). **A7c fixes it (2026-11-29):** VAD-gated front end (arm 0.2 / 1.5 s hang / 1.31 s ring catch-up) + scoring on a dedicated `riko-oww` worker; measured mic thread 14.8% + worker 0.05% in a quiet room (4 heads incl. asuka@0.50 now shipped), gated-vs-ungated parity |Δ|=0.0000, quantized front-end variants rejected on parity |**CPU target met** |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
+| A7d | On-device rolling event log (`files/diag/riko-events.log`) + wake-path audit: late-fire replay, thinking/didn't-catch/still-thinking feedback, page status mirror, PTT-tap latch fix, busy watchdog | done 2026-11-30 on branch `android/a7d` (see *Voice input* A7d bullets incl. the device check) |
 
 ### Round A1 scope (basic functionality)
 
