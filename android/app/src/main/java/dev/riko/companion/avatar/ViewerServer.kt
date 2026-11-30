@@ -168,7 +168,7 @@ class ViewerServer(private val host: ViewerHost) {
         }
     }
 
-    private fun takeNext(ready: Boolean): String {
+    private fun takeNext(ready: Boolean): Pair<String, Boolean> {
         lastPollNs = System.nanoTime()
         if (ready) lastReadyNs = lastPollNs
         host.onPagePoll(ready)
@@ -179,7 +179,8 @@ class ViewerServer(private val host: ViewerHost) {
             c = clip
             clip = null
         }
-        return JSONObject().put("audio", c ?: JSONObject.NULL).put("events", arr).toString()
+        val delivered = c != null || arr.length() > 0
+        return JSONObject().put("audio", c ?: JSONObject.NULL).put("events", arr).toString() to delivered
     }
 
     /** (basename, query) of a clip URL — what identifies one queued clip. */
@@ -263,7 +264,13 @@ class ViewerServer(private val host: ViewerHost) {
         val cookieOk = headers["cookie"]?.split(';', ';')
             ?.map { it.trim() }?.any { it == "rtk=$token" } == true
         val tokenOk = cookieOk || queryToken == token
-        dbg("$method ${path.take(80)} auth=$tokenOk")
+        // UX1 log-flood fix (reviewer: 14 lines/second from the page's 150 ms
+        // /next polling drowned the turn logs): an authenticated idle poll is
+        // noise — /next request lines log ONLY on auth failure, and the
+        // response line logs only when the poll actually carried audio/events
+        // (see the /next branch below). Everything else logs as before.
+        val isPoll = method == "GET" && path == "/next"
+        if (!(isPoll && tokenOk)) dbg("$method ${path.take(80)} auth=$tokenOk")
         // Hand the WebView its cookie on the URL-tokened first request only:
         // every later request then authenticates as same-origin traffic.
         val cookie = if (queryToken == token) "rtk=$token; Path=/" else null
@@ -275,7 +282,11 @@ class ViewerServer(private val host: ViewerHost) {
             when {
                 path == "/next" -> {
                     val ready = query.split('&').any { it == "r=1" }
-                    send(out, 200, "application/json", takeNext(ready).toByteArray(), cookie)
+                    val (body, delivered) = takeNext(ready)
+                    // one line ONLY when the poll carried her line (UX1)
+                    if (delivered) dbg("/next -> say/clip")
+                    send(out, 200, "application/json", body.toByteArray(), cookie,
+                        log = false)
                 }
                 path == "/settings" ->
                     send(out, 200, "application/json", host.settingsJson().toString().toByteArray(), cookie)
@@ -364,6 +375,7 @@ class ViewerServer(private val host: ViewerHost) {
         contentType: String,
         body: ByteArray,
         setCookie: String? = null,
+        log: Boolean = true,
     ) {
         val reason = when (status) {
             200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"
@@ -378,7 +390,7 @@ class ViewerServer(private val host: ViewerHost) {
         sb.append("\r\n")
         out.write(sb.toString().toByteArray())
         out.write(body)
-        dbg("→ $status ${contentType.substringBefore(';')} ${body.size}B")
+        if (log) dbg("→ $status ${contentType.substringBefore(';')} ${body.size}B")
     }
 
     companion object {

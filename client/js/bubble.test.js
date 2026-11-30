@@ -205,3 +205,34 @@ test('speechSeconds: reading-pace fallback (15 cps) with a floor', () => {
   assert.equal(speechSeconds('junk', ''), 2);
   assert.equal(speechSeconds(null, null), 2);
 });
+
+// ── UX1: Android kiosk bubble lifetime (docs/ANDROID.md "Bubble"; mirrors
+// the app's BubbleTiming.kt — if these numbers ever drift apart, one of the
+// two shows the reply for the wrong length) ──────────────────────────────
+import { ANDROID_BUBBLE, androidTextOnlySeconds, androidSayFlashSeconds, sayShowsText } from './bubble.js';
+
+test('android lifetime mirrors BubbleTiming.kt (6s / 4s+60ms/char / 20s cap)', () => {
+  assert.equal(ANDROID_BUBBLE.afterVoiceS, 6);
+  assert.equal(ANDROID_BUBBLE.textBaseS, 4);
+  assert.equal(ANDROID_BUBBLE.textPerCharS, 0.06);
+  assert.equal(ANDROID_BUBBLE.textMaxS, 20);
+  assert.equal(androidTextOnlySeconds('Hello'), 4 + 0.06 * 5);
+  assert.equal(androidTextOnlySeconds(''), 4);
+  assert.equal(androidTextOnlySeconds('x'.repeat(500)), 20);   // capped
+  assert.equal(androidTextOnlySeconds('x'.repeat(266)), 4 + 0.06 * 266); // just under cap
+  assert.ok(androidTextOnlySeconds('x'.repeat(267)) === 20);
+});
+
+test('say flash: audio = seconds + after-voice (terminal re-arms exact 6s)', () => {
+  assert.equal(androidSayFlashSeconds({ text: 'hi', seconds: 3.2 }), 3.2 + 6);
+  // seconds==0 (or absent) is the app's clip-less text-only push:
+  assert.equal(androidSayFlashSeconds({ text: 'hi', seconds: 0 }), 4 + 0.06 * 2);
+  assert.equal(androidSayFlashSeconds({ text: 'hi' }), 4.12);
+});
+
+test('show_text=false is the only way to silence the page bubble', () => {
+  assert.equal(sayShowsText({ text: 'hi' }), true);
+  assert.equal(sayShowsText({ text: 'hi', show_text: true }), true);
+  assert.equal(sayShowsText({ text: 'hi', show_text: false }), false);
+  assert.equal(sayShowsText({}), true);
+});

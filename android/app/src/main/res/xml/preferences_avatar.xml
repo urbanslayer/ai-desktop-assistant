@@ -13,6 +13,13 @@
         android:persistent="false"
         android:title="@string/pref_avatar_width_title" />
 
+    <!-- UX1: one reply bubble (the page's while she is live); OFF = voice only. -->
+    <SwitchPreference
+        android:key="speech_bubble"
+        android:persistent="false"
+        android:title="@string/pref_speech_bubble_title"
+        android:summary="@string/pref_speech_bubble_summary" />
+
     <!-- A3: why the pane shows a still/name instead of the live avatar. -->
     <Preference
         android:key="avatar_status"

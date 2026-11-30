@@ -275,6 +275,36 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   4 s + 60 ms per character capped at 20 s (`BubbleTiming`), a new line replaces the old one immediately,
   and any persona switch (`onPersona` with a new id — Settings or hub-side) clears the bubble at once.
   Greeting frequency unchanged: still exactly one greeting per app launch.
+- ONE reply bubble (owner report 30 Nov: "she has two sets of text appear — one in the bubble, one at
+  the bottom of the screen"): while the pane is LIVE **the page's own speech bubble is the reply text**
+  and the native strip bubble under the chip bar stands down for the line (`KioskActivity`
+  `bubbleBelongsToPage()`; a strip bubble that was shown while the pane still loaded is retired by the
+  session's `onBubbleTakenByPage` handoff right before the clip goes through the page). The strip stays
+  the fallback display for pane off / portrait-name fallback / still loading, and clip-less lines
+  (text-only replies, a greeting with no audio) reach the LIVE page as a `show_text:true` say with
+  `seconds:0` (`AvatarPane.pushSayText`) so the text-only rules keep applying. The page honours the
+  same A3 lifetime rules in Android mode itself (`client/js/bubble.js` `ANDROID_BUBBLE`: re-arm 6 s at
+  every voice terminal — `onended`/`onerror`/`voice:stop`; text-only 4 s + 60 ms/char capped 20 s; a
+  `persona` event clears the bubble). Settings > Avatar > **"Speech bubble"** (default ON) turns reply
+  TEXT off completely — voice only: the session then sends the say event with `show_text:false` (page
+  plays the clip, shows nothing) and the strip suppresses its own bubble too. Status chips (listening,
+  heard-nothing, mic muted, camera covered, errors) and the wake "yes?" prompt are NOT reply text and
+  stay visible either way. Bubble placement is unchanged (frozen contract: it rides her head — above
+  the head, else on the torso below the chin, never over the face; at the Show's 252–307 px pane width
+  `placeBubble` clamps to pane width − 16 px margins, verified on the device).
+- Latency seam (UX1): the app pokes `POST /api/chat/prewarm {persona?, source}` (202; hub debounces
+  hub-side too) when a turn is ABOUT to come — presence arrival (A5 Wake effect), wake-word detection
+  (A7 `onWake`), push-to-talk **press-down** (before capture starts), and always-listen VAD speech
+  start — so the LLM spin-up overlaps the user's speech. Fire-and-forget on IO, debounced per source
+  for 30 s client-side (`core/Prewarm.kt`, all four trigger sites run on the main thread), and a 404
+  from an older hub — or any failure — is swallowed in `HubClient.prewarm`: it must never break or
+  delay the turn itself.
+- Viewer log noise (reviewer: `GET /next auth=true` + `→ 200 … 26B` ~7×/s from the page's 150 ms
+  polling drowned the turn's own lines): `ViewerServer` now logs an authenticated `/next` ONLY when
+  the poll actually carried audio/events (`/next -> say/clip`), plus errors as before (auth failures
+  still log every request). The 150 ms interval itself stays — it costs one tiny loopback response
+  per tick and measured app CPU is unchanged (see the UX1 device log); lengthening it would add up
+  to 150 ms to clip start, which the A3 contract refuses.
 - Memory gate on the real device (measured 28 Nov, Echo Show 5 1 GB, Jahoda 60 MB
   VRM live: app PSS ~337 MB, renderer RSS ~129 MB, system MemAvailable ~208 MB, no
   lmkd kills). An absolute PSS ceiling is the wrong signal — the pane stays **live**

@@ -185,7 +185,8 @@ import { solveHopLegs } from './js/legs.js';
       tickerState, setEnabled, applySnapshot, press, resolveControl, tickerView,
     } from './js/ticker.js';
     import { WalkDirector } from './js/walk.js';
-    import { placeBubble, BubbleTracker, scrollTopFor, speechSeconds } from './js/bubble.js';
+    import { placeBubble, BubbleTracker, scrollTopFor, speechSeconds,
+             ANDROID_BUBBLE, androidSayFlashSeconds, sayShowsText } from './js/bubble.js';
     import { clampScale, stepScale, dollyDistance, approachScale,
              GestureTracker, framingDistance, feetAnchorTarget,
              sizeChanged, controlsDistanceBand, adoptApplied,
@@ -1536,6 +1537,7 @@ import { solveHopLegs } from './js/legs.js';
         // docs/READ_ALOUD.md): the old page ignored this and kept playing.
         voiceStopSeq++;
         voiceClipId = stopVoicePlayback(voice);
+        armAndroidVoiceBubbleHide();   // UX1: 'stopped' is a terminal too
       } else if (cmd.startsWith('touch-mode:')) {
         const m = cmd.slice('touch-mode:'.length);
         if (m === 'off' || m === 'quiet' || m === 'chatty') touchMode = m;
@@ -4734,8 +4736,21 @@ import { solveHopLegs } from './js/legs.js';
     let voiceClipId = '';   // URL of the clip on the element ('' = idle/stopped)
     let voiceStopSeq = 0;   // bumped by voice:stop: a clip being prepped is cancelled
     const reportVoiceDone = makeVoiceDoneReporter();
-    voice.onended = () => reportVoiceDone('ended', voiceClipId);
-    voice.onerror = () => reportVoiceDone('error', voiceClipId);
+    /**
+     * UX1 (Android, A3 rule in the page's own bubble): her voice for the
+     * current line just reached a terminal — hide the bubble exactly
+     * afterVoiceS (6 s) from NOW, replacing the say-flash estimate. Called
+     * from every terminal: ended / error / voice:stop.
+     */
+    function armAndroidVoiceBubbleHide() {
+      if (!ANDROID || !bubble.classList.contains('show')) return;
+      clearTimeout(timers.bubble);
+      bubbleScroll = null;   // pacing is over once she stopped
+      timers.bubble = setTimeout(() => bubble.classList.remove('show'),
+                                 ANDROID_BUBBLE.afterVoiceS * 1000);
+    }
+    voice.onended = () => { armAndroidVoiceBubbleHide(); reportVoiceDone('ended', voiceClipId); };
+    voice.onerror = () => { armAndroidVoiceBubbleHide(); reportVoiceDone('error', voiceClipId); };
     // the REAL spoken audio duration of the reply being streamed: refine
     // the bubble scroll pace so the last line lands when she stops talking
     voice.addEventListener('durationchange', () => {
@@ -4743,7 +4758,7 @@ import { solveHopLegs } from './js/legs.js';
       if (bubbleScroll && Number.isFinite(d) && d > 0) bubbleScroll.speechS = d;
     });
 
-    function handle(ev) {
+    function handle(ev, hasAudio = true) {
       if (ev.type === 'status') {
         setStatus(ev.state);
         feed(director.status(T(), ev.state));
@@ -4752,8 +4767,19 @@ import { solveHopLegs } from './js/legs.js';
         // reply (speechSeconds: ev.seconds, else ~15 chars/s reading pace);
         // voice's durationchange replaces it with the REAL spoken audio
         // duration as soon as the clip reports one (docs/TOUCH.md).
-        bubblePace = { at: T(), speechS: speechSeconds(ev.seconds, ev.text) };
-        flash(bubble, ev.text, (ev.seconds || 0) + BUBBLE_SECONDS);
+        // UX1 (Android): this page's bubble is the ONE reply bubble while
+        // the pane is live — it owns the A3 lifetime rules itself (voice +
+        // 6 s after the clip ENDS, re-armed at the voice terminal; text-only
+        // 4 s + 60 ms/char capped 20 s), honours show_text=false (Speech
+        // bubble off: voice only, no text), and the app's strip bubble
+        // stands down for the line. Desktop timing is unchanged.
+        const showText = !ANDROID || sayShowsText(ev);
+        if (showText) {
+          bubblePace = { at: T(), speechS: speechSeconds(ev.seconds, ev.text) };
+          flash(bubble, ev.text,
+            ANDROID ? androidSayFlashSeconds(ev, ANDROID_BUBBLE)
+                    : (ev.seconds || 0) + BUBBLE_SECONDS);
+        }
         if (CAPTURE) setTimeout(() => console.log(
           `[capture] bubble bottom=${Math.round(bubble.getBoundingClientRect().bottom)}`), 350);
         // register reply-carried inline custom animations BEFORE the
@@ -4814,6 +4840,12 @@ import { solveHopLegs } from './js/legs.js';
         // poller (or a replay after a hub restart) must not re-load and re-wave.
         const key = `${ev.id}:${ev.avatar_version}`;
         if (key === attachedKey) return;
+        // UX1 (Android, A3 rule): an old persona's line never sits under a
+        // new avatar — clear the page bubble the moment the switch lands.
+        if (ANDROID) {
+          clearTimeout(timers.bubble);
+          bubble.classList.remove('show');
+        }
         // A scroll gesture still in flight must not FIT the window after
         // the switch (the old persona's numbers against the new persona's
         // saved size). Flush it NOW: the POST goes out with gesture=false,
@@ -4873,7 +4905,7 @@ import { solveHopLegs } from './js/legs.js';
             // event rides this same response, and bubble + voice must start
             // together (she mouths the FIRST words, not the tail).
             await ensureAudioRunning();
-            events.forEach(handle);
+            events.forEach((ev) => handle(ev, true));   // UX1: bubble starts with the clip
             if (voiceStopSeq !== stopSeq) return;   // voice:stop landed while prepping
             vprobe({ ev: 'clipQueued', state: audioCtx.state,
                      ctxTime: +audioCtx.currentTime.toFixed(3), frames: framesRendered });
@@ -4887,7 +4919,7 @@ import { solveHopLegs } from './js/legs.js';
             voicePending = false;
           }
         } else {
-          events.forEach(handle);
+          events.forEach((ev) => handle(ev, false));  // UX1: no clip -> text-only bubble timing
         }
       } catch { /* Python is not running; keep asking */ }
     }
