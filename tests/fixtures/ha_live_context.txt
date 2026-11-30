@@ -1,0 +1,1169 @@
+Live Context: An overview of the areas and the devices in this smart home:
+- names: Kitchen light
+  domain: binary_sensor
+  state: 'off'
+  attributes:
+    device_class: occupancy
+- names: Living room light
+  domain: cover
+  state: closed
+  attributes:
+    current_position: '0'
+- names: Bedroom light
+  domain: switch
+  state: 'off'
+- names: Hallway light
+  domain: light
+  state: 'on'
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Study desk lamp
+  domain: switch
+  state: 'off'
+- names: Kitchen switch
+  domain: light
+  state: 'on'
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Living room fan
+  domain: light
+  state: 'on'
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Bedroom blinds
+  domain: light
+  state: 'off'
+  attributes:
+    brightness:
+- names: Back door lock
+  domain: switch
+  state: 'off'
+- names: Bathroom
+  domain: climate
+  state: auto
+  areas: Bathroom
+  attributes:
+    current_temperature: 15.6
+    temperature_unit: °C
+    temperature:
+- names: Bathroom Child lock
+  domain: switch
+  state: 'on'
+  areas: Bathroom
+- names: Bathroom Humidity
+  domain: sensor
+  state: '59.7'
+  areas: Bathroom
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Bathroom Temperature
+  domain: sensor
+  state: '15.6'
+  areas: Bathroom
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Bathroom Window
+  domain: binary_sensor
+  state: 'off'
+  areas: Bathroom
+  attributes:
+    device_class: window
+- names: Bedroom Ensuite Fan
+  domain: switch
+  state: 'off'
+  areas: Bedroom
+- names: Bedroom Ensuite Light
+  domain: switch
+  state: 'off'
+  areas: Bedroom
+- names: BedroomFan
+  domain: switch
+  state: 'on'
+- names: Bulb
+  domain: light
+  state: unavailable
+  areas: Nursery
+- names: Controller Dimmable F2CE49
+  domain: light
+  state: unavailable
+  areas: Study
+- names: Guest Room Light
+  domain: light
+  state: 'off'
+  areas: Bedroom
+  attributes:
+    brightness:
+- names: Dining Room
+  domain: light
+  state: 'on'
+  areas: Dining Room
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Dining Room Arctic aurora
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '78'
+- names: Dining Room Bright
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '255'
+- names: Dining Room Concentrate
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '255'
+- names: Dining Room Dimmed
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '77'
+- names: Dining Room Energize
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '255'
+- names: Dining Room Light
+  domain: light
+  state: 'on'
+  areas: Dining Room
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Dining Room Nightlight
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '0'
+- names: Dining Room Read
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '255'
+- names: Dining Room Relax
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '144'
+- names: Dining Room Savanna sunset
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '206'
+- names: Dining Room Spring blossom
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '207'
+- names: Dining Room Tropical twilight
+  domain: scene
+  state: unknown
+  areas: Dining Room
+  attributes:
+    brightness: '111'
+- names: Downstairs
+  domain: light
+  state: 'off'
+  areas: Downstairs
+  attributes:
+    brightness:
+- names: Downstairs Bright
+  domain: scene
+  state: unknown
+  areas: Downstairs
+  attributes:
+    brightness: '255'
+- names: Downstairs Dimmed
+  domain: scene
+  state: unknown
+  areas: Downstairs
+  attributes:
+    brightness: '77'
+- names: Downstairs Nightlight
+  domain: scene
+  state: unknown
+  areas: Downstairs
+  attributes:
+    brightness: '0'
+- names: Downstairs Toilet
+  domain: light
+  state: unavailable
+- names: Downstairs Toilet Switch
+  domain: switch
+  state: 'off'
+  areas: Downstairs
+- names: EVCharger
+  domain: switch
+  state: 'on'
+  attributes:
+    device_class: outlet
+- names: FigureBox Do not disturb
+  domain: switch
+  state: 'off'
+- names: FigureBox-COB
+  domain: light
+  state: 'off'
+  attributes:
+    brightness:
+- names: FigureBox-COB Do not disturb
+  domain: switch
+  state: 'off'
+- names: FigureDisplayLED1
+  domain: light
+  state: 'on'
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Ground Hall Door
+  domain: light
+  state: 'off'
+  areas: Downstairs
+  attributes:
+    brightness:
+- names: Ground Hall Toilet
+  domain: light
+  state: 'off'
+  areas: Downstairs
+  attributes:
+    brightness:
+- names: Hall Upper End
+  domain: light
+  state: unavailable
+  areas: Upstairs
+- names: Hall Upper Landing
+  domain: light
+  state: 'off'
+  areas: Upstairs
+  attributes:
+    brightness:
+- names: Home Outdoor temperature
+  domain: sensor
+  state: '12.3'
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Hue white lamp 1
+  domain: light
+  state: unavailable
+  areas: Study
+- names: Hue white lamp 2
+  domain: light
+  state: unavailable
+  areas: Living Room
+- names: Kitchen
+  domain: climate
+  state: auto
+  areas: Kitchen
+  attributes:
+    current_temperature: 15.7
+    temperature_unit: °C
+    temperature:
+- names: Kitchen
+  domain: light
+  state: unavailable
+- names: Kitchen Child lock
+  domain: switch
+  state: 'on'
+  areas: Kitchen
+- names: Kitchen Humidity
+  domain: sensor
+  state: '66.1'
+  areas: Kitchen
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Kitchen Temperature
+  domain: sensor
+  state: '15.7'
+  areas: Kitchen
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Kitchen Window
+  domain: binary_sensor
+  state: 'off'
+  areas: Kitchen
+  attributes:
+    device_class: window
+- names: LidlPlug
+  domain: switch
+  state: 'on'
+- names: Living Room
+  domain: climate
+  state: auto
+  areas: Living Room
+  attributes:
+    current_temperature: 16.0
+    temperature_unit: °C
+    temperature:
+- names: Living Room
+  domain: climate
+  state: unavailable
+  areas: Living Room
+- names: Living Room Humidity
+  domain: sensor
+  state: '60.3'
+  areas: Living Room
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Living Room Humidity
+  domain: sensor
+  state: unavailable
+  areas: Living Room
+  attributes:
+    device_class: humidity
+    unit_of_measurement: '%'
+- names: Living Room Lamps
+  domain: light
+  state: 'off'
+  areas: Living Room Lamps
+  attributes:
+    brightness:
+- names: Living Room Lamps Arctic aurora
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '78'
+- names: Living Room Lamps Bright
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '255'
+- names: Living Room Lamps Concentrate
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '255'
+- names: Living Room Lamps Dimmed
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '77'
+- names: Living Room Lamps Energize
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '255'
+- names: Living Room Lamps Nightlight
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '0'
+- names: Living Room Lamps Read
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '255'
+- names: Living Room Lamps Relax
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '144'
+- names: Living Room Lamps Savanna sunset
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '206'
+- names: Living Room Lamps Spring blossom
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '207'
+- names: Living Room Lamps Tropical twilight
+  domain: scene
+  state: unknown
+  areas: Living Room Lamps
+  attributes:
+    brightness: '111'
+- names: Living Room Temperature
+  domain: sensor
+  state: '16.0'
+  areas: Living Room
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Living Room Temperature
+  domain: sensor
+  state: unavailable
+  areas: Living Room
+  attributes:
+    device_class: temperature
+    unit_of_measurement: °C
+- names: Living Room Window
+  domain: binary_sensor
+  state: 'off'
+  areas: Living Room
+  attributes:
+    device_class: window
+- names: Living Room Window
+  domain: binary_sensor
+  state: unavailable
+  areas: Living Room
+  attributes:
+    device_class: window
+- names: Living room
+  domain: light
+  state: 'on'
+  areas: Living Room
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Living room Bright
+  domain: scene
+  state: unknown
+  areas: Living Room
+  attributes:
+    brightness: '255'
+- names: Living room Dimmed
+  domain: scene
+  state: unknown
+  areas: Living Room
+  attributes:
+    brightness: '77'
+- names: Living room Nightlight
+  domain: scene
+  state: unknown
+  areas: Living Room
+  attributes:
+    brightness: '0'
+- names: Living room lamp corner
+  domain: light
+  state: 'off'
+  areas: Living Room Lamps
+  attributes:
+    brightness:
+- names: Living room lamp window
+  domain: light
+  state: 'off'
+  areas: Living Room Lamps
+  attributes:
+    brightness:
+- names: Main Bathroom
+  domain: light
+  state: unavailable
+- names: Main Bathroom Fan Switch
+  domain: switch
+  state: 'off'
+  areas: Bathroom
+- names: Main Bathroom Light Switch
+  domain: switch
+  state: 'off'
+  areas: Bathroom
+- names: Main Bedroom
+  domain: climate
+  state: auto
+  areas: Main Bedroom
+  attributes:
+    current_temperature: 13.4
+    temperature_unit: °C
+    temperature:
+- names: Main Bedroom Child lock
+  domain: switch
+  state: 'off'
+  areas: Main Bedroom
+- names: Main Bedroom Humidity
+  domain: sensor
+  state: '70.4'
+  areas: Main Bedroom
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Main Bedroom Light Switch
+  domain: switch
+  state: unavailable
+  areas: Main Bedroom
+- names: Main Bedroom Temperature
+  domain: sensor
+  state: '13.4'
+  areas: Main Bedroom
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Main Bedroom Window
+  domain: binary_sensor
+  state: 'off'
+  areas: Main Bedroom
+  attributes:
+    device_class: window
+- names: Master Bedroom
+  domain: light
+  state: 'off'
+  areas: Master Bedroom
+  attributes:
+    brightness:
+- names: Master Bedroom Arctic aurora
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '137'
+- names: Master Bedroom Bright
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '255'
+- names: Master Bedroom Concentrate
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '255'
+- names: Master Bedroom Dimmed
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '77'
+- names: Master Bedroom Energize
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '255'
+- names: Master Bedroom Nightlight
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '0'
+- names: Master Bedroom Read
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '255'
+- names: Master Bedroom Relax
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '144'
+- names: Master Bedroom Savanna sunset
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '206'
+- names: Master Bedroom Spring blossom
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '215'
+- names: Master Bedroom Tropical twilight
+  domain: scene
+  state: unknown
+  areas: Master Bedroom
+  attributes:
+    brightness: '111'
+- names: Master En-Suite
+  domain: light
+  state: unavailable
+- names: Nspanel-01 nspanel-01 Relay 1
+  domain: switch
+  state: 'on'
+  areas: Study
+- names: Nspanel-01 nspanel-01 Relay 2
+  domain: switch
+  state: 'off'
+  areas: Study
+- names: Nspanel-01 nspanel-01 Temperature
+  domain: sensor
+  state: '20.6'
+  areas: Study
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Nursery
+  domain: light
+  state: 'on'
+  areas: Nursery
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'
+- names: Nursery
+  domain: climate
+  state: unavailable
+  areas: Nursery
+- names: Nursery Arctic aurora
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '78'
+- names: Nursery Bright
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '255'
+- names: Nursery Bulb
+  domain: light
+  state: unavailable
+  areas: Nursery
+- names: Nursery Colour Bulb
+  domain: light
+  state: unavailable
+  areas: Nursery
+- names: Nursery Colour burst
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '127'
+- names: Nursery Concentrate
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '255'
+- names: Nursery Dimmed
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '77'
+- names: Nursery Energize
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '255'
+- names: Nursery Humidity
+  domain: sensor
+  state: unavailable
+  areas: Nursery
+  attributes:
+    device_class: humidity
+    unit_of_measurement: '%'
+- names: Nursery Nightlight
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '0'
+- names: Nursery Read
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '255'
+- names: Nursery Relax
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '144'
+- names: Nursery Savanna sunset
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '206'
+- names: Nursery Soho
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '157'
+- names: Nursery Spring blossom
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '207'
+- names: Nursery Temperature
+  domain: sensor
+  state: unavailable
+  areas: Nursery
+  attributes:
+    device_class: temperature
+    unit_of_measurement: °C
+- names: Nursery Tropical twilight
+  domain: scene
+  state: unknown
+  areas: Nursery
+  attributes:
+    brightness: '123'
+- names: Nursery Window
+  domain: binary_sensor
+  state: unavailable
+  areas: Nursery
+  attributes:
+    device_class: window
+- names: Nursery Xiaomi Temperature_humidity
+  domain: sensor
+  state: '63.06'
+  areas: Nursery
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Nursery Xiaomi Temperature_temperature
+  domain: sensor
+  state: '18.5'
+  areas: Nursery
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Pi-Hole
+  domain: switch
+  state: unavailable
+  areas: Study
+- names: Purple
+  domain: scene
+  state: '2022-08-24T12:14:40.052144+00:00'
+- names: Red
+  domain: scene
+  state: unknown
+- names: Patio sensor
+  domain: switch
+  state: unavailable
+- names: SilverCrest_Powerbar L1
+  domain: switch
+  state: 'off'
+- names: SilverCrest_Powerbar L2
+  domain: switch
+  state: 'off'
+- names: SilverCrest_Powerbar L3
+  domain: switch
+  state: 'off'
+- names: Small Bulb 1
+  domain: light
+  state: unavailable
+  areas: Living Room
+- names: Small bulb 2
+  domain: light
+  state: unavailable
+  areas: Living Room
+- names: Smart Socket Socket
+  domain: switch
+  state: unavailable
+  attributes:
+    device_class: outlet
+- names: Smart Wi-Fi Power Strip Switch (1)
+  domain: switch
+  state: 'off'
+  attributes:
+    device_class: outlet
+- names: Smart Wi-Fi Power Strip Switch (2)
+  domain: switch
+  state: 'off'
+  attributes:
+    device_class: outlet
+- names: Smart Wi-Fi Power Strip Switch (3)
+  domain: switch
+  state: 'off'
+  attributes:
+    device_class: outlet
+- names: Smart Wi-Fi Power Strip Switch (4), Study Fan
+  domain: switch
+  state: 'off'
+  attributes:
+    device_class: outlet
+- names: SonoffMicroUSB1
+  domain: switch
+  state: 'off'
+- names: SonoffMicroUSB1 Rf turbo mode
+  domain: switch
+  state: 'off'
+- names: Spare Room
+  domain: light
+  state: unavailable
+  areas: Spare Room
+- names: Spare Room
+  domain: light
+  state: 'off'
+  areas: Spare Room
+  attributes:
+    brightness:
+- names: Spare Room
+  domain: climate
+  state: auto
+  areas: Spare Room
+  attributes:
+    current_temperature: 18.2
+    temperature_unit: °C
+    temperature:
+- names: Spare Room Arctic aurora
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '78'
+- names: Spare Room Bright
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '255'
+- names: Spare Room Child lock
+  domain: switch
+  state: 'off'
+  areas: Spare Room
+- names: Spare Room Concentrate
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '255'
+- names: Spare Room Dimmed
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '77'
+- names: Spare Room Energize
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '255'
+- names: Spare Room Humidity
+  domain: sensor
+  state: '58.2'
+  areas: Spare Room
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Spare Room Light Switch
+  domain: switch
+  state: 'off'
+  areas: Spare Room
+- names: Spare Room Nightlight
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '0'
+- names: Spare Room Read
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '255'
+- names: Spare Room Relax
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '144'
+- names: Spare Room Savanna sunset
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '206'
+- names: Spare Room Spring blossom
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '207'
+- names: Spare Room Temperature
+  domain: sensor
+  state: '18.2'
+  areas: Spare Room
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Spare Room Tropical twilight
+  domain: scene
+  state: unknown
+  areas: Spare Room
+  attributes:
+    brightness: '111'
+- names: Spare Room Window
+  domain: binary_sensor
+  state: 'off'
+  areas: Spare Room
+  attributes:
+    device_class: window
+- names: Study
+  domain: light
+  state: 'off'
+  areas: Study
+  attributes:
+    brightness:
+- names: Study
+  domain: climate
+  state: auto
+  areas: Study
+  attributes:
+    current_temperature: 14.9
+    temperature_unit: °C
+    temperature:
+- names: Study
+  domain: climate
+  state: unavailable
+  areas: Study
+- names: Study Bright
+  domain: scene
+  state: unknown
+  areas: Study
+  attributes:
+    brightness: '255'
+- names: Study Child lock
+  domain: switch
+  state: 'off'
+  areas: Study
+- names: Study Dimmed
+  domain: scene
+  state: unknown
+  areas: Study
+  attributes:
+    brightness: '77'
+- names: Study Humidity
+  domain: sensor
+  state: '57.0'
+  areas: Study
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Study Humidity
+  domain: sensor
+  state: unavailable
+  areas: Study
+  attributes:
+    device_class: humidity
+    unit_of_measurement: '%'
+- names: Study Lamp
+  domain: light
+  state: 'off'
+  areas: Study Lamp
+  attributes:
+    brightness:
+- names: Study Lamp Arctic aurora
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '78'
+- names: Study Lamp Bright
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '255'
+- names: Study Lamp Concentrate
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '255'
+- names: Study Lamp Dimmed
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '77'
+- names: Study Lamp Energize
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '255'
+- names: Study Lamp Light
+  domain: light
+  state: unavailable
+  areas: Study
+- names: Study Lamp Nightlight
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '0'
+- names: Study Lamp Read
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '255'
+- names: Study Lamp Relax
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '144'
+- names: Study Lamp Savanna sunset
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '206'
+- names: Study Lamp Spring blossom
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '207'
+- names: Study Lamp Tropical twilight
+  domain: scene
+  state: unknown
+  areas: Study Lamp
+  attributes:
+    brightness: '111'
+- names: Study Nightlight
+  domain: scene
+  state: unknown
+  areas: Study
+  attributes:
+    brightness: '0'
+- names: Study Temperature
+  domain: sensor
+  state: '14.9'
+  areas: Study
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Study Temperature
+  domain: sensor
+  state: unavailable
+  areas: Study
+  attributes:
+    device_class: temperature
+    unit_of_measurement: °C
+- names: Study Window
+  domain: binary_sensor
+  state: 'off'
+  areas: Study
+  attributes:
+    device_class: window
+- names: Study Window
+  domain: binary_sensor
+  state: unavailable
+  areas: Study
+  attributes:
+    device_class: window
+- names: TVPlug, TV
+  domain: switch
+  state: 'on'
+- names: TVPlug Outlet control protect
+  domain: switch
+  state: 'off'
+- names: Tasmota Switch
+  domain: switch
+  state: unavailable
+- names: Temp
+  domain: light
+  state: 'off'
+  areas: Temp
+  attributes:
+    brightness:
+- names: Kids
+  domain: climate
+  state: auto
+  areas: Kids
+  attributes:
+    current_temperature: 13.7
+    temperature_unit: °C
+    temperature:
+- names: Kids Child lock
+  domain: switch
+  state: 'on'
+  areas: Kids
+- names: Kids Fan Plug
+  domain: switch
+  state: 'off'
+- names: Kids Humidity
+  domain: sensor
+  state: '63.9'
+  areas: Kids
+  attributes:
+    unit_of_measurement: '%'
+    device_class: humidity
+- names: Kids Temperature
+  domain: sensor
+  state: '13.7'
+  areas: Kids
+  attributes:
+    unit_of_measurement: °C
+    device_class: temperature
+- names: Kids Window
+  domain: binary_sensor
+  state: 'off'
+  areas: Kids
+  attributes:
+    device_class: window
+- names: Upstairs
+  domain: light
+  state: 'off'
+  areas: Upstairs
+  attributes:
+    brightness:
+- names: Upstairs Bright
+  domain: scene
+  state: unknown
+  areas: Upstairs
+  attributes:
+    brightness: '255'
+- names: Upstairs Dimmed
+  domain: scene
+  state: unknown
+  areas: Upstairs
+  attributes:
+    brightness: '77'
+- names: Upstairs Nightlight
+  domain: scene
+  state: unknown
+  areas: Upstairs
+  attributes:
+    brightness: '0'
+- names: Vivienne Light
+  domain: light
+  state: 'off'
+  areas: Bedroom
+  attributes:
+    brightness:
+- names: Xmas lights Socket
+  domain: switch
+  state: 'off'
+  attributes:
+    device_class: outlet
+- names: Yellow
+  domain: scene
+  state: unknown
+- names: Zigbee2MQTT Bridge Permit join
+  domain: switch
+  state: 'off'
+- names: Z‐Stick Gen5 USB Controller
+  domain: switch
+  state: unknown
+- names: study_esphome Neo Coolcam Relay
+  domain: switch
+  state: unavailable
+  areas: Study
+- names: tradfri_study_driver
+  domain: light
+  state: 'on'
+  attributes:
+    brightness: '255'
+    brightness_pct: '100'

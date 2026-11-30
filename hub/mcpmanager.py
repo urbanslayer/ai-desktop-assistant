@@ -41,11 +41,25 @@ UNAVAILABLE_MSG = "mcp package not installed"
 MAX_TOOL_RESULT_CHARS = 100_000  # pre-cap for blocks; the tool loop caps again
 BACKOFF_START_S = 1.0
 BACKOFF_MAX_S = 60.0
-WATCHDOG_S = 2.0                 # ping cadence once ready (detect a dead server)
-PING_TIMEOUT_S = 10.0
+# HA1: the keepalive was `client.send_ping()`, deprecated (removed) as of MCP
+# protocol 2026-07-28 — it only works under mode='legacy' and logged an
+# MCPDeprecationWarning on every call. The supported liveness probe is a cheap
+# request round-trip; tools/list is the one every MCP server must answer.
+HEALTH_CHECK_S = 10.0           # probe cadence once ready
+HEALTH_TIMEOUT_S = 15.0         # per-probe timeout
+CONNECT_TIMEOUT_S = 45.0        # build+initialize+list bound per attempt
+ABANDON_GRACE_S = 5.0           # cleanup window for a cancelled attempt task
 DEFAULT_CALL_TIMEOUT_S = 60
 MAX_PROMPT_CHARS_PER_SERVER = 1500   # MCP Prompts -> system prompt caps
 MAX_PROMPT_TOTAL_CHARS = 3000
+# round HA1: what a ready server OFFERS the model. `raw` = every tool as a
+# separate function (the pre-HA1 behaviour, and what `gating` decides among);
+# `meta` = the server's raw tools stay BACKEND-ONLY (still the permission
+# boundary — every call is an MCP call on this connection, so Home Assistant
+# keeps enforcing Assist exposure) and the hub offers compact meta-tools
+# instead (hub/ha_meta.py). Only meaningful for Home Assistant today.
+EXPOSE_VALUES = ("raw", "meta")
+META_DEFAULT_SERVERS = frozenset({"homeassistant"})
 
 # ${NAME} secret placeholders in server env/header VALUES (docs/API.md
 # "MCP servers"): expanded from the hub process environment at connect time,
@@ -134,6 +148,32 @@ def load_sdk() -> dict | None:
 
 # ── settings validation (used by PUT /api/settings) ──────────────────────
 
+def default_expose(server: str) -> str:
+    """Expose mode for a server with no explicit `expose` setting: `meta`
+    for Home Assistant (its 21 raw Assist/admin schemas cost ~5.7k tokens
+    per turn), `raw` for everything else (the pre-HA1 behaviour)."""
+    return ("meta" if str(server or "").strip().lower() in META_DEFAULT_SERVERS
+            else "raw")
+
+
+def effective_expose(cfg: dict) -> str:
+    """The saved `expose` value when valid, else the per-server default."""
+    e = str((cfg or {}).get("expose") or "").strip().lower()
+    return (e if e in EXPOSE_VALUES
+            else default_expose(str((cfg or {}).get("name") or "")))
+
+
+# one short stable-prefix line for meta mode (replaces the server's ~420-token
+# MCP 'Assist' prompt for homeassistant; see prompt_notes below)
+HA_META_HINT = (
+    "Home Assistant tools are the compact meta-tools ha_state (read device "
+    "states), ha_control (control devices), ha_history (past states), "
+    "ha_logs (errors) and ha_admin (date/time, health, integrations, "
+    "actions, templates). They run on the Home Assistant voice-exposed "
+    "allow-list — if a device is not exposed there, the tool says so; pass "
+    "the failure on instead of retrying with made-up names.")
+
+
 def validate_servers(raw_servers, previous: list | None) -> list[dict]:
     """Clean the `mcp.servers` list from a PUT body. `previous` is the
     currently saved list — env/header values are write-only, and an empty
@@ -215,6 +255,17 @@ def validate_servers(raw_servers, previous: list | None) -> list[dict]:
                 raise ValueError(f"server '{name}' gating must be always, "
                                  "relevant or never")
             srv["gating"] = str(ga).strip().lower()
+        # HA1 offering mode (raw tools vs hub meta-tools): blank/absent =
+        # the per-server default (meta for homeassistant, raw otherwise).
+        ex = raw.get("expose")
+        if ex is not None and str(ex) != "":
+            ex = str(ex).strip().lower()
+            if ex not in EXPOSE_VALUES:
+                raise ValueError(f"server '{name}' expose must be raw or meta")
+            if ex == "meta" and name not in META_DEFAULT_SERVERS:
+                raise ValueError(f"server '{name}' expose: meta is only "
+                                 "supported for 'homeassistant'")
+            srv["expose"] = ex
         if "timeout" in raw:
             try:
                 num = int(raw["timeout"])
@@ -529,16 +580,35 @@ class MCPManager:
     def prompt_notes(self, offered_names: list[str] | None = None) -> str:
         """The tools-block addendum: 'Instructions from <server>:' texts for
         ready servers whose tools are on offer, plus the Home Assistant
-        speech hint. Capped per server at fetch time and in total here."""
+        speech hint. Capped per server at fetch time and in total here.
+        HA1: a meta-mode Home Assistant gets one short hint line instead of
+        its ~420-token 'Assist' prompt (the raw instructions describe tools
+        the model no longer sees)."""
         offered = set(offered_names) if offered_names is not None else None
         blocks: list[str] = []
         used = 0
         ha_offered = False
+        ha_meta_offered = False
+        try:
+            from . import ha_meta as _ha_meta
+        except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+            import ha_meta as _ha_meta  # type: ignore[no-redef]
+        meta_names = set(_ha_meta.META_TOOL_NAMES)
         for name, rt in list(self._servers.items()):
             if rt.state != "ready" or not rt.cfg.get("enabled"):
                 continue
+            meta_mode = (effective_expose(rt.cfg) == "meta"
+                         and _ha_meta.meta_supported(rt.cfg["name"]))
             avail = [t for t in rt.tools
                      if offered is None or t["model_name"] in offered]
+            if meta_mode:
+                # raw tools are backend-only: "offered" means a meta tool is
+                if offered is not None and not (meta_names & offered):
+                    continue
+                if name == "homeassistant" or any(
+                        is_ha_tool(name, t["name"]) for t in avail):
+                    ha_offered = ha_meta_offered = True
+                continue
             if not avail:
                 continue
             if name == "homeassistant" or any(
@@ -552,60 +622,62 @@ class MCPManager:
                 break
             blocks.append(block[:room])
             used += min(len(block), room) + (2 if len(blocks) > 1 else 0)
+        if ha_meta_offered:
+            blocks.append(HA_META_HINT)
         if ha_offered:
             blocks.append(HA_SPEECH_HINT)
         return "\n\n".join(blocks)
 
     async def _serve(self, name: str, rt: _Runtime) -> None:
+        """Retry supervisor: one _attempt per iteration with exponential
+        backoff. The attempt runs as its OWN task: a streamable-HTTP client
+        whose teardown wedges after a failed connect (live incident: HA's
+        reverse proxy answering 502 -> ExceptionGroup from the anyio task
+        group, session never recovered until a manual /restart) must never
+        stall the retry loop — on connect timeout or shutdown the task is
+        cancelled, and if it refuses to die within ABANDON_GRACE_S it is
+        abandoned (leaked) so the next attempt starts anyway."""
         while not self._shutdown:
             stop = asyncio.Event()
             rt.stop = stop
+            opened = asyncio.Event()
+            task = asyncio.create_task(self._attempt(name, rt, stop, opened))
+            waiter = asyncio.create_task(opened.wait())
+            connected = False
             try:
-                client = self._build_client(rt)
-                async with client:
-                    rt.client = client
-                    await self._refresh_tools(rt)
-                    await self._refresh_prompts(rt)
-                    rt.state, rt.error = "ready", ""
-                    rt.last_ok, rt.attempt = now_iso(), 0
-                    # hold: until stop, checking liveness with a ping
-                    while not stop.is_set():
-                        try:
-                            await asyncio.wait_for(stop.wait(), WATCHDOG_S)
-                            break
-                        except asyncio.TimeoutError:
-                            pass
-                        try:
-                            await asyncio.wait_for(client.send_ping(),
-                                                   PING_TIMEOUT_S)
-                        except asyncio.TimeoutError:
-                            raise RuntimeError("ping timed out — the MCP "
-                                               "server stopped answering")
-                        except Exception as e:  # ping unsupported (-32601) is fine
-                            code = getattr(getattr(e, "error", None), "code", None)
-                            if code != -32601:
-                                raise RuntimeError(f"connection lost: {e}") from e
+                done, _ = await asyncio.wait(
+                    {task, waiter}, timeout=CONNECT_TIMEOUT_S,
+                    return_when=asyncio.FIRST_COMPLETED)
+                if task in done:
+                    task.result()          # surfaces a connect-phase death
+                    connected = True       # clean exit (stop poke / shutdown)
+                elif waiter in done:
+                    connected = True       # session ready: wait for it to end
+                    await task
+                    task.result()
+                else:
+                    rt.state = "error"
+                    rt.error = (f"connect timed out after "
+                                f"{int(CONNECT_TIMEOUT_S)} s")[:300]
+                    self._publish_error(name, rt)
             except asyncio.CancelledError:
-                break
-            except BaseException as e:
-                if self._shutdown:
-                    break
-                rt.state = "error"
-                # MissingEnvError already reads 'missing env NAME' — names
-                # only, never a value (the class prefix would only hurt)
-                rt.error = (str(e) if isinstance(e, MissingEnvError)
-                            else f"{type(e).__name__}: {e}")[:300]
-                if self.events is not None:
-                    try:
-                        self.events.publish("mcp_server_error", server=name,
-                                            error=rt.error)
-                    except Exception:
-                        pass
+                raise
+            except BaseException:
+                pass                       # _attempt recorded state/error
             finally:
-                rt.client = None
-                rt.prompt_text = ""
-            if self._shutdown or stop.is_set():
-                # a restart poke: reconnect right away, backoff reset
+                waiter.cancel()
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await asyncio.wait_for(task, ABANDON_GRACE_S)
+                    except BaseException:
+                        pass               # wedged teardown: abandoned
+            rt.client = None
+            rt.prompt_text = ""
+            if self._shutdown:
+                break
+            if connected or stop.is_set():
+                # clean end or a restart poke: reconnect right away, reset
                 continue
             delay = min(BACKOFF_MAX_S, BACKOFF_START_S * (2 ** rt.attempt))
             rt.attempt += 1
@@ -614,6 +686,73 @@ class MCPManager:
             except asyncio.TimeoutError:
                 pass
         rt.client = None
+
+    async def _attempt(self, name: str, rt: _Runtime, stop: asyncio.Event,
+                       opened: asyncio.Event) -> None:
+        """One connect -> hold -> health-check cycle. Errors are recorded on
+        rt (state/error + event) and re-raised so the supervisor sees the
+        dead task."""
+        try:
+            client = self._build_client(rt)
+            async with client:
+                rt.client = client
+                await self._refresh_tools(rt)
+                await self._refresh_prompts(rt)
+                rt.state, rt.error = "ready", ""
+                rt.last_ok, rt.attempt = now_iso(), 0
+                opened.set()
+                # hold: until stop, probing liveness with a tools/list
+                # round-trip (the ping request is removed as of protocol
+                # 2026-07-28 — HA_META tests assert send_ping is unused)
+                while not stop.is_set():
+                    try:
+                        await asyncio.wait_for(stop.wait(), HEALTH_CHECK_S)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                    await self._health_check(rt)
+                    rt.last_ok = now_iso()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as e:
+            if not self._shutdown:
+                rt.state = "error"
+                # MissingEnvError already reads 'missing env NAME' — names
+                # only, never a value (the class prefix would only hurt)
+                rt.error = (str(e) if isinstance(e, MissingEnvError)
+                            else f"{type(e).__name__}: {e}")[:300]
+                self._publish_error(name, rt)
+            raise
+        finally:
+            rt.client = None
+            rt.prompt_text = ""
+
+    def _publish_error(self, name: str, rt: _Runtime) -> None:
+        if self.events is None:
+            return
+        try:
+            self.events.publish("mcp_server_error", server=name, error=rt.error)
+        except BaseException:
+            pass
+
+    async def _health_check(self, rt: _Runtime) -> None:
+        """Supported liveness probe: tools/list must answer. A server that
+        rejects it outright (-32601) is allowed to idle untouched."""
+        client = rt.client
+        if client is None:
+            raise RuntimeError("connection lost: client is gone")
+        try:
+            async with rt.lock:
+                await asyncio.wait_for(client.list_tools(),
+                                       HEALTH_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            raise RuntimeError("health check timed out — the MCP server "
+                               "stopped answering")
+        except Exception as e:
+            code = getattr(getattr(e, "error", None), "code", None)
+            if code == -32601:
+                return
+            raise RuntimeError(f"connection lost: {e}") from e
 
     # ── calls from the tool loop ────────────────────────────────────────
     def call(self, server: str, tool: str, arguments: dict, timeout: float):
@@ -644,10 +783,17 @@ class MCPManager:
     def tool_specs(self) -> list[ToolSpec]:
         """ToolSpecs for every tool of every READY server (never-filtering
         and permission overrides are the caller's business, except the
-        per-server tool_permissions carried on each spec)."""
+        per-server tool_permissions carried on each spec). HA1: a server in
+        `expose: meta` mode offers NO raw tools to the model — the hub's
+        meta-tools (hub/ha_meta.py) dispatch onto this same connection
+        instead, so HA's own exposure/permission model still gates every
+        call; the owner can set `expose: raw` to get the raw pack back."""
         specs: list[ToolSpec] = []
         for name, rt in list(self._servers.items()):
             if rt.state != "ready" or not rt.cfg.get("enabled"):
+                continue
+            if effective_expose(rt.cfg) == "meta" \
+                    and rt.cfg["name"] in META_DEFAULT_SERVERS:
                 continue
             server = rt.cfg["name"]
             perms = rt.cfg.get("tool_permissions") or {}
@@ -718,6 +864,7 @@ class MCPManager:
                         "state": state, "error": error,
                         "tools": len(rt.tools) if rt else 0,
                         "gating": effective_gating(cfg),
+                        "expose": effective_expose(cfg),
                         "last_ok": rt.last_ok if rt else ""})
         return out
 

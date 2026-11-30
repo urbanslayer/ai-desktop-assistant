@@ -170,9 +170,10 @@ def test_progress_labels():
 
 # ── units: prompt blocks ────────────────────────────────────────────────────
 
-def _mkrt(mgr, name, prompt_text, tool="intent__HassTurnOn"):
+def _mkrt(mgr, name, prompt_text, tool="intent__HassTurnOn", **cfg_extra):
     rt = mcpmanager._Runtime({"name": name, "transport": "http",
-                              "url": "http://x", "enabled": True})
+                              "url": "http://x", "enabled": True,
+                              **cfg_extra})
     rt.state = "ready"
     rt.prompt_text = prompt_text
     rt.tools = [{"name": tool, "model_name": f"mcp_{name}__{tool}",
@@ -182,8 +183,11 @@ def _mkrt(mgr, name, prompt_text, tool="intent__HassTurnOn"):
 
 
 def test_prompt_notes_caps_and_hint():
+    # HA1: homeassistant DEFAULTS to expose=meta (raw instructions replaced
+    # by the one-line meta hint) — this test drives the raw mode explicitly
     mgr = mcpmanager.MCPManager()
-    _mkrt(mgr, "homeassistant", "A" * mcpmanager.MAX_PROMPT_CHARS_PER_SERVER)
+    _mkrt(mgr, "homeassistant",
+          "A" * mcpmanager.MAX_PROMPT_CHARS_PER_SERVER, expose="raw")
     _mkrt(mgr, "other", "B" * mcpmanager.MAX_PROMPT_CHARS_PER_SERVER, tool="t")
     offered = ["mcp_homeassistant__intent__HassTurnOn", "mcp_other__t"]
     notes = mgr.prompt_notes(offered)
@@ -198,9 +202,23 @@ def test_prompt_notes_caps_and_hint():
     assert mgr.prompt_notes(["web_search"]) == ""
     # a ready server without prompts but HA tools offered -> hint alone
     mgr2 = mcpmanager.MCPManager()
-    _mkrt(mgr2, "homeassistant", "")
+    _mkrt(mgr2, "homeassistant", "", expose="raw")
     assert mgr2.prompt_notes(["mcp_homeassistant__intent__HassTurnOn"]) \
         == mcpmanager.HA_SPEECH_HINT
+
+
+def test_prompt_notes_meta_replaces_assist_instructions():
+    """HA1: a meta-mode homeassistant never contributes its ~420-token raw
+    'Assist' instructions — only the short meta hint (+ the speech hint)."""
+    mgr = mcpmanager.MCPManager()
+    _mkrt(mgr, "homeassistant", "A" * 1500)     # default expose == meta
+    notes = mgr.prompt_notes(["ha_state", "ha_control"])
+    assert "Instructions from homeassistant" not in notes
+    assert "ha_state" in notes and "ha_control" in notes
+    assert len(notes) < 600
+    assert HINT_MARKER in notes
+    # with no meta tool on offer the meta-mode server stays silent
+    assert mgr.prompt_notes(["web_search"]) == ""
 
 
 def test_refresh_prompts_skips_required_arguments():
@@ -341,12 +359,18 @@ def test_preset_connects_prompts_and_labels(tmp_path, monkeypatch):
     monkeypatch.setenv("RIKO_HA_TOKEN", "tok-abc-123")
     proc, base = ha_fixture()
     try:
+        # HA1: the env preset now DEFAULTS to expose=meta; this test drives
+        # the RAW pipeline (raw tool name on offer, Assist prompt, raw
+        # progress labels), so the saved entry asks for expose=raw.
         client = ha_client(tmp_path, [
             call_step("mcp_homeassistant__intent__HassTurnOn",
                       {"name": "Kitchen light"}),
             {"content": "the kitchen is bright"},
-        ], servers=[], mcp_defaults={"ha_url": base, "ha_token": "tok-abc-123"})
-        # servers=[] saves an empty list; the env default still rides along
+        ], servers=[{"name": "homeassistant", "transport": "http",
+                     "enabled": True, "url": f"{base}/api/mcp/assist",
+                     "headers": {"Authorization": "Bearer ${RIKO_HA_TOKEN}"},
+                     "default_permission": "always", "expose": "raw"}],
+            mcp_defaults={"ha_url": base, "ha_token": "tok-abc-123"})
         wait_state(client, "homeassistant", "ready")
         res = client.post("/api/chat",
                           json={"text": "turn on the kitchen light"}).json()

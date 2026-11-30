@@ -13,7 +13,7 @@ homeassistant 21 tools) so the breakdown's token estimate is meaningful.
 import pytest
 from fastapi.testclient import TestClient
 
-from hub import mcpmanager, tool_gate
+from hub import ha_meta, mcpmanager, tool_gate
 from hub.server import create_app
 from test_hub_tools import ScriptedLLM
 
@@ -111,7 +111,11 @@ def offered_names(client):
 
 
 def pack_names(names, server):
-    return {n for n in names if n.startswith(f"mcp_{server}__")}
+    got = {n for n in names if n.startswith(f"mcp_{server}__")}
+    if ha_meta.meta_supported(server):
+        # HA1 meta mode: the ha_* tools ARE the Home Assistant pack
+        got |= {n for n in names if n in ha_meta.META_TOOL_NAMES}
+    return got
 
 
 def chat(client, text):
@@ -260,7 +264,11 @@ def test_proxmox_question_brings_the_pack_in(tmp_path):
     names = offered_names(client)
     assert len(pack_names(names, "proxmox")) == PACKS["proxmox"]
     assert not pack_names(names, "opnsense")           # only the matched pack
-    assert len(pack_names(names, "homeassistant")) == PACKS["homeassistant"]
+    # HA1: expose=meta (the homeassistant default) — the compact meta
+    # pack stands in for the 21 raw schemas, still always-on. The fake
+    # pack has generic tool names, so admin/history/logs (which need the
+    # real backend tools) drop out; the always-on core duo stays.
+    assert pack_names(names, "homeassistant") == {"ha_state", "ha_control"}
 
 
 def test_followup_stickiness_across_turns(tmp_path):
@@ -346,7 +354,9 @@ def test_token_savings_on_a_plain_turn(tmp_path):
     px = client.get("/api/prompt/breakdown",
                     params={"text": "how is the proxmox cluster?"}).json()
     assert lamp["tools"]["by_pack"].get("mcp:proxmox") is None
-    assert lamp["tools"]["by_pack"]["mcp:homeassistant"]["tools"] == 21
+    # meta pack only (fake pack names: state/control survive)
+    assert lamp["tools"]["by_pack"]["mcp:homeassistant:meta"]["tools"] == 2
+    assert lamp["tools"]["by_pack"].get("mcp:homeassistant") is None
     assert px["tools"]["by_pack"]["mcp:proxmox"]["tools"] == 31
     saved = px["tools"]["est_tokens"] - lamp["tools"]["est_tokens"]
     assert saved > 3000          # real packs measured ~11k of 18.6k tokens
@@ -514,7 +524,9 @@ def test_breakdown_reports_window_recall_and_groups(tmp_path):
         chat(client, f"small talk number {i}")
     b = client.get("/api/prompt/breakdown").json()
     # M2 window (memory.recent_messages, default 16), not the raw store fetch
-    assert b["window"]["count"] <= 16 < b["history"]["count"]
+    # HA1: history.count IS the window now; the raw fetch lives in
+    # raw_store_slice
+    assert b["window"]["count"] <= 16 < b["history"]["raw_store_slice"]["count"]
     b2 = client.get("/api/prompt/breakdown",
                     params={"text": "how is the cat doing?"}).json()
     assert b2["recall"]["included"] is True
