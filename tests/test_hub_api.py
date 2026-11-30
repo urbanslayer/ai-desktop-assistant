@@ -849,3 +849,168 @@ def test_prompt_breakdown_reports_prefix(client, fake_llm):
     assert b["tools"]["count"] == len(fake_llm.chat_requests[-1].get("tools") or [])
     assert b["stable_prefix"]["est_tokens"] > 0
     assert b["total_est_tokens"] >= b["stable_prefix"]["est_tokens"]
+
+
+def test_prompt_breakdown_reports_the_real_window(client):
+    """HA1: 'history.count' used to report the raw llm.max_history store
+    fetch (200 live) while the real turn only sends the M2 window
+    (memory.recent_messages). Breakdown must show the window actually
+    sent — plus the rolling-summary size and the raw slice separately."""
+    assert client.put("/api/settings", json={"memory": {
+        "enabled": True, "recent_messages": 16}}).status_code == 200
+    for i in range(25):
+        assert client.post("/api/chat",
+                           json={"text": f"seed message {i}"}
+                           ).status_code == 200
+    b = client.get("/api/prompt/breakdown").json()
+    hist = b["history"]
+    # what a real turn sends: the 16-message window, not the 40+ store fetch
+    assert hist["window_size"] == 16
+    assert hist["count"] == 16
+    assert hist["count"] < hist["raw_store_slice"]["count"]
+    assert hist["max_history"] > 16
+    assert 0 < hist["chars"] < hist["raw_store_slice"]["chars"]
+    # the window is exactly the last window_size messages of the store
+    rows = client.app.state.store.recent_messages("riko", 16)
+    assert sum(len(str(m.get("content") or "")) for m in rows) == hist["chars"]
+    # rolling summary + recall are visible as their own numbers
+    assert hist["summary_chars"] == 0  # no worker ran: no summary yet
+    assert "summary_chars" in hist and "raw_store_slice" in hist
+    assert "not the raw" in hist["note"].lower().replace("NOT", "not")
+    # the window block carries the same numbers for the cache view
+    assert b["window"]["count"] == 16
+    assert b["window"]["summary"] is False
+
+
+# ── HA1-prewarm: the prewarm must warm the REAL scoped turn ────────────────
+# Live evidence (16:57): prewarm persona=jahoda cached 8192, the real Android
+# PTT turn 15s later cached 0 — radiance's 2048-token first block died inside
+# messages[0] because the STABLE tools_rules block enumerated CLIENT tools,
+# which are device-scoped (the source-less prewarm saw a different device set
+# than the scoped turn). The enumeration moved to the VOLATILE block
+# (client_tools_prompt) and client specs to the END of the tools array.
+
+
+def _client_tools_hub(tmp_path, fake_llm):
+    """Production-shaped hub: tools on, memory on, one jahoda persona, an
+    ONLINE android client with client tools AND an online kiosk with its own
+    — the exact setup that made the stable prefix device-dependent."""
+    app = create_app(
+        tmp_path / "hubdata2",
+        llm_defaults={"base_url": fake_llm.base_url, "model": "auto",
+                      "max_tokens": 1024},
+        tools_defaults={"enabled": True},
+        memory_defaults={"enabled": True},
+    )
+    c = TestClient(app)
+    c.__enter__()
+    # default persona (a persona SWITCH during prewarm answers 202/async and
+    # is a different code path; the cache-prefix question is persona-neutral)
+    pid = "riko"
+    r = c.post("/api/clients/phone1/register", json={
+        "name": "phone", "kind": "android",
+        "tools": [{"name": "alarm_set", "description": "set an alarm",
+                   "risk": "act"},
+                  {"name": "camera_snap", "description": "take a photo",
+                   "risk": "read"}]})
+    assert r.status_code in (200, 201), r.text
+    r = c.post("/api/clients/show1/register", json={
+        "name": "kitchen show", "kind": "kiosk",
+        "tools": [{"name": "show_weather", "description": "render a card",
+                   "risk": "read"}]})
+    assert r.status_code in (200, 201), r.text
+    for i in range(3):  # real history so the M2 window is in the payload
+        c.post("/api/chat", json={"persona": pid, "text": f"seed {i}",
+                                  "source": "android"})
+    return c, pid
+
+
+def _prewarm_then_turn(c, fake_llm, pid, warm_body):
+    app = c.app
+    app.state.prewarm_state["last_started"].clear()
+    fake_llm.chat_requests.clear()
+    warm_body.setdefault("persona", pid)
+    r = c.post("/api/chat/prewarm", json=warm_body)
+    assert r.status_code == 202, r.text  # the endpoint's contract: 202 + thread
+    time.sleep(1.2)  # prewarm settles long before the turn (no wait path)
+    r = c.post("/api/chat", json={"persona": pid, "text": "what time is it",
+                                  "source": "android"})
+    assert r.status_code == 200, r.text
+    assert len(fake_llm.chat_requests) == 2
+    return fake_llm.chat_requests[0], fake_llm.chat_requests[1]
+
+
+def _tnames(req):
+    return [t["function"]["name"] for t in req.get("tools") or []]
+
+
+def test_prewarm_scoped_turn_is_byte_identical(tmp_path, fake_llm):
+    # Same source on both sides: the real turn must be BYTE-FOR-BYTE the
+    # payload the prewarm warmed (minus the volatile tail the cache never
+    # promised): identical messages[0], identical tools array incl. client
+    # tools, identical history block.
+    c, pid = _client_tools_hub(tmp_path, fake_llm)
+    try:
+        pre, real = _prewarm_then_turn(c, fake_llm, pid,
+                                       {"persona": pid, "source": "android"})
+        assert real["messages"][0] == pre["messages"][0]
+        assert real["tools"] == pre["tools"]
+        assert _tnames(real) == _tnames(pre)
+        # the window between msgs[0] and prewarm's neutral tail matches too
+        n_hist = len(pre["messages"]) - 2
+        assert n_hist >= 3
+        assert real["messages"][1:1 + n_hist] == pre["messages"][1:1 + n_hist]
+    finally:
+        c.__exit__(None, None, None)
+
+
+def test_prewarm_without_source_still_shares_the_cached_prefix(tmp_path,
+                                                               fake_llm):
+    # The live failure shape: a SOURCE-LESS prewarm (the default; it carries
+    # every online client's tools) followed by a scoped Android turn.
+    # messages[0] — the cached prefix's first and biggest block — must be
+    # byte-identical, and the real turn's tools array must be the prewarm's
+    # array MINUS the other device's tail entries (client tools ride the
+    # END of the array). Divergence may only exist after the last shared
+    # tool entry, i.e. beyond the scoped turn's own prefix.
+    c, pid = _client_tools_hub(tmp_path, fake_llm)
+    try:
+        pre, real = _prewarm_then_turn(c, fake_llm, pid, {"persona": pid})
+        assert real["messages"][0] == pre["messages"][0]
+        pn, rn = _tnames(pre), _tnames(real)
+        assert rn == pn[:len(rn)]              # real is a leading slice
+        assert "kiosk__show_weather" in pn     # prewarm saw the other device
+        assert "kiosk__show_weather" not in rn
+        # and the stable system text must NOT enumerate any client tool
+        assert "android__alarm_set" not in real["messages"][0]["content"]
+        assert "kiosk__show_weather" not in real["messages"][0]["content"]
+        # ...but the volatile block of the real turn must, for THIS device
+        volat = [m["content"] for m in real["messages"]
+                 if m["role"] == "system" and m is not real["messages"][0]]
+        joined = " ".join(volat)
+        assert "android__alarm_set" in joined and "android__camera_snap" in joined
+        assert "kiosk__" not in joined
+    finally:
+        c.__exit__(None, None, None)
+
+
+def test_debug_prompt_hash_logs_hashes_not_content(tmp_path, fake_llm, capsys):
+    # llm.debug_prompt_hash: one [llm-prompt] line per LLM call with sha256
+    # (12 hex) of messages[0] content + tools JSON + counts — never content.
+    import re as _re
+    c = make_client(tmp_path, llm_defaults={"base_url": fake_llm.base_url,
+                                            "model": "auto"})
+    c.post("/api/chat", json={"text": "quiet"})
+    assert "[llm-prompt]" not in capsys.readouterr().out  # off by default
+    r = c.put("/api/settings", json={"llm": {"debug_prompt_hash": True}})
+    assert r.status_code == 200, r.text
+    c.post("/api/chat", json={"text": "hi"})
+    out = capsys.readouterr().out
+    line = next((l for l in out.splitlines() if "[llm-prompt]" in l), "")
+    assert line, out
+    m = _re.search(r"msg0_sha=([0-9a-f]{12}) tools_sha=([0-9a-f]{12}) "
+                   r"tools=(\d+) msgs=(\d+)", line)
+    assert m, line
+    assert int(m.group(4)) >= 2
+    # no prompt/persona content leaks into the debug line
+    assert "tsundere" not in line and "hi" not in line.replace("msgs=", "")

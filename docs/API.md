@@ -604,19 +604,32 @@ turn, `ttft` 40-50 s):
    line, the owner's location. Nothing that changes between turns: the
    date/time line deliberately does **not** live here (it lives in
    `time_prompt()`, below), and neither does the presence/body block.
-2. the last `<llm.max_history>` stored messages, oldest first — grows one
-   pair per turn; everything older than that stays cached from the
-   previous turn.
+   Online **client** tool names are also deliberately absent (HA1): they
+   are device-scoped, and enumerating them here made the prefix differ
+   between a source-less prewarm and the scoped real turn — the divergence
+   sat ~150 tokens into `messages[0]` and radiance's 2048-token first cache
+   block died whole (live 16:57: prewarm `cache 8192`, real turn 15 s later
+   `cache 0`). They ride the volatile block instead (3).
+2. the **history window**: the rolling-summary line (once M2 memory
+   summarizes older turns) plus the last
+   `min(memory.recent_messages, llm.max_history)` stored messages
+   (default 16), oldest first — grows one pair per turn; the store keeps
+   up to `<llm.max_history>` and everything older than that stays cached
+   from the previous turn.
 3. one more `system` message — **VOLATILE**: body/presence block and its
-   request hints, timer/voice/workspace/read hints, the retrieved-memory
-   block, weather/workspace/read pre-act results, and the local-time line.
-   Dropped entirely when empty.
+   request hints, the online **client**-tool enumeration for the device
+   this turn rides (`client_tools_prompt()`, HA1 — see 1), timer/voice/
+   workspace/read hints, the retrieved-memory block, weather/workspace/read
+   pre-act results, and the local-time line. Dropped entirely when empty.
 4. your user message.
 
 `GET /api/prompt/breakdown?persona=&source=` answers the size of what the
 NEXT turn would send: `stable_prefix.blocks[]` (label, chars, est_tokens),
-`history` (count/chars per role), `tools` (count/chars grouped by pack:
-`hub`, `client:<id>`, `mcp:<server>`) — `est_tokens ≈ chars/4`; the LLM
+`history` (the window the turn ACTUALLY sends — count/chars per role,
+`window_size`, `summary_chars`, and the raw `llm.max_history` store fetch
+as subordinate `raw_store_slice`), `tools` (count/chars grouped by pack:
+`hub:<group>`, `client:<id>`, `mcp:<server>`, `mcp:homeassistant:meta` for
+the compact meta-tools) — `est_tokens ≈ chars/4`; the LLM
 server's tokenizer is the authority. `mcp_gating.packs[]` shows which MCP
 packs the next turn offers and why (see *Tool-pack gating*); `&text=<msg>`
 simulates that message as the newest user message. Read-only, sends nothing.
@@ -661,6 +674,17 @@ prefix into its cache; the real turn then starts warm. Guarantees:
 * logged with its token numbers: `[prewarm] persona=… reason=… tools=N
   prompt_tokens=… cached_tokens=… ms=…` — the radiance log's matching
   `done … prompt=… (cache …) ttft=…` line shows the cache effect.
+* **pass the `source` of the device you expect the next turn from** — the
+  only remaining scope difference between a prewarm and a real turn is the
+  client-tool tail at the END of the tools array (see *Prompt cache
+  layout*). Same `source`: the real turn is byte-identical to the warmed
+  prefix. No `source`: everything up to the client tools still hits.
+* `llm.debug_prompt_hash: true` (settings, off by default) adds one line
+  per LLM call — `[llm-prompt] <kind> msg0_sha=<12 hex> tools_sha=<12 hex>
+  tools=N msgs=N` — hashes of `messages[0]` content and of the tools array
+  JSON, never prompt content. A prewarm line and the next real-turn line
+  with the SAME hashes prove the wiring is warm; different hashes localize
+  the divergence to system text vs tools array straight from the log.
 
 ```bash
 curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
@@ -2344,6 +2368,10 @@ Server shape (in `settings.mcp.servers`; the whole list is replaced on every
                                      // tools: always|ask|never (empty = per
                                      // tool risk); beaten by tool_permissions
                                      // and the global tools.permissions map
+ "expose": "meta",                   // optional tool OFFER mode: raw|meta
+                                     // (empty = default — `meta` for
+                                     // homeassistant, `raw` for every other
+                                     // server; see "Tool exposure mode")
  "gating": "relevant",               // optional OFFER gating: always|relevant|
                                      // never (empty = default — `relevant` for
                                      // proxmox/opnsense/linux, `always` for
@@ -2407,10 +2435,11 @@ curl -s -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{
 
 curl -s -H "$AUTH" $HUB/api/mcp/status
 # [{"name":"time","transport":"stdio","state":"ready","error":"",
-#   "tools":1,"gating":"always","last_ok":"2026-11-03T18:30:00Z"}]
+#   "tools":1,"gating":"always","expose":"raw","last_ok":"2026-11-03T18:30:00Z"}]
 # state: starting | ready | error | disabled | unavailable; error carries the
 # last failure; gating is the effective offer gating (see "Tool-pack gating");
-# last_ok is the time the server last listed its tools
+# expose the effective tool offer mode (see "Tool exposure mode"); last_ok is
+# the time the server last listed its tools
 
 curl -s -X POST -H "$AUTH" $HUB/api/mcp/time/restart   # force reconnect
 # {"ok":true}   ·   404 unknown name   ·   409 disabled
@@ -2482,13 +2511,17 @@ Consequences worth knowing:
   execution, never a crash;
 * the stable-prefix ordering from *Prompt cache layout* is kept, and LAT2
   made it a hard rule: the tools array leads with the ALWAYS set — core hub
-  tools in `HUB_CORE_TOOLS` order, core client tools, always packs — and
-  gated groups/packs are **appended at the end**, so a turn that adds a
-  group keeps the cached prefix up to the base set intact; **`POST
-  /api/chat/prewarm` sends exactly that always-set** (no user text to
-  judge) and after a matched turn it *reads* the sticky window without
-  consuming it, so the prewarm's tools array is always a **leading slice**
-  of the next real turn's array;
+  tools in `HUB_CORE_TOOLS` order, always packs, gated groups/packs **at
+  the end** — and online **client** tools ride the very END of the array
+  (HA1: they are the only per-source scope in the offer, so keeping them
+  out of the array's leading bytes lets a source-less prewarm still share
+  the whole core prefix with the scoped real turn, and the same
+  source/client still yields a byte-identical array); **`POST
+  /api/chat/prewarm` sends the always-set for its `source`** (no user text
+  to judge) and after a matched turn it *reads* the sticky window without
+  consuming it, so for the same `source` the prewarm's tools array is
+  **identical** to the next real turn's, and for a source-less prewarm it
+  is a **leading slice plus the other devices' client-tool tail**;
 * `GET /api/prompt/breakdown` reports the decision: `mcp_gating.packs[]` =
   `{server, offered, reason}` for both MCP packs and `hub:<group>` rows
   (`reason` is the trigger — `keyword:backup`, `toolname:rulesets`,
@@ -2498,8 +2531,11 @@ Consequences worth knowing:
   report the **real** turn: `window` (the M2 history window actually sent,
   incl. summary), `recall` (the recall block size + fact/episode ids used)
   and `tools.by_pack` split into `hub:core`, `hub:<group>`,
-  `client:<kind>[:group]` and `mcp:<server>` — the old raw `history` slice
-  (200 messages) is still there but labelled as not what a turn sends.
+  `client:<kind>[:group]` and `mcp:<server>`. HA1 finished the job:
+  `history.count/chars` now ARE the real window (a live breakdown used to
+  say `history.count: 200` = the raw store fetch while the turn sent
+  16+summary); the raw fetch moved to `history.raw_store_slice` and the
+  rolling summary is `history.summary_chars`.
 
 ```bash
 curl -s -H "$AUTH" "$HUB/api/prompt/breakdown?text=how%20is%20the%20proxmox%20backup" \
@@ -2509,6 +2545,52 @@ curl -s -H "$AUTH" "$HUB/api/prompt/breakdown?text=how%20is%20the%20proxmox%20ba
 #  {"server":"opnsense","offered":false,
 #   "reason":"gating: relevant — no homelab keyword in the last 3 user messages and not sticky"}]
 ```
+
+#### Tool exposure mode (`mcp.<server>.expose`) — HA1
+
+`gating` decides *whether* a pack rides a turn; `expose` decides *what
+shape* the pack has when it does. Two modes:
+
+* `raw` (default for every server except `homeassistant`) — the server's
+  tools are offered one-for-one as `mcp_<server>__<tool>`, exactly as the
+  MCP `tools/list` returns them.
+* `meta` (default for `homeassistant`) — the raw schemas are NOT offered.
+  Instead the hub offers ~5 compact meta-tools (`hub/ha_meta.py`) that
+  dispatch onto the SAME MCP connection: `ha_state` (live device states),
+  `ha_control` (on/off/toggle/light/climate/cover/timer/broadcast, plus
+  media pause/resume/next/volume while the backend exposes them),
+  `ha_history`, `ha_logs` and `ha_admin` (date/time, health, integrations,
+  search, service actions, templates). Measured live, the HA pack is 21
+  schemas / ~16.3k chars ≈ 5.7k tokens on EVERY turn — ~80 % of a "what
+  time is it" prompt on radiance (prefill ~1.4 s per 1k tokens cold); the
+  meta pack is ~4k chars ≈ 1k tokens.
+
+The permission model is unchanged: meta-tools call the MCP server like any
+other MCP tool, so **only entities exposed to Assist remain reachable** —
+an unknown/non-exposed name comes back as HA's own error, and the hub
+never talks to Home Assistant over REST. Meta action enums only include
+actions whose backend tools the ready server actually lists (media intents,
+history and logs drop out when absent). Each meta-tool covers the raw
+tools in `hub/ha_meta.py` (`_CONTROL_TOOLS`/`_ADMIN_TOOLS`); anything the
+meta layer does not cover (rare admin shapes) is a documented raw-only
+fallback: set `expose: raw` to get all 21 back. Per-server tool
+permissions still apply: a `never` that uniformly covers a meta-tool's raw
+tools hides that meta-tool; mixed overrides fall through to the server
+default. `validate` accepts only `raw`/`meta` and `meta` only for
+`homeassistant` (422 otherwise); blank = the per-server default.
+
+In `meta` mode the MCP server's own `instructions` prompt (Home
+Assistant's ~420-token Assist text, written for the raw tools) is replaced
+in the stable prefix by a short hint describing the meta-tools. The pack's
+gating vocab is unchanged — pack selection still reads the raw tool names.
+
+Liveness: the manager keeps a connection warm with a `tools/list`
+round-trip every `HEALTH_CHECK_S` (the MCP `ping` request was removed as
+of protocol 2026-07-28 and logged a deprecation warning on every call).
+A failed probe or a failed connect puts the server in `state=error` and
+the supervisor retries with backoff (1 s → 60 s), so a backend that 502s
+behind its reverse proxy recovers on its own — no manual
+`POST /api/mcp/<name>/restart` needed.
 
 ### Built-in Home Assistant server (`RIKO_HA_URL` + `RIKO_HA_TOKEN`)
 
@@ -2535,6 +2617,9 @@ Server** integration:
   voice assistant and HA is the hands — whatever you exposed, she may use
   without asking. Per-tool `tool_permissions` still wins, so you can pin
   anything to `ask` or `never`.
+- The preset is also `expose: meta` by default (see *Tool exposure mode*):
+  the LLM sees the compact `ha_*` meta-tools, never the raw schemas; set
+  `expose: "raw"` on the row to list them one-for-one again.
 - Env-default semantics like every other settings block: the row shows
   `mcp_source: {"servers": "env"}`, editing or disabling it on **Settings >
   MCP** saves your version (source flips to `saved`), and
