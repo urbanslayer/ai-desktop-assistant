@@ -446,3 +446,11 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
     zero expressions (`expressionManager` empty), so happy/sad/blink and other expression changes are silent
     no-ops for her. Check her blend-shape groups in the PMX->VRM pipeline (mmd_tools morphs -> VRM
     BlendShapeMaster presets), re-export, and verify headlessly that each preset moves morphs.
+
+19. **Show dashboard page: a Home Assistant Lovelace dashboard instead of pinned tiles** (owner idea
+    2026-11-30). Settings choice per dashboard page: "pinned tiles" (today) or "HA dashboard" with a picked
+    dashboard path (e.g. a small `/dashboard-show/0` the owner builds in HA for 960x480). Open points: the
+    Show needs its own HA login for the WebView (a dedicated non-admin HA user; the hub cannot simply proxy the
+    HA frontend because it uses HA's websocket API and its own auth), kiosk view without HA's sidebar/header,
+    WebView memory on a 1 GB device (one WebView already runs the avatar), and a fallback to tiles when HA is
+    unreachable.

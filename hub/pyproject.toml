@@ -11,6 +11,12 @@ dependencies = [
     "requests",
     "soundfile",
     "numpy",
+    # round M2 (docs/CONVERSATION_MEMORY.md): CPU sentence embeddings for
+    # semantic recall. Apache-2.0 lib, onnxruntime CPU backend; the model
+    # (BAAI/bge-small-en-v1.5, MIT) is baked into the Docker image at build
+    # time. The hub imports it lazily — local dev without it still boots,
+    # recall just runs FTS-only.
+    "fastembed",
     # MCP client (docs/ROUNDS.md R2-M). The hub imports it lazily, so local
     # mode without it still boots — MCP just reports "unavailable".
     "mcp",

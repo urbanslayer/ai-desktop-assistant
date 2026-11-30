@@ -44,9 +44,12 @@ MEMORY_TOOL_SCHEMAS = {"remember": REMEMBER_SCHEMA, "recall": RECALL_SCHEMA,
 
 
 def build_memory_specs(store, events, persona_id: str, writes: list,
-                       auto_remember: bool = True) -> list:
+                       auto_remember: bool = True, embed=None) -> list:
     """remember/recall/forget_fact bound to one turn. ToolSpec comes from
-    registry, imported here so registry -> tools.memory stays one-way."""
+    registry, imported here so registry -> tools.memory stays one-way.
+    `embed(fact_id, text)` (round M2, docs/CONVERSATION_MEMORY.md) embeds a
+    freshly written fact right away; optional so tests/tools work without
+    an embedder."""
     from .registry import ToolSpec
 
     scopes = ["user", f"persona:{persona_id}"]
@@ -77,6 +80,11 @@ def build_memory_specs(store, events, persona_id: str, writes: list,
                                           pinned=bool(args.get("pinned")),
                                           dedup_scopes=dedup)
         note(fact.get("id"), "updated" if updated else "added")
+        if embed is not None:
+            try:
+                embed(fact.get("id"), fact.get("text") or "")
+            except Exception:
+                pass  # embedding is an optimization, never a tool failure
         writes.append({"id": fact["id"], "text": fact["text"]})
         return json.dumps({"id": fact["id"], "scope": fact["scope"],
                            "updated": updated, "text": fact["text"]},
