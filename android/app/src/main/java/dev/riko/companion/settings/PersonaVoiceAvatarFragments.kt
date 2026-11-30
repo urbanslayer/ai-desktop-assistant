@@ -183,6 +183,22 @@ class VoiceFragment : PreferenceFragmentCompat() {
             }
         }
 
+        // A7e: opt-in wake-clip store (see WakeClipStore). The summary says
+        // plainly that clips stay on the device — no automatic upload.
+        findPreference<androidx.preference.SwitchPreference>("wake_save_clips")?.apply {
+            fun labelFor(on: Boolean): String = getString(
+                if (on) R.string.pref_wake_save_clips_on_summary
+                else R.string.pref_wake_save_clips_summary,
+            )
+            isChecked = s.wakeSaveClips
+            summary = labelFor(s.wakeSaveClips)
+            setOnPreferenceChangeListener { _, value ->
+                s.wakeSaveClips = value as Boolean
+                summary = labelFor(s.wakeSaveClips)
+                true
+            }
+        }
+
         findPreference<androidx.preference.EditTextPreference>("vad_threshold")?.apply {
             text = s.vadThreshold.toString()
             summary = s.vadThreshold.toString()

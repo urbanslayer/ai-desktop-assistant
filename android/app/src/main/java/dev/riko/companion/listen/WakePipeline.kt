@@ -270,6 +270,9 @@ interface WakeScorer {
     /** A7c gate arm: fresh front-end buffers, detector KEEPS its warm-up */
     fun primeFrontEnd()
 
+    /** A7e: the VAD gate just closed — emit the window summary (no-op without a window) */
+    fun endWindow() {}
+
     fun close()
 }
 
@@ -280,6 +283,8 @@ class OwwScorer(
     val frontEnd: OwwFrontEnd,
     private val heads: List<OwwHead>,
     private val detector: WakeDetector,
+    /** A7e: per-gate-window summary + optional clip tap (null = off) */
+    private val window: WakeWindow? = null,
 ) : WakeScorer {
     /** fed to the caller at each scored chunk (raw per-head scores, newest only) */
     var onChunk: ((Map<String, Float>) -> Unit)? = null
@@ -293,6 +298,7 @@ class OwwScorer(
     /** Feed one frame (any length; the mic hands over 512-sample frames). */
     override fun feed(frame: ShortArray): List<WakeFire> {
         val t0 = System.nanoTime()
+        window?.frame(frame)                      // A7e clip PCM (cheap memcpy)
         val processed = frontEnd.process(frame)
         if (processed < OwwFrontEnd.CHUNK_SAMPLES) return emptyList()
         val windows = processed / OwwFrontEnd.CHUNK_SAMPLES
@@ -311,16 +317,10 @@ class OwwScorer(
             results[head.personaId] = best
         }
         onChunk?.invoke(results)
-        // A7d: every above-noise head score into the rolling diag log (the
-        // 0.3 floor keeps quiet-room noise off the disk; 0.02 lines, no text).
-        results.forEach { (personaId, score) ->
-            if (score >= 0.3f) {
-                Diag.event(
-                    "wake",
-                    "score persona=$personaId score=%.3f thr=%.2f".format(score, detector.thresholdFor(personaId)),
-                )
-            }
-        }
+        // A7e: per-window MAX per head lands in the single summary line the
+        // gate close emits (see WakeWindow) — replaces A7d's per-chunk
+        // score>=0.3 lines, which missed every sub-0.3 real-life attempt.
+        window?.chunk(results)
         val fired = detector.update(results)
         val ms = (System.nanoTime() - t0) / 1e6
         chunks += 1
@@ -349,11 +349,20 @@ class OwwScorer(
     override fun reset() {
         frontEnd.reset()
         detector.reset()
+        window?.cancel()                          // A7e: held audio is stale
     }
 
     /** A7c: fresh front-end buffers on each gate arm; the detector KEEPS its
      *  warm-up so the catch-up replay can score (and fire) immediately. */
-    override fun primeFrontEnd() = frontEnd.reset()
+    override fun primeFrontEnd() {
+        window?.arm()                             // A7e: new window starts at the arm
+        frontEnd.reset()
+    }
+
+    /** A7e: gate closed — flush the window summary (+ clip if opted in). */
+    override fun endWindow() {
+        window?.close()
+    }
 
     override fun close() {
         heads.forEach { it.close() }
@@ -400,6 +409,8 @@ class WakePipeline(
     private val scorer: WakeScorer,
     private val gate: VadWakeGate = VadWakeGate(),
     queueCapacityFrames: Int = 64,                    // ~2 s of audio
+    /** A7e: attached window (the scorer must share it) — null = no summaries */
+    private val window: WakeWindow? = null,
 ) : WakeFeed {
     override var onFire: ((personaId: String, score: Float) -> Unit)? = null
 
@@ -407,12 +418,16 @@ class WakePipeline(
     private class ArmJob(val frames: List<ShortArray>) : Job
     private class FrameJob(val frame: ShortArray) : Job
     private object ResetJob : Job
+    private object EndJob : Job
     private object StopJob : Job
 
     private val queue = ArrayBlockingQueue<Job>(max(4, queueCapacityFrames))
     private val pendingFires = ConcurrentLinkedQueue<Pair<String, Float>>()
     @Volatile private var overflowLogged = false
     var droppedFrames = 0L; private set
+
+    /** A7e (reader side): a window is open from Arm until the gate closes */
+    private var windowOpen = false
 
     /** true while the current open gate has already logged an overflow (test seam) */
     val overflowActive: Boolean get() = overflowLogged
@@ -432,10 +447,17 @@ class WakePipeline(
         when (val action = gate.onFrame(frame, speechProb)) {
             is VadWakeGate.Action.Arm -> {
                 overflowLogged = false                // one overflow log per open gate
+                windowOpen = true                     // A7e: episode starts at the arm
                 offer(ArmJob(action.catchUp))
             }
             VadWakeGate.Action.Feed -> offer(FrameJob(frame.copyOf()))
             VadWakeGate.Action.None -> {}
+        }
+        // A7e: the frame that expires the hang still fed above; close the
+        // window behind it so the worker scores it BEFORE the summary.
+        if (window != null && windowOpen && !gate.armed) {
+            windowOpen = false
+            offer(EndJob)
         }
         // deliver worker-computed fires on the reader thread (<= 1 frame late)
         val fire = onFire
@@ -465,6 +487,7 @@ class WakePipeline(
         queue.removeIf { it is FrameJob || it is ArmJob }
         pendingFires.clear()
         overflowLogged = false
+        windowOpen = false                            // A7e: stale window (ResetJob cancels it)
         queue.offer(ResetJob)
     }
 
@@ -481,6 +504,7 @@ class WakePipeline(
                 when (job) {
                     is StopJob -> break
                     is ResetJob -> scorer.reset()
+                    is EndJob -> scorer.endWindow()   // A7e: summary after the last frame scored
                     is ArmJob -> {
                         // A7c: rebuild the sliding windows by replaying the ring;
                         // the detector keeps its warm-up (see OwwScorer.primeFrontEnd)
@@ -519,4 +543,5 @@ fun createWakePipeline(
     heads: List<OwwHead>,
     detector: WakeDetector,
     gate: VadWakeGate = VadWakeGate(),
-): WakePipeline = WakePipeline(OwwScorer(frontEnd, heads, detector), gate)
+    window: WakeWindow? = null,
+): WakePipeline = WakePipeline(OwwScorer(frontEnd, heads, detector, window), gate, window = window)

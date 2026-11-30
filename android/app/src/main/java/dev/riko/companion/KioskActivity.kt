@@ -35,8 +35,10 @@ import dev.riko.companion.listen.OwwFrontEnd
 import dev.riko.companion.listen.OwwHead
 import dev.riko.companion.listen.SileroVad
 import dev.riko.companion.listen.VadConfig
+import dev.riko.companion.listen.WakeClipStore
 import dev.riko.companion.listen.WakeDetector
 import dev.riko.companion.listen.WakePipeline
+import dev.riko.companion.listen.WakeWindow
 import dev.riko.companion.listen.createWakePipeline
 import dev.riko.companion.listen.WakeWordStore
 import dev.riko.companion.pages.PageHost
@@ -648,14 +650,26 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                     "thresholds=[${headThresholds.entries.joinToString { "${it.key}=${it.value}" }}] " +
                     "fallback=${WakeDetector.effectiveThreshold(null, fallback, offset)}",
             )
-            createWakePipeline(
-                front, loaded,
-                WakeDetector(
-                    loaded.map { it.personaId },
-                    threshold = WakeDetector.effectiveThreshold(null, fallback, offset),
-                    thresholds = headThresholds,
-                ),
+            val detector = WakeDetector(
+                loaded.map { it.personaId },
+                threshold = WakeDetector.effectiveThreshold(null, fallback, offset),
+                thresholds = headThresholds,
             )
+            // A7e: ONE summary line per gated window (max head score vs the
+            // threshold in force, whatever the value) so a missed "hey
+            // <name>" leaves evidence. The optional WAV store is opt-in
+            // (Settings > Voice, default OFF) and local-only — never uploaded.
+            val window = WakeWindow(loaded.map { it.personaId }, detector::thresholdFor)
+            val clipDir = java.io.File(filesDir, "diag/wake")
+            window.onClose = { summary, pcm ->
+                dev.riko.companion.core.Diag.event("wake", summary.line())
+                if (Riko.settings.wakeSaveClips && pcm.isNotEmpty()) {
+                    val f = WakeClipStore(clipDir)
+                        .save(pcm, summary, System.currentTimeMillis())
+                    if (f == null) android.util.Log.w("Riko", "wake clip save failed")
+                }
+            }
+            createWakePipeline(front, loaded, detector, window = window)
         }
     } catch (e: Exception) {
         android.util.Log.w("Riko", "wake pipeline load failed: ${e.message}")
