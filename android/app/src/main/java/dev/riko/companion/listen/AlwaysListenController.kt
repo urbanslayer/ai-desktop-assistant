@@ -51,10 +51,14 @@ class AlwaysListenController(
      * A7 decisions); with no head the A2 text-name-gate behavior stays.
      */
     private val wake: WakeFeed? = null,
-    /** The session's follow-up window (gateWindow): A2 composition. */
+    /** The session's follow-up window (gateWindow): A2 composition. NOTE
+     * (A7f): that is the Settings "follow-up window" (default 12 s, opens
+     * after an accepted reply). It is a DIFFERENT thing from the post-"yes?"
+     * listen window below — docs/ANDROID.md A7 keeps the two separate. */
     private val followUpOpen: () -> Boolean = { false },
-    /** "yes?" listen window after a wake word with nothing after it. */
-    private val wakeListenMs: Long = 6_000,
+    /** "yes?" listen window after a wake word with nothing after it
+     *  (docs/ANDROID.md A7: up to 6 s — NOT the follow-up-window setting). */
+    private val wakeListenMs: Long = WAKE_LISTEN_WINDOW_MS,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ListenController, FrameSource.Listener {
 
@@ -187,9 +191,24 @@ class AlwaysListenController(
                 segmenter.reset()
                 wake?.reset()      // A7: the resume gets fresh detector state
                 armed = false
-                listenUntilMs = 0
                 lastDroppedEnd = null
-                segmenter.prime(primed.takeLast(segmenter.preRoll + segmenter.needSpeech))
+                // A7f BUG 1: an OPEN post-"yes?" listen window survives the
+                // echo hold. It is a promise to the owner ("say it now"),
+                // made by the controller or by the session AT/while she is
+                // speaking (the yes? prompt itself goes through this hold) —
+                // the old blanket `listenUntilMs = 0` here wiped a window
+                // opened 150 ms earlier, and the owner's follow-up utterance
+                // 4.8 s later died as "segment ignored (not armed)"
+                // (docs/ANDROID.md A7f). With the window open we also skip
+                // the tail priming: primed audio is HER voice, and feeding
+                // it to the segmenter would let her own echo spend the
+                // window on a garbage clip.
+                if (listenUntilMs > clock()) {
+                    Diag.event("listen", "resume keeps open post-wake window")
+                } else {
+                    listenUntilMs = 0
+                    segmenter.prime(primed.takeLast(segmenter.preRoll + segmenter.needSpeech))
+                }
             }
             return
         }
@@ -315,6 +334,15 @@ class AlwaysListenController(
 
     /** wake detector fired (reader thread): arm the capture or ask "yes?" */
     private fun onWakeFired(personaId: String, score: Float) {
+        if (held) {
+            // A7f: the UI thread closed the ears between the gate check at
+            // the top of onFrame and this delivery (a turn started) — the
+            // audio ahead is her voice, not the owner's. Explain the
+            // above-threshold score instead of vanishing (task A7f-3).
+            Diag.event("wake", "fire suppressed: busy — turn in flight " +
+                "persona=$personaId score=%.2f".format(score))
+            return
+        }
         lastWakePersona = personaId
         callback.onWake(personaId, score)
         if (segmenter.speaking()) {
@@ -396,5 +424,13 @@ class AlwaysListenController(
         /** A7d: how fresh a dropped unarmed segment must be for a late fire
          *  to replay it as the wake clip (covers worker lag + fire delivery). */
         const val LATE_FIRE_REPLAY_MS = 3_000L
+
+        /** A7 / docs/ANDROID.md: after a wake phrase with nothing after it
+         *  she shows "yes?" + chime and listens this long for the request.
+         *  A7f: ONE constant — the controller default AND the activity's
+         *  allowNextUtterance call use it (the session's 12 s follow-up
+         *  window after an accepted reply is the Settings knob
+         *  followUpSeconds, a different thing). */
+        const val WAKE_LISTEN_WINDOW_MS = 6_000L
     }
 }

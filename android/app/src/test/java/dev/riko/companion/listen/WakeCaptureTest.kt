@@ -311,4 +311,36 @@ class WakeCaptureTest {
         assertEquals(listOf("p1"), rec.wakeNothing)
         c.stop()
     }
+
+    // ── A7f BUG 1 (owner log 16:56:32.930→37.746): the follow-up after
+    //    "yes?" must survive the echo tail around the prompt itself ──
+
+    @Test
+    fun `yes prompt window survives the echo tail and the later request rides out`() {
+        controller().start()
+        quiet(10)
+        speech(20)
+        quiet(30)                       // "hey <name> <request>" closed unarmed (worker lag)
+        wake.fire("p1", 0.91f)          // late fire — A7d replays it as the wake clip
+        assertEquals(1, rec.clips.size)
+        assertEquals("wake", rec.clips[0].first)
+        // the session transcribes it: phrase only -> "yes?" prompt + window.
+        // her prompt goes through the echo hold, and the UI opens the window
+        // WHILE the ears are still held (device: :32.930 vs hold-off :33.086):
+        c.setHeld(true)
+        quiet(1)
+        c.allowNextUtterance(AlwaysListenController.WAKE_LISTEN_WINDOW_MS)
+        c.setHeld(false)                // "hold off (echo tail)" — the old resume
+        quiet(10)                       // tail drains (:33.09) and WIPED the window
+        // the owner answers ~4.8 s after the prompt (device: :37.746):
+        quiet(125)                      // +4 s of silence inside the 6 s window
+        speech(20)
+        quiet(30)                       // the follow-up segment closes in-window
+        assertEquals(
+            "the follow-up must ride out (2 clips total: wake replay + follow-up)",
+            2, rec.clips.size,
+        )
+        assertEquals("wake_follow", rec.clips[1].first)
+        c.stop()
+    }
 }

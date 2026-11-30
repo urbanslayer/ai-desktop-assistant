@@ -2,12 +2,14 @@ package dev.riko.companion.listen
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * A7 detection state machine on FAKE score streams: threshold 0.5,
- * patience 2, 2 s refractory, per-persona heads, and the fire of another
- * persona's head (docs/ANDROID.md A7 decisions).
+ * patience (A7f default 1 = single frame; the helper keeps 2 where the
+ * test is about patience), 2 s refractory, per-persona heads, and the
+ * fire of another persona's head (docs/ANDROID.md A7 decisions).
  */
 class WakeDetectorTest {
 
@@ -134,7 +136,7 @@ class WakeDetectorTest {
     fun `patience uses the head's own threshold`() {
         val d = WakeDetector(
             listOf("a"), threshold = 0.5f,
-            thresholds = mapOf("a" to 0.4f), nowMs = { now },
+            thresholds = mapOf("a" to 0.4f), patience = 2, nowMs = { now },
         )
         repeat(6) { feed(d, mapOf("a" to 0.1f)) }
         // the patience neighbour at 0.45 passes a's 0.4 but not the global 0.5
@@ -152,5 +154,62 @@ class WakeDetectorTest {
         // clamp to [0.2, 0.9]
         assertEquals(0.2f, WakeDetector.effectiveThreshold(0.3f, 0.5f, -0.2f), 1e-6f)
         assertEquals(0.9f, WakeDetector.effectiveThreshold(0.8f, 0.5f, 0.2f), 1e-6f)
+    }
+
+    // ── A7f BUG 2 (owner log 16:56:48.489: window max jahoda=0.70/0.52,
+    //    no fire, no line): single-frame patience + suppression reasons ──
+
+    @Test
+    fun `default patience is one frame - the owners isolated peak fires`() {
+        assertEquals(1, WakeDetector.DEFAULT_PATIENCE)
+        // warm-up passes (6 low chunks), then the task's stream [0.1, 0.70, 0.2]
+        val d = WakeDetector(listOf("jahoda"), threshold = 0.52f, nowMs = { now })
+        val stream = listOf(0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.70f, 0.2f)
+        val fired = stream.map { d.update(mapOf("jahoda" to it)) }
+        assertEquals(
+            "the isolated 0.70 over the 0.52 threshold must fire, the 0.2 after it must not",
+            listOf<String?>(null, null, null, null, null, null, null, "jahoda", null),
+            fired,
+        )
+    }
+
+    @Test
+    fun `a patience-suppressed above-threshold score reports its reason`() {
+        val d = detector(listOf("a"), patience = 2)   // explicit 2: noisier placement
+        val seen = mutableListOf<Triple<String, Float, String>>()
+        d.onSuppression = { p, s, r -> seen += Triple(p, s, r) }
+        repeat(6) { feed(d, mapOf("a" to 0.1f)) }
+        assertNull("isolated peak still needs the neighbour (patience 2)", feed(d, mapOf("a" to 0.9f)))
+        assertEquals(1, seen.size)
+        assertEquals("a", seen[0].first)
+        assertEquals(0.9f, seen[0].second, 1e-6f)
+        assertTrue("reason=${seen[0].third}", seen[0].third.startsWith("patience"))
+        // and with the neighbour hot it fires, no further report
+        assertEquals("a", feed(d, mapOf("a" to 0.9f)))
+        assertEquals(1, seen.size)
+    }
+
+    @Test
+    fun `a refractory-suppressed refire reports its reason once`() {
+        val d = detector(listOf("a"), patience = 1)   // single-frame, like the device default
+        val seen = mutableListOf<Triple<String, Float, String>>()
+        d.onSuppression = { p, s, r -> seen += Triple(p, s, r) }
+        repeat(6) { feed(d, mapOf("a" to 0.1f)) }
+        assertEquals("a", feed(d, mapOf("a" to 0.9f)))
+        now += 100
+        assertNull(feed(d, mapOf("a" to 0.95f)))      // refractory
+        assertTrue("reason=${seen.firstOrNull()?.third}", seen[0].third.startsWith("refractory"))
+        repeat(8) { now += 100; assertNull(feed(d, mapOf("a" to 0.9f))) }
+        assertEquals("rate-limited: one line per refractory window", 1, seen.size)
+    }
+
+    @Test
+    fun `a warm-up above-threshold chunk reports the warm-up reason`() {
+        val d = detector(listOf("a"))
+        val seen = mutableListOf<Triple<String, Float, String>>()
+        d.onSuppression = { p, s, r -> seen += Triple(p, s, r) }
+        assertNull("warm-up keeps it silent", feed(d, mapOf("a" to 0.9f)))
+        assertEquals(1, seen.size)
+        assertTrue("reason=${seen[0].third}", seen[0].third.startsWith("warm-up"))
     }
 }

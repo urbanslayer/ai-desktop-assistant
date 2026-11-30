@@ -120,7 +120,8 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     over a 16-frame window → heads). A detection (head probability ≥ that head's threshold — the
     hub's `wakeword.threshold` when present else the Settings fallback — plus the Settings
     sensitivity offset, with a
-    2-frame patience and a 2 s refractory) arms a capture: the audio from the wake word's start
+    single-frame patience — `WakeDetector.DEFAULT_PATIENCE = 1`, changed from 2 by A7f, see
+    below — and a 2 s refractory) arms a capture: the audio from the wake word's start
     (pre-roll ring) through VAD end-of-speech becomes the clip. The hey-phrase is stripped from the
     transcript like the name gate's `hey <name>`; if nothing follows the wake word she answers with a
     short "yes?" bubble + chime and listens for up to 6 s.
@@ -239,6 +240,37 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     20 oldest-first, default OFF in `AppSettings`.
   - **Device check (2026-11-30, Echo Show 5):** see the round report — window lines appear in the
     diag log on VAD activity and the new switch shows OFF in Settings > Voice.
+
+- **Follow-up-window + no-fire fixes (A7f, landed 2026-11-30):** owner retry on the A7e log —
+  the wake word worked once, then: `yes-prompt shown + 6 s listen window` (:32.930) followed by
+  `hold off (echo tail)` (:33.086) and a real follow-up utterance 4.8 s later logged
+  `segment ignored (not armed)` (:37.746); separately a window logged
+  `max: ... jahoda=0.70/0.52` with **no fire and no explanation** (:48.489).
+  - **BUG 1 — the echo tail wiped the post-"yes?" window:** the prompt + chime go through the
+    echo hold; the UI opens the window (`allowNextUtterance`, also `onWakeNothing`/the armed
+    nothing-followed path) *during* that hold, and the tail-resume in
+    `AlwaysListenController.onFrame` blanket-cleared `listenUntilMs = 0` ~200 ms later — the
+    promise "say it now" died before the owner answered. Fix: resume keeps an *open* window
+    (and then also skips the tail priming — primed audio is her own voice and would spend the
+    window on an echo segment). The post-"yes?" window is `WAKE_LISTEN_WINDOW_MS` (6 s,
+    docs/ANDROID.md A7 — **not** the Settings "follow-up window" `followUpSeconds` = 12 s,
+    which is the post-*accepted-reply* window and still composes via `followUpOpen()`).
+  - **BUG 2 — patience 2 ate isolated peaks:** `WakeDetector` required TWO consecutive raw
+    chunks >= threshold (patience 2), but openWakeWord's own `Model.predict` has no patience
+    and the hub's per-head thresholds were picked single-frame — the owner's real speech
+    peaked 0.70 (over 0.52) in one 80 ms chunk and never fired. Default patience is now
+    `WakeDetector.DEFAULT_PATIENCE = 1` (documented constant); patience > 1 stays configurable.
+    (Checked, no bug: the sensitivity offset is applied once in `effectiveThreshold`, and the
+    window summary logs the exact map the detector consumes — reported max == tested value.)
+  - **Every non-fire above threshold explains itself:** `WakeDetector.onSuppression`
+    (rate-limited per persona+reason) reports `warm-up` / `patience` / `refractory`; the shell
+    logs `[wake] fire suppressed: <reason> persona=… score=…`. A fire the worker computed but
+    the echo hold discarded → `fire suppressed: hold — N undelivered`; a fire delivered while
+    a turn had just closed the ears → `fire suppressed: busy`.
+  - Tests: `WakeCaptureTest` (late-fire replay → phrase-only → yes-prompt window opened during
+    the echo hold → follow-up 4.8 s later rides out as `wake_follow`, reproducing the device
+    sequence), `WakeDetectorTest` (single-frame peak fires, patience/refractory/warm-up
+    suppression reasons + rate limit).
 
 ### Kiosk / lock screen
 
@@ -606,6 +638,7 @@ Two layers, each with the least code that does its job:
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 | A7d | On-device rolling event log (`files/diag/riko-events.log`) + wake-path audit: late-fire replay, thinking/didn't-catch/still-thinking feedback, page status mirror, PTT-tap latch fix, busy watchdog | done 2026-11-30 on branch `android/a7d` (see *Voice input* A7d bullets incl. the device check) |
 | A7e | Wake-window diag: per-window max head score vs threshold for EVERY gated window + opt-in local-only wake-clip WAV store (`files/diag/wake/`, ring 20, default OFF) | done 2026-11-30 on branch `android/a7e` (see *Voice input* A7e bullets incl. the device check) |
+| A7f | Wake fixes: post-"yes?" listen window survives the echo tail; single-frame patience default; `fire suppressed:` diag lines (patience/refractory/warm-up/hold/busy) | done 2026-11-30 on branch `android/a7f` (see *Voice input* A7f bullets incl. the device check) |
 
 ### Round A1 scope (basic functionality)
 
