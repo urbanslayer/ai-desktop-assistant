@@ -25,6 +25,7 @@ from hub.store import Store
 from hub.tools.reading_tools import build_reading_specs
 from test_hub_clients import FakeDesktop, LiveHub, api
 from test_hub_tools import ScriptedLLM
+from conftest import system_text
 
 DOC = "9f2c" + "0" * 28          # 32 lowercase hex
 DOC2 = "ab12" + "f" * 28
@@ -449,7 +450,7 @@ def test_preact_start_runs_read_aloud_and_injects(hub_ws):
     assert res["tools_used"] and res["tools_used"][0]["auto"] is True
     assert res["tools_used"][0]["tool"].endswith("__read_aloud")
     # the injected block makes her reply one honest line about the result
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "Started reading Dune from chapter 3." in sysmsg
     assert "ONE short honest line" in sysmsg
     # logged auto like the workspace pre-act
@@ -472,7 +473,7 @@ def test_preact_failure_is_honest(hub_ws):
     hub, llm, desk = hub_ws([{"content": "The desktop viewer refused."}],
                             answer=boom)
     res = chat(hub, "read me Dune")
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "viewer refused to start" in sysmsg
     assert res["tools_used"][0]["label"].startswith("starting read-aloud")
 
@@ -632,7 +633,7 @@ def test_status_question_reads_state_and_injects(hub_ws):
     assert len(calls) == 1 and calls[0]["arguments"] == {}
     assert res["tools_used"] and res["tools_used"][0]["auto"] is True
     assert res["tools_used"][0]["tool"].endswith("__reading_status")
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "reading_status" in sysmsg and '"idle"' in sysmsg
     assert "ONE short honest line" in sysmsg
     # the state read is auditable in the tool log, logged auto
@@ -675,7 +676,7 @@ def test_status_read_failure_stays_honest(hub_ws):
         [{"content": "I can't see the reading state right now."}],
         tools=STATUS_TOOLS, answer=boom)
     chat(hub, "did you finish?")
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "desktop offline" in sysmsg
     assert "cannot see the reading state" in sysmsg
 

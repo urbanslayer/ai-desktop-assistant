@@ -14,6 +14,7 @@ from hub.server import create_app
 from hub.tools import registry
 from hub.tools import weather
 from test_hub_tools import ScriptedLLM, call_step
+from conftest import system_text
 
 LONDON_UK = {"id": 2643743, "name": "London", "latitude": 51.50853,
              "longitude": -0.12574, "country": "United Kingdom",
@@ -485,7 +486,7 @@ def test_chat_weather_roundtrip_and_prompt(tmp_path, wx):
     assert client.put("/api/settings", json={"location": SAVED_LONDON}).status_code == 200
     r = client.post("/api/chat", json={"text": "what's the weather like?"})
     assert r.status_code == 200
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "The user lives in London (England, United Kingdom)" in sysmsg
     # the hub pre-fetched weather BEFORE the model: data + instruction are
     # already in the first request (docs/API.md "Weather pre-fetch")
@@ -518,7 +519,7 @@ def test_chat_weather_other_place_and_no_location(tmp_path, wx):
     payload = payload_of([m for m in llm.chat_requests[1]["messages"]
                           if m["role"] == "tool"][0])
     assert payload["place"]["name"] == "Tokyo"   # she can say which place
-    assert "The user lives in" not in llm.chat_requests[0]["messages"][0]["content"]
+    assert "The user lives in" not in system_text(llm.chat_requests[0]["messages"])
     assert "no location set" not in json.dumps(r.json())
 
     # and with no location at all the error reaches the model, not a 500
@@ -536,4 +537,4 @@ def test_chat_env_default_prompt_line(tmp_path, wx):
                               location_defaults={"place": "Gloucester, UK"})
     assert client.post("/api/chat", json={"text": "hi"}).status_code == 200
     assert "The user lives in Gloucester (England, United Kingdom)" in \
-        llm.chat_requests[0]["messages"][0]["content"]
+        system_text(llm.chat_requests[0]["messages"])

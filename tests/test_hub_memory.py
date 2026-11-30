@@ -18,6 +18,7 @@ from hub.server import MEMORY_DEFAULTS, create_app
 from hub.store import SCHEMA_VERSION, Store
 from hub.tools.memory_tools import build_memory_specs
 from test_hub_tools import ScriptedLLM, call_step
+from conftest import system_text
 
 
 def llm_client(tmp_path, steps, tools_defaults=None, memory_defaults=None):
@@ -216,12 +217,12 @@ def test_persona_notes_are_private_until_the_persona_dies(tmp_path):
     r = client.post("/api/chat", json={"text": "what game am I making?", "source": "web",
                                        "persona": other["id"]})
     assert r.status_code == 200 and r.json()["persona"] == other["id"]
-    sys_msg = llm.chat_requests[-1]["messages"][0]["content"]
+    sys_msg = system_text(llm.chat_requests[-1]["messages"])
     assert "Starburst 1200" in sys_msg       # user fact: shared across personas
     assert "koi pond" not in sys_msg         # riko's private note stays private
     # switch back: the note is visible again
     client.post("/api/chat", json={"text": "about the fish?", "source": "web"})
-    assert "koi pond" in llm.chat_requests[-1]["messages"][0]["content"]
+    assert "koi pond" in system_text(llm.chat_requests[-1]["messages"])
     # deleting riko takes her notes, keeps the user facts
     d = client.delete("/api/personas/riko")
     assert d.status_code == 204
@@ -302,7 +303,7 @@ def test_memory_off_removes_block_and_tools(tmp_path):
     req = llm.chat_requests[-1]
     offered = [t["function"]["name"] for t in req.get("tools", [])]
     assert "remember" not in offered
-    assert "What you remember" not in req["messages"][0]["content"]
+    assert "What you remember" not in system_text(req["messages"])
 
 
 # ── the prompt block ────────────────────────────────────────────────────────
@@ -314,7 +315,7 @@ def test_prompt_block_ordering_budget_and_usage(tmp_path):
         client.post("/api/memory", json={"text": f"filler fact number {i} " + "x" * 90})
     client.post("/api/memory", json={"text": "the cat Miso sleeps on the keyboard"})
     client.post("/api/chat", json={"text": "where does the cat sleep?", "source": "web"})
-    sys_msg = llm.chat_requests[-1]["messages"][0]["content"]
+    sys_msg = system_text(llm.chat_requests[-1]["messages"])
     assert "What you remember" in sys_msg
     assert "PINNED: allergic to peanuts" in sys_msg
     lines = [l for l in sys_msg.splitlines() if l.startswith("- ")]
@@ -327,7 +328,7 @@ def test_prompt_block_ordering_budget_and_usage(tmp_path):
     # a tiny budget keeps pinned but shrinks the block
     client.put("/api/settings", json={"memory": {"prompt_budget_tokens": 120}})
     client.post("/api/chat", json={"text": "again", "source": "web"})
-    sys2 = llm.chat_requests[-1]["messages"][0]["content"]
+    sys2 = system_text(llm.chat_requests[-1]["messages"])
     assert "PINNED: allergic to peanuts" in sys2
     assert len([l for l in sys2.splitlines() if l.startswith("- ")]) < len(lines)
 
@@ -335,7 +336,7 @@ def test_prompt_block_ordering_budget_and_usage(tmp_path):
 def test_prompt_block_absent_without_facts(tmp_path):
     client, llm = llm_client(tmp_path, [{"content": "ok"}])
     client.post("/api/chat", json={"text": "hi", "source": "web"})
-    assert "What you remember" not in llm.chat_requests[-1]["messages"][0]["content"]
+    assert "What you remember" not in system_text(llm.chat_requests[-1]["messages"])
 
 
 # ── settings + routes + events ──────────────────────────────────────────────

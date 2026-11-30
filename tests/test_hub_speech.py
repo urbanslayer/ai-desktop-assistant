@@ -17,6 +17,7 @@ from hub.server import create_app
 from hub.speech import LINK_FALLBACK, MAX_SPOKEN_CHARS, SPEECH_RULES_VERSION, speech_text
 from test_hub_brain import FakeHubLLM
 from test_hub_voice import add_persona, fake_breeze, fake_llm, make_client
+from conftest import system_text
 
 CASES = json.loads((Path(__file__).parent / "data" / "speech_cases.json").read_text())
 
@@ -161,7 +162,7 @@ def test_prompt_tells_her_not_to_read_urls(tmp_path, fake_llm):
     client.put("/api/settings", json={"tools": {"enabled": True, "searxng_url":
                                                 "http://127.0.0.1:9"}})
     client.post("/api/chat", json={"text": "hi"})
-    system = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    system = system_text(fake_llm.chat_requests[-1]["messages"])
     assert "never write a URL or website address" in system
     assert "name the site instead" in system
     # the multi-paragraph rule: only the links/sources tail is shown-not-spoken

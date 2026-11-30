@@ -974,3 +974,12 @@ def hub_connected(fake_hub, monkeypatch, tmp_path):
     client = hub_client.connect(make_cfg(fake_hub.url))
     hub_client.note_active(client.state())
     return client
+
+
+def system_text(messages):
+    """All system-message contents joined, in send order. The hub splits the
+    chat prompt into a STABLE system prefix (messages[0]) and a VOLATILE
+    system block after the history (docs/API.md "Prompt cache layout");
+    prompt-content assertions should look at both."""
+    return "\n\n".join(m["content"] for m in messages
+                        if m.get("role") == "system")

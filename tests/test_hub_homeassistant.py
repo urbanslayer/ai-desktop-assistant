@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 from hub import mcpmanager
 from hub.server import create_app
 from test_hub_tools import ScriptedLLM, call_step
+from conftest import system_text
 
 FIXTURE = str(Path(__file__).resolve().parent / "fixtures" / "mcp_ha_server.py")
 READY_DEADLINE_S = 60.0
@@ -368,7 +369,7 @@ def test_preset_connects_prompts_and_labels(tmp_path, monkeypatch):
         assert live["permission"] == "always"   # (risk comes from HA's annotations)
         # the Assist Prompt was fetched on connect and injected into the
         # system prompt, capped
-        system = client._mcp_llm.chat_requests[0]["messages"][0]["content"]
+        system = system_text(client._mcp_llm.chat_requests[0]["messages"])
         assert "Instructions from homeassistant:" in system
         assert "Smart Home MCP" in system               # the instruction text
         assert "END-OF-INSTRUCTIONS" not in system      # capped at 1500 chars
@@ -399,7 +400,7 @@ def test_ha_hint_follows_offered_tools(tmp_path):
         wait_state(client, "ha2", "ready")
         res = client.post("/api/chat", json={"text": "hi"}).json()
         assert res["reply"] == "hi"
-        system = client._mcp_llm.chat_requests[0]["messages"][0]["content"]
+        system = system_text(client._mcp_llm.chat_requests[0]["messages"])
         assert "Instructions from ha2:" in system
         assert HINT_MARKER in system        # Hass tools on offer -> hint
         # hide every HA tool; whoami/GetDateTime remain
@@ -409,7 +410,7 @@ def test_ha_hint_follows_offered_tools(tmp_path):
         wait_state(client, "ha2", "ready")
         res = client.post("/api/chat", json={"text": "hi again"}).json()
         assert res["reply"] == "hi"
-        system = client._mcp_llm.chat_requests[-1]["messages"][0]["content"]
+        system = system_text(client._mcp_llm.chat_requests[-1]["messages"])
         assert "Instructions from ha2:" in system    # prompt still injected
         assert HINT_MARKER not in system             # but no HA tools -> no hint
     finally:
