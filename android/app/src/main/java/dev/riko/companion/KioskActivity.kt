@@ -655,6 +655,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                 threshold = WakeDetector.effectiveThreshold(null, fallback, offset),
                 thresholds = headThresholds,
             )
+            // A7f: every above-threshold score that does NOT fire writes one
+            // rate-limited diag line explaining itself (patience / refractory
+            // / warm-up — the owner's "max 0.70/0.52 but no fire" window).
+            detector.onSuppression = { personaId, score, reason ->
+                dev.riko.companion.core.Diag.event(
+                    "wake",
+                    "fire suppressed: $reason persona=$personaId score=%.2f".format(score),
+                )
+            }
             // A7e: ONE summary line per gated window (max head score vs the
             // threshold in force, whatever the value) so a missed "hey
             // <name>" leaves evidence. The optional WAV store is opt-in
@@ -728,9 +737,14 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     private var wakeChime: android.media.MediaPlayer? = null
 
-    /** "yes?" bubble + short chime + 6 s listen for the actual request. */
+    /** "yes?" bubble + short chime + listen window for the actual request. */
     private fun showYesPrompt() {
-        dev.riko.companion.core.Diag.event("wake", "yes-prompt shown + 6 s listen window")
+        dev.riko.companion.core.Diag.event(
+            "wake",
+            "yes-prompt shown + %.0f s listen window".format(
+                dev.riko.companion.listen.AlwaysListenController.WAKE_LISTEN_WINDOW_MS / 1000.0,
+            ),
+        )
         // UX1: a wake prompt, not reply text — the Speech-bubble switch does
         // not silence it, and the page never shows it (no double bubble).
         showNativeBubble(getString(R.string.wake_yes))
@@ -743,7 +757,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         } catch (e: Exception) {
             android.util.Log.w("Riko", "wake chime: ${e.message}")
         }
-        listen?.allowNextUtterance(6_000)
+        listen?.allowNextUtterance(
+            dev.riko.companion.listen.AlwaysListenController.WAKE_LISTEN_WINDOW_MS,
+        )
     }
 
     private fun wireBottomStrip() {

@@ -72,17 +72,25 @@ class OwwHead private constructor(
  * Detection state machine over per-chunk head scores — the semantics of
  * openWakeWord `Model.predict` (v0.6.0 model.py:280-386) with the
  * docs/ANDROID.md A7 decisions (threshold 0.5 — A7b: per-head thresholds
- * travel with the heads via `wakeword.threshold`; patience 2, refractory 2 s):
+ * travel with the heads via `wakeword.threshold`; refractory 2 s):
  *
  *  - warm-up: raw scores are reported 0.0 while fewer than 5 chunks were
  *    reported (model.py:330-333);
- *  - reported value = raw, then patience (model.py:340-352): the current
- *    chunk is zeroed unless the previous `patience` REPORTED scores were all
- *    >= threshold; reported values (after zeroing) enter the buffer
- *    (model.py:362-363);
+ *  - reported value = raw, then patience: `patience` consecutive raw chunks
+ *    (this one included) must sit >= threshold before a fire. A7f: the
+ *    DEFAULT is 1 (single frame, [DEFAULT_PATIENCE]) — openWakeWord's own
+ *    prediction has no patience, and the hub's per-head thresholds
+ *    (`tools/wakeword/pick_threshold.py`) were evaluated single-frame, so
+ *    A7b's patience 2 silently swallowed every isolated real-speech peak
+ *    (owner: window max 0.70 over threshold 0.52, no fire, docs/ANDROID.md
+ *    A7f). patience > 1 stays available for noisier placements;
+ *  - reported values enter the buffer (model.py:362-363);
  *  - fire = reported >= threshold, suppressed for `refractoryMs` after any
  *    fire of ANY head (the A7 refractory; the reference's debounce_time is
- *    per-label and frame-window based, ours is a wall-clock 2 s window).
+ *    per-label and frame-window based, ours is a wall-clock 2 s window);
+ *  - A7f: every raw score >= threshold that does NOT fire reports itself
+ *    through [onSuppression] (warm-up / patience / refractory), so the
+ *    diag log explains any above-threshold window max.
  *
  * Pure Kotlin: fake score streams drive it in tests. Not thread-safe by
  * design — the riko-oww worker thread owns it via [OwwScorer] (A7c).
@@ -93,7 +101,8 @@ class WakeDetector(
     /** A7b: per-persona thresholds shipped with the heads (wakeword.threshold).
      * A persona missing here falls back to [threshold]. */
     val thresholds: Map<String, Float> = emptyMap(),
-    val patience: Int = 2,
+    /** A7f: 1 = single frame fires (openWakeWord default, [DEFAULT_PATIENCE]). */
+    val patience: Int = DEFAULT_PATIENCE,
     val refractoryMs: Long = 2_000,
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
@@ -105,6 +114,15 @@ class WakeDetector(
     private val states = headPersonaIds.associateWith { HeadState() }
     private var refractoryUntil = 0L
 
+    /**
+     * A7f: called on the scoring thread for every raw score >= threshold
+     * that did not produce a fire: (personaId, rawScore, reason). The shell
+     * wires it to the diag log (`fire suppressed: <reason>`). Rate-limited
+     * inside: at most one report per persona+reason per [refractoryMs].
+     */
+    var onSuppression: ((personaId: String, score: Float, reason: String) -> Unit)? = null
+    private val lastSuppressionAt = HashMap<String, Long>()
+
     /** A7b: effective cutoff for one head. (A7d: public for the diag log line.) */
     fun thresholdFor(personaId: String): Float = thresholds[personaId] ?: threshold
 
@@ -112,6 +130,8 @@ class WakeDetector(
     fun update(raw: Map<String, Float>): String? {
         var fired: String? = null
         var firedScore = 0f
+        // raw >= threshold but reported below it: explain WHY (A7f)
+        val suppressed = ArrayList<Triple<String, Float, String>>()
         for ((personaId, st) in states) {
             val thr = thresholdFor(personaId)
             val score = raw[personaId] ?: 0f
@@ -120,32 +140,65 @@ class WakeDetector(
             if (st.raw.size > REPORT_BUFFER_MAX) st.raw.removeFirst()
             var reported = score
             // model.py:330-333 — the first 5 chunks of a fresh model are 0
-            if (warmUp < 5) reported = 0f
-            // A7 "patience 2": `patience` CONSECUTIVE raw chunks (this one
-            // included) must sit >= threshold before a fire. The reference
-            // reads its post-mask prediction buffer (model.py:340-352),
-            // which cannot bootstrap from its own zeroing; the A7 decision
-            // in docs/ANDROID.md states the documented intent, so raw wins.
+            if (warmUp < WARM_UP_CHUNKS) reported = 0f
+            // patience (A7f: default 1 = off): `patience` CONSECUTIVE raw
+            // chunks (this one included) must sit >= threshold before a
+            // fire. The reference reads its post-mask prediction buffer
+            // (model.py:340-352), which cannot bootstrap from its own
+            // zeroing; the documented intent says raw wins.
             if (reported != 0f && patience > 1) {
                 val recent = lastN(st.raw, patience)
                 if (recent.size < patience || recent.any { it < thr }) reported = 0f
             }
-            if (reported >= thr && reported > firedScore) {
-                fired = personaId
-                firedScore = reported
+            if (reported >= thr) {
+                if (reported > firedScore) {
+                    fired = personaId
+                    firedScore = reported
+                }
+            } else if (score >= thr) {
+                suppressed += Triple(personaId, score, when {
+                    warmUp < WARM_UP_CHUNKS ->
+                        "warm-up ${WARM_UP_CHUNKS - warmUp} chunks left (threshold %.2f)".format(thr)
+                    else ->
+                        "patience $patience: neighbour chunk below %.2f".format(thr)
+                })
             }
         }
-        if (fired == null) return null
+        if (fired == null) {
+            suppressed.forEach { reportSuppressed(it.first, it.second, it.third) }
+            return null
+        }
         val now = nowMs()
-        if (now < refractoryUntil) return null         // A7: 2 s refractory
+        if (now < refractoryUntil) {                         // A7: 2 s refractory
+            reportSuppressed(
+                fired, firedScore,
+                "refractory %d ms left (persona=%s)".format(refractoryUntil - now, fired),
+            )
+            suppressed.forEach { reportSuppressed(it.first, it.second, it.third) }
+            return null
+        }
         refractoryUntil = now + refractoryMs
         return fired
+    }
+
+    private fun reportSuppressed(personaId: String, score: Float, reason: String) {
+        val cb = onSuppression ?: return
+        // rate limit per persona+kind so a long hot utterance cannot flood
+        // the rolling log; the kind = the text up to the first digit/space
+        val kind = reason.takeWhile { it.isLetter() || it == '-' }
+        val key = "$personaId/$kind"
+        val now = nowMs()
+        val last = lastSuppressionAt[key] ?: Long.MIN_VALUE / 2
+        if (now - last < refractoryMs.coerceAtLeast(1_000L)) return
+        lastSuppressionAt[key] = now
+        cb.invoke(personaId, score, reason)
     }
 
     /** after echo-hold / mode swap: fresh warm-up like Model.reset (model.py:226-229) */
     fun reset() {
         states.values.forEach { it.raw.clear() }
         refractoryUntil = 0
+        lastSuppressionAt.clear()
     }
 
     private fun lastN(d: ArrayDeque<Float>, n: Int): List<Float> =
@@ -153,6 +206,20 @@ class WakeDetector(
 
     companion object {
         const val REPORT_BUFFER_MAX = 30               // model.py:198 deque(maxlen=30)
+
+        /** model.py:330-333: chunks of a fresh model that stay reported 0 */
+        const val WARM_UP_CHUNKS = 5
+
+        /**
+         * A7f: default patience = 1 (single frame). openWakeWord's own
+         * `Model.predict` fires on a single chunk crossing the threshold,
+         * and the hub's per-head thresholds were picked single-frame
+         * (`tools/wakeword/pick_threshold.py`) — A7b's patience 2 required
+         * TWO consecutive >= threshold chunks and silently ate isolated
+         * peaks (owner's max 0.70 vs 0.52, no fire, no line). Raise it
+         * only for a demonstrably noisier placement.
+         */
+        const val DEFAULT_PATIENCE = 1
 
         /**
          * A7b: effective cutoff for one head = the hub-supplied per-head
@@ -485,7 +552,14 @@ class WakePipeline(
     override fun reset() {
         gate.reset()
         queue.removeIf { it is FrameJob || it is ArmJob }
+        // A7f: a fire the worker computed but the reader never delivered
+        // (her answer closed the ears first) dies here — say so, so an
+        // above-threshold window max without a fire explains itself.
+        val dropped = pendingFires.size
         pendingFires.clear()
+        if (dropped > 0) {
+            Diag.event("wake", "fire suppressed: hold — $dropped undelivered, echo hold reset")
+        }
         overflowLogged = false
         windowOpen = false                            // A7e: stale window (ResetJob cancels it)
         queue.offer(ResetJob)
