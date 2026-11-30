@@ -520,6 +520,11 @@ open class AvatarPane(
         null
     }
 
+    /** OOM1: hand the server the clip FILE so /audio/ streams it in chunks
+     *  instead of loading a long reply WAV whole into the ~77 MB heap. */
+    override fun audioFile(name: String): File? =
+        File(audioDir, name).takeIf { it.isFile }
+
     override fun settingsJson(): JSONObject = JSONObject()
         .put("bubble_seconds", 8)
         .put("persona_name", personaName)
@@ -536,6 +541,13 @@ open class AvatarPane(
     } catch (e: Exception) {
         null
     }
+
+    /** OOM1: the crash fix — serve the cached VRM as a file so ViewerServer
+     *  streams it to the WebView in 64 KB chunks; the ~60 MB readBytes above
+     *  stays only as the fallback seam and can no longer be reached on this
+     *  path (the file branch wins in the route). */
+    override fun avatarFile(): File? =
+        this@AvatarPane.avatarFile?.takeIf { it.isFile }
 
     override fun onSay(text: String) {
         main.post { bridge.onSayFromPage(text) }

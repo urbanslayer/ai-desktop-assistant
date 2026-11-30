@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -44,6 +45,18 @@ interface ViewerHost {
     /** The ACTIVE persona's avatar bytes (null → 503, the page retries). */
     fun avatarBytes(): ByteArray?
 
+    /**
+     * OOM1 (Echo Show 5, ~77 MB heap): the active avatar as a cached FILE —
+     * when non-null the server streams it to the socket in fixed chunks
+     * instead of ever materialising the whole VRM (a ~60 MB `readBytes`
+     * killed the app). Takes precedence over [avatarBytes].
+     */
+    fun avatarFile(): File? = null
+
+    /** OOM1: a staged reply clip as a file on disk — streamed when non-null,
+     *  [readAudio] stays the fallback. */
+    fun audioFile(name: String): File? = null
+
     /** The page's chat input box: POST /say {text}. */
     fun onSay(text: String)
 
@@ -81,6 +94,11 @@ class ViewerServer(private val host: ViewerHost) {
 
     @Volatile
     private var lastReadyNs = 0L
+
+    /** Test seam (OOM1 streaming test): the largest single body chunk any
+     *  file route wrote to a socket — must stay at [STREAM_CHUNK] size. */
+    @Volatile
+    internal var maxChunkWritten = 0
 
     // ── clip end-to-end report (docs/READ_ALOUD.md: ended/error/stopped) ──
     private var currentClipUrl: String? = null
@@ -291,12 +309,19 @@ class ViewerServer(private val host: ViewerHost) {
                 path == "/settings" ->
                     send(out, 200, "application/json", host.settingsJson().toString().toByteArray(), cookie)
                 path == "/avatar.vrm" -> {
-                    val bytes = host.avatarBytes()
-                    if (bytes == null) {
-                        send(out, 503, "application/json",
-                            """{"error":"no avatar cached yet"}""".toByteArray(), cookie)
+                    // OOM1: stream the cached file in chunks; a ~60 MB VRM
+                    // must never enter a byte array on this 1 GB target.
+                    val f = host.avatarFile()?.takeIf { it.isFile }
+                    if (f != null) {
+                        sendFile(out, 200, "model/gltf-binary", f, cookie)
                     } else {
-                        send(out, 200, "model/gltf-binary", bytes, cookie)
+                        val bytes = host.avatarBytes()
+                        if (bytes == null) {
+                            send(out, 503, "application/json",
+                                """{"error":"no avatar cached yet"}""".toByteArray(), cookie)
+                        } else {
+                            send(out, 200, "model/gltf-binary", bytes, cookie)
+                        }
                     }
                 }
                 path == "/animations.json" || path == "/custom-animations.json" ->
@@ -309,9 +334,15 @@ class ViewerServer(private val host: ViewerHost) {
                     send(out, 404, "application/json", "{}".toByteArray(), cookie)
                 path.startsWith("/audio/") -> {
                     val name = path.substringAfterLast('/')
-                    val bytes = if (NAME_OK.matches(name)) host.readAudio(name) else null
-                    if (bytes == null) send(out, 404, "text/plain", "not found".toByteArray(), cookie)
-                    else send(out, 200, "audio/wav", bytes, cookie)
+                    val ok = NAME_OK.matches(name)
+                    val f = if (ok) host.audioFile(name)?.takeIf { it.isFile } else null
+                    if (f != null) {
+                        sendFile(out, 200, "audio/wav", f, cookie) // OOM1: streamed
+                    } else {
+                        val bytes = if (ok) host.readAudio(name) else null
+                        if (bytes == null) send(out, 404, "text/plain", "not found".toByteArray(), cookie)
+                        else send(out, 200, "audio/wav", bytes, cookie)
+                    }
                 }
                 else -> {
                     val p = when (val raw = path.removePrefix("/")) {
@@ -377,24 +408,65 @@ class ViewerServer(private val host: ViewerHost) {
         setCookie: String? = null,
         log: Boolean = true,
     ) {
-        val reason = when (status) {
-            200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"
-            404 -> "Not Found"; 405 -> "Method Not Allowed"; 415 -> "Unsupported Media Type"
-            500 -> "Internal Server Error"; 503 -> "Service Unavailable"; else -> "OK"
-        }
-        val sb = StringBuilder("HTTP/1.1 $status $reason\r\n")
-        sb.append("Content-Type: $contentType\r\n")
-        sb.append("Content-Length: ${body.size}\r\n")
-        sb.append("Cache-Control: no-store\r\n")
-        if (setCookie != null) sb.append("Set-Cookie: $setCookie\r\n")
-        sb.append("\r\n")
+        val sb = headerBlock(status, contentType, body.size.toLong(), setCookie)
         out.write(sb.toString().toByteArray())
         out.write(body)
         if (log) dbg("→ $status ${contentType.substringBefore(';')} ${body.size}B")
     }
 
+    /**
+     * OOM1: same headers as [send] (Content-Length from `File.length()`), but
+     * the body streams from disk in [STREAM_CHUNK] chunks — a ~60 MB VRM
+     * never enters a byte array, only the 64 KB buffer does.
+     */
+    private fun sendFile(
+        out: OutputStream,
+        status: Int,
+        contentType: String,
+        file: File,
+        setCookie: String? = null,
+    ) {
+        val len = file.length()
+        val sb = headerBlock(status, contentType, len, setCookie)
+        out.write(sb.toString().toByteArray())
+        val buf = ByteArray(STREAM_CHUNK)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                if (n > maxChunkWritten) maxChunkWritten = n
+                out.write(buf, 0, n)
+            }
+        }
+        dbg("→ $status ${contentType.substringBefore(';')} ${len}B streamed")
+    }
+
+    private fun headerBlock(
+        status: Int,
+        contentType: String,
+        contentLength: Long,
+        setCookie: String?,
+    ): StringBuilder {
+        val sb = StringBuilder("HTTP/1.1 $status ${reasonFor(status)}\r\n")
+        sb.append("Content-Type: $contentType\r\n")
+        sb.append("Content-Length: $contentLength\r\n")
+        sb.append("Cache-Control: no-store\r\n")
+        if (setCookie != null) sb.append("Set-Cookie: $setCookie\r\n")
+        sb.append("\r\n")
+        return sb
+    }
+
+    private fun reasonFor(status: Int): String = when (status) {
+        200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"
+        404 -> "Not Found"; 405 -> "Method Not Allowed"; 415 -> "Unsupported Media Type"
+        500 -> "Internal Server Error"; 503 -> "Service Unavailable"; else -> "OK"
+    }
+
     companion object {
         private val NAME_OK = Regex("[A-Za-z0-9._-]+")
+
+        /** OOM1: fixed copy buffer for streamed file bodies. */
+        internal const val STREAM_CHUNK = 64 * 1024
 
         fun mimeFor(path: String): String = when (path.substringAfterLast('.', "")) {
             "html" -> "text/html; charset=utf-8"

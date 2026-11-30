@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -266,5 +267,100 @@ class ViewerServerTest {
         assertEquals(200, req("POST", "/done", "nonsense", json = true, cookie = "rtk=${server.token}").first)
         player.join(5_000)
         assertEquals("ended", report) // viewer.py tolerance: no body = plain 'ended'
+    }
+
+    // ── OOM1: file routes stream, never materialise ───────────
+
+    /** Host that exposes its payloads only as FILES (the AvatarPane shape);
+     *  the ByteArray seams count calls so a read there fails the test. */
+    private class FileHost : ViewerHost {
+        var avatar: File? = null
+        var clipName: String? = null
+        var clip: File? = null
+        var avatarBytesCalls = 0
+        var readAudioCalls = 0
+        override fun readStatic(path: String) = null
+        override fun readAudio(name: String): ByteArray? { readAudioCalls++; return null }
+        override fun settingsJson() = JSONObject()
+        override fun avatarBytes(): ByteArray? { avatarBytesCalls++; return null }
+        override fun avatarFile() = avatar
+        override fun audioFile(name: String) = clip.takeIf { name == clipName }
+        override fun onSay(text: String) {}
+        override fun onControl(cmd: String, body: JSONObject) = null
+        override fun onPagePoll(ready: Boolean) {}
+        override fun onClipDone(reason: String, clip: String?) {}
+    }
+
+    private fun patternFile(name: String, sizeMb: Int): File {
+        // byte at offset i = (i / 1MB) % 251 — cheap to write, cheap to verify
+        val f = File.createTempFile(name, ".bin")
+        f.deleteOnExit()
+        f.outputStream().use { o ->
+            for (b in 0 until sizeMb) o.write(ByteArray(1024 * 1024) { (b % 251).toByte() })
+        }
+        return f
+    }
+
+    private fun expectPattern(bytes: ByteArray, sizeMb: Int) {
+        assertEquals(sizeMb.toLong() * 1024 * 1024, bytes.size.toLong())
+        for (i in bytes.indices step 4093) // stride sweep across the body
+            assertEquals("byte $i differs", (i / (1024 * 1024) % 251).toByte(), bytes[i])
+        for (b in 1 until sizeMb) { // exact block boundaries
+            val edge = b * 1024 * 1024
+            assertEquals("byte @boundary-1 differs", ((b - 1) % 251).toByte(), bytes[edge - 1])
+            assertEquals("byte @boundary differs", (b % 251).toByte(), bytes[edge])
+        }
+        assertEquals("last byte differs", ((sizeMb - 1) % 251).toByte(), bytes[bytes.size - 1])
+    }
+
+    @Test
+    fun avatarVrmIsStreamedInChunksNeverMaterialised() {
+        val big = patternFile("big-avatar", 20) // OOM1 repro: 20 MB VRM
+        val fHost = FileHost().apply { avatar = big }
+        val streamServer = ViewerServer(fHost).apply { start() }
+        try {
+            val conn = URL("http://127.0.0.1:${streamServer.port}/avatar.vrm?t=${streamServer.token}")
+                .openConnection() as HttpURLConnection
+            conn.connectTimeout = 5_000
+            conn.readTimeout = 30_000
+            assertEquals(200, conn.responseCode)
+            assertEquals("model/gltf-binary", conn.contentType)
+            assertEquals("no-store", conn.getHeaderField("Cache-Control"))
+            assertEquals(big.length().toString(), conn.getHeaderField("Content-Length"))
+            expectPattern(conn.inputStream.use { it.readBytes() }, 20)
+            // the route used the chunked InputStream copy, not avatarBytes():
+            assertEquals("avatarBytes() must not be called when the file seam answers",
+                0, fHost.avatarBytesCalls)
+            assertTrue("no chunk bigger than the stream buffer",
+                streamServer.maxChunkWritten in 1..ViewerServer.STREAM_CHUNK)
+            assertTrue("no allocation of file size happened on the server",
+                streamServer.maxChunkWritten < big.length().toInt())
+        } finally {
+            streamServer.stop()
+            big.delete()
+        }
+    }
+
+    @Test
+    fun audioClipsAreStreamedTooAndMissingNamesStill404() {
+        val clipFile = patternFile("clip", 1)
+        val fHost = FileHost().apply { clipName = "clip-1.wav"; clip = clipFile }
+        val streamServer = ViewerServer(fHost).apply { start() }
+        try {
+            val conn = URL("http://127.0.0.1:${streamServer.port}/audio/clip-1.wav?t=${streamServer.token}")
+                .openConnection() as HttpURLConnection
+            assertEquals(200, conn.responseCode)
+            assertEquals("audio/wav", conn.contentType)
+            expectPattern(conn.inputStream.use { it.readBytes() }, 1)
+            assertEquals("readAudio() must not be called when the file seam answers",
+                0, fHost.readAudioCalls)
+            assertTrue(streamServer.maxChunkWritten in 1..ViewerServer.STREAM_CHUNK)
+            val miss = URL("http://127.0.0.1:${streamServer.port}/audio/missing.wav?t=${streamServer.token}")
+                .openConnection() as HttpURLConnection
+            assertEquals(404, miss.responseCode)
+        } finally {
+            streamServer.stop()
+            clipFile.delete()
+        }
     }
 }
