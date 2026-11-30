@@ -1430,9 +1430,13 @@ class Store:
                 return None
             if cols:
                 sets = ", ".join(f"{k}=?" for k in cols)
+                params = [*cols.values(), now_iso(), episode_id]
+                if "title" in cols or "summary" in cols:
+                    # an edit (owner or summariser) invalidates the vector
+                    sets += ", embedding=NULL, embed_model=''"
                 self.db.execute(
                     f"UPDATE episodes SET {sets}, updated_at=? WHERE id=?",
-                    [*cols.values(), now_iso(), episode_id])
+                    params)
             self.db.commit()
         return self.get_episode(episode_id)
 

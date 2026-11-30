@@ -23,6 +23,9 @@ MAX_REFLECT_FACTS = 5
 
 _FENCE = re.compile(r"```(?:json)?\s*|\s*```")
 _TITLE_PREFIX = re.compile(r"^\s*title\s*[:\-]\s*", re.IGNORECASE)
+_ONE_LINE = re.compile(
+    r"^\s*title\s*[:\-]\s*(.+?)\s*[—–]\s*summary\s*[:\-]\s*(.+)$",
+    re.IGNORECASE)
 _SUMMARY_PREFIX = re.compile(r"^\s*summary\s*[:\-]\s*", re.IGNORECASE)
 
 
@@ -114,6 +117,9 @@ def parse_summary_reply(text: str) -> tuple[str, str]:
     bare paragraph -> empty title). Returns (title, summary)."""
     title, summary = "", ""
     body = _FENCE.sub("", str(text or "")).strip()
+    m = _ONE_LINE.match(body)                # 'Title: X — Summary: Y' inline
+    if m:
+        return m.group(1).strip()[:120], m.group(2).strip()
     for line in body.splitlines():
         line = line.strip()
         if not line:

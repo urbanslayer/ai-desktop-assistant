@@ -337,16 +337,19 @@ class MemoryWorker:
 
     # ── LLM plumbing ────────────────────────────────────────────────────
     def _polite_wait(self) -> bool:
-        """Gate one LLM call: pause while a chat turn runs and keep
-        min_llm_gap_s between calls. Returns False when stop was requested."""
+        """Gate one LLM call: never start one while a chat turn runs (the
+        tick retries later) and keep min_llm_gap_s between calls. Returns
+        False when this call should be skipped or stop was requested."""
+        if self._stop.is_set():
+            return False
+        try:
+            if self.is_turn_active():
+                return False
+        except Exception:
+            pass
         while not self._stop.is_set():
-            busy = False
-            try:
-                busy = bool(self.is_turn_active())
-            except Exception:
-                pass
             wait = (time.monotonic() - self._last_llm) < self.min_llm_gap_s
-            if not busy and not wait:
+            if not wait:
                 return True
             self.sleep(min(0.2, max(0.01, self.min_llm_gap_s)))
         return False
