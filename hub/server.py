@@ -39,6 +39,9 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import intents as _intents
     from . import memory as _memory
     from . import motion_client as _motion
+    from . import recall as _recall
+    from .embed import EmbedderHolder, pack_vec as _pack_vec
+    from .memory_worker import MemoryWorker
     from . import reading as _reading
     from . import speech as _speech
     from . import touch as _touch
@@ -72,6 +75,9 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import intents as _intents  # type: ignore[no-redef]
     import memory as _memory  # type: ignore[no-redef]
     import motion_client as _motion  # type: ignore[no-redef]
+    import recall as _recall  # type: ignore[no-redef]
+    from embed import EmbedderHolder, pack_vec as _pack_vec  # type: ignore[no-redef]
+    from memory_worker import MemoryWorker  # type: ignore[no-redef]
     import reading as _reading  # type: ignore[no-redef]
     import speech as _speech  # type: ignore[no-redef]
     import touch as _touch  # type: ignore[no-redef]
@@ -154,10 +160,23 @@ LOCATION_PLACE_KEYS = ("name", "latitude", "longitude", "timezone",
 
 # Long-term memory settings (docs/WALK_MEMORY.md M). No env defaults: the
 # block is exactly the built-in defaults plus what the owner saved.
+# Round M2 (docs/CONVERSATION_MEMORY.md) adds the recent-window / episode /
+# recall knobs. recent_messages caps at llm.max_history (the owner's saved
+# max_history stays as the overall ceiling); episode_gap_minutes closes an
+# episode after that quiet time; recall_budget_tokens caps the volatile
+# "what you remember" block; summaries/reflect toggle the background
+# summariser and fact extraction; embedder names the CPU embedding model
+# ("" = the baked-in default, "none"/"off" = FTS + recency recall only).
 MEMORY_DEFAULTS = {
     "enabled": True,             # off = no prompt block, no memory tools
-    "prompt_budget_tokens": 600,  # cap for the "What you remember" block
+    "prompt_budget_tokens": 600,  # cap for the pinned facts in the prefix
     "auto_remember": True,       # false = only remember when explicitly asked
+    "recent_messages": 16,       # verbatim window (min with llm.max_history)
+    "episode_gap_minutes": 30,   # quiet time that closes an episode
+    "recall_budget_tokens": 1500,
+    "summaries": True,
+    "reflect": True,
+    "embedder": "",              # "" = default bge-small-en-v1.5
 }
 
 # Timer settings (docs/TIMERS.md "Reviewer additions"). Blank = default:
@@ -324,6 +343,7 @@ def create_app(data_dir, api_key: str | None = None,
                tts_defaults: dict | None = None,
                tools_defaults: dict | None = None,
                memory_defaults: dict | None = None,
+               embedder=None,
                mcp_defaults: dict | None = None,
                timers_defaults: dict | None = None,
                location_defaults: dict | None = None,
@@ -514,9 +534,14 @@ def create_app(data_dir, api_key: str | None = None,
         saved = store.get_json("memory", {})
         return dict(saved) if isinstance(saved, dict) else {}
 
+    # settings keys vs worker-thread controls: tick_s/worker_start in
+    # memory_defaults are create_app plumbing, never settings content
+    _MEM_CONTROL_KEYS = ("tick_s", "worker_start")
+
     def default_memory() -> dict:
         merged = dict(MEMORY_DEFAULTS)
-        merged.update(memory_defaults)
+        merged.update({k: v for k, v in memory_defaults.items()
+                       if k not in _MEM_CONTROL_KEYS})
         merged["enabled"] = bool(merged.get("enabled"))
         merged["auto_remember"] = bool(merged.get("auto_remember", True))
         return merged
@@ -525,6 +550,60 @@ def create_app(data_dir, api_key: str | None = None,
         merged = default_memory()
         merged.update(stored_memory())
         return merged
+
+    # ── round M2 memory machinery (docs/CONVERSATION_MEMORY.md) ─────────
+    # One embedder holder + one worker PER APP instance — never
+    # process-global: tests build many apps, and a boot thread outliving
+    # the app caused a flake once. The worker thread only starts when the
+    # caller opts in (main() passes memory_defaults={"worker_start": True}
+    # or tick_s); tests drive memory_worker.tick() directly. The holder
+    # loads the model lazily in the background, so startup and chat turns
+    # never block on it; until it is ready recall degrades to FTS5 only.
+    # `embedder=` injects a fake embedder in tests.
+    embed_holder = EmbedderHolder(embedder=embedder)
+    llm_busy_count = [0]
+    llm_busy_guard = threading.Lock()
+
+    class _LlmBusy:
+        """Hold while an interactive LLM call runs; the memory worker
+        pauses (and space its calls) so background work never competes with
+        a real chat turn for the shared model."""
+
+        def __enter__(self):
+            with llm_busy_guard:
+                llm_busy_count[0] += 1
+
+        def __exit__(self, *exc):
+            with llm_busy_guard:
+                llm_busy_count[0] -= 1
+            return False
+
+    def llm_busy() -> _LlmBusy:
+        return _LlmBusy()
+
+    def embedder_enabled() -> bool:
+        return str(memory_settings().get("embedder") or "").strip().lower() \
+            not in ("none", "off")
+
+    def embed_fact_now(fact_id, text):
+        """Embed a freshly written fact right away (contract); the worker's
+        stale-vector sweep covers everything this misses (model off, batch
+        imports, restarts)."""
+        if not embedder_enabled():
+            return
+        vec = embed_holder.embed_one(str(text or ""))
+        if vec is not None and fact_id is not None:
+            store.set_embedding("facts", int(fact_id), _pack_vec(vec),
+                                embed_holder.model)
+
+    memory_worker = MemoryWorker(
+        store, events,
+        get_llm=llm_settings, get_mem=memory_settings,
+        embedder=embed_holder,
+        is_turn_active=lambda: llm_busy_count[0] > 0,
+        tick_s=float(memory_defaults.get("tick_s") or 2.0))
+    app.state.memory_worker = memory_worker
+    app.state.embed_holder = embed_holder
 
     # ── timer settings (docs/TIMERS.md "Reviewer additions") ────────────
     # blank = default semantics: allow_chaining defaults False, so fired
@@ -1787,7 +1866,8 @@ def create_app(data_dir, api_key: str | None = None,
             if mem_cfg.get("enabled"):
                 hub_specs += build_memory_specs(
                     store, events, pid, memory_writes,
-                    auto_remember=bool(mem_cfg.get("auto_remember", True)))
+                    auto_remember=bool(mem_cfg.get("auto_remember", True)),
+                    embed=embed_fact_now)
             # timers round (docs/TIMERS.md H): timer / list_timers /
             # cancel_timer, same per-turn build as the memory tools.
             # timer_capture is filled in once the turn's offered tool ids
@@ -1928,17 +2008,21 @@ def create_app(data_dir, api_key: str | None = None,
         if voice_flag:  # speech-recognised turn: never comment on misheard names
             system += "\n\n" + voice_prompt(
                 [p["name"] for p in store.list_personas()])
-        # memory round: the "What you remember" block goes in even when the
-        # tool loop is off (facts stay useful as notes); the memory tools
-        # themselves only exist while tools are on.
+        # memory round M2 (docs/CONVERSATION_MEMORY.md): the STABLE half of
+        # memory — pinned facts + the memory instruction — stays in the
+        # system prefix; query-relevant facts and past-episode lines reach
+        # the turn through the volatile recall block assembled at the
+        # request-builder seam below (so the cached prefix does not move
+        # when the owner's question changes). Block is present even when
+        # the tool loop is off (facts stay useful as notes); the memory
+        # tools themselves only exist while tools are on.
         memory_facts: list = []
         if mem_cfg.get("enabled"):
-            ordered_facts = _memory.gather_facts(store, text, pid)
-            block, memory_facts = _memory.build_memory_block(
-                ordered_facts,
+            block, memory_facts = _recall.pinned_prefix_block(
+                store, pid,
                 bool(mem_cfg.get("auto_remember", True)),
                 any(s.name == "remember" for s in specs),
-                int(mem_cfg.get("prompt_budget_tokens") or 600))
+                budget_tokens=int(mem_cfg.get("prompt_budget_tokens") or 600))
             if block:
                 system += "\n\n" + block
                 store.touch_facts([f["id"] for f in memory_facts])
@@ -2313,9 +2397,27 @@ def create_app(data_dir, api_key: str | None = None,
                         reading_truth = (str(latest.get("status") or "")
                                          .strip().lower() or None)
 
+        # ── round M2 request-builder seam (docs/CONVERSATION_MEMORY.md) ──
+        # THE one place the chat request touches long-term memory:
+        # build_turn_memory decides the verbatim recent window
+        # (min(memory.recent_messages, llm.max_history)), fronts the open
+        # episode's rolling summary + uncovered spill, and returns the
+        # volatile recall block. Order sent: system prefix (cacheable,
+        # byte-identical between turns) -> summary+window -> recall ->
+        # newest user message. The sibling lat1 round owns any reordering
+        # of the other volatile parts — nothing else here moves.
+        turn_mem = _recall.build_turn_memory(
+            store, embed_holder, persona_id=pid, text=text,
+            mem_cfg=mem_cfg, max_history=max_history, history=history,
+            auto_remember=bool(mem_cfg.get("auto_remember", True)),
+            tools_offered=any(s.name == "remember" for s in specs))
         messages = ([{"role": "system", "content": system}]
-                    + [{"role": m["role"], "content": m["content"]} for m in history]
+                    + turn_mem["window_messages"]
+                    + ([{"role": "system", "content": turn_mem["recall_block"]}]
+                       if turn_mem["recall_block"] else [])
                     + [{"role": "user", "content": text}])
+        if turn_mem["used_fact_ids"]:
+            store.touch_facts(turn_mem["used_fact_ids"])
 
         # retry-after-failure detection (docs/API.md "Retry-after-failure
         # replay"): the last assistant turn of this persona chat has a
@@ -2467,7 +2569,10 @@ def create_app(data_dir, api_key: str | None = None,
                 log.info("[turn] retry-after-failure persona=%s tool=%s "
                          "ok=%s ms=%d", pid, r_spec.name, not r_error, ms)
         try:
-            out = run_turn(brain, settings, tools_cfg, specs, messages, ctx)
+            # round M2: the memory worker pauses while this turn's LLM
+            # calls run (docs/CONVERSATION_MEMORY.md politeness rule)
+            with llm_busy():
+                out = run_turn(brain, settings, tools_cfg, specs, messages, ctx)
         except Exception as e:
             return ("err", 502, f"{type(e).__name__}: {e}")
 
@@ -2602,8 +2707,9 @@ def create_app(data_dir, api_key: str | None = None,
                 {"role": "assistant", "content": out["text"]},
                 {"role": "system", "content": guard_nudge}]
             try:
-                retry_out = run_turn(brain, settings, tools_cfg, specs,
-                                     retry_msgs, ctx)
+                with llm_busy():
+                    retry_out = run_turn(brain, settings, tools_cfg, specs,
+                                         retry_msgs, ctx)
             except Exception as e:
                 log.info("[turn] nudge retry failed persona=%s: %s", pid, e)
                 retry_out = None
@@ -3355,6 +3461,27 @@ def create_app(data_dir, api_key: str | None = None,
                     return err(422, "memory.prompt_budget_tokens must be "
                                     "an integer between 100 and 4000")
                 saved_mem["prompt_budget_tokens"] = int(raw)
+            # round M2 knobs (docs/CONVERSATION_MEMORY.md): same blank/bool/
+            # int discipline as above; blank embedder = server default,
+            # "none"/"off" = keyword recall only.
+            for key in ("summaries", "reflect"):
+                if key in mem:
+                    if not isinstance(mem[key], bool):
+                        return err(422, f"memory.{key} must be a boolean")
+                    saved_mem[key] = mem[key]
+            for key, lo, hi in (("recent_messages", 4, 100),
+                                ("episode_gap_minutes", 5, 24 * 60),
+                                ("recall_budget_tokens", 100, 4000)):
+                if key in mem:
+                    raw = mem[key]
+                    if isinstance(raw, bool) or not isinstance(raw, (int, float)) \
+                            or not lo <= int(raw) <= hi:
+                        return err(422, f"memory.{key} must be an integer "
+                                        f"between {lo} and {hi}")
+                    saved_mem[key] = int(raw)
+            if "embedder" in mem:
+                val = str(mem["embedder"] or "").strip()
+                saved_mem["embedder"] = val[:60]
             store.set_json("memory", saved_mem)
         if "timers" in body:
             tmr = body["timers"]
@@ -4504,6 +4631,99 @@ def create_app(data_dir, api_key: str | None = None,
         facts, total = store.list_facts(scopes=scopes, limit=limit, offset=offset)
         return {"facts": facts, "total": total}
 
+    # ── round M2: episodes + worker status (docs/CONVERSATION_MEMORY.md) ──
+    @app.get("/api/memory/status")
+    def get_memory_status():
+        """Worker/episode/backfill/embedder snapshot for the web Memory
+        tab. No secrets: model names only."""
+        st = memory_worker.status()
+        emb = embed_holder.status()
+        emb["enabled"] = embedder_enabled()
+        st["embedder"] = emb
+        return st
+
+    @app.get("/api/memory/episodes")
+    def get_memory_episodes(persona: str = "", limit: int = 30, offset: int = 0):
+        """Episode list, newest first (title/summary/status per row)."""
+        limit = max(1, min(200, limit))
+        offset = max(0, offset)
+        if persona and not store.persona_exists(persona):
+            return err(422, f"no persona '{persona}'")
+        eps, total = store.list_episodes(persona or None, limit=limit,
+                                         offset=offset)
+        return {"episodes": eps, "total": total}
+
+    @app.get("/api/memory/episodes/{episode_id}")
+    def get_memory_episode(episode_id: int):
+        ep = store.get_episode(episode_id)
+        if ep is None:
+            return err(404, "episode not found")
+        return ep
+
+    @app.post("/api/chat/debug-prompt")
+    async def chat_debug_prompt(request: Request):
+        """Token breakdown of the chat request a turn WOULD send (round M2
+        debugging): system prefix / rolling summary / recent window /
+        recall block / newest user message. The prefix approximates the
+        full system prompt (persona prompt + pinned memory block — the
+        per-turn body/tools/weather hints are not replayed here); the M2
+        parts (window size, summary, recall) are the real built ones."""
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object")
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return err(422, "text is required")
+        pid = str(body.get("persona") or "") or store.active()
+        persona = store.get_persona(pid)
+        if persona is None:
+            return err(404, f"no persona '{pid}'")
+        settings = llm_settings()
+        mem_cfg = memory_settings()
+        max_history = int(settings.get("max_history") or 40)
+        history = store.recent_messages(pid, max_history)
+        turn_mem = _recall.build_turn_memory(
+            store, embed_holder, persona_id=pid, text=text,
+            mem_cfg=mem_cfg, max_history=max_history, history=history,
+            auto_remember=bool(mem_cfg.get("auto_remember", True)),
+            tools_offered=False)
+        prefix = str(persona.get("system_prompt") or "")
+        pinned_block, _kept = _recall.pinned_prefix_block(
+            store, pid, bool(mem_cfg.get("auto_remember", True)), False,
+            budget_tokens=int(mem_cfg.get("prompt_budget_tokens") or 600))
+        if pinned_block:
+            prefix += "\n\n" + pinned_block
+        summary_tokens = window_tokens = 0
+        window_n = 0
+        for m in turn_mem["window_messages"]:
+            cost = _memory.est_tokens(m["content"]) + 4
+            if m["role"] == "system":
+                summary_tokens += cost
+            else:
+                window_tokens += cost
+                window_n += 1
+        est = _memory.est_tokens
+        return {
+            "persona": pid,
+            "window_size": turn_mem["window_size"],
+            "max_history": max_history,
+            "sections": {
+                "prefix_tokens": est(prefix) + 4,
+                "summary_tokens": summary_tokens,
+                "window_tokens": window_tokens,
+                "recall_tokens": (est(turn_mem["recall_block"]) + 4
+                                  if turn_mem["recall_block"] else 0),
+                "user_tokens": est(text) + 4,
+            },
+            "window_messages": window_n,
+            "recall_used_fact_ids": turn_mem["used_fact_ids"],
+            "recall_used_episode_ids": turn_mem["used_episode_ids"],
+            "recall_preview": turn_mem["recall_block"][:800],
+        }
+
     @app.get("/api/memory/export")
     def get_memory_export():
         return {"version": 1, "exported_at": now_iso(),
@@ -5099,6 +5319,15 @@ def create_app(data_dir, api_key: str | None = None,
     if timers_defaults.get("start") or timers_defaults.get("poll_s") is not None:
         timer_scheduler.start()
 
+    # ── memory worker (round M2, docs/CONVERSATION_MEMORY.md) ───────────
+    # Same thread discipline as the timer scheduler: main() opts in with
+    # memory_defaults={"worker_start": True}; test apps drive
+    # memory_worker.tick() directly so no daemon thread outlives a test
+    # (that exact pattern caused a flake once).
+    if memory_defaults.get("worker_start") \
+            or memory_defaults.get("tick_s") is not None:
+        memory_worker.start()
+
     # ── spotify now_playing poller (music phase 1) ──────────────────────
     # Daemon thread like the timer scheduler: FAST polls GET /me/player
     # ≤ every 5 s WHILE PLAYING, keeps the slow interest-gated idle watch
@@ -5126,6 +5355,10 @@ def create_app(data_dir, api_key: str | None = None,
     @app.on_event("shutdown")
     async def _timers_shutdown():
         timer_scheduler.stop()
+
+    @app.on_event("shutdown")
+    async def _memory_shutdown():
+        memory_worker.stop()
 
     @app.on_event("shutdown")
     async def _spotify_shutdown():
@@ -5206,6 +5439,9 @@ def main():
                          motion_defaults["url"], motion_defaults["key"]),
                      llm_defaults=llm_defaults, tts_defaults=tts_defaults,
                      tools_defaults=tools_defaults, mcp_defaults=mcp_defaults,
+                     # real hub: the M2 memory worker thread runs (tests
+                     # never get it unless they opt in, docs/CONVERSATION_MEMORY.md)
+                     memory_defaults={"worker_start": True},
                      location_defaults=location_defaults,
                      timers_defaults={"poll_s": os.getenv("RIKO_TIMER_POLL_S", "1"),
                                       "allow_chaining": os.getenv(
