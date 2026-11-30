@@ -15,8 +15,12 @@ FTS5 keyword + small recency and use bonuses; pinned facts are NOT here
 """
 from __future__ import annotations
 
-from . import episodes as _ep
-from . import memory as _mem
+try:  # package import (repo root: `from hub.recall import ...`)
+    from . import episodes as _ep
+    from . import memory as _mem
+except (ImportError, SystemError):  # standalone: hub/ is on sys.path (Docker: /app)
+    import episodes as _ep  # type: ignore[no-redef]
+    import memory as _mem  # type: ignore[no-redef]
 
 # hybrid score weights (semantic cosine in 0..1 dominates; keyword match is
 # a strong hint; recency/use only break ties)
@@ -41,7 +45,10 @@ def hybrid_rank(query_vec, rows, fts_ids: set[int], now) -> list[dict]:
         vecs = [r["embedding"] for r in rows if r.get("embedding")]
         ids = [r["id"] for r in rows if r.get("embedding")]
         if vecs:
-            from .embed import cosine_matrix
+            try:
+                from .embed import cosine_matrix
+            except (ImportError, SystemError):  # standalone: `import embed`
+                from embed import cosine_matrix  # type: ignore[no-redef]
             for i, s in zip(ids, cosine_matrix(query_vec, vecs)):
                 sem[i] = max(0.0, s)
     out = []
@@ -105,7 +112,10 @@ def _vec_of(row, model: str = "") -> list[float] | None:
     blob = row.get("embedding")
     if not blob:
         return None
-    from .embed import unpack_vec
+    try:
+        from .embed import unpack_vec
+    except (ImportError, SystemError):  # standalone: `import embed`
+        from embed import unpack_vec  # type: ignore[no-redef]
     vec = unpack_vec(blob)
     return vec or None
 
