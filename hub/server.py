@@ -2877,17 +2877,21 @@ def create_app(data_dir, api_key: str | None = None,
             last = prewarm_state["last_started"].get(pid, 0.0)
             if (pid in prewarm_state["inflight"]
                     or (now - last) < PREWARM_DEBOUNCE_S):
+                print(f"[prewarm] persona={pid} reason={reason} skipped: "
+                      f"debounced ({round(now - last, 1)}s ago)", flush=True)
                 return {"status": "skipped", "reason": "debounced",
                         "seconds_since_last": round(now - last, 1)}
             if persona_lock_for(pid).locked():
+                print(f"[prewarm] persona={pid} reason={reason} skipped: "
+                      f"chat-in-flight", flush=True)
                 return {"status": "skipped", "reason": "chat-in-flight"}
             prewarm_state["inflight"].add(pid)
             prewarm_state["last_started"][pid] = now
         try:
             built = build_prefix_payload(pid, source)
             if built is None:
-                log.info("[prewarm] persona=%s reason=%s skipped: chat "
-                         "disabled or persona gone", pid, reason)
+                print(f"[prewarm] persona={pid} reason={reason} skipped: "
+                      f"chat disabled or persona gone", flush=True)
                 return {"status": "skipped", "reason": "chat-disabled"}
             messages, tools, offered = built
             t0 = time.monotonic()
@@ -2895,14 +2899,15 @@ def create_app(data_dir, api_key: str | None = None,
                 res = brain.prewarm(llm_settings(), messages, tools=tools,
                                     label=f"riko-prewarm-{pid}")
             except Exception as exc:  # noqa: BLE001 — a warm never fails
-                log.warning("[prewarm] persona=%s reason=%s failed: %s",
-                            pid, reason, str(exc)[:200])
+                print(f"[prewarm] persona={pid} reason={reason} FAILED: "
+                      f"{str(exc)[:200]}", flush=True)
                 return {"status": "error", "reason": str(exc)[:200]}
             ms = int((time.monotonic() - t0) * 1000)
-            log.info("[prewarm] persona=%s reason=%s tools=%d "
-                     "prompt_tokens=%s cached_tokens=%s ms=%d",
-                     pid, reason, len(offered), res.get("prompt_tokens"),
-                     res.get("cached_tokens"), ms)
+            # print, not the riko.hub logger: the container's stdout only
+            # carries print/uvicorn output (same channel as [hub] startup)
+            print(f"[prewarm] persona={pid} reason={reason} tools={len(offered)} "
+                  f"prompt_tokens={res.get('prompt_tokens')} "
+                  f"cached_tokens={res.get('cached_tokens')} ms={ms}", flush=True)
             return {"status": "warmed", "ms": ms, "tools_offered": len(offered),
                     "prompt_tokens": res.get("prompt_tokens"),
                     "cached_tokens": res.get("cached_tokens")}
