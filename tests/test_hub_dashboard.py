@@ -202,6 +202,85 @@ def test_config_validation_and_dedupe(tmp_path, fake):
                                         "light.bedside_lamp"]}
 
 
+# ── pinned tile labels (round TG1, docs/API.md "Dashboard") ───────────
+def test_config_old_format_rows_still_read(tmp_path, fake):
+    """A stored plain-string ha_entities list (the live pre-label shape)
+    keeps working untouched: GET returns it byte-for-byte, the action
+    allowlist and the tile feed read it, and a label PUT preserves it."""
+    client = make_client(tmp_path, fake)
+    assert pin(client, ["switch.tvplug"]).json() == {"ha_entities": ["switch.tvplug"]}
+    client2 = TestClient(create_app(tmp_path / "hubdata"))   # same DB rows
+    assert client2.get("/api/dashboard/config").json() == \
+        {"ha_entities": ["switch.tvplug"]}
+    # action allowlist still accepts the plain-string row (403 = hub-side
+    # refusal; anything else got past the allowlist). An unpinned entity
+    # still 403s next to it.
+    r = client.post("/api/dashboard/ha/action",
+                    json={"entity_id": "switch.tvplug", "action": "toggle"})
+    assert r.status_code != 403, r.text
+    r = client.post("/api/dashboard/ha/action",
+                    json={"entity_id": "light.bedside_lamp", "action": "toggle"})
+    assert r.status_code == 403
+    # a mixed PUT preserves the plain string untouched
+    r = client2.put("/api/dashboard/config", json={"ha_entities": [
+        "switch.tvplug", {"entity_id": "light.bedside_lamp", "name": "Nook"}]})
+    assert r.json() == {"ha_entities": ["switch.tvplug",
+                                        {"entity_id": "light.bedside_lamp",
+                                         "name": "Nook"}]}
+
+
+def test_config_label_roundtrip_shape_preserved(tmp_path, fake):
+    client = make_client(tmp_path, fake)
+    r = pin(client, ["media_player.tv",
+                     {"entity_id": "light.bedside_lamp", "name": "Bedside"},
+                     {"entity_id": "switch.power_strip_1", "name": "  "}])
+    # blank labels collapse back to plain strings; only a real label keeps
+    # the object shape, and every entry keeps the shape it was given
+    assert r.json() == {"ha_entities": [
+        "media_player.tv",
+        {"entity_id": "light.bedside_lamp", "name": "Bedside"},
+        "switch.power_strip_1"]}
+    assert client.get("/api/dashboard/config").json() == r.json()
+    client2 = TestClient(create_app(tmp_path / "hubdata"))
+    assert client2.get("/api/dashboard/config").json() == r.json()
+
+
+def test_config_label_trim_and_length_limit(tmp_path, fake):
+    client = make_client(tmp_path, fake)
+    r = pin(client, [{"entity_id": "light.bedside_lamp", "name": "  TV  "}])
+    assert r.json() == {"ha_entities": [
+        {"entity_id": "light.bedside_lamp", "name": "TV"}]}
+    ok40 = "x" * 40
+    assert pin(client, [{"entity_id": "light.bedside_lamp",
+                         "name": ok40}]).status_code == 200
+    r = client.put("/api/dashboard/config", json={"ha_entities": [
+        {"entity_id": "light.bedside_lamp", "name": "x" * 41}]})
+    assert r.status_code == 400
+    assert r.json()["error"] == \
+        "tile label too long (max 40 chars): light.bedside_lamp"
+
+
+def test_config_dedupe_across_shapes(tmp_path, fake):
+    client = make_client(tmp_path, fake)
+    r = pin(client, ["switch.power_strip_1",
+                     {"entity_id": "switch.power_strip_1", "name": "Strip"}])
+    assert r.json() == {"ha_entities": ["switch.power_strip_1"]}
+
+
+def test_states_uses_label_overrides_name(tmp_path, fake):
+    client = make_client(tmp_path, fake)
+    pin(client, ["media_player.tv",
+                 {"entity_id": "light.bedside_lamp", "name": "Reading corner"},
+                 {"entity_id": "light.ghost", "name": "Ghosty"}])
+    rows = client.get("/api/dashboard/ha/states").json()["entities"]
+    by = {e["entity_id"]: e for e in rows}
+    assert by["media_player.tv"]["name"] == "TV"          # HA friendly_name
+    assert by["light.bedside_lamp"]["name"] == "Reading corner"
+    # a labelled entity HA doesn't know still carries the label
+    assert by["light.ghost"]["state"] == "unavailable"
+    assert by["light.ghost"]["name"] == "Ghosty"
+
+
 # ── GET /api/dashboard/ha/states ────────────────────────────────────────
 def test_states_pinned_order_and_attr_whitelist(tmp_path, fake):
     client = make_client(tmp_path, fake)

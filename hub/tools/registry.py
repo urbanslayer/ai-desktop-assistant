@@ -37,6 +37,9 @@ class ToolSpec:
     # Home Assistant preset's "always"): loses to an explicit settings entry,
     # beats the risk-based fallback
     permission_default: str = ""
+    # MCP only: the owning server name ("proxmox", "homeassistant", …) —
+    # tool_gate groups packs by this for per-pack offering (hub/tool_gate.py)
+    server: str = ""
     # True: this tool's run takes the turn ctx as a second argument —
     # run(args, ctx) — so it can read per-turn state (e.g. spotify_play
     # deferring when the reply will be spoken: docs/SOLOIST.md)

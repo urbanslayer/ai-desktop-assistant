@@ -266,7 +266,7 @@ history (your cursor may then jump *backwards*; if
 | `POST /api/settings/test` | model probe + breeze health → `{ok, model, tts}` |
 | `GET /api/dashboard/ha/status` | dashboard: `{configured, reachable}` for Home Assistant (cached 30 s) |
 | `GET /api/dashboard/ha/entities` | dashboard: tile picker list (`?domain=`, `?q=`; domain-then-name order) |
-| `GET/PUT /api/dashboard/config` | dashboard: pinned tile list `{ha_entities: […]}` (≤ 48, order kept) |
+| `GET/PUT /api/dashboard/config` | dashboard: pinned tile list `{ha_entities: […]}` — entries are entity_id strings or `{"entity_id","name"}` labels (≤ 48, order kept) |
 | `GET /api/dashboard/ha/states` | dashboard: pinned tiles' states in pinned order (`attrs` whitelisted per domain, cached 2 s) |
 | `POST /api/dashboard/ha/action` | dashboard: one whitelisted action on a pinned entity → `{ok, state}` |
 | `GET /api/timers` | one-shot timers (docs/TIMERS.md; `?status=` filter) |
@@ -617,7 +617,9 @@ turn, `ttft` 40-50 s):
 NEXT turn would send: `stable_prefix.blocks[]` (label, chars, est_tokens),
 `history` (count/chars per role), `tools` (count/chars grouped by pack:
 `hub`, `client:<id>`, `mcp:<server>`) — `est_tokens ≈ chars/4`; the LLM
-server's tokenizer is the authority. Read-only, sends nothing.
+server's tokenizer is the authority. `mcp_gating.packs[]` shows which MCP
+packs the next turn offers and why (see *Tool-pack gating*); `&text=<msg>`
+simulates that message as the newest user message. Read-only, sends nothing.
 
 Why it matters for **radiance** (the self-hosted server, stilldeadcode/
 radiance): its prefix cache is content-hashed and LRU-managed and the
@@ -2342,6 +2344,11 @@ Server shape (in `settings.mcp.servers`; the whole list is replaced on every
                                      // tools: always|ask|never (empty = per
                                      // tool risk); beaten by tool_permissions
                                      // and the global tools.permissions map
+ "gating": "relevant",               // optional OFFER gating: always|relevant|
+                                     // never (empty = default — `relevant` for
+                                     // proxmox/opnsense/linux, `always` for
+                                     // homeassistant and unknown servers; see
+                                     // "Tool-pack gating")
  "tool_permissions": {"delete_file": "never"},     // per *server-side* tool name,
                                                    // always|ask|never; beats the
                                                    // global tools.permissions map
@@ -2400,9 +2407,10 @@ curl -s -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{
 
 curl -s -H "$AUTH" $HUB/api/mcp/status
 # [{"name":"time","transport":"stdio","state":"ready","error":"",
-#   "tools":1,"last_ok":"2026-11-03T18:30:00Z"}]
+#   "tools":1,"gating":"always","last_ok":"2026-11-03T18:30:00Z"}]
 # state: starting | ready | error | disabled | unavailable; error carries the
-# last failure; last_ok is the time the server last listed its tools
+# last failure; gating is the effective offer gating (see "Tool-pack gating");
+# last_ok is the time the server last listed its tools
 
 curl -s -X POST -H "$AUTH" $HUB/api/mcp/time/restart   # force reconnect
 # {"ok":true}   ·   404 unknown name   ·   409 disabled
@@ -2413,6 +2421,62 @@ answers `422` — a broken server never bricks chat. In Docker, stdio servers
 run **inside the hub container**: `uvx` and `npx` are installed there and
 their caches are writable under `/data` (see `hub/README.md`); an http server
 pointing at the host needs a host-reachable URL.
+
+#### Tool-pack gating (`mcp.<server>.gating`)
+
+Owner decision: *"she should only get those tools when my message is about
+them, but keep home assistant."* Measured live, every turn offered ~118 tool
+schemas (~18.6k tokens) of which the homelab packs — 31 proxmox + 40
+opnsense schemas — were ~11k, spent on turns about lamps. The hub therefore
+decides **per chat turn** which MCP packs are *offered* (this is not a
+permission: `gating` never approves a call, `default_permission`/
+`tool_permissions` still decide that):
+
+* `always` — offered every turn. Default for **homeassistant** and for every
+  unknown/new server, exactly so existing setups keep their behaviour.
+* `relevant` — default for the homelab admin packs (`proxmox`, `opnsense`,
+  `linux`): offered only when the turn is about the pack.
+* `never` — the pack is dropped from every turn (orthogonal to permissions).
+  Blank/absent = the per-server default above; an explicit value always
+  wins. `GET /api/mcp/status` rows carry the effective `gating` per server.
+
+Relevance is deterministic and cheap — **no extra LLM call** (`hub/tool_gate.py`):
+keyword/phrase match on the newest user message **plus the last 2 user
+messages** (follow-ups like "and restart it" ride the window), against a
+per-pack trigger vocab (server names, VM/LXC/node/backup/snapshot/storage
+for proxmox; firewall/router/DHCP/DNS/VLAN/port-forward/WAN/LAN for
+opnsense; systemd/nginx/cron for linux), plus the pack's own distinctive
+tool-name tokens and the hub's homelab host aliases (a message naming a
+known machine counts as about its admin pack). **Sticky**: once a pack
+matched, it stays offered for the next 4 turns or 10 minutes (whichever ends
+first) so a multi-turn admin session keeps its tools mid-session.
+
+Consequences worth knowing:
+
+* a model that calls a gated-out tool anyway gets the normal unknown-tool
+  error (`unknown tool '<name>' (not offered this turn)`) — never a silent
+  execution, never a crash;
+* the stable-prefix ordering from *Prompt cache layout* is kept: pack order
+  follows the configured-server list, so a gated pack appearing/disappearing
+  changes the tools array only on those turns — accepted; **`POST
+  /api/chat/prewarm` sends the ungated base set** on a cold conversation
+  (no user text to judge) and after a matched turn it *reads* the sticky
+  window without consuming it, so the warm and the next real turn lead with
+  the same tools array;
+* `GET /api/prompt/breakdown` reports the decision: `mcp_gating.packs[]` =
+  `{server, offered, reason}` (`reason` is the trigger — `keyword:backup`,
+  `sticky: matched 1 turn(s) ago (3 left)`, `gating: always`, …). Add
+  `&text=<message>` to see which packs a hypothetical turn would bring in;
+  without `text` the base set is reported.
+
+```bash
+curl -s -H "$AUTH" "$HUB/api/prompt/breakdown?text=how%20is%20the%20proxmox%20backup" \
+  | jq '.mcp_gating.packs'
+# [{"server":"homeassistant","offered":true,"reason":"gating: always"},
+#  {"server":"proxmox","offered":true,"reason":"keyword:proxmox"},
+#  {"server":"opnsense","offered":false,
+#   "reason":"gating: relevant — no homelab keyword in the last 3 user messages and not sticky"}]
+```
 
 ### Built-in Home Assistant server (`RIKO_HA_URL` + `RIKO_HA_TOKEN`)
 
@@ -2796,7 +2860,8 @@ the same snapshot as the states route below (cached 2 s).
 ### GET / PUT /api/dashboard/config
 
 ```json
-{"ha_entities": ["media_player.tv", "light.living_room_lamp", "switch.power_strip_1"]}
+{"ha_entities": ["media_player.tv", "light.living_room_lamp",
+                 {"entity_id": "switch.power_strip_1", "name": "TV plug"}]}
 ```
 
 The pinned tiles, shared by every dashboard client. `PUT` replaces the
@@ -2804,6 +2869,18 @@ whole list: at most **48** entries (else `400`), order kept, duplicates
 collapse to their first position, every id must be `domain.name` of a
 listed domain. Stored in the hub DB. `PUT` works without a configured HA
 (it's pure hub-side) and drops the tile cache so the tiles react at once.
+
+Entries are **either** a plain entity_id string **or**
+`{"entity_id": "...", "name": "TV plug"}` with an optional friendly
+label (≤ **40** chars, trimmed — longer is `400`). The stored list keeps
+the shape each entry was given: a blank or absent label collapses to the
+plain string, so pre-label rows (plain string lists — what the live hub
+has stored) keep working untouched and `GET` returns them unchanged.
+The web page renders this as the **Dashboard tiles** card on the
+Settings tab: HA status line, search + domain filter over
+`/api/dashboard/ha/entities` with a Pin button, the pinned list with an
+editable label per row (blank = Home Assistant's friendly name), up/down
+reorder, remove, an `n/48` counter and Save.
 
 ### GET /api/dashboard/ha/states
 
@@ -2816,6 +2893,12 @@ The tile feed: the pinned entities only, **in pinned order**, from one
                "attrs": {"media_title": "…", "media_artist": "…", "volume_level": 0.14,
                          "entity_picture": "/api/dashboard/ha/picture/media_player.tv"}}]}
 ```
+
+`name` is the entity's friendly_name — or the pinned entry's **label**
+when the config entry carries one ({"entity_id", "name"}): the Android
+tile shows `name`, so labels need no app change. A labelled entity HA
+doesn't know still comes back `state: "unavailable"` with the label as
+`name`.
 
 `attrs` is a small whitelist per domain — everything else (friendly_name,
 `supported_features`, `source_list`, HA internals) is dropped:

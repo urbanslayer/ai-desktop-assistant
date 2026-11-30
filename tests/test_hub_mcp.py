@@ -175,7 +175,8 @@ def test_status_and_restart_routes_without_servers(tmp_path):
         {**echo_server("offd"), "enabled": False}]}})
     rows = client.get("/api/mcp/status").json()
     assert rows == [{"name": "offd", "transport": "stdio", "state": "disabled",
-                     "error": "", "tools": 0, "last_ok": ""}]
+                     "error": "", "tools": 0, "gating": "always",
+                     "last_ok": ""}]
     assert client.post("/api/mcp/offd/restart").status_code == 409
 
 
@@ -232,7 +233,8 @@ def test_api_tools_lists_mcp_tools_with_risk(tmp_path):
     # status row says ready with two tools and a timestamp
     row = {r["name"]: r for r in client.get("/api/mcp/status").json()}["echo"]
     assert row == {"name": "echo", "transport": "stdio", "state": "ready",
-                   "error": "", "tools": 2, "last_ok": row["last_ok"]}
+                   "error": "", "tools": 2, "gating": "always",
+                   "last_ok": row["last_ok"]}
     assert row["last_ok"]
 
 

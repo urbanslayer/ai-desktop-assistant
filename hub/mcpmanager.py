@@ -28,6 +28,10 @@ try:
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path
     from tools.registry import ToolSpec  # type: ignore[no-redef]
     from store import now_iso  # type: ignore[no-redef]
+try:
+    from .tool_gate import GATING_VALUES, effective_gating
+except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+    from tool_gate import GATING_VALUES, effective_gating  # type: ignore[no-redef]
 
 SERVER_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -202,6 +206,15 @@ def validate_servers(raw_servers, previous: list | None) -> list[dict]:
                 raise ValueError(f"server '{name}' default_permission must be "
                                  "always, ask, never or null")
             srv["default_permission"] = str(dp)
+        # tool-pack offering (hub/tool_gate.py): always | relevant | never.
+        # Blank/absent = the per-server default (relevant for the homelab
+        # packs, always for homeassistant and unknown/new servers).
+        ga = raw.get("gating")
+        if ga is not None and str(ga) != "":
+            if str(ga).strip().lower() not in GATING_VALUES:
+                raise ValueError(f"server '{name}' gating must be always, "
+                                 "relevant or never")
+            srv["gating"] = str(ga).strip().lower()
         if "timeout" in raw:
             try:
                 num = int(raw["timeout"])
@@ -652,8 +665,20 @@ class MCPManager:
                            progress_label(s, tl, args))(),
                     permission_override=str(perms.get(t["name"], "")),
                     permission_default=str(rt.cfg.get("default_permission") or ""),
+                    server=server,
                 ))
         return specs
+
+    def tool_names_by_server(self) -> dict[str, list[str]]:
+        """Raw tool names per ready server — the trigger vocab source for
+        hub/tool_gate.py (a message naming one of a pack's tools is about
+        that pack)."""
+        out: dict[str, list[str]] = {}
+        for name, rt in list(self._servers.items()):
+            if rt.state != "ready" or not rt.cfg.get("enabled"):
+                continue
+            out[rt.cfg["name"]] = [str(t.get("name") or "") for t in rt.tools]
+        return out
 
     def tool_info(self) -> list[dict]:
         """Rows for GET /api/tools (all ready servers; permission is the
@@ -692,6 +717,7 @@ class MCPManager:
             out.append({"name": cfg["name"], "transport": cfg.get("transport", "stdio"),
                         "state": state, "error": error,
                         "tools": len(rt.tools) if rt else 0,
+                        "gating": effective_gating(cfg),
                         "last_ok": rt.last_ok if rt else ""})
         return out
 
