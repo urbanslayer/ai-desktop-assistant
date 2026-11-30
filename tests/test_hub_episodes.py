@@ -422,12 +422,38 @@ def test_recall_block_semantic_ranking_and_position(tmp_path):
     client.post("/api/chat", json={"text": "how is my cat doing?", "source": "web"})
     msgs = llm.chat_requests[-1]["messages"]
     assert msgs[-1]["role"] == "user"
-    recall = msgs[-2]                          # right before the user message
-    assert recall["role"] == "system"
-    assert recall["content"].startswith("What you remember")
-    lines = [l for l in recall["content"].splitlines() if l.startswith("- ")]
+    vol = msgs[-2]                             # post-history system message
+    assert vol["role"] == "system"
+    recall = vol["content"][vol["content"].rindex("What you remember"):]
+    lines = [l for l in recall.splitlines() if l.startswith("- ")]
     assert "cat" in lines[0]                   # fake vectors: cat beats dog
     assert "dog" in lines[1]
+
+
+def test_prewarm_uses_the_memory_window(tmp_path):
+    """Round M2 x prewarm (docs/CONVERSATION_MEMORY.md "Prewarm"): the
+    prewarm payload leads with the SAME prefix + rolling summary + window
+    the next real turn sends — byte-identical, and windowed at
+    min(memory.recent_messages, llm.max_history), not max_history."""
+    import time as _t
+    client, llm = ep_client(tmp_path, [{"content": "hi!"},
+                                       {"content": "all good!"}],
+                            memory_defaults={"recent_messages": 6})
+    store = client.app.state.store
+    add_msgs(store, "riko", 30, 60, gap_min=1)
+    r = client.post("/api/chat/prewarm", json={"source": "web"})
+    assert r.status_code == 202
+    deadline = _t.time() + 15
+    while not llm.chat_requests and _t.time() < deadline:
+        _t.sleep(0.02)
+    assert llm.chat_requests, "prewarm request never arrived"
+    pre = llm.chat_requests[-1]["messages"]
+    body = [m for m in pre[1:-1] if m["role"] != "system"]
+    assert len(body) == 6                      # windowed, not the raw 30
+    client.post("/api/chat", json={"text": "hi riko", "source": "web"})
+    real = llm.chat_requests[-1]["messages"]
+    shared = len(pre) - 1                      # drop the prewarm's "(·)" line
+    assert real[:shared] == pre[:shared]       # byte-identical lead-in
 
 
 def test_routes_status_episodes_debug_prompt(tmp_path):
@@ -492,9 +518,12 @@ def test_migrate_v12_database_in_place(tmp_path):
     gain embedding/source columns, and old rows survive."""
     repo = Path(__file__).resolve().parents[1]
     try:
+        base = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "HEAD", "feat/local-desktop"],
+            capture_output=True, text=True, check=True).stdout.strip()
         old_src = subprocess.run(
             ["git", "-C", str(repo), "show",
-             "HEAD~2:hub/store.py"], capture_output=True, text=True,
+             f"{base}:hub/store.py"], capture_output=True, text=True,
             check=True).stdout
     except subprocess.CalledProcessError:
         import pytest

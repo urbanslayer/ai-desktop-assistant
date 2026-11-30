@@ -19,6 +19,7 @@ from hub.events import EventBus
 from hub.server import TOOLS_DEFAULTS, create_app
 from hub.tools import registry
 from hub.tools import web as web_mod
+from conftest import system_text
 
 L, R = chr(91), chr(93)  # [ ]
 
@@ -360,7 +361,7 @@ def test_chat_tool_roundtrip_log_and_events(tmp_path, searxng, wx_offline):
     assert "untrusted" in tool_msgs[0]["content"] and "21 C and sunny" in tool_msgs[0]["content"]
     assert llm.chat_requests[0]["tools"][0]["function"]["name"] == "web_search"
     # system prompt advertises the tools + the current date
-    assert "can call these tools" in llm.chat_requests[0]["messages"][0]["content"]
+    assert "can call these tools" in system_text(llm.chat_requests[0]["messages"])
     # tool log got the full entry
     log = client.get("/api/tools/log").json()["entries"]
     assert log[0]["tool"] == "web_search" and log[0]["ok"] is True
@@ -502,7 +503,7 @@ def test_disabled_tools_plain_path(tmp_path, searxng):
     res = client.post("/api/chat", json={"text": "hi"}).json()
     assert res == {**res, "reply": "just talking", "tools_used": []}
     assert all("tools" not in req for req in llm.chat_requests)
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "can call these tools" not in sysmsg
 
 

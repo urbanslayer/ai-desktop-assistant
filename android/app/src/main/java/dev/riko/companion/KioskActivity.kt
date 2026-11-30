@@ -91,7 +91,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     // Read from IO threads through avatarPane() (voice routing).
     @Volatile
     var avatarView: AvatarPane? = null
-        private set
+        internal set // tests inject a scripted pane (BubbleRoutingTest)
 
     @Volatile
     private var connection = ""
@@ -642,8 +642,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     private val listenCallback = object : ListenController.Callback {
         override fun onSpeechStart() {
             // A5: VAD heard a human start talking — presence wake (reader
-            // thread -> main).
-            binding.root.post { presence?.onSpeech() }
+            // thread -> main). UX1 latency: a turn is coming, warm the hub
+            // (debounced per source inside KioskSession, fire-and-forget).
+            binding.root.post { presence?.onSpeech(); session.prewarm("vad") }
         }
 
         override fun onClip(pcm16: ByteArray, source: String, voicedSeconds: Double, meanProb: Double) {
@@ -675,8 +676,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
         override fun onWake(personaId: String, score: Float) {
             // A7 (reader thread): a persona's head fired — switch if needed;
-            // the armed capture runs inside the controller.
-            binding.root.post { session.onWakeAddressed(personaId) }
+            // the armed capture runs inside the controller. UX1 latency: the
+            // request follows the wake in a breath — prewarm now.
+            binding.root.post { session.onWakeAddressed(personaId); session.prewarm("wake") }
         }
 
         override fun onWakeNothing(personaId: String) {
@@ -691,7 +693,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     /** "yes?" bubble + short chime + 6 s listen for the actual request. */
     private fun showYesPrompt() {
-        onBubble(getString(R.string.wake_yes))
+        // UX1: a wake prompt, not reply text — the Speech-bubble switch does
+        // not silence it, and the page never shows it (no double bubble).
+        showNativeBubble(getString(R.string.wake_yes))
         try {
             wakeChime?.release()
             wakeChime = android.media.MediaPlayer.create(this, R.raw.wake_chime)?.apply {
@@ -728,6 +732,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     private fun startHold() {
         if (!micGranted || busy) return
+        // UX1 latency: the press-down IS the intent to talk — warm the hub so
+        // the LLM spin-up overlaps her speech (debounced in KioskSession).
+        session.prewarm("ptt")
         binding.chip.text = getString(R.string.chip_listening)
         binding.micBtn.setBackgroundResource(R.drawable.bg_mic_active)
         try {
@@ -847,7 +854,26 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     /** The one scheduled hide for the bubble (see BubbleTiming). */
     private val hideBubble = Runnable { binding.bubble.visibility = View.INVISIBLE }
 
+    /**
+     * UX1 (owner: two bubbles per reply — the strip's AND the page's): while
+     * the pane is LIVE the page's own bubble is the one and only reply text;
+     * the native strip bubble is the fallback display for pane off / still
+     * portrait / still loading. Settings > Avatar > "Speech bubble" OFF hides
+     * reply text in BOTH (voice only) — chips and the "yes?" prompt are not
+     * reply text and stay.
+     */
+    private fun bubbleBelongsToPage(): Boolean =
+        avatarView?.state == AvatarPane.State.LIVE &&
+            Riko.settings.avatarSide != AppSettings.AVATAR_OFF
+
     override fun onBubble(text: String) {
+        if (!Riko.settings.speechBubble) return // OFF: voice only
+        if (bubbleBelongsToPage()) return // the page bubbles this line itself
+        showNativeBubble(text)
+    }
+
+    /** The strip bubble + its text-only hide timer (see BubbleTiming). */
+    private fun showNativeBubble(text: String) {
         // a new line replaces the old one immediately and re-arms the timer
         val b = binding.bubble
         b.removeCallbacks(hideBubble)
@@ -855,6 +881,13 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         b.visibility = View.VISIBLE
         b.postDelayed(hideBubble, BubbleTiming.textOnlyDelayMs(text))
     }
+
+    /**
+     * UX1: the pane's page has taken over the line (its say event is on the
+     * way) — retire the strip bubble so only the page's shows, even when the
+     * line first went native during pane loading.
+     */
+    override fun onBubbleTakenByPage() = clearBubbleNow()
 
     override fun onBubbleVoiceStart() {
         // her voice is playing for this line: no text-only hide
@@ -976,9 +1009,14 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         for (e in effects) when (e) {
             is PresenceState.Effect.IdleScreen -> FrameController.applyIdleScreen(e.on)
             is PresenceState.Effect.Blank -> FrameController.requestBlank(e.on)
-            is PresenceState.Effect.Wake -> if (e.greet) {
-                presence?.noteGreeting()
-                session.greetNow()
+            is PresenceState.Effect.Wake -> {
+                // UX1 latency: an arrival means a turn is likely right after
+                // — warm the hub before the greeting/first request lands.
+                session.prewarm("presence")
+                if (e.greet) {
+                    presence?.noteGreeting()
+                    session.greetNow()
+                }
             }
             is PresenceState.Effect.CameraChip -> {
                 binding.chip.text = if (e.covered) {

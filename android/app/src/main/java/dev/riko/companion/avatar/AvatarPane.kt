@@ -238,8 +238,17 @@ class AvatarPane(
      * emotion + reply actions on the same /next answer as the clip, then
      * wait for the page's /done report. Null = the page can't speak now
      * (caller falls back to the app's own MediaPlayer).
+     * UX1: `showText=false` (Settings > Avatar > Speech bubble off) sends
+     * the clip with `show_text:false` — the page plays her voice and shows
+     * no bubble.
      */
-    fun speak(file: File, text: String, emotion: String, actions: JSONArray?): String? {
+    fun speak(
+        file: File,
+        text: String,
+        emotion: String,
+        actions: JSONArray?,
+        showText: Boolean = true,
+    ): String? {
         if (!pageVoiceReady()) return null
         val s = server ?: return null
         val seconds = WavInfo.seconds(file)
@@ -253,7 +262,8 @@ class AvatarPane(
                     .put("text", text)
                     .put("seconds", seconds)
                     .put("emotion", emotion.ifEmpty { "neutral" })
-                    .put("actions", actions ?: JSONArray()),
+                    .put("actions", actions ?: JSONArray())
+                    .put("show_text", showText),
             )
             s.playClip("audio/$name?v=${System.nanoTime()}", ((seconds + 10.0) * 1000).toLong())
         } catch (e: Exception) {
@@ -262,6 +272,26 @@ class AvatarPane(
         } finally {
             runCatching { File(audioDir, name).delete() }
         }
+    }
+
+    /**
+     * UX1: a reply/greeting line with NO audio while the pane is LIVE: push
+     * it as a clip-less say so the page's own bubble shows it (the strip
+     * bubble stays silent — one bubble only). The page times the hide on the
+     * text length in Android mode (docs/ANDROID.md bubble rules).
+     */
+    fun pushSayText(text: String, emotion: String = "neutral") {
+        if (text.isEmpty()) return
+        server?.pushEvent(
+            JSONObject()
+                .put("type", "say")
+                .put("text", text)
+                .put("seconds", 0)
+                .put("emotion", emotion.ifEmpty { "neutral" })
+                .put("actions", JSONArray())
+                .put("text_only", true)
+                .put("show_text", true),
+        )
     }
 
     fun pushHeard(text: String) {

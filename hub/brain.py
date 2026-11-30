@@ -11,6 +11,7 @@ and it does not touch history files — the hub store owns those.
 """
 import re
 import threading
+import time
 
 from openai import OpenAI
 
@@ -398,6 +399,54 @@ class Brain:
             tools=tools,
         )
         return {"text": clean(raw), "tool_calls": tool_calls}
+
+    def prewarm(self, settings: dict, messages: list[dict],
+                tools: list[dict] | None = None, label: str = "") -> dict:
+        """Cache-warming request (docs/API.md "Chat prewarm"): the SAME prompt
+        a real turn will lead with, answered with max_tokens=1 so the server
+        prefills it and publishes the prefix into its prompt cache without
+        spending time on a reply. The answer is discarded. Non-streaming so
+        the usage block (prompt_tokens, cached_tokens) comes back for logging.
+        `label` rides OpenRouter's `session_id` field (radiance accepts it as
+        a conversation label) so the prewarm line is recognisable in the
+        server log. Raises on transport failures; falls back to no-tools once
+        when the server 400s the `tools` parameter."""
+        base_url = settings.get("base_url") or ""
+        if not base_url:
+            raise RuntimeError("LLM not configured")
+        client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings),
+                        timeout=600)
+        model = self._resolve_model(client, settings)
+        extra_body = dict(settings.get("extra_body") or {})
+        if label:
+            extra_body["session_id"] = label
+        kwargs = {"extra_body": extra_body}
+
+        def _call(with_tools: bool):
+            kw = dict(kwargs)
+            if with_tools:
+                kw["tools"] = tools
+                kw["tool_choice"] = "auto"
+            return client.chat.completions.create(
+                model=model, messages=messages,
+                temperature=float(settings.get("temperature", 0.8)),
+                max_tokens=1, **kw)
+
+        t0 = time.monotonic()
+        try:
+            resp = _call(bool(tools))
+        except Exception as e:
+            if tools and _looks_like_tools_rejection(e):
+                resp = _call(False)
+            else:
+                raise
+        seconds = time.monotonic() - t0
+        usage = getattr(resp, "usage", None)
+        details = getattr(usage, "prompt_tokens_details", None) if usage else None
+        return {"model": model, "seconds": seconds,
+                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "cached_tokens": (getattr(details, "cached_tokens", None)
+                                  if details is not None else None)}
 
 
 def _api_key_arg(settings: dict) -> str:

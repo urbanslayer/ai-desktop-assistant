@@ -20,6 +20,7 @@ from hub.tools import timers as T
 from test_hub_tools import ScriptedLLM, call_step  # shared fake LLM
 
 from fastapi.testclient import TestClient
+from conftest import system_text
 
 UTC = timezone.utc
 NOW = datetime(2026, 11, 5, 12, 0, 0, tzinfo=UTC)
@@ -483,11 +484,16 @@ def test_timezone_setting_roundtrip(tmp_path):
 
 
 def test_local_time_line_in_tools_prompt():
-    p = __import__("hub.tools.registry", fromlist=["tools_prompt"]).tools_prompt(
-        ["timer"], now_local="2026-11-05 12:00", tz_name="Europe/London")
+    # the clock lives in the VOLATILE time_prompt (it rides the post-history
+    # system block); the stable tools_prompt carries no date text at all so
+    # the cacheable prefix survives across minutes (docs/API.md "Prompt
+    # cache layout")
+    reg = __import__("hub.tools.registry", fromlist=["time_prompt"])
+    p = reg.time_prompt(now_local="2026-11-05 12:00", tz_name="Europe/London")
     assert "2026-11-05 12:00" in p and "Europe/London" in p
-    assert "2026-11-05 12:00" not in __import__(
-        "hub.tools.registry", fromlist=["tools_prompt"]).tools_prompt(["web_search"])
+    assert "Current date/time" in p
+    assert "2026-11-05 12:00" not in reg.tools_prompt(["web_search"])
+    assert "Current date/time" not in reg.tools_prompt(["web_search"])
 
 
 def test_live_scheduler_thread_fires_end_to_end(tmp_path):
@@ -680,8 +686,8 @@ def test_fallback_creates_timer_when_model_only_claims(tmp_path):
 
     # the prompt hint rode along on the asked turn
     assert "The user just asked for a timer" in \
-        llm.chat_requests[0]["messages"][0]["content"]
-    assert 'time="20s"' in llm.chat_requests[0]["messages"][0]["content"]
+        system_text(llm.chat_requests[0]["messages"])
+    assert 'time="20s"' in system_text(llm.chat_requests[0]["messages"])
 
 
 def test_no_duplicate_when_model_sets_itself(tmp_path):
@@ -739,7 +745,7 @@ def test_chain_guard_fired_turn_lacks_timer_tool(tmp_path):
     assert client.get("/api/timers?status=pending").json()["timers"] == []
     assert client.get("/api/timers?status=fired").json()["timers"][0]["id"] == t["id"]
     # the fired turn's system prompt carries no "just asked for a timer" hint
-    assert "The user just asked for a timer" not in fired_req["messages"][0]["content"]
+    assert "The user just asked for a timer" not in system_text(fired_req["messages"])
 
 
 def test_chaining_enabled_depth_cap(tmp_path):

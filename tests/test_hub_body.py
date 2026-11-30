@@ -15,6 +15,7 @@ from hub import clients as clients_mod
 from hub.server import create_app
 from hub.store import Store
 from test_hub_brain import FakeHubLLM
+from conftest import system_text
 
 L = chr(91)  # [
 R = chr(93)  # ]
@@ -241,7 +242,7 @@ def test_stale_client_leaves_body_set(tmp_path, fake_llm, monkeypatch):
 # ── prompt assembly ────────────────────────────────────────────────────────
 
 def body_block_present(fake_llm):
-    return "3D body" in fake_llm.chat_requests[-1]["messages"][0]["content"]
+    return "3D body" in system_text(fake_llm.chat_requests[-1]["messages"])
 
 
 def test_prompt_block_only_with_online_embodied_client(tmp_path, fake_llm):
@@ -251,7 +252,7 @@ def test_prompt_block_only_with_online_embodied_client(tmp_path, fake_llm):
     register(client)
     client.post("/api/chat", json={"text": "hi"})
     assert body_block_present(fake_llm)              # embodied client online
-    sys = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    sys = system_text(fake_llm.chat_requests[-1]["messages"])
     assert "Available actions: wave" in sys          # names spelled out
     # persona.embodied false: never the block, even with the client online
     client.put("/api/personas/riko", json={"embodied": False})
@@ -269,7 +270,7 @@ def test_appearance_line_without_any_body(tmp_path, fake_llm):
     client.put("/api/personas/riko",
                json={"appearance": "long white-and-blue hair and a blue tailcoat"})
     client.post("/api/chat", json={"text": "what do you look like?"})
-    sys = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    sys = system_text(fake_llm.chat_requests[-1]["messages"])
     assert "Your appearance: long white-and-blue hair and a blue tailcoat" in sys
     assert "3D body" not in sys                     # text-only chat
     assert client.get("/api/personas/riko").json()["appearance"] == \
@@ -511,16 +512,16 @@ def test_prompt_hint_only_on_matching_request(tmp_path, fake_llm):
     register(client)
     hint = "The user just asked you to wave"
     client.post("/api/chat", json={"text": "wave at me!"})
-    sys = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    sys = system_text(fake_llm.chat_requests[-1]["messages"])
     assert hint in sys and "include [wave]" in sys
     client.post("/api/chat", json={"text": "I waved at my friend today"})
-    sys = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    sys = system_text(fake_llm.chat_requests[-1]["messages"])
     assert hint not in sys
     # no hint when the body cannot play it
     client.delete("/api/clients/desk1")
     register(client, body={"actions": ["nod"]})
     client.post("/api/chat", json={"text": "wave at me!"})
-    sys = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    sys = system_text(fake_llm.chat_requests[-1]["messages"])
     assert hint not in sys
 
 

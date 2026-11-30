@@ -4,6 +4,7 @@ Every test gets a fresh tmp data dir; the fake LLM is imported from
 tests/test_hub_brain.py so this file stays independent of riko/ internals.
 """
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from hub.server import DEFAULT_AVATAR, create_app
 from test_hub_brain import REPLY, FakeHubLLM
+from conftest import system_text
 
 BEARER_GOOD = "Bear" + "er secret"
 BEARER_BAD = "Bear" + "er nope"
@@ -212,8 +214,8 @@ def test_chat_stores_both_messages(client, fake_llm):
 
     req = fake_llm.chat_requests[-1]
     assert req["messages"][0]["role"] == "system"
-    assert "senpai" in req["messages"][0]["content"]
-    assert req["messages"][1] == {"role": "user", "content": "hi"}
+    assert "senpai" in system_text(req["messages"])
+    assert req["messages"][-1] == {"role": "user", "content": "hi"}
     assert req["model"] == "test-model"
 
     hist = client.get("/api/history").json()
@@ -245,7 +247,11 @@ def test_chat_sends_last_max_history_plus_user(client, fake_llm):
     sent = fake_llm.chat_requests[-1]["messages"]
     assert sent[0]["role"] == "system"
     # contract: system + the LAST max_history stored messages + the fresh user text
-    assert [m["content"] for m in sent[1:]] == ["m6", "m7", "m8", "m9", "latest"]
+    # the volatile system block rides between history and the fresh user
+    # line (docs/API.md "Prompt cache layout") — the CONTRACT is the payload
+    # of the non-system rows: last max_history messages + fresh user text
+    assert [m["content"] for m in sent[1:]
+            if m["role"] != "system"] == ["m6", "m7", "m8", "m9", "latest"]
 
 
 def test_chat_without_llm_configured_is_503(tmp_path):
@@ -273,7 +279,7 @@ def test_voice_true_adds_the_misheard_names_line(client, fake_llm):
     r = client.post("/api/chat", json={"text": "farina says hi", "voice": True})
     assert r.status_code == 200
     req = fake_llm.chat_requests[-1]
-    system = req["messages"][0]["content"]
+    system = system_text(req["messages"])
     assert "speech recognition" in system and "never point out" in system
     assert "Farina for Furina" in system           # the concrete example
     assert "Riko" in system and "Asuka" in system  # the persona names ride along
@@ -285,9 +291,9 @@ def test_voice_true_adds_the_misheard_names_line(client, fake_llm):
 
 def test_voice_absent_or_false_adds_no_line(client, fake_llm):
     client.post("/api/chat", json={"text": "typed text"})
-    assert "speech recognition" not in fake_llm.chat_requests[-1]["messages"][0]["content"]
+    assert "speech recognition" not in system_text(fake_llm.chat_requests[-1]["messages"])
     client.post("/api/chat", json={"text": "typed again", "voice": False})
-    assert "speech recognition" not in fake_llm.chat_requests[-1]["messages"][0]["content"]
+    assert "speech recognition" not in system_text(fake_llm.chat_requests[-1]["messages"])
     hist = client.get("/api/history").json()["messages"]
     assert [m["voice"] for m in hist if m["role"] == "user"] == [False, False]
 
@@ -650,3 +656,133 @@ def test_audio_route_never_synthesises_empty_text(tmp_path, fake_llm, monkeypatc
     assert spoken_to_breeze, "breeze was never asked to speak"
     assert all(t.strip() for t in spoken_to_breeze)  # never '' to TTS
     assert any("sorry senpai" in t for t in spoken_to_breeze)
+
+
+# ── prompt cache layout + chat prewarm (docs/API.md "Prompt cache
+#    layout", "Chat prewarm") ──────────────────────────────────────────────
+
+def _wait_llm(fake_llm, n=1, timeout=15.0):
+    deadline = time.time() + timeout
+    while len(fake_llm.chat_requests) < n and time.time() < deadline:
+        time.sleep(0.02)
+    assert len(fake_llm.chat_requests) >= n, "LLM warm-up never arrived"
+
+
+def test_prewarm_202_warms_identical_prefix(client, fake_llm):
+    # some real history first so the warm-up has a prefix worth warming
+    assert client.post("/api/chat",
+                       json={"text": "hello there"}).status_code == 200
+    hist_before = client.get("/api/history").json()["messages"]
+    fake_llm.chat_requests.clear()
+
+    r = client.post("/api/chat/prewarm", json={"source": "web"})
+    assert r.status_code == 202
+    assert r.json() == {"status": "accepted", "persona": "riko"}
+    _wait_llm(fake_llm)
+    warm = fake_llm.chat_requests[-1]
+    assert warm["max_tokens"] == 1
+    assert warm.get("stream") is not True
+    assert warm["messages"][-1] == {"role": "user", "content": "(·)"}
+    # warm-up = stable system + history only: no volatile block, no clock
+    assert [m["role"] for m in warm["messages"]].count("system") == 1
+    assert "Current date/time" not in system_text(warm["messages"])
+    # discarded answer: nothing stored, nothing spoken
+    assert client.get("/api/history").json()["messages"] == hist_before
+
+    # the NEXT real turn leads with the byte-identical prefix
+    assert client.post("/api/chat",
+                       json={"text": "and now?", "source": "web"}).status_code == 200
+    real = fake_llm.chat_requests[-1]
+    shared = len(warm["messages"]) - 1  # drop the warm's neutral user line
+    assert real["messages"][:shared] == warm["messages"][:shared]
+    assert real["tools"] == warm["tools"]
+
+
+def test_prewarm_debounced_per_persona(client, fake_llm):
+    r1 = client.post("/api/chat/prewarm", json={})
+    r2 = client.post("/api/chat/prewarm", json={})
+    assert r1.status_code == 202 and r2.status_code == 202
+    _wait_llm(fake_llm)
+    time.sleep(0.5)
+    assert len(fake_llm.chat_requests) == 1  # second warm debounced
+
+
+def test_prewarm_skipped_while_chat_in_flight(client, fake_llm):
+    lock = client.app.state.persona_lock_for("riko")
+    with lock:  # a real turn holds the persona lock for its whole duration
+        assert client.post("/api/chat/prewarm", json={}).status_code == 202
+        time.sleep(0.6)
+    assert fake_llm.chat_requests == []
+
+
+def test_prewarm_unknown_persona_404(client):
+    assert client.post("/api/chat/prewarm",
+                       json={"persona": "nobody"}).status_code == 404
+
+
+def test_prewarm_requires_auth(tmp_path):
+    c = make_client(tmp_path, api_key="secret", default_auth=False)
+    assert c.post("/api/chat/prewarm", json={}).status_code == 401
+
+
+def test_prompt_order_volatile_after_history(tmp_path, fake_llm):
+    client = make_client(tmp_path, llm_defaults={
+        "base_url": fake_llm.base_url, "model": "auto", "max_tokens": 1024})
+    assert client.post("/api/clients/desk1/register", json={
+        "name": "desk1", "kind": "desktop", "tools": [],
+        "body": {"actions": ["wave"], "expressions": ["happy"]}}).status_code == 200
+    assert client.post("/api/chat", json={"text": "hi"}).status_code == 200
+    msgs = fake_llm.chat_requests[-1]["messages"]
+    assert msgs[-1] == {"role": "user", "content": "hi"}
+    volatile = msgs[-2]  # the post-history system block
+    assert volatile["role"] == "system"
+    # the clock and the presence block are volatile: after the history...
+    assert "Current date/time" in volatile["content"]
+    assert "3D body" in volatile["content"]
+    # ...and NOT inside the cacheable stable prefix
+    assert "Current date/time" not in msgs[0]["content"]
+    assert "3D body" not in msgs[0]["content"]
+    # consecutive turns share a byte-identical stable prefix
+    assert client.post("/api/chat",
+                       json={"text": "hi again"}).status_code == 200
+    assert fake_llm.chat_requests[-1]["messages"][0] == msgs[0]
+
+
+def test_client_tools_scoped_to_requesting_client(tmp_path, fake_llm):
+    client = make_client(tmp_path, llm_defaults={
+        "base_url": fake_llm.base_url, "model": "auto", "max_tokens": 1024})
+    for cid, kind, tool in (("desk1", "desktop", "computer_screenshot"),
+                            ("show1", "kiosk", "media_next")):
+        assert client.post(f"/api/clients/{cid}/register", json={
+            "name": cid, "kind": kind,
+            "tools": [{"name": tool, "description": "t", "risk": "read"},
+            ]}).status_code == 200
+
+    def offered(source):
+        fake_llm.chat_requests.clear()
+        body = {"text": "hi"}
+        if source:
+            body["source"] = source
+        assert client.post("/api/chat", json=body).status_code == 200
+        names = [t["function"]["name"]
+                 for t in fake_llm.chat_requests[-1].get("tools") or []]
+        return sorted(n for n in names if n.endswith("__computer_screenshot")
+                      or n.endswith("__media_next"))
+
+    assert offered("desktop") == ["desktop__computer_screenshot"]
+    assert offered("kiosk") == ["kiosk__media_next"]
+    assert offered("show1") == ["kiosk__media_next"]  # client_id matches too
+    assert offered("") == ["desktop__computer_screenshot", "kiosk__media_next"]
+
+
+def test_prompt_breakdown_reports_prefix(client, fake_llm):
+    assert client.post("/api/chat", json={"text": "hi"}).status_code == 200
+    b = client.get("/api/prompt/breakdown").json()
+    assert b["persona"] == "riko"
+    labels = [x["label"] for x in b["stable_prefix"]["blocks"]]
+    assert "persona" in labels and "tools_rules" in labels
+    assert b["history"]["count"] == 2
+    assert b["history"]["max_history"] >= 40
+    assert b["tools"]["count"] == len(fake_llm.chat_requests[-1].get("tools") or [])
+    assert b["stable_prefix"]["est_tokens"] > 0
+    assert b["total_est_tokens"] >= b["stable_prefix"]["est_tokens"]

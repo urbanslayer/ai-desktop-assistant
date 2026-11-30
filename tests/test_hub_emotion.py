@@ -14,6 +14,7 @@ from hub.speech import SPEECH_RULES_VERSION
 from hub.store import Store
 from test_hub_brain import FakeHubLLM
 from test_hub_voice import FakeBreeze
+from conftest import system_text
 
 L = chr(91)  # [
 R = chr(93)  # ]
@@ -141,12 +142,12 @@ def test_emotes_prompt_line_follows_persona_flag(tmp_path, fake_llm):
     client.post("/api/personas", json={"name": "NoFeel", "system_prompt": "x",
                                        "greeting": "g", "emotes": False})
     client.post("/api/chat", json={"text": "hi"})  # active persona riko (emotes on)
-    sysmsg = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    sysmsg = system_text(fake_llm.chat_requests[-1]["messages"])
     assert emo.PROMPT_RULE in sysmsg
     client.put("/api/personas/riko", json={"emotes": False})
     fake_llm.chat_requests.clear()
     client.post("/api/chat", json={"text": "hi again"})
-    sysmsg = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    sysmsg = system_text(fake_llm.chat_requests[-1]["messages"])
     assert emo.PROMPT_RULE not in sysmsg
     # and the persona GET exposes the flag
     assert client.get("/api/personas/riko").json()["emotes"] is False

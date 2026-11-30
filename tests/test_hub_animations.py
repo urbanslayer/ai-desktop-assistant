@@ -18,6 +18,7 @@ from hub import animations as A
 from hub import body as _body
 from hub.server import create_app
 from hub.store import Store
+from conftest import system_text
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "tests" / "fixtures" / "animation_victory.json"
@@ -795,7 +796,7 @@ def test_chat_turn_asked_draft_hop_actually_plays(tmp_path):
     assert "does the simple hop" not in res["speech"]
     assert "crouch" not in res["speech"]
     # the prompt lists drafts separately and hints the asked-for draft
-    sys = llm.chat_requests[0]["messages"][0]["content"]
+    sys = system_text(llm.chat_requests[0]["messages"])
     assert "Drafts you made, not kept yet: simple_hop" in sys
     assert "Your custom moves (animations you made): victory_leap" in sys
     assert "only when the owner asks for it" in sys
@@ -825,7 +826,7 @@ def test_chat_turn_custom_mention_does_not_play(tmp_path):
         "text": "I hopped on a train today, it was loud"}).json()
     assert res["actions"] == []
     assert "I hopped on a train" in res["reply"] or res["reply"]
-    sys = llm.chat_requests[0]["messages"][0]["content"]
+    sys = system_text(llm.chat_requests[0]["messages"])
     assert "custom move simple_hop" not in sys      # no hint on mentions
     llm.stop()
 

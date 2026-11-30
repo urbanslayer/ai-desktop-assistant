@@ -18,6 +18,7 @@ from hub.server import MEMORY_DEFAULTS, create_app
 from hub.store import SCHEMA_VERSION, Store
 from hub.tools.memory_tools import build_memory_specs
 from test_hub_tools import ScriptedLLM, call_step
+from conftest import system_text
 
 
 def llm_client(tmp_path, steps, tools_defaults=None, memory_defaults=None):
@@ -217,18 +218,14 @@ def test_persona_notes_are_private_until_the_persona_dies(tmp_path):
                                        "persona": other["id"]})
     assert r.status_code == 200 and r.json()["persona"] == other["id"]
     # round M2 (docs/CONVERSATION_MEMORY.md): unpinned facts reach the turn
-    # through the volatile recall block — the system message right BEFORE
-    # the newest user message, after the history window
-    msgs = llm.chat_requests[-1]["messages"]
-    joined = "\n".join(m["content"] for m in msgs)
-    assert msgs[-1] == {"role": "user", "content": "what game am I making?"}
-    assert msgs[-2]["role"] == "system" and "Starburst 1200" in msgs[-2]["content"]
-    assert "Starburst 1200" in joined        # user fact: shared across personas
-    assert "koi pond" not in joined          # riko's private note stays private
+    # through the volatile recall block in the post-history system message
+    # — system_text() looks at both system halves (tests/conftest.py)
+    sys_msg = system_text(llm.chat_requests[-1]["messages"])
+    assert "Starburst 1200" in sys_msg       # user fact: shared across personas
+    assert "koi pond" not in sys_msg         # riko's private note stays private
     # switch back: the note is visible again
     client.post("/api/chat", json={"text": "about the fish?", "source": "web"})
-    assert "koi pond" in "\n".join(
-        m["content"] for m in llm.chat_requests[-1]["messages"])
+    assert "koi pond" in system_text(llm.chat_requests[-1]["messages"])
     # deleting riko takes her notes, keeps the user facts
     d = client.delete("/api/personas/riko")
     assert d.status_code == 204
@@ -309,7 +306,7 @@ def test_memory_off_removes_block_and_tools(tmp_path):
     req = llm.chat_requests[-1]
     offered = [t["function"]["name"] for t in req.get("tools", [])]
     assert "remember" not in offered
-    assert "What you remember" not in req["messages"][0]["content"]
+    assert "What you remember" not in system_text(req["messages"])
 
 
 # ── the prompt block ────────────────────────────────────────────────────────
@@ -334,15 +331,17 @@ def test_prompt_block_ordering_budget_and_usage(tmp_path):
     client.post("/api/memory", json={"text": "the cat Miso sleeps on the keyboard"})
     client.post("/api/chat", json={"text": "where does the cat sleep?", "source": "web"})
     msgs = llm.chat_requests[-1]["messages"]
-    # round M2: pinned facts (stable) live in the system prefix; the FTS
-    # hit rides the volatile recall block right before the user message
-    sys_msg = msgs[0]["content"]
-    assert "What you remember" in sys_msg
-    assert "PINNED: allergic to peanuts" in sys_msg
-    assert "keyboard" not in sys_msg                 # unpinned: not in the prefix
+    # round M2 + the lat1 cache layout (docs/API.md "Prompt cache layout"):
+    # pinned facts (stable) live in the system PREFIX (msgs[0]); the FTS hit
+    # rides the volatile recall block — the LAST section of the post-history
+    # system message, right before the user turn
+    prefix_msg = msgs[0]["content"]
+    assert "What you remember" in prefix_msg
+    assert "PINNED: allergic to peanuts" in prefix_msg
+    assert "keyboard" not in prefix_msg                # unpinned: not in the prefix
     assert msgs[-1] == {"role": "user", "content": "where does the cat sleep?"}
-    recall = msgs[-2]["content"]
-    assert recall.startswith("What you remember")
+    volatile = msgs[-2]["content"]
+    recall = volatile[volatile.rindex("What you remember"):]
     assert any("keyboard" in l for l in recall.splitlines())
     facts = {f["text"]: f for f in facts_of(client, limit=100)}
     assert facts["PINNED: allergic to peanuts"]["use_count"] == 1
@@ -354,20 +353,22 @@ def test_prompt_block_ordering_budget_and_usage(tmp_path):
     client.put("/api/settings", json={"memory": {"recall_budget_tokens": 100}})
     client.post("/api/chat", json={"text": "and where does the cat nap?", "source": "web"})
     msgs2 = llm.chat_requests[-1]["messages"]
-    recall2 = msgs2[-2]["content"]
+    vol2 = msgs2[-2]["content"]
+    recall2 = vol2[vol2.rindex("What you remember"):]
     n1 = len([l for l in recall2.splitlines() if l.startswith("- ")])
     assert 0 < n1 < n0
     assert any("keyboard" in l for l in recall2.splitlines())
     # pinned in the prefix are governed by prompt_budget_tokens
     client.put("/api/settings", json={"memory": {"prompt_budget_tokens": 120}})
     client.post("/api/chat", json={"text": "again", "source": "web"})
-    assert "PINNED: allergic to peanuts" in llm.chat_requests[-1]["messages"][0]["content"]
+    prefix3 = llm.chat_requests[-1]["messages"][0]["content"]
+    assert "PINNED: allergic to peanuts" in prefix3   # pinned survives budget cuts
 
 
 def test_prompt_block_absent_without_facts(tmp_path):
     client, llm = llm_client(tmp_path, [{"content": "ok"}])
     client.post("/api/chat", json={"text": "hi", "source": "web"})
-    assert "What you remember" not in llm.chat_requests[-1]["messages"][0]["content"]
+    assert "What you remember" not in system_text(llm.chat_requests[-1]["messages"])
 
 
 # ── settings + routes + events ──────────────────────────────────────────────

@@ -293,5 +293,15 @@ class AvatarFragment : PreferenceFragmentCompat() {
                 true
             }
         }
+
+        // UX1: one reply bubble. The switch only flips the store — the
+        // routing (page vs native vs none) is decided per line at show time.
+        findPreference<androidx.preference.SwitchPreference>("speech_bubble")?.apply {
+            isChecked = s.speechBubble
+            setOnPreferenceChangeListener { _, value ->
+                s.speechBubble = value as Boolean
+                true
+            }
+        }
     }
 }

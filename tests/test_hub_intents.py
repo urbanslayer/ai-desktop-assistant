@@ -16,6 +16,7 @@ from hub.server import create_app
 from hub.tools import weather
 from test_hub_tools import ScriptedLLM, call_step
 from test_hub_weather import FakeOpenMeteo, SAVED_LONDON
+from conftest import system_text
 
 # Monday 2026-11-02: "this weekend" needs 7 days, tomorrow is Wed the 3rd.
 MONDAY = datetime.date(2026, 11, 2)
@@ -220,7 +221,7 @@ def test_prefetch_injects_data_one_round_trip_and_records_auto(tmp_path, wx):
     assert body["reply"] == "Light rain, 14 C, senpai."
     # ONE model call: the data was already in the prompt
     assert len(llm.chat_requests) == 1
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "Live weather data (fetched just now for London" in sysmsg
     assert "Answer from this; do not call the weather tool again" in sysmsg
     assert "temp_c" in sysmsg and "14.2" in sysmsg
@@ -246,7 +247,7 @@ def test_prefetch_explicit_place_geocodes(tmp_path, wx):
     res = client.post("/api/chat", json={"text": "What's the weather in Tokyo?"})
     assert res.json()["tools_used"][0]["label"] == "checking the weather in Tokyo"
     assert any(c["params"]["name"] == "Tokyo" for c in wx.geocode_calls())
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "fetched just now for Tokyo (Tokyo, Japan)" in sysmsg
 
 
@@ -272,7 +273,7 @@ def test_prefetch_failure_falls_back_with_hint(tmp_path, wx):
     client, llm = make_client(tmp_path, [{"content": "Which place, senpai?"}])
     save_london(client)   # saved place is fine; the NAMED place fails
     res = client.post("/api/chat", json={"text": "what's the weather in Atlantis?"})
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "Live weather data" not in sysmsg
     assert "call the weather tool" in sysmsg.lower()
     assert res.json()["tools_used"] == []
@@ -284,7 +285,7 @@ def test_prefetch_failure_falls_back_with_hint(tmp_path, wx):
 def test_prefetch_no_location_hints_tool(tmp_path, wx):
     client, llm = make_client(tmp_path, [{"content": "Where are we?"}])
     res = client.post("/api/chat", json={"text": "what's the weather today?"})
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert "Live weather data" not in sysmsg
     assert "call the weather tool" in sysmsg.lower()
     assert res.json()["tools_used"] == []
@@ -297,7 +298,7 @@ def test_prefetch_runs_with_tools_off(tmp_path, wx):
     save_london(client)
     res = client.post("/api/chat", json={"text": "what's the weather today?"})
     assert "Live weather data (fetched just now for London" in \
-        llm.chat_requests[0]["messages"][0]["content"]
+        system_text(llm.chat_requests[0]["messages"])
     assert "tools" not in llm.chat_requests[0]     # no function calling at all
     assert res.json()["tools_used"] == [
         {"tool": "weather", "label": "checking the weather in London",
@@ -311,7 +312,7 @@ def test_prefetch_follows_units_preset(tmp_path, wx):
                       json={"tools": {"units": "us"}}).status_code == 200
     client.post("/api/chat", json={"text": "what's the weather today?"})
     assert wx.forecast_calls()[-1]["params"]["temperature_unit"] == "fahrenheit"
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert '"temperature": "\u00b0F"' in sysmsg
 
 
@@ -320,7 +321,7 @@ def test_permission_never_skips_prefetch(tmp_path, wx):
                               tools_defaults={"permissions": {"weather": "never"}})
     save_london(client)
     res = client.post("/api/chat", json={"text": "what's the weather today?"})
-    assert "Live weather data" not in llm.chat_requests[0]["messages"][0]["content"]
+    assert "Live weather data" not in system_text(llm.chat_requests[0]["messages"])
     assert res.json()["tools_used"] == []
     assert wx.calls == []
 
@@ -638,7 +639,7 @@ def test_claimed_timer_claim_retries_then_fallback_still_creates(tmp_path, wx):
 def test_tools_prompt_carries_the_confirmation_rule(tmp_path, wx):
     client, llm = make_client(tmp_path, [{"content": "ok"}])
     client.post("/api/chat", json={"text": "hello"})
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert ("Only say you did something after the tool result confirms it"
             in sysmsg)
     assert "if a tool fails, say what failed" in sysmsg

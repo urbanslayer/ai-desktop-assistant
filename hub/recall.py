@@ -192,7 +192,7 @@ def pinned_prefix_block(store, persona_id: str, auto_remember: bool,
 def build_turn_memory(store, holder, *, persona_id: str, text: str,
                       mem_cfg: dict, max_history: int, history: list[dict],
                       auto_remember: bool, tools_offered: bool,
-                      now=None) -> dict:
+                      include_recall: bool = True, now=None) -> dict:
     """The M2 request-builder integration.
 
     `history` is the store's recent_messages(persona, llm.max_history) list
@@ -246,6 +246,8 @@ def build_turn_memory(store, holder, *, persona_id: str, text: str,
     prefix, pinned = pinned_prefix_block(store, persona_id, auto_remember,
                                          tools_offered)
     out["prefix_extra"] = prefix
+    if not include_recall:       # prewarm: window only, no query retrieval
+        return out
     block, fact_ids, ep_ids = gather_recall(
         store, holder, persona_id=persona_id, query=text,
         budget_tokens=int(mem_cfg.get("recall_budget_tokens") or 1500),

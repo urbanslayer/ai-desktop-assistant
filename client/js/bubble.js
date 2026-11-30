@@ -208,3 +208,48 @@ export class BubbleTracker {
     return { ...chosen, tx: chosen.x, ty: chosen.y, x: this.px.x, y: this.px.y };
   }
 }
+
+/**
+ * Android kiosk bubble lifetime (docs/ANDROID.md "Bubble" UX1; mirrors the
+ * app's BubbleTiming.kt numbers — keep the two in sync). The pane's page is
+ * the ONE bubble while she is live, so it owns these rules itself:
+ *
+ *  - a spoken line hides AFTER_VOICE_S seconds after its clip ENDS — the
+ *    page re-arms at every voice terminal (ended / error / voice:stop);
+ *    sayFlashSeconds() only covers the pre-terminal estimate,
+ *  - a text-only line (no audio) shows TEXT_BASE_S + TEXT_PER_CHAR_S per
+ *    character, capped at TEXT_MAX_S,
+ *  - `show_text: false` (Settings > Avatar > Speech bubble OFF) means the
+ *    page shows NO bubble for the line at all — voice only,
+ *  - a persona switch clears the bubble at once (handled in the page).
+ *
+ * Pure numbers: `node --test js/bubble.test.js` covers them.
+ */
+export const ANDROID_BUBBLE = {
+  afterVoiceS: 6,
+  textBaseS: 4,
+  textPerCharS: 0.06,
+  textMaxS: 20,
+};
+
+/** Text-only hide delay for the page bubble (Android mode only). */
+export function androidTextOnlySeconds(text, L = ANDROID_BUBBLE) {
+  const n = (text || '').length;
+  return Math.min(L.textMaxS, L.textBaseS + L.textPerCharS * n);
+}
+
+/**
+ * The 'say' flash length in Android mode: with audio, the clip's seconds
+ * plus the after-voice window as an estimate (the voice terminal re-arms the
+ * exact 6 s); text-only, the length-paced rule above.
+ */
+export function androidSayFlashSeconds(ev, L = ANDROID_BUBBLE) {
+  const seconds = Number(ev && ev.seconds) || 0;
+  if (seconds > 0) return seconds + L.afterVoiceS;
+  return androidTextOnlySeconds((ev && ev.text) || '', L);
+}
+
+/** True unless the event explicitly asks for voice-only (Speech bubble off). */
+export function sayShowsText(ev) {
+  return !(ev && ev.show_text === false);
+}
