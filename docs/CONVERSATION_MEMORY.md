@@ -111,8 +111,8 @@ Deviations from the contract above, all deliberate:
   the recall path) and `GET /api/memory/episodes/{id}`. `PUT/DELETE
   /api/memory/episodes/{id}`, `/resummarise`, the `recall_conversation`
   tool and the web episode EDIT are deferred (web tab shows the list +
-  status line); schema/worker already support re-summarising (a cleared
-  `summary` re-queues the episode).
+  status line); schema/worker already support re-summarising (an episode
+  with both `title` and `summary` cleared re-queues itself).
 - Worker LLM calls pause by SKIPPING the tick while a chat turn is in
   flight (retry next tick) rather than blocking inside it — same effect
   (never during a turn, never blocks one), simpler shutdown. Thread is

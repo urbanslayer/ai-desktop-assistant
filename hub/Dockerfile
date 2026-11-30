@@ -30,7 +30,8 @@ RUN uv sync --frozen --no-dev && rm -rf /root/.cache/uv
 
 # Round M2 (docs/CONVERSATION_MEMORY.md): bake the CPU embedding model into
 # the image at build time so the container never downloads at runtime.
-# BAAI/bge-small-en-v1.5 is MIT (~130 MB ONNX); FASTEMBED_CACHE_PATH keeps
+# BAAI/bge-small-en-v1.5 is MIT (~65 MB quantized ONNX in the fastembed
+# cache, ~130 MB full); FASTEMBED_CACHE_PATH keeps
 # fastembed pointed at the baked copy.
 ENV FASTEMBED_CACHE_PATH=/opt/fastembed
 RUN mkdir -p /opt/fastembed \
