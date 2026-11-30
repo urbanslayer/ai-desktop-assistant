@@ -404,7 +404,7 @@ def _clean_doc(name="victory_dance"):
 
 def test_schema_version_matches_store():
     from hub.store import SCHEMA_VERSION
-    assert SCHEMA_VERSION == 12
+    assert SCHEMA_VERSION == 13
 
 
 def test_store_round_trip_and_model_scoping(store):

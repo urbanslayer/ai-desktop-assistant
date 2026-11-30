@@ -17,7 +17,7 @@ try:  # package import (repo root) vs standalone (`python server.py` in hub/)
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path
     import memory as _memory  # type: ignore[no-redef]
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # Voice migration for personas written before the voice round (docs/VOICE.md):
 # a bland design-mode voice with a random seed, so they keep talking after the
@@ -211,6 +211,52 @@ ANIM_MODEL_ANY = ""
 KIND_KEYFRAMES = "keyframes"
 KIND_VRMA = "vrma"
 
+# Conversation memory round M2 (docs/CONVERSATION_MEMORY.md): episodes =
+# runs of one persona's messages with no gap > memory.episode_gap_minutes,
+# summarised by the hub's own LLM in the background. `status` open|closed;
+# `rolling_through_msg_id` = last message the rolling summary of the OPEN
+# episode covers (0 = none). embedding = float32 BLOB of title+summary,
+# embed_model the embedder id that produced it (stale when it changes);
+# `model` = the LLM that wrote the summary. FTS5 on title+summary mirrors
+# the facts_fts pattern (plain content table + triggers, best-effort).
+_SCHEMA_V13 = """
+CREATE TABLE IF NOT EXISTS episodes(
+  id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+  persona_id             TEXT NOT NULL,
+  start_msg_id           INTEGER NOT NULL,
+  end_msg_id             INTEGER NOT NULL,
+  started_at             TEXT NOT NULL,
+  ended_at               TEXT,
+  title                  TEXT NOT NULL DEFAULT '',
+  summary                TEXT NOT NULL DEFAULT '',
+  embedding              BLOB,
+  embed_model            TEXT NOT NULL DEFAULT '',
+  model                  TEXT NOT NULL DEFAULT '',
+  status                 TEXT NOT NULL DEFAULT 'closed',  -- open | closed
+  rolling_through_msg_id INTEGER NOT NULL DEFAULT 0,
+  error                  TEXT NOT NULL DEFAULT '',        -- last summariser failure
+  created_at             TEXT NOT NULL,
+  updated_at             TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_episodes_persona ON episodes(persona_id, id);
+CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes(status, id);
+"""
+
+_SCHEMA_V13_FTS = """
+CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(text);
+CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON episodes BEGIN
+  INSERT INTO episodes_fts(rowid, text)
+  VALUES (new.id, new.title || ' ' || new.summary);
+END;
+CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
+  DELETE FROM episodes_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE OF title, summary ON episodes BEGIN
+  UPDATE episodes_fts SET text = new.title || ' ' || new.summary
+  WHERE rowid = new.id;
+END;
+"""
+
 
 def now_iso() -> str:
     """ISO-8601 UTC, second precision, e.g. 2026-11-03T18:00:00Z."""
@@ -349,6 +395,38 @@ class Store:
             if "vrma_file" not in cols:
                 self.db.execute("ALTER TABLE animations ADD COLUMN "
                                 "vrma_file TEXT NOT NULL DEFAULT ''")
+        if version < 13:  # conversation memory round M2
+            # (docs/CONVERSATION_MEMORY.md): episodes table + FTS, and
+            # embedding/source columns on facts — create-if-missing /
+            # create-if-absent ALTERs so the owner's hub.db migrates in place.
+            self.db.executescript(_SCHEMA_V13)
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(facts)")}
+            if "embedding" not in cols:
+                self.db.execute("ALTER TABLE facts ADD COLUMN embedding BLOB")
+            if "embed_model" not in cols:
+                self.db.execute("ALTER TABLE facts ADD COLUMN "
+                                "embed_model TEXT NOT NULL DEFAULT ''")
+            if "source" not in cols:
+                # '' = manual/chat-tool fact; 'episode:<id>:<date>' = reflect
+                # output shown as "from conversation on <date>" in the web tab
+                self.db.execute("ALTER TABLE facts ADD COLUMN "
+                                "source TEXT NOT NULL DEFAULT ''")
+        # episodes FTS is best-effort like facts FTS: no module -> keyword
+        # recall degrades to LIKE (search_episodes_fts branches on the flag).
+        had_ep_fts = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='episodes_fts'").fetchone() is not None
+        self.episodes_fts_enabled = False
+        try:
+            self.db.executescript(_SCHEMA_V13_FTS)
+            self.episodes_fts_enabled = True
+            if not had_ep_fts:
+                # index appeared on a DB that already has episodes (FTS5
+                # support grew, or a pre-M2-backfill copy): rebuild from table
+                self.db.execute("DELETE FROM episodes_fts")
+                self.db.execute("INSERT INTO episodes_fts(rowid, text) "
+                                "SELECT id, title || ' ' || summary FROM episodes")
+        except sqlite3.OperationalError:
+            self.episodes_fts_enabled = False
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
 
@@ -487,6 +565,13 @@ class Store:
             self.db.execute("DELETE FROM personas WHERE id=?", (pid,))
             self.db.execute("DELETE FROM messages WHERE persona=?", (pid,))
             self.db.execute("DELETE FROM timers WHERE persona_id=?", (pid,))
+            ep_ids = [r["id"] for r in self.db.execute(
+                "SELECT id FROM episodes WHERE persona_id=?", (pid,)).fetchall()]
+            if ep_ids and getattr(self, "episodes_fts_enabled", False):
+                for eid in ep_ids:
+                    self.db.execute(
+                        "DELETE FROM episodes_fts WHERE rowid=?", (eid,))
+            self.db.execute("DELETE FROM episodes WHERE persona_id=?", (pid,))
             vrma_rows = self.db.execute(
                 "SELECT vrma_file FROM animations WHERE persona_id=? "
                 "AND vrma_file<>''", (pid,)).fetchall()
@@ -1088,22 +1173,28 @@ class Store:
     # ── long-term memory facts (docs/WALK_MEMORY.md M) ─────────────────
     # scope: "user" (shared across personas) or "persona:<id>" (private note)
     def _fact_dict(self, row) -> dict:
+        keys = row.keys()
         return {"id": row["id"], "text": row["text"], "scope": row["scope"],
                 "pinned": bool(row["pinned"]),
                 "source_message_id": row["source_message_id"],
+                "source": (row["source"] if "source" in keys else ""),
+                "embed_model": (row["embed_model"] if "embed_model" in keys else ""),
                 "created_at": row["created_at"], "updated_at": row["updated_at"],
                 "last_used_at": row["last_used_at"], "use_count": row["use_count"]}
 
     def add_fact(self, text: str, scope: str = "user", pinned: bool = False,
-                 source_message_id: int | None = None) -> dict:
-        """Insert a fact verbatim (no dedup here — upsert_fact dedups)."""
+                 source_message_id: int | None = None,
+                 source: str = "") -> dict:
+        """Insert a fact verbatim (no dedup here — upsert_fact dedups).
+        `source` (round M2): '' = manual/tool, 'episode:<id>:<date>' =
+        produced by the background reflect pass."""
         text = _memory.clamp_fact_text(text)
         ts = now_iso()
         with self._lock:
             cur = self.db.execute(
                 "INSERT INTO facts(text,scope,pinned,source_message_id,created_at,"
-                "updated_at) VALUES(?,?,?,?,?,?)",
-                (text, scope, 1 if pinned else 0, source_message_id, ts, ts))
+                "updated_at,source) VALUES(?,?,?,?,?,?,?)",
+                (text, scope, 1 if pinned else 0, source_message_id, ts, ts, source))
             new_id = cur.lastrowid
             self.db.commit()
         assert new_id is not None
@@ -1111,7 +1202,8 @@ class Store:
 
     def upsert_fact(self, text: str, scope: str = "user", pinned: bool = False,
                     source_message_id: int | None = None,
-                    dedup_scopes: list[str] | None = None):
+                    dedup_scopes: list[str] | None = None,
+                    source: str = ""):
         """remember-tool semantics: near-identical text in the same scope
         updates the existing fact instead of duplicating it. Returns
         (fact, updated_existing). dedup_scopes (optional) extends the
@@ -1138,15 +1230,18 @@ class Store:
                     break
             updated = existing is not None
             if existing is not None:
+                # text changed -> the stored vector is stale: clear it so the
+                # memory worker re-embeds (round M2 freshness rule)
                 self.db.execute(
-                    "UPDATE facts SET text=?, pinned=?, updated_at=? WHERE id=?",
+                    "UPDATE facts SET text=?, pinned=?, updated_at=?, "
+                    "embedding=NULL, embed_model='' WHERE id=?",
                     (text, 1 if (pinned or keep_pinned) else 0, now_iso(), existing))
             else:
                 cur = self.db.execute(
                     "INSERT INTO facts(text,scope,pinned,source_message_id,created_at,"
-                    "updated_at) VALUES(?,?,?,?,?,?)",
+                    "updated_at,source) VALUES(?,?,?,?,?,?,?)",
                     (text, scope, 1 if pinned else 0, source_message_id,
-                     now_iso(), now_iso()))
+                     now_iso(), now_iso(), source))
                 existing = cur.lastrowid
             self.db.commit()
         return self.get_fact(existing or 0) or {}, updated
@@ -1228,7 +1323,10 @@ class Store:
                                    (fact_id,)).fetchone():
                 return None
             if text is not None:
-                self.db.execute("UPDATE facts SET text=?, updated_at=? WHERE id=?",
+                # stale vector: the worker re-embeds rows whose embed_model
+                # no longer matches (round M2 freshness rule)
+                self.db.execute("UPDATE facts SET text=?, updated_at=?, "
+                                "embedding=NULL, embed_model='' WHERE id=?",
                                 (_memory.clamp_fact_text(text), now_iso(), fact_id))
             if pinned is not None:
                 self.db.execute("UPDATE facts SET pinned=?, updated_at=? WHERE id=?",
@@ -1272,6 +1370,211 @@ class Store:
     def export_facts(self) -> list[dict]:
         rows, _ = self.list_facts(scopes=None, limit=1_000_000, offset=0)
         return rows
+
+    # ── episodes + embeddings (round M2, docs/CONVERSATION_MEMORY.md) ──
+    @staticmethod
+    def _episode_dict(row, *, with_text=True) -> dict:
+        d = {"id": row["id"], "persona_id": row["persona_id"],
+             "start_msg_id": row["start_msg_id"], "end_msg_id": row["end_msg_id"],
+             "started_at": row["started_at"], "ended_at": row["ended_at"],
+             "title": row["title"], "model": row["model"],
+             "status": row["status"],
+             "rolling_through_msg_id": row["rolling_through_msg_id"],
+             "error": row["error"],
+             "embed_model": row["embed_model"],
+             "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        d["summary"] = row["summary"] if with_text else ""
+        return d
+
+    _EPISODE_FIELDS = ("title", "summary", "model", "status", "ended_at",
+                       "end_msg_id", "error", "rolling_through_msg_id",
+                       "embedding", "embed_model")
+
+    def open_episode(self, persona_id: str) -> dict | None:
+        """The newest still-open episode of a persona (rolling-summary
+        carrier), None when the current run has no episode row yet."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM episodes WHERE persona_id=? AND status='open' "
+                "ORDER BY id DESC LIMIT ?", (persona_id, 1)).fetchone()
+        return self._episode_dict(row) if row else None
+
+    def get_episode(self, episode_id: int) -> dict | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM episodes WHERE id=?",
+                                  (episode_id,)).fetchone()
+        return self._episode_dict(row) if row else None
+
+    def insert_episode(self, persona_id: str, start_msg_id: int, end_msg_id: int,
+                       started_at: str, ended_at: str | None = None,
+                       status: str = "closed") -> dict:
+        ts = now_iso()
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO episodes(persona_id,start_msg_id,end_msg_id,"
+                "started_at,ended_at,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (persona_id, start_msg_id, end_msg_id, started_at, ended_at,
+                 status, ts, ts))
+            new_id = cur.lastrowid
+            self.db.commit()
+        return self.get_episode(new_id or 0) or {}
+
+    def update_episode(self, episode_id: int, **fields) -> dict | None:
+        """Update whitelisted episode columns; returns None when the id is
+        unknown. An owner edit of title/summary clears the stale vector."""
+        cols = {k: v for k, v in fields.items() if k in self._EPISODE_FIELDS}
+        with self._lock:
+            if not self.db.execute("SELECT 1 FROM episodes WHERE id=?",
+                                   (episode_id,)).fetchone():
+                return None
+            if cols:
+                sets = ", ".join(f"{k}=?" for k in cols)
+                self.db.execute(
+                    f"UPDATE episodes SET {sets}, updated_at=? WHERE id=?",
+                    [*cols.values(), now_iso(), episode_id])
+            self.db.commit()
+        return self.get_episode(episode_id)
+
+    def delete_episode(self, episode_id: int) -> bool:
+        with self._lock:
+            cur = self.db.execute("DELETE FROM episodes WHERE id=?",
+                                  (episode_id,))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def list_episodes(self, persona_id: str | None = None, limit: int = 50,
+                      offset: int = 0) -> tuple[list[dict], int]:
+        """Newest-first page + total. Texts included (owner-facing list)."""
+        where, params = "", []
+        if persona_id:
+            where, params = "WHERE persona_id=?", [persona_id]
+        with self._lock:
+            total = self.db.execute(
+                f"SELECT COUNT(*) AS c FROM episodes {where}", params).fetchone()["c"]
+            rows = self.db.execute(
+                f"SELECT * FROM episodes {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                params + [limit, offset]).fetchall()
+        return [self._episode_dict(r) for r in rows], total
+
+    def episode_stats(self) -> dict:
+        """{total, open, closed, summarised, pending} for
+        GET /api/memory/status: pending = closed episodes with no summary
+        yet (the worker/backfill queue)."""
+        with self._lock:
+            total = self.db.execute(
+                "SELECT COUNT(*) AS c FROM episodes").fetchone()["c"]
+            open_n = self.db.execute(
+                "SELECT COUNT(*) AS c FROM episodes WHERE status='open'"
+            ).fetchone()["c"]
+            summarised = self.db.execute(
+                "SELECT COUNT(*) AS c FROM episodes WHERE title<>'' OR "
+                "summary<>''").fetchone()["c"]
+        return {"total": total, "open": open_n, "closed": total - open_n,
+                "summarised": summarised,
+                "pending": max(0, (total - open_n) - summarised)}
+
+    def episode_by_start(self, persona_id: str, start_msg_id: int) -> dict | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM episodes WHERE persona_id=? AND start_msg_id=?",
+                (persona_id, start_msg_id)).fetchone()
+        return self._episode_dict(row) if row else None
+
+    def oldest_pending_episode(self) -> dict | None:
+        """Oldest closed episode with no summary (the summariser/backfill
+        queue head)."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM episodes WHERE status='closed' AND title='' "
+                "AND summary='' ORDER BY id LIMIT 1").fetchone()
+        return self._episode_dict(row) if row else None
+
+    def search_episodes_fts(self, query: str, persona_id: str | None = None,
+                            limit: int = 10) -> list[dict]:
+        """FTS5 OR-match over title+summary ranked by bm25; without FTS5 (or
+        usable words) falls back to LIKE, like search_facts does."""
+        match = _memory.fts_match(query)
+        scope_sql, scope_params = "", []
+        if persona_id:
+            scope_sql, scope_params = "AND e.persona_id=?", [persona_id]
+        with self._lock:
+            if self.episodes_fts_enabled and match:
+                rows = self.db.execute(
+                    "SELECT e.*, bm25(episodes_fts) AS score FROM episodes_fts "
+                    "JOIN episodes e ON e.id = episodes_fts.rowid "
+                    f"WHERE episodes_fts MATCH ? {scope_sql} "
+                    "ORDER BY score LIMIT ?",
+                    [match] + scope_params + [limit]).fetchall()
+                return [self._episode_dict(r) for r in rows]
+            like = f"%{_memory.clamp_fact_text(query).lower()}%"
+            rows = self.db.execute(
+                "SELECT e.* FROM episodes e WHERE lower(e.title || ' ' || "
+                f"e.summary) LIKE ? {scope_sql} ORDER BY e.id DESC LIMIT ?",
+                [like] + scope_params + [limit]).fetchall()
+        return [self._episode_dict(r) for r in rows]
+
+    # ── embedding storage (float32 BLOB + model id; brute-force cosine) ──
+    def set_embedding(self, table: str, row_id: int, blob, model: str):
+        assert table in ("facts", "episodes")
+        with self._lock:
+            self.db.execute(
+                f"UPDATE {table} SET embedding=?, embed_model=? WHERE id=?",
+                (blob, model, row_id))
+            self.db.commit()
+
+    def embedded_rows(self, table: str, *, scopes: list[str] | None = None,
+                      persona_id: str | None = None,
+                      limit: int = 2000) -> list[dict]:
+        """[{id,text,embedding,embed_model}] — `text` is title+summary for
+        episodes. The embedding read path for recall (kept out of the API
+        dicts so facts/episodes JSON stays blob-free)."""
+        assert table in ("facts", "episodes")
+        if table == "facts":
+            where, params = "", []
+            if scopes is not None:
+                if not scopes:
+                    return []
+                where = "WHERE scope IN (" + ",".join("?" * len(scopes)) + ")"
+                params = list(scopes)
+            sql = (f"SELECT id, text, embedding, embed_model FROM facts "
+                   f"{where} ORDER BY id DESC LIMIT ?")
+            params = params + [limit]
+        else:
+            where, params = "", []
+            if persona_id:
+                where, params = "WHERE persona_id=?", [persona_id]
+            sql = (f"SELECT id, title || ' ' || summary AS text, embedding, "
+                   f"embed_model FROM episodes {where} ORDER BY id DESC LIMIT ?")
+            params = params + [limit]
+        with self._lock:
+            rows = self.db.execute(sql, params).fetchall()
+        return [{"id": r["id"], "text": r["text"], "embedding": r["embedding"],
+                 "embed_model": r["embed_model"]} for r in rows]
+
+    def stale_embeddings(self, table: str, model: str,
+                         limit: int = 200) -> list[dict]:
+        """Rows whose vector is missing or was made by another model id
+        (worker re-embeds these; text edits clear the vector)."""
+        assert table in ("facts", "episodes")
+        expr = "text" if table == "facts" else "title || ' ' || summary"
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT id, {expr} AS text, embed_model FROM {table} "
+                "WHERE embedding IS NULL OR embed_model<>? ORDER BY id LIMIT ?",
+                (model, limit)).fetchall()
+        return [{"id": r["id"], "text": r["text"]} for r in rows]
+
+    def personas_with_messages(self) -> list[str]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT DISTINCT persona FROM messages ORDER BY persona").fetchall()
+        return [r["persona"] for r in rows]
+
+    def has_episodes(self) -> bool:
+        with self._lock:
+            return self.db.execute(
+                "SELECT 1 FROM episodes LIMIT 1").fetchone() is not None
 
     # ── settings (JSON blobs under named keys) ─────────────────────────
     def get_json(self, key: str, default):

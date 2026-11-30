@@ -28,6 +28,16 @@ RUN apt-get update \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev && rm -rf /root/.cache/uv
 
+# Round M2 (docs/CONVERSATION_MEMORY.md): bake the CPU embedding model into
+# the image at build time so the container never downloads at runtime.
+# BAAI/bge-small-en-v1.5 is MIT (~130 MB ONNX); FASTEMBED_CACHE_PATH keeps
+# fastembed pointed at the baked copy.
+ENV FASTEMBED_CACHE_PATH=/opt/fastembed
+RUN mkdir -p /opt/fastembed \
+    && /app/.venv/bin/python -c "from fastembed import TextEmbedding; \
+TextEmbedding('BAAI/bge-small-en-v1.5', threads=1)" \
+    && chmod -R a+rX /opt/fastembed
+
 # Runtime caches for MCP servers launched via uvx/npx: /data is a volume and
 # world-writable, so the non-root hub user can (re)download tool packages.
 ENV UV_CACHE_DIR=/data/cache/uv \
