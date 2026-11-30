@@ -112,6 +112,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        dev.riko.companion.core.Diag.event(
+            "app",
+            "start mode=${Riko.settings.listenMode} avatar=${Riko.settings.avatarSide} " +
+                "bubble=${Riko.settings.speechBubble}",
+        )
         session = KioskSession(this, this)
         binding = ActivityKioskBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -527,6 +532,10 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         val mode = if (micDead) ListenMode.PUSH_TO_TALK
         else ListenPolicy.effectiveMode(Riko.settings.listenMode)
         if (!force && listen?.mode == mode) return
+        dev.riko.companion.core.Diag.event(
+            "listen",
+            "mode change -> $mode (setting=${Riko.settings.listenMode} micDead=$micDead force=$force)",
+        )
         listen?.stop()
         listen = null
         session.wakeActive = false
@@ -560,11 +569,13 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             binding.root.post {
                 if (gen != listenGen) {
                     built?.stop()   // mode changed while loading: drop it
+                    dev.riko.companion.core.Diag.event("listen", "controller dropped: mode changed during load")
                     return@post
                 }
                 if (built == null) {
                     // AudioRecord/model dead: push-to-talk with one message
                     micDead = true
+                    dev.riko.companion.core.Diag.event("listen", "build failed — falling back to push-to-talk")
                     binding.chip.text = getString(R.string.chip_mic_unavailable)
                     return@post
                 }
@@ -573,10 +584,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                     built
                 } catch (e: Exception) {
                     micDead = true
+                    dev.riko.companion.core.Diag.event("listen", "start failed: ${e.javaClass.simpleName}")
                     binding.chip.text = getString(R.string.chip_mic_unavailable)
                     null
                 }
                 session.wakeActive = listen != null && wakeLoaded.get()
+                dev.riko.companion.core.Diag.event(
+                    "listen",
+                    "controller up mode=$mode wakeActive=${session.wakeActive} micDead=$micDead",
+                )
             }
         }
     }
@@ -622,9 +638,16 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         if (loaded.isEmpty()) {
             front.close()
             android.util.Log.i("Riko", "wake_word mode: no persona heads — text name gate fallback")
+            dev.riko.companion.core.Diag.event("wake", "pipeline: no persona heads — text name gate fallback")
             null
         } else {
             android.util.Log.i("Riko", "wake pipeline: ${loaded.joinToString { it.personaId }}")
+            dev.riko.companion.core.Diag.event(
+                "wake",
+                "pipeline start heads=[${loaded.joinToString { it.personaId }}] " +
+                    "thresholds=[${headThresholds.entries.joinToString { "${it.key}=${it.value}" }}] " +
+                    "fallback=${WakeDetector.effectiveThreshold(null, fallback, offset)}",
+            )
             createWakePipeline(
                 front, loaded,
                 WakeDetector(
@@ -693,6 +716,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     /** "yes?" bubble + short chime + 6 s listen for the actual request. */
     private fun showYesPrompt() {
+        dev.riko.companion.core.Diag.event("wake", "yes-prompt shown + 6 s listen window")
         // UX1: a wake prompt, not reply text — the Speech-bubble switch does
         // not silence it, and the page never shows it (no double bubble).
         showNativeBubble(getString(R.string.wake_yes))
@@ -731,7 +755,14 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     }
 
     private fun startHold() {
-        if (!micGranted || busy) return
+        if (!micGranted) return
+        if (busy) {
+            // A7d (owner: PTT "didn't really respond"): a press while a turn
+            // is in flight used to vanish without a sound. Answer it visibly.
+            binding.chip.text = getString(R.string.chip_still_thinking)
+            dev.riko.companion.core.Diag.event("ptt", "press ignored — turn in flight")
+            return
+        }
         // UX1 latency: the press-down IS the intent to talk — warm the hub so
         // the LLM spin-up overlaps her speech (debounced in KioskSession).
         session.prewarm("ptt")
@@ -741,26 +772,38 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             val l = listen
             if (l != null) l.startPttTap() else recorder.start()
         } catch (e: Exception) {
+            dev.riko.companion.core.Diag.event("ptt", "capture start failed: ${e.javaClass.simpleName}")
             binding.chip.text = getString(R.string.chip_mic_muted)
         }
     }
 
     private fun endHold(submit: Boolean) {
         binding.micBtn.setBackgroundResource(R.drawable.bg_mic)
-        if (!micGranted || busy) return
+        if (!micGranted) return
         val l = listen
         if (l != null) {
             // hold-to-talk taps the always-listen stream (one mic owner); its
-            // clip is source="ptt": never gated, keeps its chips
+            // clip is source="ptt": never gated, keeps its chips.
+            // A7d: ALWAYS stop the tap first (it used to return early while
+            // busy, leaving pttTapping latched and the buffer growing).
             val pcm = l.stopPttTap()
-            if (submit) session.submitClip(pcm, source = "ptt")
+            if (!submit) return
+            if (busy) {
+                binding.chip.text = getString(R.string.chip_still_thinking)
+                dev.riko.companion.core.Diag.event("ptt", "release dropped — turn in flight")
+                return
+            }
+            session.submitClip(pcm, source = "ptt")
             return
         }
         recorder.stop()
-        if (submit) {
-            val pcm = recorder.pendingPcm
-            session.submitClip(pcm, source = "ptt")
+        if (!submit) return
+        if (busy) {
+            binding.chip.text = getString(R.string.chip_still_thinking)
+            dev.riko.companion.core.Diag.event("ptt", "release dropped — turn in flight")
+            return
         }
+        session.submitClip(recorder.pendingPcm, source = "ptt")
     }
 
     private fun requestMicIfNeeded() {
@@ -953,14 +996,41 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         connectionListeners.toList().forEach { it(state) }
     }
 
+    /**
+     * A7d busy watchdog (owner: nothing responded until an app refresh): a
+     * busy flag that sticks — a page that never reports /done, a terminal
+     * lost to a WebView renderer kill — kept the mic held and the PTT button
+     * dead forever. If no terminal arrives within the timeout, force the
+     * release (chat's own OkHttp read timeout is 300 s; audio clips are
+     * bounded well below this) and say so.
+     */
+    private val busyTimeoutMs = 180_000L
+    private val busyHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val busyWatchdog = Runnable {
+        if (busy) {
+            android.util.Log.w("Riko", "busy stuck %.0fs — forcing release".format(busyTimeoutMs / 1000.0))
+            dev.riko.companion.core.Diag.event("turn", "busy stuck ${busyTimeoutMs}ms — forcing release")
+            onBusy(false)
+            binding.chip.text = getString(R.string.chip_no_answer)
+            Riko.player.stop()   // a wedged clip counts as ended after the reset
+        }
+    }
+
     override fun onBusy(busy: Boolean) {
         this.busy = busy
-        if (!busy) binding.chip.text = getString(R.string.chip_idle)
+        if (busy) {
+            busyHandler.removeCallbacks(busyWatchdog)
+            busyHandler.postDelayed(busyWatchdog, busyTimeoutMs)
+        } else {
+            busyHandler.removeCallbacks(busyWatchdog)
+            binding.chip.text = getString(R.string.chip_idle)
+        }
         // A2 echo rule: hold the ears while she thinks/speaks (mic stays
         // warm); onBusy(false) IS her clip's terminal (page /done or
         // MediaPlayer end) — the controller resumes after echo_tail_ms
         listen?.setHeld(busy)
         presence?.onBusy(busy) // A5: never go away while she thinks/speaks
+        if (!busy) avatarView?.pushStatus("idle") // A7d: the page mirrors the shell
     }
 
     // ── A5 presence ─────────────────────────────────────────

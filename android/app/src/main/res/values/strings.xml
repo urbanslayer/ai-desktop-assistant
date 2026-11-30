@@ -14,6 +14,9 @@
     <string name="chip_mic_muted">mic muted</string>
     <string name="chip_mic_unavailable">mic unavailable — hold the button to talk</string>
     <string name="chip_thinking">thinking…</string>
+    <string name="chip_still_thinking">still thinking…</string>
+    <string name="chip_didnt_catch">didn\'t catch that</string>
+    <string name="chip_no_answer">no answer — reset</string>
     <string name="chip_hub_offline">hub offline</string>
     <string name="chip_hub_unauthorized">@string/hub_key_wrong</string>
     <string name="chip_error_generic">error: %1$s</string>
