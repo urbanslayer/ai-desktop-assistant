@@ -136,7 +136,11 @@ def execute_call(call: dict, by_name: dict, permissions: dict, cap: int,
     name = str(call.get("name") or "")
     call_id = str(call.get("id") or "")
     raw_args = call.get("arguments") or "{}"
-    spec = by_name.get(name)
+    # A pack the gating hid this turn (hub/tool_gate.py) is not addressable:
+    # a model that calls it anyway gets the normal unknown-tool error, never
+    # a silent execution of a tool the prompt never mentioned.
+    gated_out = ctx.get("gated_out") or ()
+    spec = None if name in gated_out else by_name.get(name)
 
     label = f"calling {name}"
     args: dict = {}
@@ -184,7 +188,8 @@ def execute_call(call: dict, by_name: dict, permissions: dict, cap: int,
                 except Exception as e:  # tool bugs surface to the model, not 500s
                     error = f"{type(e).__name__}: {e}"
     elif spec is None and error is None:
-        error = f"unknown tool '{name}'"
+        error = (f"unknown tool '{name}' (not offered this turn)"
+                 if name in gated_out else f"unknown tool '{name}'")
 
     ms = int((time.monotonic() - t0) * 1000)
     ok = error is None

@@ -50,6 +50,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
                              sdk_available as mcp_available,
                              validate_servers as validate_mcp_servers)
     from .toolloop import run_turn
+    from . import tool_gate as _tool_gate
     from . import spotify as _spotify
     from . import tidal as _tidal
     from .tools import weather as _weather
@@ -85,6 +86,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
                             sdk_available as mcp_available,
                             validate_servers as validate_mcp_servers)
     from toolloop import run_turn  # type: ignore[no-redef]
+    import tool_gate as _tool_gate  # type: ignore[no-redef]
     import spotify as _spotify  # type: ignore[no-redef]
     import tidal as _tidal  # type: ignore[no-redef]
     from tools import weather as _weather  # type: ignore[no-redef]
@@ -683,6 +685,9 @@ def create_app(data_dir, api_key: str | None = None,
     # owns one asyncio loop thread for all sessions; the hub boots fine
     # without the mcp package (servers just report state "unavailable").
     mcp_manager = MCPManager(events)
+    # MCP tool-pack offering (hub/tool_gate.py): homelab packs are offered
+    # only on turns that are about them; homeassistant and hub tools always.
+    pack_gate = _tool_gate.PackGate()
 
     def stored_mcp() -> dict:
         saved = store.get_json("mcp", {})
@@ -1706,21 +1711,31 @@ def create_app(data_dir, api_key: str | None = None,
 
     def build_turn_specs(pid: str, tools_cfg: dict, mem_cfg: dict,
                          timer: dict | None = None, client_source: str = "",
-                         captures: dict | None = None) -> tuple[list, list, dict]:
+                         captures: dict | None = None,
+                         gate_texts: list[str] | None = None,
+                         gate_record: bool = True) -> tuple[list, list, dict]:
         """The tools ONE turn offers: hub built-ins + memory/animation/timer/
         music/reading packs + online client tools + MCP tools, minus anything
-        the permission table says `never` (docs/ROUNDS.md). Extracted from
-        run_chat_turn so POST /api/chat/prewarm and GET /api/prompt/breakdown
-        build the EXACT list the next real turn sends (docs/API.md "Chat
-        prewarm"). `captures` is the real turn's per-turn wiring (its
-        memory_writes list, timer turn_timers_api/timer_capture, anim_capture);
-        without it throwaways are built — a warm-up never executes a tool.
-        Client tools are scoped to the requesting client by `client_source`
-        (docs/API.md "Chat"). Returns (specs, offered_names, captures)."""
+        the permission table says `never` (docs/ROUNDS.md) and minus any MCP
+        pack the gate says this turn is not about (docs/API.md "Tool-pack
+        gating"). Extracted from run_chat_turn so POST /api/chat/prewarm and
+        GET /api/prompt/breakdown build the EXACT list the next real turn
+        sends (docs/API.md "Chat prewarm"). `captures` is the real turn's
+        per-turn wiring (its memory_writes list, timer turn_timers_api/
+        timer_capture, anim_capture); without it throwaways are built — a
+        warm-up never executes a tool. Client tools are scoped to the
+        requesting client by `client_source` (docs/API.md "Chat").
+        `gate_texts` is the newest user message + the last user messages the
+        pack-relevance match reads (empty = ungated base set, what the
+        prewarm sends); `gate_record=False` reads the sticky window without
+        consuming it (prewarm/breakdown). Returns (specs, offered_names,
+        captures)."""
         caps = dict(captures or {})
         caps.setdefault("memory_writes", [])
         caps.setdefault("anim_capture", {})
         caps.setdefault("timer_capture", {"tool_ids": []})
+        caps.setdefault("gated_out", set())
+        caps.setdefault("gate_report", [])
         caps.setdefault("turn_timers_api",
                         dict(timers_api, create=lambda **kw: None))
         memory_writes = caps["memory_writes"]
@@ -1777,12 +1792,26 @@ def create_app(data_dir, api_key: str | None = None,
                     specs.append(s)
             # MCP tools (R2-M): mcp_<server>__<tool>, the manager's
             # per-server tool_permissions override beats the map, the
-            # per-server default_permission beats the risk fallback
-            for s in mcp_manager.tool_specs():
-                if permission_for(s.name, "mcp", s.risk, permissions,
-                                  s.permission_override,
-                                  s.permission_default) != "never":
-                    specs.append(s)
+            # per-server default_permission beats the risk fallback.
+            # Tool-pack gating (hub/tool_gate.py, owner decision "only get
+            # those tools when my message is about them, but keep home
+            # assistant"): `relevant` packs (default for proxmox/opnsense/
+            # linux) are offered only when a recent message matches their
+            # vocab or the sticky window still covers them; `always` packs
+            # (homeassistant, unknown/new servers) stay on every turn.
+            mcp_specs = [s for s in mcp_manager.tool_specs()
+                         if permission_for(s.name, "mcp", s.risk, permissions,
+                                           s.permission_override,
+                                           s.permission_default) != "never"]
+            entries = _tool_gate.pack_entries(
+                mcp_servers(), mcp_specs, mcp_manager.tool_names_by_server(),
+                extra_vocab=list(homelab.host_aliases))
+            gate = pack_gate.decide(pid, entries, gate_texts or [],
+                                    record=gate_record)
+            gated_names = gate.gated_names
+            caps["gated_out"] = set(gated_names)
+            caps["gate_report"] = gate.report
+            specs.extend(s for s in mcp_specs if s.name not in gated_names)
             if captured.get("tool_ids") is not None:
                 # fired timer: only the tools the set-turn had offered
                 allowed = set(captured["tool_ids"])
@@ -1913,13 +1942,28 @@ def create_app(data_dir, api_key: str | None = None,
         # create_animation drops its preview play action here (server adds
         # it to the reply's actions — docs/SELF_ANIMATION.md)
         anim_capture: dict = {}
-        specs, offered_names, _caps = build_turn_specs(
+        # history loads BEFORE the tool build (pack gating round TG1): the
+        # MCP tool-pack relevance match reads this message + the last two
+        # user messages (hub/tool_gate.py), and the pre-select below needs
+        # the previous user message anyway.
+        max_history = int(settings.get("max_history") or 40)
+        history = store.recent_messages(pid, max_history)
+        gate_texts: list[str] = []
+        if timer is None:
+            gate_texts.append(str(text or ""))
+            for m in reversed(history):
+                if len(gate_texts) >= 3:
+                    break
+                if m.get("role") == "user":
+                    gate_texts.append(str(m.get("content") or ""))
+        specs, offered_names, turn_caps = build_turn_specs(
             pid, tools_cfg, mem_cfg, timer=timer,
             client_source=str(source or ""),
             captures={"memory_writes": memory_writes,
                       "anim_capture": anim_capture,
                       "timer_capture": timer_capture,
-                      "turn_timers_api": turn_timers_api})
+                      "turn_timers_api": turn_timers_api},
+            gate_texts=gate_texts, gate_record=timer is None)
         turn_tool_ids.extend(offered_names)
 
         # ── prompt layout (docs/API.md "Prompt cache layout") ──────────
@@ -1949,8 +1993,9 @@ def create_app(data_dir, api_key: str | None = None,
         # history loads early (round M3): the full-body-move pre-select
         # below needs the PREVIOUS user message + the last assistant turn's
         # tools to carry a move request across a bare 'yes please!'
-        max_history = int(settings.get("max_history") or 40)
-        history = store.recent_messages(pid, max_history)
+        # history already loaded above (before build_turn_specs, for the
+        # pack-relevance match); the pre-select below reuses it: the move
+        # request must carry across a bare 'yes please!'
         last_assistant = next((m for m in reversed(history)
                                if m.get("role") == "assistant"), None)
         # full-body / turning move request (docs/SELF_ANIMATION.md M3):
@@ -2429,6 +2474,10 @@ def create_app(data_dir, api_key: str | None = None,
                "source": str(source or ""),
                "speak_client": defer_speech,
                "deferred": [],       # spotify_play tokens deferred this turn
+               # model-facing tool names the pack gate hid this turn
+               # (hub/tool_gate.py): a hallucinated call to one of them
+               # gets the normal unknown-tool error, never a live call
+               "gated_out": set(turn_caps.get("gated_out") or ()),
                "deadline": time.monotonic()
                            + float(tools_cfg.get("max_seconds") or 120)}
         # retry-after-failure replay (docs/API.md "Retry-after-failure
@@ -2834,13 +2883,16 @@ def create_app(data_dir, api_key: str | None = None,
     # plus the set of personas with a warm request currently in flight.
 
     def build_prefix_payload(pid: str, client_source: str = ""):
-        """(messages, tools, offered_names) — the EXACT stable prefix a real
-        turn from `client_source` will lead with (same build_turn_specs +
-        build_stable_system code path, same history window, same tools
-        array), closed by one short neutral user line; no volatile block,
-        no memory retrieval. POST /api/chat/prewarm sends this with
-        max_tokens=1 so the LLM server caches the prefix before the owner's
-        next real message (docs/API.md "Chat prewarm"). None when chat is
+        """(messages, tools, offered_names, gate_report) — the EXACT stable
+        prefix a real turn from `client_source` will lead with (same
+        build_turn_specs + build_stable_system code path, same history
+        window, same tools array), closed by one short neutral user line;
+        no volatile block, no memory retrieval. The pack gate runs with no
+        text and record=False: an ungated base set on a cold conversation,
+        the sticky window read-only afterwards (docs/API.md "Tool-pack
+        gating"). POST /api/chat/prewarm sends this with max_tokens=1 so
+        the LLM server caches the prefix before the owner's next real
+        message (docs/API.md "Chat prewarm"). None when chat is
         disabled — a warm-up never errors a persona that cannot talk."""
         persona = store.get_persona(pid)
         if persona is None:
@@ -2853,7 +2905,14 @@ def create_app(data_dir, api_key: str | None = None,
             return None
         _specs, offered_names, _caps = build_turn_specs(
             pid, tools_settings(), memory_settings(),
-            client_source=client_source)
+            client_source=client_source,
+            gate_texts=[], gate_record=False)
+        # gating on a warm-up (docs/API.md "Tool-pack gating"): no user
+        # text and no sticky bookkeeping, so the payload is the UNGATED
+        # BASE set on a cold conversation; after a turn that matched a
+        # pack the sticky window is read (not consumed), so the warm and
+        # the follow-up turn lead with the same tools array.
+        gate_report = list(_caps.get("gate_report") or [])
         stable = [t for _label, t in build_stable_system(persona, offered_names)]
         max_history = int(llm_settings().get("max_history") or 40)
         history = store.recent_messages(pid, max_history)
@@ -2864,7 +2923,7 @@ def create_app(data_dir, api_key: str | None = None,
         # the SAME array the real turn sends: hub/toolloop.py offers
         # openai_tools(specs if available) on every step of the loop
         tools = openai_tools([s for s in _specs if s.available])
-        return messages, tools, offered_names
+        return messages, tools, offered_names, gate_report
 
     def prewarm_persona(pid: str, source: str = "",
                         reason: str = "manual") -> dict:
@@ -2893,7 +2952,7 @@ def create_app(data_dir, api_key: str | None = None,
                 print(f"[prewarm] persona={pid} reason={reason} skipped: "
                       f"chat disabled or persona gone", flush=True)
                 return {"status": "skipped", "reason": "chat-disabled"}
-            messages, tools, offered = built
+            messages, tools, offered, _gate = built
             t0 = time.monotonic()
             try:
                 res = brain.prewarm(llm_settings(), messages, tools=tools,
@@ -2945,21 +3004,34 @@ def create_app(data_dir, api_key: str | None = None,
                                      "persona": persona_id})
 
     @app.get("/api/prompt/breakdown")
-    def get_prompt_breakdown(persona: str = "", source: str = ""):
+    def get_prompt_breakdown(persona: str = "", source: str = "",
+                             text: str = ""):
         """Token-ish size breakdown of the prompt a real turn would send
         next from `source` (docs/API.md "Prompt cache layout") — read-only,
         sends nothing. est_tokens ~= chars/4; the server's tokenizer is the
         authority. The volatile post-history blocks and the user message are
-        per-turn and deliberately not part of the cached prefix."""
+        per-turn and deliberately not part of the cached prefix. `text`
+        simulates the newest user message for MCP tool-pack gating
+        (docs/API.md "Tool-pack gating") — which packs come in OUT of the
+        base set shows in `mcp_gating.packs`."""
         pid = persona.strip() or str(store.active() or "").strip()
         persona_row = store.get_persona(pid) if pid else None
         if persona_row is None:
             return err(404, "persona not found")
-        built = build_prefix_payload(pid, source)
-        if built is None:
-            return err(409, "chat disabled (llm.enabled off or api key unset)")
-        _messages, tools, offered = built
-        parts = build_stable_system(persona_row, offered)
+        if text.strip():
+            if not llm_settings().get("base_url"):
+                return err(409, "chat disabled (llm.enabled off or api key unset)")
+            _specs, offered_names, _caps = build_turn_specs(
+                pid, tools_settings(), memory_settings(),
+                client_source=source, gate_texts=[text], gate_record=False)
+            tools = openai_tools([s for s in _specs if s.available])
+            gate_report = list(_caps.get("gate_report") or [])
+        else:
+            built = build_prefix_payload(pid, source)
+            if built is None:
+                return err(409, "chat disabled (llm.enabled off or api key unset)")
+            _messages, tools, offered_names, gate_report = built
+        parts = build_stable_system(persona_row, offered_names)
         stable_chars = sum(len(t) for _label, t in parts)
         # the joined separator between blocks (not stored anywhere else)
         stable_chars += 2 * max(len(parts) - 1, 0)
@@ -2987,6 +3059,7 @@ def create_app(data_dir, api_key: str | None = None,
         tools_chars = sum(p["chars"] for p in packs.values())
         return {
             "persona": pid, "source": source,
+            "mcp_gating": {"packs": gate_report},
             "stable_prefix": {
                 "chars": stable_chars, "est_tokens": stable_chars // 4,
                 "blocks": [{"label": label, "chars": len(text),
@@ -5283,6 +5356,7 @@ def create_app(data_dir, api_key: str | None = None,
     app.state.tidal_hub = tidal_hub    # tests: drive TIDAL directly (T1)
     app.state.brain = brain
     app.state.mcp = mcp_manager
+    app.state.pack_gate = pack_gate  # tests: poke the sticky window directly
     app.state.persona_lock_for = persona_lock_for  # tests: hold it to force reason=busy
     app.state.prewarm = prewarm_persona    # tests + device-side wake hooks
     app.state.prewarm_state = prewarm_state  # tests: peek the debounce clock

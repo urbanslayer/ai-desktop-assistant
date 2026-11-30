@@ -617,7 +617,9 @@ turn, `ttft` 40-50 s):
 NEXT turn would send: `stable_prefix.blocks[]` (label, chars, est_tokens),
 `history` (count/chars per role), `tools` (count/chars grouped by pack:
 `hub`, `client:<id>`, `mcp:<server>`) — `est_tokens ≈ chars/4`; the LLM
-server's tokenizer is the authority. Read-only, sends nothing.
+server's tokenizer is the authority. `mcp_gating.packs[]` shows which MCP
+packs the next turn offers and why (see *Tool-pack gating*); `&text=<msg>`
+simulates that message as the newest user message. Read-only, sends nothing.
 
 Why it matters for **radiance** (the self-hosted server, stilldeadcode/
 radiance): its prefix cache is content-hashed and LRU-managed and the
@@ -2288,6 +2290,11 @@ Server shape (in `settings.mcp.servers`; the whole list is replaced on every
                                      // tools: always|ask|never (empty = per
                                      // tool risk); beaten by tool_permissions
                                      // and the global tools.permissions map
+ "gating": "relevant",               // optional OFFER gating: always|relevant|
+                                     // never (empty = default — `relevant` for
+                                     // proxmox/opnsense/linux, `always` for
+                                     // homeassistant and unknown servers; see
+                                     // "Tool-pack gating")
  "tool_permissions": {"delete_file": "never"},     // per *server-side* tool name,
                                                    // always|ask|never; beats the
                                                    // global tools.permissions map
@@ -2346,9 +2353,10 @@ curl -s -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{
 
 curl -s -H "$AUTH" $HUB/api/mcp/status
 # [{"name":"time","transport":"stdio","state":"ready","error":"",
-#   "tools":1,"last_ok":"2026-11-03T18:30:00Z"}]
+#   "tools":1,"gating":"always","last_ok":"2026-11-03T18:30:00Z"}]
 # state: starting | ready | error | disabled | unavailable; error carries the
-# last failure; last_ok is the time the server last listed its tools
+# last failure; gating is the effective offer gating (see "Tool-pack gating");
+# last_ok is the time the server last listed its tools
 
 curl -s -X POST -H "$AUTH" $HUB/api/mcp/time/restart   # force reconnect
 # {"ok":true}   ·   404 unknown name   ·   409 disabled
@@ -2359,6 +2367,62 @@ answers `422` — a broken server never bricks chat. In Docker, stdio servers
 run **inside the hub container**: `uvx` and `npx` are installed there and
 their caches are writable under `/data` (see `hub/README.md`); an http server
 pointing at the host needs a host-reachable URL.
+
+#### Tool-pack gating (`mcp.<server>.gating`)
+
+Owner decision: *"she should only get those tools when my message is about
+them, but keep home assistant."* Measured live, every turn offered ~118 tool
+schemas (~18.6k tokens) of which the homelab packs — 31 proxmox + 40
+opnsense schemas — were ~11k, spent on turns about lamps. The hub therefore
+decides **per chat turn** which MCP packs are *offered* (this is not a
+permission: `gating` never approves a call, `default_permission`/
+`tool_permissions` still decide that):
+
+* `always` — offered every turn. Default for **homeassistant** and for every
+  unknown/new server, exactly so existing setups keep their behaviour.
+* `relevant` — default for the homelab admin packs (`proxmox`, `opnsense`,
+  `linux`): offered only when the turn is about the pack.
+* `never` — the pack is dropped from every turn (orthogonal to permissions).
+  Blank/absent = the per-server default above; an explicit value always
+  wins. `GET /api/mcp/status` rows carry the effective `gating` per server.
+
+Relevance is deterministic and cheap — **no extra LLM call** (`hub/tool_gate.py`):
+keyword/phrase match on the newest user message **plus the last 2 user
+messages** (follow-ups like "and restart it" ride the window), against a
+per-pack trigger vocab (server names, VM/LXC/node/backup/snapshot/storage
+for proxmox; firewall/router/DHCP/DNS/VLAN/port-forward/WAN/LAN for
+opnsense; systemd/nginx/cron for linux), plus the pack's own distinctive
+tool-name tokens and the hub's homelab host aliases (a message naming a
+known machine counts as about its admin pack). **Sticky**: once a pack
+matched, it stays offered for the next 4 turns or 10 minutes (whichever ends
+first) so a multi-turn admin session keeps its tools mid-session.
+
+Consequences worth knowing:
+
+* a model that calls a gated-out tool anyway gets the normal unknown-tool
+  error (`unknown tool '<name>' (not offered this turn)`) — never a silent
+  execution, never a crash;
+* the stable-prefix ordering from *Prompt cache layout* is kept: pack order
+  follows the configured-server list, so a gated pack appearing/disappearing
+  changes the tools array only on those turns — accepted; **`POST
+  /api/chat/prewarm` sends the ungated base set** on a cold conversation
+  (no user text to judge) and after a matched turn it *reads* the sticky
+  window without consuming it, so the warm and the next real turn lead with
+  the same tools array;
+* `GET /api/prompt/breakdown` reports the decision: `mcp_gating.packs[]` =
+  `{server, offered, reason}` (`reason` is the trigger — `keyword:backup`,
+  `sticky: matched 1 turn(s) ago (3 left)`, `gating: always`, …). Add
+  `&text=<message>` to see which packs a hypothetical turn would bring in;
+  without `text` the base set is reported.
+
+```bash
+curl -s -H "$AUTH" "$HUB/api/prompt/breakdown?text=how%20is%20the%20proxmox%20backup" \
+  | jq '.mcp_gating.packs'
+# [{"server":"homeassistant","offered":true,"reason":"gating: always"},
+#  {"server":"proxmox","offered":true,"reason":"keyword:proxmox"},
+#  {"server":"opnsense","offered":false,
+#   "reason":"gating: relevant — no homelab keyword in the last 3 user messages and not sticky"}]
+```
 
 ### Built-in Home Assistant server (`RIKO_HA_URL` + `RIKO_HA_TOKEN`)
 
