@@ -13,6 +13,7 @@ import dev.riko.companion.audio.WavEncoder
 import dev.riko.companion.avatar.AvatarPane
 import dev.riko.companion.core.AppSettings
 import dev.riko.companion.core.ClientId
+import dev.riko.companion.core.Prewarm
 import dev.riko.companion.hub.ChatResult
 import dev.riko.companion.hub.HubClient
 import dev.riko.companion.hub.HubErrorKind
@@ -73,6 +74,12 @@ class KioskSession(private val context: Context, private val ui: Ui) {
 
         /** A3: the live avatar pane, when the kiosk shell has one. */
         fun avatarPane(): AvatarPane? = null
+
+        /**
+         * UX1: the page's own bubble is about to show the current line —
+         * the shell retires its strip bubble so only ONE bubble is ever up.
+         */
+        fun onBubbleTakenByPage() {}
     }
 
     private val settings: AppSettings get() = Riko.settings
@@ -166,6 +173,28 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         io { connectOnce() }
     }
 
+    /**
+     * UX1 latency seam (docs/ANDROID.md "Latency"): a turn is ABOUT to come.
+     * Debounced per source (30 s, core/Prewarm), fire-and-forget on IO —
+     * presence arrival, wake word, push-to-talk press-down and VAD speech
+     * start each call this; an older hub's 404 is swallowed in HubClient and
+     * nothing here ever waits, so the turn itself is never delayed.
+     */
+    fun prewarm(source: String) {
+        if (!hub().configured) return
+        prewarmCtl.trigger(activePersona?.id?.ifEmpty { null }, source)
+    }
+
+    private val prewarmCtl = Prewarm(send = { persona, source ->
+        io {
+            try {
+                hub().prewarm(persona, source)
+            } catch (e: Exception) {
+                /* fire-and-forget: never let a prewarm fail a turn */
+            }
+        }
+    })
+
     // ── probe / register / heartbeat / events ───────────────
 
     /** One probe pass. Returns true when the hub is reachable + registered. */
@@ -235,7 +264,8 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                 val online = runCatching { client.clients() }.getOrDefault(emptyList())
                 if (reply.isNotEmpty() && shouldPlayTimerTurn(online)) {
                     post { ui.onBubble(reply) }
-                    playAudio(client, audioUrl)
+                    // UX1: text rides along so a live page can own the bubble
+                    playAudio(client, audioUrl, text = reply)
                 }
             }
         }
@@ -303,24 +333,32 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         post { if (persona.greeting.isNotEmpty()) ui.onBubble(persona.greeting) }
         try {
             val bytes = client.greetingAudio(persona.id, persona.voiceVersion)
-            if (bytes != null && bytes.isNotEmpty()) {
-                val key = "/api/personas/${persona.id}/greeting/audio?v=${persona.voiceVersion}"
-                player.store(key, bytes)
-                // A3 greeting: one wave + the line, through the pane when it
-                // is up (the page runs the wave with the lip-sync, like the
-                // desktop); MediaPlayer only when the pane is off/dead.
-                val pane = ui.avatarPane()
-                if (pane == null || settings.avatarSide == AppSettings.AVATAR_OFF) {
-                    player.cached(key)?.let { f -> post { player.play(f) } }
-                } else {
-                    post { ui.onBusy(true) }
-                    // one wave + the greeting line per app launch, and only
-                    // because the pane body can wave (docs/BODY.md §3 rule)
-                    val wave = org.json.JSONArray()
-                        .put(org.json.JSONObject().put("name", "wave").put("at", 0))
-                    playAudio(client, key, text = persona.greeting,
-                        emotion = "happy", actions = wave)
+            if (bytes == null || bytes.isEmpty()) {
+                // UX1: greeting without audio while the pane is LIVE — the
+                // strip bubble was suppressed for the page, so the page must
+                // show the line (one bubble only, docs/ANDROID.md).
+                if (settings.speechBubble && settings.avatarSide != AppSettings.AVATAR_OFF) {
+                    ui.avatarPane()?.takeIf { it.state == AvatarPane.State.LIVE }
+                        ?.pushSayText(persona.greeting)
                 }
+                return
+            }
+            val key = "/api/personas/${persona.id}/greeting/audio?v=${persona.voiceVersion}"
+            player.store(key, bytes)
+            // A3 greeting: one wave + the line, through the pane when it
+            // is up (the page runs the wave with the lip-sync, like the
+            // desktop); MediaPlayer only when the pane is off/dead.
+            val pane = ui.avatarPane()
+            if (pane == null || settings.avatarSide == AppSettings.AVATAR_OFF) {
+                player.cached(key)?.let { f -> post { player.play(f) } }
+            } else {
+                post { ui.onBusy(true) }
+                // one wave + the greeting line per app launch, and only
+                // because the pane body can wave (docs/BODY.md §3 rule)
+                val wave = org.json.JSONArray()
+                    .put(org.json.JSONObject().put("name", "wave").put("at", 0))
+                playAudio(client, key, text = persona.greeting,
+                    emotion = "happy", actions = wave)
             }
         } catch (e: Exception) {
             /* no voice is fine: the bubble already shows the greeting */
@@ -536,6 +574,10 @@ class KioskSession(private val context: Context, private val ui: Ui) {
      * lip-syncs, bubbles and performs the reply actions itself — the exact
      * viewer.play contract of riko/viewer.py, /next + /done reports); the
      * app's own MediaPlayer remains the fallback for pane=off and failures.
+     * UX1 bubble routing: a line with NO audio while the pane is LIVE goes
+     * to the PAGE bubble as a clip-less say (the strip bubble stays hidden —
+     * one bubble only); "Speech bubble" off passes show_text=false so the
+     * page plays the clip silently-texted and the strip stays hidden too.
      */
     internal fun playAudio(
         client: HubClient,
@@ -544,7 +586,15 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         emotion: String = "neutral",
         actions: org.json.JSONArray? = null,
     ) {
-        if (audioUrl.isNullOrEmpty()) return
+        if (audioUrl.isNullOrEmpty()) {
+            // UX1: text-only line — the live page is the bubble's owner;
+            // with no live page the strip already shows it via onBubble.
+            if (settings.speechBubble && settings.avatarSide != AppSettings.AVATAR_OFF) {
+                ui.avatarPane()?.takeIf { it.state == AvatarPane.State.LIVE }
+                    ?.pushSayText(text, emotion)
+            }
+            return
+        }
         // audio for this line is expected: pause the text-only hide timer
         post { ui.onBubbleVoiceStart() }
         val pane = ui.avatarPane()
@@ -556,12 +606,16 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     return@io
                 }
                 if (pane.pageVoiceReady() || pane.awaitVoiceReady(PANE_GATE_WAIT_MS)) {
+                    // UX1: the page will bubble this line from its next poll
+                    // (~150 ms) — retire any strip bubble shown while loading.
+                    post { ui.onBubbleTakenByPage() }
                     // A6: the page's clip path takes the same MAY_DUCK focus
                     // the MediaPlayer fallback does — from clip start to the
                     // page's /done terminal (speak() blocks until then).
                     pageFocus.onClipStart()
                     val report = try {
-                        pane.speak(file, text, emotion, actions)
+                        pane.speak(file, text, emotion, actions,
+                            showText = settings.speechBubble)
                     } finally {
                         pageFocus.onClipEnd()
                     }

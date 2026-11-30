@@ -26,9 +26,19 @@ class SettingsTest {
         assertEquals(12, s.followUpSeconds) // mirrors character_config listen.follow_up_seconds
         assertEquals(AppSettings.AVATAR_LEFT, s.avatarSide)
         assertEquals(32, s.avatarWidthPct) // avatar_width_pct default
+        assertTrue(s.speechBubble) // UX1: reply text ON by default
         assertTrue(s.keepScreenOn)
         assertTrue(s.showOverLock)
         assertEquals("", s.pinHash)
+    }
+
+    @Test
+    fun `speech bubble switch persists both ways`() {
+        val s = settings()
+        s.speechBubble = false
+        assertFalse(s.speechBubble)
+        s.speechBubble = true
+        assertTrue(s.speechBubble)
     }
 
     @Test

@@ -69,6 +69,17 @@ class AppSettings(private val store: KeyValueStore) {
     var avatarWidthPct: Int
         get() = store.getInt(KEY_AVATAR_WIDTH, DEFAULT_AVATAR_WIDTH_PCT)
         set(v) = store.putInt(KEY_AVATAR_WIDTH, v.coerceIn(MIN_AVATAR_WIDTH_PCT, MAX_AVATAR_WIDTH_PCT))
+    /**
+     * UX1 (owner report: two reply bubbles at once): ONE bubble shows her
+     * reply — the avatar page's while the pane is LIVE, the native strip
+     * bubble only as the pane-off/loading/fallback display. This switch
+     * (Settings > Avatar, default ON) turns reply TEXT off entirely: voice
+     * only, no page bubble and no native bubble. Status chips (listening,
+     * heard-nothing, mic muted, camera covered, errors) are unaffected.
+     */
+    var speechBubble: Boolean
+        get() = store.getBoolean(KEY_SPEECH_BUBBLE, true)
+        set(v) = store.putBoolean(KEY_SPEECH_BUBBLE, v)
 
     // ── Kiosk ───────────────────────────────────────────────
     var keepScreenOn: Boolean
@@ -162,6 +173,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_VAD_SILENCE_MS = "vad_silence_ms"
         const val KEY_AVATAR_SIDE = "avatar_side"
         const val KEY_AVATAR_WIDTH = "avatar_width_pct"
+        const val KEY_SPEECH_BUBBLE = "speech_bubble"
         const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         const val KEY_SHOW_OVER_LOCK = "show_over_lock"
         const val KEY_PIN_HASH = "pin_hash"

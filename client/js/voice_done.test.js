@@ -61,9 +61,11 @@ test('index.html attributes /done and handles voice:stop', async () => {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /import \{ makeVoiceDoneReporter, stopVoicePlayback \} from '\.\/js\/voice_done\.js'/,
     'the page must import the /done reporter');
-  assert.match(html, /voice\.onended = \(\) => reportVoiceDone\('ended', voiceClipId\)/,
+  // UX1: each terminal now also re-arms the Android page-bubble hide (6 s),
+  // but the /done report itself is unchanged: reason + clip id.
+  assert.match(html, /armAndroidVoiceBubbleHide\(\); reportVoiceDone\('ended', voiceClipId\)/,
     'a clip that played to the end reports reason ended with its id');
-  assert.match(html, /voice\.onerror = \(\) => reportVoiceDone\('error', voiceClipId\)/,
+  assert.match(html, /armAndroidVoiceBubbleHide\(\); reportVoiceDone\('error', voiceClipId\)/,
     'a clip that never played must NOT report as ended');
   assert.ok(!/voice\.onended = voice\.onerror = \(\) => fetch\('\/done'/.test(html),
     'the old body-less ended==error /done must be gone');

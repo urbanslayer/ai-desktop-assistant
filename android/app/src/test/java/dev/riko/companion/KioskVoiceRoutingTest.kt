@@ -62,6 +62,7 @@ class KioskVoiceRoutingTest {
         override fun onPersona(name: String, personaId: String) {}
         override fun onConnection(state: String) {}
         override fun onBusy(busy: Boolean) { this.busy = busy }
+        override fun onBubbleTakenByPage() { calls += "handoff" } // UX1
         override fun avatarPane(): AvatarPane? = pane
     }
 
@@ -72,6 +73,8 @@ class KioskVoiceRoutingTest {
         val gotAudio = CountDownLatch(1)
         @Volatile var sayText = ""
         @Volatile var sayEmotion = ""
+        @Volatile var sayShowText: Boolean? = null   // UX1: speech-bubble switch
+        @Volatile var saySeconds: Double? = null     // UX1: text-only = 0
         @Volatile var audioBytes: ByteArray? = null
         @Volatile var donePosted = false
         @Volatile var error: Throwable? = null
@@ -94,6 +97,8 @@ class KioskVoiceRoutingTest {
                     Regex("\"type\":\"say\"[^}]*").find(answer)?.value?.let { ev ->
                         sayText = Regex("\"text\":\"([^\"]*)\"").find(ev)?.groupValues?.get(1) ?: ""
                         sayEmotion = Regex("\"emotion\":\"([^\"]*)\"").find(ev)?.groupValues?.get(1) ?: ""
+                        sayShowText = Regex("\"show_text\":(true|false)").find(ev)?.groupValues?.get(1)?.toBoolean()
+                        saySeconds = Regex("\"seconds\":([0-9.]+)").find(ev)?.groupValues?.get(1)?.toDouble()
                     }
                     if (clip != null) {
                         audioBytes = get("/$clip&t=${server.token}")
@@ -299,6 +304,88 @@ class KioskVoiceRoutingTest {
                 assertNull("side=off must use MediaPlayer", a.avatarPane())
             }
         }
+    }
+
+    // ── UX1: one bubble only — page routing, switch OFF, handoff ────────
+
+    @Test
+    fun `text-only line with a live page goes to the page bubble`() {
+        Riko.settings.hubUrl = ""
+        Riko.settings.avatarSide = AppSettings.AVATAR_LEFT
+        Riko.settings.speechBubble = true
+        val p = testPane(startServer = true)
+        val s = server!!
+        val fake = FakePage(s).also { page = it }
+        val ui = FakeUi(p)
+        val session = startSession(ui)
+        fake.start()
+        assertTrue("voice gate did not open err=${fake.error}", waitGate(s))
+
+        session.playAudio(HubClient("") { "" }, null, text = "Plain words only")
+
+        val deadline = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < deadline && fake.sayText.isEmpty()) {
+            main.idleFor(50, TimeUnit.MILLISECONDS)
+            Thread.sleep(50)
+        }
+        assertEquals("the page's own bubble gets the text-only line",
+            "Plain words only", fake.sayText)
+        assertEquals("seconds=0: the page applies the text-only hide rule",
+            0.0, fake.saySeconds)
+        assertEquals("the strip must not bubble this line",
+            emptyList<String>(), ui.calls.filter { it.startsWith("bubble:") })
+    }
+
+    @Test
+    fun `speech bubble off sends the clip with show_text false`() {
+        Riko.settings.hubUrl = ""
+        Riko.settings.avatarSide = AppSettings.AVATAR_LEFT
+        Riko.settings.speechBubble = false
+        val p = testPane(startServer = true)
+        val s = server!!
+        val fake = FakePage(s).also { page = it }
+        val ui = FakeUi(p)
+        val session = startSession(ui)
+        val wav = WavEncoder.encode(ByteArray(32_000) { (it % 7).toByte() })
+        val url = "http://hub/api/reply/audio?v=2"
+        Riko.player.store(url, wav)
+
+        fake.start()
+        assertTrue("voice gate did not open err=${fake.error}", waitGate(s))
+        session.playAudio(HubClient("") { "" }, url, text = "Voice only", emotion = "happy")
+        assertTrue("page never fetched the clip err=${fake.error}",
+            fake.gotAudio.await(15, TimeUnit.SECONDS))
+        assertTrue("voice end not reported", pumpFor(ui.endLatch, 15_000))
+
+        assertEquals("voice still rides along with the line", "Voice only", fake.sayText)
+        assertEquals("switch OFF: the page shows no bubble for it",
+            false, fake.sayShowText)
+        assertTrue("the strip retires too (one bubble policy)",
+            ui.calls.contains("handoff"))
+    }
+
+    @Test
+    fun `speech bubble on sends the clip with show_text true`() {
+        Riko.settings.hubUrl = ""
+        Riko.settings.avatarSide = AppSettings.AVATAR_LEFT
+        Riko.settings.speechBubble = true
+        val p = testPane(startServer = true)
+        val s = server!!
+        val fake = FakePage(s).also { page = it }
+        val ui = FakeUi(p)
+        val session = startSession(ui)
+        val wav = WavEncoder.encode(ByteArray(32_000) { (it % 7).toByte() })
+        val url = "http://hub/api/reply/audio?v=3"
+        Riko.player.store(url, wav)
+
+        fake.start()
+        assertTrue("voice gate did not open err=${fake.error}", waitGate(s))
+        session.playAudio(HubClient("") { "" }, url, text = "One bubble please")
+        assertTrue("page never fetched the clip err=${fake.error}",
+            fake.gotAudio.await(15, TimeUnit.SECONDS))
+        assertTrue("voice end not reported", pumpFor(ui.endLatch, 15_000))
+        assertEquals("the page bubble owns the line", true, fake.sayShowText)
+        assertTrue(ui.calls.contains("handoff"))
     }
 
     private fun waitGate(s: ViewerServer): Boolean {

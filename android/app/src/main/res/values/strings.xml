@@ -96,6 +96,8 @@
     <!-- Settings: avatar -->
     <string name="pref_avatar_side_title">Avatar side</string>
     <string name="pref_avatar_width_title">Avatar width (%)</string>
+    <string name="pref_speech_bubble_title">Speech bubble</string>
+    <string name="pref_speech_bubble_summary">Show her replies as text. Off: voice only — status chips still show.</string>
 
     <!-- Settings: kiosk -->
     <string name="pref_keep_screen_on_title">Keep screen on</string>

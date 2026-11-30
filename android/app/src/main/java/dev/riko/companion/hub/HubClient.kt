@@ -191,6 +191,28 @@ class HubClient(
         return ChatResult.from(postJson(chatClient, "/api/chat", body))
     }
 
+    /**
+     * UX1 latency seam: `POST /api/chat/prewarm {persona?, source}` (hub W-lane
+     * route, 202 answer; docs/ANDROID.md "Latency"). Fire-and-forget: EVERY
+     * failure — including 404 from an older hub — is swallowed here, this
+     * call must never break or delay a turn. Callers debounce (core/Prewarm).
+     */
+    fun prewarm(persona: String?, source: String) {
+        if (!configured) return
+        val body = JSONObject().put("source", source)
+        if (!persona.isNullOrEmpty()) body.put("persona", persona)
+        val request = Request.Builder()
+            .url(url("/api/chat/prewarm"))
+            .post(body.toString().toRequestBody(JSON_MEDIA))
+            .authorize()
+            .build()
+        try {
+            execute(callClient, request, check = false).close()
+        } catch (e: Exception) {
+            // never throws: a dead hub is exactly when prewarm is optional
+        }
+    }
+
     /** GET /api/events?after=&wait= — the param is `wait`, NOT `timeout`. */
     fun events(after: Long, waitSeconds: Int = 25): EventsPage {
         val path = "/api/events?after=$after&wait=$waitSeconds"
