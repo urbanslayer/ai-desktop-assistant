@@ -153,7 +153,10 @@ def parse_facts_reply(text: str) -> list[str]:
     """Parse the reflect reply into clean fact strings (<= MAX_REFLECT_FACTS,
     deduped by normalize). Tolerates code fences and prose around the JSON;
     falls back to bullet/line parsing when JSON is unparseable."""
-    from . import memory as _memory  # local: memory.py stays dependency-free
+    try:  # local: memory.py stays dependency-free
+        from . import memory as _memory
+    except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+        import memory as _memory  # type: ignore[no-redef]
     body = _FENCE.sub("", str(text or "")).strip()
     items: list[str] = []
     m = re.search(r"\[.*\]", body, re.DOTALL)

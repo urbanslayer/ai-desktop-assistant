@@ -33,7 +33,10 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import episodes as _ep
+try:  # package import (repo root: `from hub.memory_worker import ...`)
+    from . import episodes as _ep
+except (ImportError, SystemError):  # standalone: hub/ is on sys.path (Docker: /app)
+    import episodes as _ep  # type: ignore[no-redef]
 
 log = logging.getLogger("hub-memory-worker")
 
@@ -62,7 +65,10 @@ class MemoryWorker:
         self.get_mem = get_mem
         self.embedder = embedder          # EmbedderHolder or None
         if brain is None:
-            from . import brain as _brain
+            try:
+                from . import brain as _brain
+            except (ImportError, SystemError):  # standalone: `import brain`
+                import brain as _brain  # type: ignore[no-redef]
             brain = _brain.Brain()
         self.brain = brain                # tests inject a fake with .plain()
         self.is_turn_active = is_turn_active
@@ -322,7 +328,10 @@ class MemoryWorker:
             vecs = h.embed([r["text"] for r in stale])
             if vecs is None:
                 return
-            from .embed import pack_vec
+            try:
+                from .embed import pack_vec
+            except (ImportError, SystemError):  # standalone: `import embed`
+                from embed import pack_vec  # type: ignore[no-redef]
             for r, v in zip(stale, vecs):
                 self.store.set_embedding(table, r["id"], pack_vec(v), h.model)
 
@@ -332,7 +341,10 @@ class MemoryWorker:
             return
         vecs = h.embed([text])
         if vecs:
-            from .embed import pack_vec
+            try:
+                from .embed import pack_vec
+            except (ImportError, SystemError):  # standalone: `import embed`
+                from embed import pack_vec  # type: ignore[no-redef]
             self.store.set_embedding(table, row_id, pack_vec(vecs[0]), h.model)
 
     # ── LLM plumbing ────────────────────────────────────────────────────
