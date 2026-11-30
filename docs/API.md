@@ -140,7 +140,10 @@ is not something anyone said). `meta.touch` on touch rows carries
 chapter_index, chapter_title, op}` — docs/READ_ALOUD.md); it is the ONLY
 transcript trace an announced read-aloud start/resume ever leaves. `source` is the client name
 you passed to `/api/chat` (`desktop`, `android`, `web`, `terminal`,
-`import`, …). `emotion` is one of the fixed emotion ids (see *Emotion tags*)
+`import`, …). When `source` names an ONLINE client (its `kind` or
+`client_id`), that turn is offered **only that client's** client-tools —
+the Show never pays prompt tokens for the desktop's tool schemas — an
+empty or unmatched source keeps offering every online client's tools. `emotion` is one of the fixed emotion ids (see *Emotion tags*)
 and `content` **never contains the raw tag**; `actions` is the parsed
 body-action list (see *Body actions*, where an action may carry the additive
 `"asked": true` flag) and `content` never contains the raw
@@ -220,6 +223,8 @@ history (your cursor may then jump *backwards*; if
 | `POST /api/history/{message_id}/remember` | save a message as a memory fact |
 | `POST /api/history/import` | bulk-import old logs |
 | `POST /api/chat` | the only writing route in daily use |
+| `POST /api/chat/prewarm` | warm the LLM prompt cache for the next turn (202, debounced, stores nothing — see *Chat prewarm*) |
+| `GET /api/prompt/breakdown` | size of the next turn's prompt per block/pack (read-only, see *Prompt cache layout*) |
 | `POST /api/touch` | physical-touch reaction (docs/TOUCH.md); instant no-LLM answer whenever she stays silent |
 | `GET /api/reading` | read-aloud bookmarks, newest `last_read_at` first (`?status=` filter, docs/READ_ALOUD.md) |
 | `GET/PUT/DELETE /api/reading/{doc_key}` | one bookmark (PUT upserts + optional `announce`; DELETE `204`) |
@@ -507,9 +512,12 @@ Two outcomes:
    `actions` is `[{"name": "wave", "at": 0.0}]` when the target persona is
    `embodied` and the online body set has `wave` (see *Body actions*), else
    `[]`.
-2. **Normal turn**: the hub builds `system_prompt + emotion/body/appearance
-   prompt lines (+ the speech-recognition line when `voice: true`) + last
-   <max_history> stored messages + your text`, runs the
+2. **Normal turn**: the hub builds the **stable system prefix** (persona
+   prompt, emotion/appearance rules, tool-usage rules, MCP prompts, home
+   location) + last <max_history> stored messages + a **volatile system
+   block** (body/presence lines, the clock, per-turn hints, retrieved
+   memories, pre-fetch results — + the speech-recognition line when
+   `voice: true`) + your text (see *Prompt cache layout*), runs the
    model (possibly through the tool loop — see *Tools*), strips any emotion
    tag and action tags, then stores your message and the clean reply (both
    with your `source`, the assistant one with `emotion` + `actions` +
@@ -581,6 +589,80 @@ minute).
 ```bash
 curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"text":"hi","source":"android"}' $HUB/api/chat
+```
+
+#### Prompt cache layout
+
+The chat prompt is laid out so consecutive turns share the longest possible
+**byte-identical prefix** — LLM servers cache on content, so a byte that
+changes early invalidates everything after it. (The owner-facing lesson:
+"she takes quite a while to respond" was a ~30k-token cold prefill every
+turn, `ttft` 40-50 s):
+
+1. `messages[0]`, role `system` — **STABLE**: persona prompt, emote rules,
+   appearance line, tool-usage rules, MCP server prompts, the homelab pack
+   line, the owner's location. Nothing that changes between turns: the
+   date/time line deliberately does **not** live here (it lives in
+   `time_prompt()`, below), and neither does the presence/body block.
+2. the last `<llm.max_history>` stored messages, oldest first — grows one
+   pair per turn; everything older than that stays cached from the
+   previous turn.
+3. one more `system` message — **VOLATILE**: body/presence block and its
+   request hints, timer/voice/workspace/read hints, the retrieved-memory
+   block, weather/workspace/read pre-act results, and the local-time line.
+   Dropped entirely when empty.
+4. your user message.
+
+`GET /api/prompt/breakdown?persona=&source=` answers the size of what the
+NEXT turn would send: `stable_prefix.blocks[]` (label, chars, est_tokens),
+`history` (count/chars per role), `tools` (count/chars grouped by pack:
+`hub`, `client:<id>`, `mcp:<server>`) — `est_tokens ≈ chars/4`; the LLM
+server's tokenizer is the authority. Read-only, sends nothing.
+
+Why it matters for **radiance** (the self-hosted server, stilldeadcode/
+radiance): its prefix cache is content-hashed and LRU-managed and the
+server deliberately exposes **no cache-slot controls** — `user`,
+`metadata`, `prompt_cache_key`, `cache_prompt` and `id_slot` are listed
+`kInert` in `core/server/oai.cpp` ("this server caches and speculates on
+its own terms"), and `session_id` is accepted only as a **log/dashboard
+label** (`core/rad_core.h`: "A label for the…"). Nothing per-client pins a
+prefix resident; `--prefix-cache-ttl` (VRAM grace for idle conversations)
+and `--prefix-cache-mib` (host-RAM tier for finished ones) are the only
+residence knobs, and `priority` is honoured for **scheduling only**. So:
+keep the prefix byte-stable (above), warm it before the turn (below), and
+let eviction be a sizing question for those two radiance flags.
+
+#### Chat prewarm
+
+`POST /api/chat/prewarm` → `202 {"status":"accepted","persona":id}`
+
+Body: `{"persona": optional id (default: the active one), "source":
+optional client tag (default ""), "reason": optional log tag (≤32 chars)}`.
+`404` unknown persona, `401` without auth like everything else.
+
+Fire this the moment your **wake word fires** (or capture starts): the
+seconds of recording + ASR are exactly the lead time a cold ~30k-token
+prefix needs. In the background the hub sends the **same stable prefix the
+next real turn will lead with** — `build_stable_system` + the same history
+window + the same tools array (built by the same code path, so it is
+byte-identical, not "similar"), closed by one neutral `(·)` user line,
+`max_tokens=1`, answer discarded. The server prefills it and publishes the
+prefix into its cache; the real turn then starts warm. Guarantees:
+
+* **never stored, never spoken** — nothing enters history, no TTS, no
+  events; the ChatResult path is untouched;
+* **debounced per persona**: a warm that started in the last 60 s, or one
+  still in flight, makes the next call a cheap no-op (the 202 still
+  returns — devices should not think about this);
+* **never delays a real turn**: while a chat turn holds the persona lock
+  the warm is skipped;
+* logged with its token numbers: `[prewarm] persona=… reason=… tools=N
+  prompt_tokens=… cached_tokens=… ms=…` — the radiance log's matching
+  `done … prompt=… (cache …) ttft=…` line shows the cache effect.
+
+```bash
+curl -s -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"source":"android"}' $HUB/api/chat/prewarm
 ```
 
 #### Weather pre-fetch
