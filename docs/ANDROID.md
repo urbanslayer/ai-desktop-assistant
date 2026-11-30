@@ -205,6 +205,15 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
       `WakeEndToEndTest` (wake clip → ASR → chat with the name NOT required, didn't-catch chip,
       hub-failure chip + log lines, diag chain reconstructable from disk), `BusyFeedbackTest`
       (still-thinking chip, watchdog self-heal).
+    - **Device check (2026-11-30, Echo Show 5):** installed `-r`, no uninstall/clear. The diag log
+      captured app start (mode/avatar/bubble), `mode change` lines both directions when switching
+      wake word → push to talk → wake word through the Settings UI, wake pipeline start with all
+      four heads + thresholds, `controller up`, `vad alive` heartbeats (peak ≈ −58 dBFS, quiet
+      room) and pane transitions; 54 lines on disk, zero matches for http/key/token/192.168 (the
+      no-secrets rule holds on device). Process never restarted. Idle CPU unchanged from A7c:
+      `riko-mic` 15.2 % of one core (A7c 14.8 %), `riko-oww` 0.0 % (gate closed in silence),
+      PSS 321 MB. End state left on **wake word** — the owner's symptom — so a retry writes
+      score/fire/replay lines to the log.
 
 ### Kiosk / lock screen
 
@@ -570,7 +579,7 @@ Two layers, each with the least code that does its job:
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
 | A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd). **A7c fixes it (2026-11-29):** VAD-gated front end (arm 0.2 / 1.5 s hang / 1.31 s ring catch-up) + scoring on a dedicated `riko-oww` worker; measured mic thread 14.8% + worker 0.05% in a quiet room (4 heads incl. asuka@0.50 now shipped), gated-vs-ungated parity |Δ|=0.0000, quantized front-end variants rejected on parity |**CPU target met** |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
-| A7d | On-device rolling event log (`files/diag/riko-events.log`) + wake-path audit: late-fire replay, thinking/didn't-catch/still-thinking feedback, page status mirror, PTT-tap latch fix, busy watchdog | done 2026-11-30 on branch `android/a7d` (see *Voice input* A7d bullets; device check in the round report) |
+| A7d | On-device rolling event log (`files/diag/riko-events.log`) + wake-path audit: late-fire replay, thinking/didn't-catch/still-thinking feedback, page status mirror, PTT-tap latch fix, busy watchdog | done 2026-11-30 on branch `android/a7d` (see *Voice input* A7d bullets incl. the device check) |
 
 ### Round A1 scope (basic functionality)
 
