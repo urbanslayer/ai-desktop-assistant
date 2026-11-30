@@ -2561,7 +2561,7 @@ shape* the pack has when it does. Two modes:
   media pause/resume/next/volume while the backend exposes them),
   `ha_history`, `ha_logs` and `ha_admin` (date/time, health, integrations,
   search, service actions, templates). Measured live, the HA pack is 21
-  schemas / ~16.3k chars ≈ 5.7k tokens on EVERY turn — ~80 % of a "what
+  schemas / ~16k chars ≈ 5.7k tokens on EVERY turn — ~80 % of a "what
   time is it" prompt on radiance (prefill ~1.4 s per 1k tokens cold); the
   meta pack is ~4k chars ≈ 1k tokens.
 

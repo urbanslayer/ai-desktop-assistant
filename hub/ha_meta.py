@@ -1,7 +1,7 @@
 """Home Assistant meta-tools (round HA1): ~5 compact hub tools the LLM sees
 in place of the MCP server's 21 raw schemas.
 
-Measured live: HA's `/api/mcp` server ships 21 tools (16.3k openai schema
+Measured live: HA's `/api/mcp` server ships 21 tools (16.0k openai schema
 chars ≈ 5.7k real LLM tokens) on EVERY turn — the bulk of a "what time is
 it" prompt. These meta-tools (~4.0k chars ≈ ~1k est tokens) dispatch onto
 the SAME MCP
