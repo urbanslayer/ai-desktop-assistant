@@ -188,6 +188,9 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     private val prewarmCtl = Prewarm(send = { persona, source ->
         io {
             try {
+                // one line per real dispatch (>=30 s apart per source): the
+                // reviewer needs to see the latency seam fire in logcat
+                android.util.Log.i("Riko", "[prewarm] $source")
                 hub().prewarm(persona, source)
             } catch (e: Exception) {
                 /* fire-and-forget: never let a prewarm fail a turn */
