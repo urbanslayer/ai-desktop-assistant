@@ -426,8 +426,11 @@ def test_recall_block_semantic_ranking_and_position(tmp_path):
     assert vol["role"] == "system"
     recall = vol["content"][vol["content"].rindex("What you remember"):]
     lines = [l for l in recall.splitlines() if l.startswith("- ")]
-    assert "cat" in lines[0]                   # fake vectors: cat beats dog
-    assert "dog" in lines[1]
+    # LAT2 floor: the cat fact passes on cosine 1.0 (fake vectors); the dog
+    # fact has cosine 0 AND no keyword overlap with "how is my cat doing?"
+    # — it is exactly the irrelevant filler the floor exists to drop.
+    assert len(lines) == 1
+    assert "cat" in lines[0]
 
 
 def test_prewarm_uses_the_memory_window(tmp_path):

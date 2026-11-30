@@ -33,10 +33,73 @@ RECENCY_HALF_DAYS = 30.0
 
 RECALL_HEADER = "What you remember about this (facts and past conversations):"
 
+# ── LAT2 relevance floor ──────────────────────────────────────────────────
+# Live incident: "What time is it?" put 91 fact ids / ~1,444 tokens into the
+# recall block — with no embedder signal every stored row passes on recency
+# alone, and the block fills its whole budget. The budget is a MAX, not a
+# target: a row enters only when the turn is actually about it,
+#   semantic cosine >= SEM_FLOOR, or
+#   an FTS keyword hit on a CONTENT word.
+# SEM_FLOOR is calibrated on the real BAAI/bge-small-en-v1.5 (CPU, raw
+# queries exactly like hub/embed.py sends them, no instruct prefix):
+#   relevant pairs (query <-> matching memory): 0.583 (FTS-backed) .. 0.776
+#   irrelevant pairs from the same queries:     0.306 .. 0.559 max 0.599
+#     for content-less queries ("what time is it", "hi") which the
+#     NO-CONTENT-WORD rule below removes before scoring
+# 0.60 separates the scored pairs with the widest margin; the FTS-content
+# path keeps high-keyword/low-cosine hits (bm25 exact words) alive.
+SEM_FLOOR = 0.60
+FACT_CAP = 6         # at most this many facts enter the recall block
+EPISODE_CAP = 3      # ...and this many episodes
+
+# a query whose every word is here retrieves NOTHING (no content words: it
+# cannot be "about" any stored memory). Includes the small-talk and
+# clock/weather interrogatives from the live incident.
+_STOP_WORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "if", "then", "so", "as", "of",
+    "to", "in", "on", "at", "by", "for", "with", "from", "about", "into",
+    "off", "out", "up", "down", "over", "under", "again", "once", "ever",
+    "never", "always", "still", "just", "really", "very", "too", "also",
+    "please", "thanks", "thank", "yeah", "yes", "no", "not", "now", "here",
+    "there", "this", "that", "these", "those", "it", "its", "i", "me", "my",
+    "mine", "we", "us", "our", "you", "your", "yours", "he", "him", "his",
+    "she", "her", "hers", "they", "them", "their", "someone", "somebody",
+    "any", "anyone", "some", "what", "whats", "when", "where", "which",
+    "who", "whom", "whose", "why", "how", "is", "are", "am", "was", "were",
+    "be", "been", "being", "do", "does", "did", "doing", "have", "has",
+    "had", "having", "will", "would", "can", "could", "should", "shall",
+    "may", "might", "must", "ok", "okay", "hi", "hello", "hey", "yo",
+    "morning", "afternoon", "evening", "night", "good", "bad", "nice",
+    "well", "fine", "sure", "hmm", "oh", "ah", "wow", "whoa", "please_",
+    "time", "times", "date", "day", "today", "tonight", "yesterday",
+    "tomorrow", "hour", "week", "month", "year", "asking", "asked", "ask",
+    "tell", "say", "saying", "want", "wanna", "need", "gonna", "let",
+    "like", "d like", "thing", "things", "stuff", "way", "much", "many",
+    "lot", "kinda", "sorta", "rather", "actually", "exactly", "else",
+})
+
+
+def content_tokens(text: str) -> set[str]:
+    """Lowercase word tokens of `text` minus the stop words. A result of a
+    trailing digit run is also stripped ('kyoto21' -> 'kyoto')."""
+    import re
+    toks = set(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+    out = set()
+    for t in toks:
+        stem = re.sub(r"\d+$", "", t)
+        if stem and stem not in _STOP_WORDS:
+            out.add(stem)
+    return out
+
+
+def has_content(text: str) -> bool:
+    return bool(content_tokens(text))
+
 
 def hybrid_rank(query_vec, rows, fts_ids: set[int], now) -> list[dict]:
     """rows: [{id,text,embedding(list|None),created_at/updated_at,use_count}]
-    Returns rows ranked by score desc, each with a `score` (0..~2) added.
+    Returns rows ranked by score desc, each with a `score` (0..~2) added
+    (plus `sem` / `fts` — the raw relevance signals the LAT2 floor reads).
     `now` is a tz-aware datetime (injected for tests)."""
     from datetime import datetime, timezone
     now = now or datetime.now(timezone.utc)
@@ -54,7 +117,8 @@ def hybrid_rank(query_vec, rows, fts_ids: set[int], now) -> list[dict]:
     out = []
     for r in rows:
         score = W_SEMANTIC * sem.get(r["id"], 0.0)
-        if r["id"] in fts_ids:
+        fts = r["id"] in fts_ids
+        if fts:
             score += W_FTS
         dt = _ep.parse_iso(r.get("updated_at") or r.get("created_at") or "")
         if dt is not None:
@@ -63,6 +127,8 @@ def hybrid_rank(query_vec, rows, fts_ids: set[int], now) -> list[dict]:
         score += W_USE * min(USE_CAP, int(r.get("use_count") or 0))
         d = dict(r)
         d["score"] = score
+        d["sem"] = sem.get(r["id"], 0.0)
+        d["fts"] = fts
         out.append(d)
     out.sort(key=lambda r: (-r["score"], -r["id"]))
     return out
@@ -141,13 +207,37 @@ def _ranked_episodes(store, holder, query, persona_id, now):
     return hybrid_rank(qv, rows, fts_ids, now)
 
 
+def _passes_floor(r: dict, ctoks: set[str]) -> bool:
+    """LAT2 relevance floor: enter the recall block only when the row is
+    actually about the query — semantic cosine >= SEM_FLOOR, or a real FTS
+    hit on a CONTENT word (the store FTS already matched the row; require
+    one query content word to occur in the row text so a stray stopword
+    match cannot smuggle an unrelated memory in)."""
+    if r.get("sem", 0.0) >= SEM_FLOOR:
+        return True
+    if r.get("fts") and content_tokens(r.get("text") or "") & ctoks:
+        return True
+    return False
+
+
 def gather_recall(store, holder, *, persona_id: str, query: str,
                   budget_tokens: int, pinned_ids: set[int],
                   now=None) -> tuple[str, list[int], list[int]]:
-    """Returns (recall_block_text, used_fact_ids, used_episode_ids)."""
+    """Returns (recall_block_text, used_fact_ids, used_episode_ids).
+
+    No-content-word queries ("what time is it", "hi", "thanks") retrieve
+    NOTHING — nothing can be relevant to them. Otherwise rows pass the
+    LAT2 floor (see _passes_floor) and at most FACT_CAP facts /
+    EPISODE_CAP episodes compete for the budget."""
+    ctoks = content_tokens(query)
+    if not ctoks:
+        return "", [], []
     scopes = ["user", f"persona:{persona_id}"]
-    facts = _ranked_facts(store, holder, query, scopes, now, pinned_ids)
-    eps = _ranked_episodes(store, holder, query, persona_id, now)
+    facts = [r for r in _ranked_facts(store, holder, query, scopes, now,
+                                      pinned_ids)
+             if _passes_floor(r, ctoks)][:FACT_CAP]
+    eps = [r for r in _ranked_episodes(store, holder, query, persona_id, now)
+           if _passes_floor(r, ctoks)][:EPISODE_CAP]
     # interleave: best fact, best episode, next fact, … (both kinds stay
     # competing for the budget on score, facts lead by one slot)
     merged = []

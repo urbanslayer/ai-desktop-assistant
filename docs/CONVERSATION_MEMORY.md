@@ -20,7 +20,12 @@ Graphiti/Zep (needs a graph DB).
    episode summaries by hybrid score for the newest user message (semantic cosine + FTS5 keyword +
    small recency and use bonus; pinned facts are already in the prefix). Each entry is one line;
    episodes carry their date ("2026-11-28 evening: talked about TIDAL setup; he registered the redirect
-   URI…").
+   URI…"). **LAT2 relevance floor** (`hub/recall.py`): the budget is a MAX, not a target — a query
+   with no content words ("what time is it", "hi") retrieves NOTHING; a row enters only on
+   semantic cosine ≥ `SEM_FLOOR` (0.60, calibrated on the real bge-small-en-v1.5 with raw queries:
+   relevant pairs 0.583–0.776, irrelevant ≤ 0.599) or an FTS hit on a content word that also
+   appears in the row; at most 6 facts + 3 episodes compete for the budget. The live incident this
+   fixes: "What time is it?" once carried 91 fact ids / ~1,444 tokens of irrelevant memory.
 4. Volatile context (time, presence, device) stays after the history as today.
 
 The full transcript is never deleted; it just isn't resent. `recall(query)` (existing tool) searches
