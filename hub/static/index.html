@@ -694,6 +694,35 @@
       <div class="err" id="td-err"></div>
       <div class="hint" id="td-ok"></div>
     </div>
+
+    <div class="card">
+      <h2>Dashboard tiles <span class="chip" id="dash-status">loading…</span></h2>
+      <p class="hint">Pin Home Assistant entities for the Android kiosk dashboard
+        (docs/API.md "Dashboard (Android kiosk)"). Order is kept and shared by every
+        dashboard client (≤ 48). An optional label overrides the tile name; leave it
+        blank to show Home Assistant's own friendly name.</p>
+      <div class="row">
+        <div style="flex:1"><label>Search entities</label>
+          <input id="dash-q" placeholder="name or entity_id…"></div>
+        <div><label>Domain</label>
+          <input id="dash-domain" placeholder="light (blank = all)"></div>
+        <div><label>&nbsp;</label><button class="btn small" id="dash-search">Search</button></div>
+      </div>
+      <table>
+        <thead><tr><th>Entity</th><th>State</th><th></th></tr></thead>
+        <tbody id="dash-found"><tr><td class="hint" colspan="3">search to list Home Assistant entities</td></tr></tbody>
+      </table>
+      <h3 style="margin-top:14px">Pinned tiles <span class="chip" id="dash-count">0/48</span></h3>
+      <table>
+        <thead><tr><th>Label (blank = HA name)</th><th>Entity</th><th>Order</th></tr></thead>
+        <tbody id="dash-pinned"><tr><td class="hint" colspan="3">nothing pinned yet</td></tr></tbody>
+      </table>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="dash-save">Save tiles</button>
+      </div>
+      <div class="err" id="dash-err"></div>
+      <div class="hint" id="dash-ok"></div>
+    </div>
   </section>
 
   <!-- ──────────────────────────── chat ── -->
@@ -2130,7 +2159,7 @@ $("keysave").onclick = () => setKey($("hubtoken").value.trim());
 $("hubtoken").addEventListener("keydown", (e) => { if (e.key === "Enter") setKey($("hubtoken").value.trim()); });
 $("keyclear").onclick = () => { $("hubtoken").value = ""; setKey(""); };
 document.querySelectorAll("nav button").forEach((b) =>
-  b.onclick = () => { show(b.dataset.tab); if (b.dataset.tab === "settings") { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); } });
+  b.onclick = () => { show(b.dataset.tab); if (b.dataset.tab === "settings") { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); loadDash(); } });
 $("psave").onclick = savePersona;
 $("pcancel").onclick = startCreate;
 $("hpick").onchange = loadHistory;
@@ -2557,8 +2586,126 @@ $("oadvsave").onclick = async () => {
   } catch (e) { oErr(e.message); }
 };
 
+/* ── dashboard tiles panel (settings tab, docs/API.md "Dashboard") ──
+   Pin Home Assistant entities for the Android kiosk: search/pick from
+   HA, order with up/down, optional ≤40-char label per tile (blank =
+   HA friendly name). The draft lives client-side until Save PUTs the
+   whole list; entries keep their API shape (plain id string, or
+   {"entity_id","name"} when labelled). */
+let dashDraft = [];      // [{entity_id, name}] — the working copy
+let dashFound = [];      // last search result
+
+function dashErr(m) { $("dash-err").textContent = m || ""; $("dash-ok").textContent = ""; }
+function dashOk(m) { $("dash-ok").textContent = m || ""; $("dash-err").textContent = ""; }
+
+function dashEntryOf(e) {   // stored shape -> draft row
+  return typeof e === "string" ? { entity_id: e, name: "" }
+                               : { entity_id: e.entity_id || "", name: e.name || "" };
+}
+
+async function loadDash() {
+  dashErr(""); dashOk("");
+  try {
+    const st = await api("/api/dashboard/ha/status");
+    $("dash-status").textContent = !st.configured ? "HA not configured"
+      : (st.reachable ? "HA connected" : "HA unreachable");
+  } catch (e) { $("dash-status").textContent = "?"; }
+  try {
+    const cfg = await api("/api/dashboard/config");
+    dashDraft = (cfg.ha_entities || []).map(dashEntryOf);
+    renderDashPinned();
+  } catch (e) { dashErr(e.message); }
+}
+
+function renderDashPinned() {
+  $("dash-count").textContent = dashDraft.length + "/48";
+  const tb = $("dash-pinned");
+  tb.innerHTML = "";
+  if (!dashDraft.length) {
+    tb.innerHTML = `<tr><td class="hint" colspan="3">nothing pinned yet — search above and add</td></tr>`;
+  }
+  dashDraft.forEach((row, i) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td><input class="dash-label" data-i="${i}" maxlength="40" style="width:100%"
+                       value="${esc(row.name)}" placeholder="(HA friendly name)"></td>` +
+      `<td><code>${esc(row.entity_id)}</code></td>`;
+    const td = document.createElement("td");
+    const btn = (text, fn, dis = false) => {
+      const b = document.createElement("button");
+      b.className = "btn small"; b.textContent = text; b.disabled = dis;
+      b.onclick = fn; td.appendChild(b); return b;
+    };
+    btn("↑", () => { const j = i - 1; if (j < 0) return;
+      [dashDraft[i], dashDraft[j]] = [dashDraft[j], dashDraft[i]];
+      renderDashPinned(); }, i === 0);
+    btn("↓", () => { const j = i + 1; if (j >= dashDraft.length) return;
+      [dashDraft[i], dashDraft[j]] = [dashDraft[j], dashDraft[i]];
+      renderDashPinned(); }, i === dashDraft.length - 1);
+    btn("✕", () => { dashDraft.splice(i, 1); renderDashPinned(); });
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  });
+  // label edits go straight into the draft (re-render would lose focus)
+  tb.querySelectorAll(".dash-label").forEach((inp) => {
+    inp.oninput = () => { dashDraft[+inp.dataset.i].name = inp.value; };
+  });
+  renderDashFound();
+}
+
+function renderDashFound() {
+  const tb = $("dash-found");
+  tb.innerHTML = "";
+  if (!dashFound.length) {
+    tb.innerHTML = `<tr><td class="hint" colspan="3">no entities matched</td></tr>`;
+    return;
+  }
+  dashFound.forEach((e) => {
+    const pinned = dashDraft.some((d) => d.entity_id === e.entity_id);
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td><b>${esc(e.name)}</b> <code>${esc(e.entity_id)}</code></td>` +
+                   `<td>${esc(e.state)}</td>`;
+    const td = document.createElement("td");
+    const b = document.createElement("button");
+    b.className = "btn small"; b.textContent = pinned ? "pinned" : "Pin";
+    b.disabled = pinned;
+    b.onclick = () => {
+      if (dashDraft.length >= 48) { dashErr("too many pinned tiles (max 48)"); return; }
+      dashDraft.push({ entity_id: e.entity_id, name: "" });
+      dashOk(""); renderDashPinned();
+    };
+    td.appendChild(b); tr.appendChild(td); tb.appendChild(tr);
+  });
+}
+
+$("dash-search").onclick = async () => {
+  dashErr(""); dashOk("");
+  try {
+    const p = new URLSearchParams();
+    if ($("dash-domain").value.trim()) p.set("domain", $("dash-domain").value.trim());
+    if ($("dash-q").value.trim()) p.set("q", $("dash-q").value.trim());
+    const r = await api("/api/dashboard/ha/entities?" + p.toString());
+    dashFound = r.entities || [];
+    renderDashFound();
+  } catch (e) { dashErr(e.message); }
+};
+
+$("dash-save").onclick = async () => {
+  dashErr(""); dashOk("");
+  const label = (r) => (r.name || "").trim();
+  const body = { ha_entities: dashDraft.map((r) => {
+    const n = label(r).slice(0, 40);
+    return n ? { entity_id: r.entity_id, name: n } : r.entity_id;
+  }) };
+  try {
+    const saved = await api("/api/dashboard/config", { method: "PUT", json: body });
+    dashDraft = (saved.ha_entities || []).map(dashEntryOf);
+    renderDashPinned();
+    dashOk("saved — the Android dashboard refreshes on its own.");
+  } catch (e) { dashErr(e.message); }
+};
+
 startCreate();
-poll().then(() => { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); });
+poll().then(() => { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); loadDash(); });
 setInterval(poll, 3000);
 eventsLoop();  // tool progress in the chat box; restarts on tab switch too
 </script>

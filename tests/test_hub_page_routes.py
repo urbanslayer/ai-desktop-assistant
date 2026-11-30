@@ -234,3 +234,25 @@ def test_homelab_tab_controls():
     assert ("PUT", "/api/homelab/config") in pairs
     assert ("GET", "/api/homelab/ssh-key") in pairs
     assert ("POST", "/api/homelab/test/{p}") in pairs   # backend + per-host Test
+
+
+def test_dashboard_tile_picker_controls():
+    """The Settings-tab Dashboard card (docs/API.md "Dashboard (Android
+    kiosk)") exists inside the settings section with status line, search +
+    domain filter, pinned list with per-row label input, count and Save,
+    and every fetch hits a real dashboard route."""
+    html = PAGE.read_text(encoding="utf-8")
+    for el in ("dash-status", "dash-q", "dash-domain", "dash-search",
+               "dash-found", "dash-pinned", "dash-count", "dash-save",
+               "dash-err", "dash-ok"):
+        assert f'id="{el}"' in html, f"dashboard control {el} missing"
+    for token in ("Dashboard tiles", "Pinned tiles", "Save tiles",
+                  "blank = HA name", "/48", "dash-label"):
+        assert token in html, f"dashboard UI token {token!r} missing"
+    section = html.split('<section id="tab-settings"', 1)[1].split("</section>", 1)[0]
+    assert 'id="dash-save"' in section   # the picker lives in the Settings tab
+    calls, _ = page_calls()
+    pairs = {(m, p) for m, p, _ in calls}
+    assert ("GET", "/api/dashboard/ha/status") in pairs
+    assert ("GET", "/api/dashboard/ha/entities") in pairs
+    assert ("PUT", "/api/dashboard/config") in pairs

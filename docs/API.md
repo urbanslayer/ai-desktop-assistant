@@ -266,7 +266,7 @@ history (your cursor may then jump *backwards*; if
 | `POST /api/settings/test` | model probe + breeze health → `{ok, model, tts}` |
 | `GET /api/dashboard/ha/status` | dashboard: `{configured, reachable}` for Home Assistant (cached 30 s) |
 | `GET /api/dashboard/ha/entities` | dashboard: tile picker list (`?domain=`, `?q=`; domain-then-name order) |
-| `GET/PUT /api/dashboard/config` | dashboard: pinned tile list `{ha_entities: […]}` (≤ 48, order kept) |
+| `GET/PUT /api/dashboard/config` | dashboard: pinned tile list `{ha_entities: […]}` — entries are entity_id strings or `{"entity_id","name"}` labels (≤ 48, order kept) |
 | `GET /api/dashboard/ha/states` | dashboard: pinned tiles' states in pinned order (`attrs` whitelisted per domain, cached 2 s) |
 | `POST /api/dashboard/ha/action` | dashboard: one whitelisted action on a pinned entity → `{ok, state}` |
 | `GET /api/timers` | one-shot timers (docs/TIMERS.md; `?status=` filter) |
@@ -2806,7 +2806,8 @@ the same snapshot as the states route below (cached 2 s).
 ### GET / PUT /api/dashboard/config
 
 ```json
-{"ha_entities": ["media_player.tv", "light.living_room_lamp", "switch.power_strip_1"]}
+{"ha_entities": ["media_player.tv", "light.living_room_lamp",
+                 {"entity_id": "switch.power_strip_1", "name": "TV plug"}]}
 ```
 
 The pinned tiles, shared by every dashboard client. `PUT` replaces the
@@ -2814,6 +2815,18 @@ whole list: at most **48** entries (else `400`), order kept, duplicates
 collapse to their first position, every id must be `domain.name` of a
 listed domain. Stored in the hub DB. `PUT` works without a configured HA
 (it's pure hub-side) and drops the tile cache so the tiles react at once.
+
+Entries are **either** a plain entity_id string **or**
+`{"entity_id": "...", "name": "TV plug"}` with an optional friendly
+label (≤ **40** chars, trimmed — longer is `400`). The stored list keeps
+the shape each entry was given: a blank or absent label collapses to the
+plain string, so pre-label rows (plain string lists — what the live hub
+has stored) keep working untouched and `GET` returns them unchanged.
+The web page renders this as the **Dashboard tiles** card on the
+Settings tab: HA status line, search + domain filter over
+`/api/dashboard/ha/entities` with a Pin button, the pinned list with an
+editable label per row (blank = Home Assistant's friendly name), up/down
+reorder, remove, an `n/48` counter and Save.
 
 ### GET /api/dashboard/ha/states
 
@@ -2826,6 +2839,12 @@ The tile feed: the pinned entities only, **in pinned order**, from one
                "attrs": {"media_title": "…", "media_artist": "…", "volume_level": 0.14,
                          "entity_picture": "/api/dashboard/ha/picture/media_player.tv"}}]}
 ```
+
+`name` is the entity's friendly_name — or the pinned entry's **label**
+when the config entry carries one ({"entity_id", "name"}): the Android
+tile shows `name`, so labels need no app change. A labelled entity HA
+doesn't know still comes back `state: "unavailable"` with the label as
+`name`.
 
 `attrs` is a small whitelist per domain — everything else (friendly_name,
 `supported_features`, `source_list`, HA internals) is dropped:

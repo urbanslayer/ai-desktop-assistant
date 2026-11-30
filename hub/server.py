@@ -5164,9 +5164,19 @@ def create_app(data_dir, api_key: str | None = None,
         return JSONResponse({"error": message, "detail": message},
                             status_code=status)
 
-    def pinned_entities() -> list:
+    def pinned_entries() -> list:
+        """Stored tile entries: plain entity_id strings (the original shape,
+        live rows keep working untouched) or {"entity_id", "name"} objects
+        with an optional owner label (hub/dashboard.py normalize_pinned).
+        Unusable rows are skipped, order kept."""
         ents = store.get_json("dashboard", {}).get("ha_entities")
-        return [e for e in ents if isinstance(e, str)] if isinstance(ents, list) else []
+        if not isinstance(ents, list):
+            return []
+        return [e for e in ents
+                if _dashboard.ENTITY_RE.fullmatch(_dashboard.entry_id(e))]
+
+    def pinned_entities() -> list:
+        return [_dashboard.entry_id(e) for e in pinned_entries()]
 
     @app.get("/api/dashboard/ha/status")
     def get_dashboard_ha_status():
@@ -5203,31 +5213,25 @@ def create_app(data_dir, api_key: str | None = None,
 
     @app.get("/api/dashboard/config")
     def get_dashboard_config():
-        return {"ha_entities": pinned_entities()}
+        return {"ha_entities": pinned_entries()}
 
     @app.put("/api/dashboard/config")
     async def put_dashboard_config(request: Request):
         """Store the pinned tile list (≤ MAX_PINNED, order kept, shared by
-        every dashboard client). Pure hub-side: works with no HA."""
+        every dashboard client). Entries are entity_id strings (original
+        shape) or {"entity_id", "name"} with an optional ≤40-char label;
+        the stored list keeps the shape it was given. Pure hub-side:
+        works with no HA."""
         try:
             body = await request.json()
         except Exception:
             return dash_msg("invalid JSON body")
         if not isinstance(body, dict):
             return dash_msg("body must be a JSON object")
-        ents = body.get("ha_entities")
-        if not isinstance(ents, list):
-            return dash_msg("ha_entities must be a list of entity ids")
-        clean: list = []
-        for eid in ents:
-            if not isinstance(eid, str) or not _DASH_ENTITY_RE.fullmatch(eid):
-                return dash_msg("ha_entities must be a list of entity ids")
-            if eid.split(".", 1)[0] not in _dashboard.LISTABLE_DOMAINS:
-                return dash_msg(f"entity domain not allowed on the dashboard: {eid}")
-            if eid not in clean:                    # dedupe, first position wins
-                clean.append(eid)
-        if len(clean) > _dashboard.MAX_PINNED:
-            return dash_msg(f"too many pinned entities (max {_dashboard.MAX_PINNED})")
+        try:
+            clean = _dashboard.normalize_pinned(body.get("ha_entities"))
+        except ValueError as e:
+            return dash_msg(str(e))
         store.set_json("dashboard", {"ha_entities": clean})
         ha_dash.invalidate_states()                 # tiles react at once
         return {"ha_entities": clean}
@@ -5236,22 +5240,29 @@ def create_app(data_dir, api_key: str | None = None,
     def get_dashboard_ha_states():
         """Tile feed: the pinned entities only, in pinned order, from one
         GET /api/states cached 2 s. `attrs` is the per-domain whitelist;
-        a pinned entity HA doesn't know → state "unavailable"."""
-        pinned = pinned_entities()
+        a pinned entity HA doesn't know → state "unavailable". A pinned
+        entry carrying a label ({"entity_id","name"}) overrides `name` —
+        the Android tile shows `name`, so the label needs no app change."""
+        pinned = pinned_entries()
         try:
             rows = {str(r.get("entity_id") or ""): r for r in ha_dash.states()}
         except _dashboard.HaError as e:
             return dash_fail(e)
         out = []
-        for eid in pinned:
+        for entry in pinned:
+            eid = _dashboard.entry_id(entry)
+            label = _dashboard.entry_label(entry)
             row = rows.get(eid)
             if row is None:
-                out.append(_dashboard.unavailable_item(eid))
-                continue
-            pic = (_dashboard.picture_path(eid)
-                   if _dashboard.relative_picture(row.get("attributes"))
-                   else None)
-            out.append(_dashboard.entity_item(row, picture_path=pic))
+                item = _dashboard.unavailable_item(eid)
+            else:
+                pic = (_dashboard.picture_path(eid)
+                       if _dashboard.relative_picture(row.get("attributes"))
+                       else None)
+                item = _dashboard.entity_item(row, picture_path=pic)
+            if label:
+                item["name"] = label
+            out.append(item)
         return {"entities": out}
 
     @app.post("/api/dashboard/ha/action")

@@ -19,6 +19,7 @@ The route handlers live in hub/server.py; they map the HaError subclasses
 raised here to the plain documented error bodies.
 """
 import logging
+import re
 import threading
 import time
 
@@ -34,6 +35,57 @@ HA_TIMEOUT_S = 8.0         # every other HA call
 ACTION_SETTLE_S = 0.3      # re-read delay after a service call
 
 MAX_PINNED = 48
+
+# Pinned tile entries (`ha_entities` in the dashboard config) are either a
+# plain entity_id string (the original shape — stored rows keep working
+# untouched) or {"entity_id": "...", "name": "TV"} where `name` is an
+# optional owner label: blank means Home Assistant's own friendly_name.
+LABEL_MAX = 40
+ENTITY_RE = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
+
+
+def entry_id(entry) -> str:
+    """entity_id of a pinned entry in either shape ('' when unusable)."""
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        return str(entry.get("entity_id") or "")
+    return ""
+
+
+def entry_label(entry) -> str:
+    """Optional tile label ('' = show HA's friendly_name). Trimmed and
+    capped on read too, so rows saved by any older/other writer stay sane."""
+    if isinstance(entry, dict):
+        return str(entry.get("name") or "").strip()[:LABEL_MAX]
+    return ""
+
+
+def normalize_pinned(raw) -> list:
+    """Validate one PUT `ha_entities` list and normalize it for storage.
+    Shape-preserving: an entry PUT as a plain string stays a plain string
+    (blank labels included), only an entry that carries a label is stored
+    as {"entity_id", "name"} — so old rows and old clients round-trip
+    unchanged. Dedupes by entity_id, first position wins; raises
+    ValueError with the owner-facing message."""
+    if not isinstance(raw, list):
+        raise ValueError("ha_entities must be a list of entity ids")
+    clean: list = []
+    for ent in raw:
+        eid = entry_id(ent)
+        if not ENTITY_RE.fullmatch(eid):
+            raise ValueError("ha_entities must be a list of entity ids")
+        if eid.split(".", 1)[0] not in LISTABLE_DOMAINS:
+            raise ValueError(f"entity domain not allowed on the dashboard: {eid}")
+        label = str(ent.get("name") or "").strip() if isinstance(ent, dict) else ""
+        if len(label) > LABEL_MAX:
+            raise ValueError(f"tile label too long (max {LABEL_MAX} chars): {eid}")
+        if any(entry_id(c) == eid for c in clean):
+            continue                          # dedupe, first position wins
+        clean.append({"entity_id": eid, "name": label} if label else eid)
+    if len(clean) > MAX_PINNED:
+        raise ValueError(f"too many pinned entities (max {MAX_PINNED})")
+    return clean
 
 # domains the dashboard may list/pin (docs/ANDROID.md Round W1)
 LISTABLE_DOMAINS = frozenset((
