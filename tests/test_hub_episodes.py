@@ -513,21 +513,30 @@ def test_embedder_holder_degrades_without_model(tmp_path):
 
 
 def test_migrate_v12_database_in_place(tmp_path):
-    """A DB written by the PREVIOUS schema (feat/local-desktop store.py,
-    pulled with git) upgrades to v13 in place: episodes appear, the facts
-    gain embedding/source columns, and old rows survive."""
+    """A DB written by the PREVIOUS schema (a hub/store.py still at
+    SCHEMA_VERSION 12, pulled with git) upgrades to v13 in place: episodes
+    appear, the facts gain embedding/source columns, and old rows survive.
+
+    The 'old schema' source is pinned to the newest commit whose
+    hub/store.py still carries SCHEMA_VERSION = 12 — NOT the merge-base
+    with feat/local-desktop: once M2 is merged there, the merge-base is
+    already v13 and the migration being tested no longer exists."""
     repo = Path(__file__).resolve().parents[1]
-    try:
-        base = subprocess.run(
-            ["git", "-C", str(repo), "merge-base", "HEAD", "feat/local-desktop"],
-            capture_output=True, text=True, check=True).stdout.strip()
-        old_src = subprocess.run(
-            ["git", "-C", str(repo), "show",
-             f"{base}:hub/store.py"], capture_output=True, text=True,
-            check=True).stdout
-    except subprocess.CalledProcessError:
+
+    def git(*args):
+        r = subprocess.run(["git", "-C", str(repo), *args],
+                           capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    old_src = None
+    for rev in (git("log", "--format=%H", "--", "hub/store.py") or "").split():
+        src = git("show", f"{rev}:hub/store.py")
+        if src and "SCHEMA_VERSION = 12" in src:
+            old_src = src                       # newest v12 store.py
+            break
+    if old_src is None:
         import pytest
-        pytest.skip("base-branch store.py not reachable from this checkout")
+        pytest.skip("no v12 hub/store.py reachable from this checkout")
     old_mod = tmp_path / "old_store.py"
     old_mod.write_text(old_src)
     # the pulled store uses the hub's dual-import style; make its fallback
