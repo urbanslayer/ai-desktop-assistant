@@ -720,6 +720,69 @@ def test_prewarm_unknown_persona_404(client):
                        json={"persona": "nobody"}).status_code == 404
 
 
+def _warm_inflight(client, pid="riko", timeout=5.0):
+    """POST /api/chat/prewarm answers 202 before the warm thread registers
+    inflight — poll so the test never races thread startup."""
+    inflight = client.app.state.prewarm_state["inflight"]
+    deadline = time.time() + timeout
+    while pid not in inflight and time.time() < deadline:
+        time.sleep(0.02)
+    assert pid in inflight, "prewarm never went in flight"
+
+
+def test_prewarm_turn_waits_for_inflight_warm(client, fake_llm, capsys):
+    # HA1 live incident: a real turn that raced the persona's warm-up got
+    # cached_tokens=0 on both calls. The turn must instead START after the
+    # warm's request completes so it rides the freshly built cache.
+    assert client.post("/api/chat",
+                       json={"text": "hello there"}).status_code == 200
+    fake_llm.chat_requests.clear()
+    fake_llm.log.clear()
+    fake_llm.delay = 1.2  # a cold prefill worth waiting for
+    assert client.post("/api/chat/prewarm", json={}).status_code == 202
+    _warm_inflight(client)
+
+    t0 = time.monotonic()
+    r = client.post("/api/chat", json={"text": "and now?"})
+    elapsed = time.monotonic() - t0
+    assert r.status_code == 200
+    # waited out the 1.2s warm before ITS request (which then pays the
+    # delay again) — without the fix the turn's request arrived during it
+    assert elapsed >= 1.2
+    # request ORDER at the LLM: warm served strictly before turn arrived
+    kinds = [k for k, _ in fake_llm.log]
+    assert kinds == ["arrived", "served", "arrived", "served"]
+    out = capsys.readouterr().out
+    assert "[prewarm]" in out and "turn waited" in out
+
+
+def test_prewarm_turn_wait_is_bounded(client, fake_llm, capsys):
+    # a warm that never finishes must never hang the turn: after
+    # prewarm_state['turn_wait_s'] the turn goes to the LLM anyway
+    assert client.post("/api/chat",
+                       json={"text": "hello there"}).status_code == 200
+    fake_llm.chat_requests.clear()
+    fake_llm.log.clear()
+    fake_llm.delay = 1.5
+    client.app.state.prewarm_state["turn_wait_s"] = 0.3
+    assert client.post("/api/chat/prewarm", json={}).status_code == 202
+    _warm_inflight(client)
+
+    t0 = time.monotonic()
+    r = client.post("/api/chat", json={"text": "and now?"})
+    assert r.status_code == 200
+    assert time.monotonic() - t0 < 2.5  # 0.3 wait + own 1.5 delay, not 0.3+3
+    # the turn's request reached the LLM while the warm was STILL parked
+    # in its 1.5s delay: its "arrived" precedes the warm's "served"
+    kinds = [k for k, _ in fake_llm.log]
+    first_served = kinds.index("served")
+    last_arrived = len(kinds) - 1 - kinds[::-1].index("arrived")
+    assert last_arrived < first_served
+    out = capsys.readouterr().out
+    assert "still in flight, proceeding anyway" in out
+    fake_llm.delay = 0.0
+
+
 def test_prewarm_requires_auth(tmp_path):
     c = make_client(tmp_path, api_key="secret", default_auth=False)
     assert c.post("/api/chat/prewarm", json={}).status_code == 401

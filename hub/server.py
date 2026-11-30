@@ -2052,6 +2052,12 @@ def create_app(data_dir, api_key: str | None = None,
         settings = captured.get("settings") or llm_settings()
         if not settings.get("base_url"):
             return ("err", 503, "LLM not configured")
+        # HA1: a warm-up for this persona still prefilling means going to
+        # the LLM NOW races it and BOTH miss the prompt cache (live
+        # 2026-11-30: warm finished 15:51:08, the turn that started
+        # 15:51:01 paid cached_tokens=0, ttft 26.8s). Wait it out (bounded)
+        # so the turn leads with the prefix the warm just built.
+        await_prewarm(pid)
 
         # docs/TIMERS.md "Reviewer additions": per-turn creation trace (the
         # asked-for fallback must tell "the model set one" from "she only
@@ -3051,8 +3057,13 @@ def create_app(data_dir, api_key: str | None = None,
     # ── chat prewarm + prompt breakdown (docs/API.md "Chat prewarm",
     #    "Prompt cache layout") ───────────────────────────────────────────
     PREWARM_DEBOUNCE_S = 60.0
+    # HA1: how long a real turn waits for the persona's in-flight prewarm
+    # before going to the LLM anyway (a warm racing the turn gets cache 0
+    # on BOTH — the wait turns two cold calls into one cold + one cached)
+    PREWARM_TURN_WAIT_S = 30.0
     prewarm_lock = threading.Lock()
-    prewarm_state: dict = {"last_started": {}, "inflight": set()}
+    prewarm_state: dict = {"last_started": {}, "inflight": set(),
+                           "turn_wait_s": PREWARM_TURN_WAIT_S}
     # persona id -> monotonic ts of its last accepted warm (the debounce),
     # plus the set of personas with a warm request currently in flight.
 
@@ -3164,6 +3175,37 @@ def create_app(data_dir, api_key: str | None = None,
         finally:
             with prewarm_lock:
                 prewarm_state["inflight"].discard(pid)
+
+    def await_prewarm(pid: str) -> float:
+        """Block while persona `pid` has a prewarm in flight, up to
+        prewarm_state['turn_wait_s'] (default PREWARM_TURN_WAIT_S), then
+        proceed anyway. Returns the seconds waited (0.0 when nothing was
+        in flight). Called from run_chat_turn while holding
+        persona_lock_for(pid): prewarm never takes that lock, so this
+        cannot deadlock — and once the lock is held a fresh warm is skipped
+        as 'chat-in-flight', so the wait can never ping-pong. Poll instead
+        of Event to stay race-free with the warm thread's own bookkeeping.
+        Log on the print channel like every other [prewarm] line."""
+        limit = float(prewarm_state.get("turn_wait_s")
+                      or PREWARM_TURN_WAIT_S)
+        step = 0.1
+        waited = 0.0
+        while True:
+            with prewarm_lock:
+                busy = pid in prewarm_state["inflight"]
+            if not busy or waited >= limit:
+                break
+            time.sleep(step)
+            waited += step
+        waited = round(waited, 1)
+        if waited >= step:
+            if busy:
+                print(f"[prewarm] persona={pid} turn waited {waited}s — warm "
+                      f"still in flight, proceeding anyway", flush=True)
+            else:
+                print(f"[prewarm] persona={pid} turn waited {waited}s for the "
+                      f"in-flight warm (reusing its cache)", flush=True)
+        return waited
 
     @app.post("/api/chat/prewarm")
     async def post_chat_prewarm(request: Request):
