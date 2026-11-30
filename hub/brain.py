@@ -9,6 +9,8 @@ Unlike the old module this is stateless per call: it takes a settings dict
 (already merged with defaults by the server) and a ready-made message list,
 and it does not touch history files — the hub store owns those.
 """
+import hashlib
+import json
 import re
 import threading
 import time
@@ -44,12 +46,37 @@ LLM_DEFAULTS = {
     "max_history": 40,
     "reasoning_effort": "",    # omitted from the request when empty
     "extra_body": {},          # vendor-specific passthrough fields
+    "debug_prompt_hash": False,  # HA1: log prefix hashes per LLM call
 }
 
 DEFAULT_SWITCH_PHRASES = ["switch to", "change to", "become", "persona", "talk to",
                           "i want to talk to"]
 
 EMPTY_REPLY = "...sorry senpai, I lost my train of thought."
+
+
+def _sha12(text: str) -> str:
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:12]
+
+
+def log_prompt_hashes(kind: str, settings: dict, messages: list,
+                      tools: list | None) -> None:
+    """HA1 opt-in prefix diagnostics (`llm.debug_prompt_hash`): one stdout
+    line per LLM call with the sha256 (first 12 hex) of the leading system
+    message content and of the tools array JSON, plus counts — never any
+    prompt content. When a prewarm and the next real turn print DIFFERENT
+    msg0/tools hashes, the divergence is proven from live logs alone and
+    which half (system text vs tools array) diverged says where to look
+    (docs/API.md "Chat prewarm")."""
+    if not settings.get("debug_prompt_hash"):
+        return
+    try:
+        m0 = _sha12(messages[0].get("content")) if messages else "-"
+        th = _sha12(json.dumps(tools or [], ensure_ascii=False))
+        print(f"[llm-prompt] {kind} msg0_sha={m0} tools_sha={th} "
+              f"tools={len(tools or [])} msgs={len(messages)}", flush=True)
+    except Exception:  # never let a debug line break a turn
+        pass
 
 
 class ToolsRejected(Exception):
@@ -351,6 +378,7 @@ class Brain:
             raise RuntimeError("LLM not configured")
         client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings), timeout=120)
         model = self._resolve_model(client, settings)
+        log_prompt_hashes("plain", settings, messages, None)
         raw = _complete(
             client, model, messages,
             float(settings.get("temperature", 0.8)),
@@ -369,6 +397,7 @@ class Brain:
             raise RuntimeError("LLM not configured")
         client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings), timeout=120)
         model = self._resolve_model(client, settings)
+        log_prompt_hashes("chat", settings, messages, None)
         raw = _complete(
             client, model, messages,
             float(settings.get("temperature", 0.8)),
@@ -390,6 +419,7 @@ class Brain:
             raise RuntimeError("LLM not configured")
         client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings), timeout=120)
         model = self._resolve_model(client, settings)
+        log_prompt_hashes("chat_tools", settings, messages, tools)
         raw, tool_calls = _run(
             client, model, messages,
             float(settings.get("temperature", 0.8)),
@@ -417,6 +447,8 @@ class Brain:
         client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings),
                         timeout=600)
         model = self._resolve_model(client, settings)
+        log_prompt_hashes(f"prewarm {label}".strip(), settings, messages,
+                          tools)
         extra_body = dict(settings.get("extra_body") or {})
         if label:
             extra_body["session_id"] = label

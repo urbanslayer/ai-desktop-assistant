@@ -207,7 +207,15 @@ def tools_prompt(spec_names: list[str]) -> str:
     the STABLE prefix, so it carries no clock text — the volatile date/time
     lines live in time_prompt(), which the server places AFTER the history.
     (The old `now_local`/`tz_name` params moved there with the timers-round
-    local-time rule now living on the volatile side.)"""
+    local-time rule now living on the volatile side.)
+    HA1-PREWARM: pass ONLY hub + MCP tool names. CLIENT tool names are
+    device-scoped (a turn from the phone sees different tools than one from
+    the Show), so enumerating them here made the stable prefix differ
+    between a source-less prewarm and the scoped real turn — the divergence
+    sat ~150 tokens into messages[0] and killed radiance's whole 2048-token
+    first cache block (live 16:57: prewarm cached 8192, real turn cached 0).
+    Client names ride `client_tools_prompt()` in the VOLATILE block instead.
+    The client-conditional lines moved with them."""
     return (
         "Tools: you can call these tools — " + ", ".join(spec_names) + ". "
         "Use them instead of guessing when you need facts you do not have. "
@@ -222,12 +230,28 @@ def tools_prompt(spec_names: list[str]) -> str:
         "blank line is spoken in full, so write it as prose. In what you "
         "say out loud, never write a URL or website address; name the site "
         "instead (\"the Godot docs\"). "
+        + _music_line(spec_names)
+        + _animation_line(spec_names)
+    )
+
+
+def client_tools_prompt(spec_names: list[str]) -> str:
+    """The client-device tool enumeration (HA1-prewarm): volatile block,
+    placed AFTER the history with the other per-turn text, so a turn from a
+    different device (or a source-less prewarm) cannot poison the cached
+    stable prefix. Same client-conditional guidance lines as before — they
+    only ever triggered off client tool names anyway."""
+    if not spec_names:
+        return ""
+    return (
+        "Tools on the device you are talking through right now — "
+        + ", ".join(spec_names) + ". "
+        "They follow the same rules as the tools above and act on that "
+        "device only. "
         + _desktop_sense_line(spec_names)
         + _typing_line(spec_names)
         + _appedit_line(spec_names)
         + _commands_line(spec_names)
-        + _music_line(spec_names)
-        + _animation_line(spec_names)
     )
 
 

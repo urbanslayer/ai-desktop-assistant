@@ -36,6 +36,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import clients as _clients
     from . import dashboard as _dashboard
     from . import emotion as _emotion
+    from . import ha_meta as _ha_meta
     from . import homelab as _homelab
     from . import intents as _intents
     from . import memory as _memory
@@ -58,8 +59,9 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import tidal as _tidal
     from .tools import weather as _weather
     from .tools.memory_tools import build_memory_specs
-    from .tools.registry import (build_hub_specs, hub_tool_info, openai_tools,
-                                 permission_for, time_prompt, tools_prompt)
+    from .tools.registry import (build_hub_specs, client_tools_prompt,
+                                 hub_tool_info, openai_tools, permission_for,
+                                 time_prompt, tools_prompt)
     from .tools.spotify_tools import build_spotify_specs
     from .tools.tidal_tools import build_tidal_specs
     from .tools import timers as _timers
@@ -74,6 +76,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import clients as _clients  # type: ignore[no-redef]
     import dashboard as _dashboard  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
+    import ha_meta as _ha_meta  # type: ignore[no-redef]
     import homelab as _homelab  # type: ignore[no-redef]
     import intents as _intents  # type: ignore[no-redef]
     import memory as _memory  # type: ignore[no-redef]
@@ -97,9 +100,9 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import tidal as _tidal  # type: ignore[no-redef]
     from tools import weather as _weather  # type: ignore[no-redef]
     from tools.memory_tools import build_memory_specs  # type: ignore[no-redef]
-    from tools.registry import (build_hub_specs, hub_tool_info,  # type: ignore[no-redef]
-                                openai_tools, permission_for, time_prompt,
-                                tools_prompt)
+    from tools.registry import (build_hub_specs, client_tools_prompt,  # type: ignore[no-redef]
+                                hub_tool_info, openai_tools, permission_for,
+                                time_prompt, tools_prompt)
     from tools.spotify_tools import build_spotify_specs  # type: ignore[no-redef]
     from tools.tidal_tools import build_tidal_specs  # type: ignore[no-redef]
     from tools import timers as _timers  # type: ignore[no-redef]
@@ -307,6 +310,7 @@ def refusal_tool_offered(kind: str | None, offered_names: list) -> bool:
     names = [str(n).lower() for n in offered_names]
     if kind == "device":
         return any("homeassistant" in n or "home_assistant" in n
+                   or n in _ha_meta.META_TOOL_NAMES  # HA1 meta-tools
                    or n.endswith(("__turn_on", "__turn_off", "__toggle",
                                   "__call_service", "__set_state",
                                   "__light", "__scene"))
@@ -1894,6 +1898,17 @@ def create_app(data_dir, api_key: str | None = None,
                          if permission_for(s.name, "mcp", s.risk, permissions,
                                            s.permission_override,
                                            s.permission_default) != "never"]
+            # HA1: expose=meta servers contribute the compact hub meta-tools
+            # instead of their raw schemas (hub/ha_meta.py). They carry
+            # .server='homeassistant', so pack gating, breakdown attribution
+            # and the refusal nudge treat them as the Home Assistant pack;
+            # every dispatch rides the MCP connection, so HA's Assist
+            # exposure stays the permission model.
+            mcp_specs += [s for s in _ha_meta.build_meta_specs(
+                              mcp_manager, mcp_servers())
+                          if permission_for(s.name, "mcp", s.risk, permissions,
+                                            s.permission_override,
+                                            s.permission_default) != "never"]
             entries = _tool_gate.pack_entries(
                 mcp_servers(), mcp_specs, mcp_manager.tool_names_by_server(),
                 extra_vocab=list(homelab.host_aliases))
@@ -1921,8 +1936,7 @@ def create_app(data_dir, api_key: str | None = None,
             core_hub = sorted((s for s in core_specs if s.name in core_keys),
                               key=lambda s: core_keys.index(s.name))
             core_ids = {id(s) for s in core_hub}
-            core_rest = ([s for s in core_specs if id(s) not in core_ids]
-                         + client_local)
+            core_rest = [s for s in core_specs if id(s) not in core_ids]
             group_entries = _tool_gate.hub_group_entries(
                 {g: [s.name for s in lst] for g, lst in groups.items()})
             gate = pack_gate.decide(pid, group_entries + entries,
@@ -1961,6 +1975,13 @@ def create_app(data_dir, api_key: str | None = None,
             placed = {s.name for s in specs}
             specs += [s for s in mcp_specs if s.name not in placed
                       and s.name not in gated_names]   # unclassified: keep
+            # HA1-PREWARM: online CLIENT tools ride the END of the array
+            # (they used to sit in the always-core block). They are the only
+            # per-source scope in the offer, so keeping them out of the
+            # array's leading bytes makes a source-less prewarm still share
+            # the whole core prefix with the scoped real turn, and the same
+            # source/client still yields a byte-identical array.
+            specs += [s for s in client_local if s.name not in placed]
             if captured.get("tool_ids") is not None:
                 # fired timer: only the tools the set-turn had offered
                 allowed = set(captured["tool_ids"])
@@ -1975,8 +1996,9 @@ def create_app(data_dir, api_key: str | None = None,
         timer_capture["tool_ids"] = list(offered_names)
         return specs, offered_names, caps
 
-    def build_stable_system(persona: dict,
-                            offered_names: list[str]) -> list[tuple[str, str]]:
+    def build_stable_system(persona: dict, offered_names: list[str],
+                            client_names: list[str] | None = None
+                            ) -> list[tuple[str, str]]:
         """The STABLE system-prompt blocks (label, text) in order — the
         cacheable prefix every chat prompt leads with (docs/API.md
         "Prompt cache layout"): persona prompt, emote rules, appearance,
@@ -1994,8 +2016,14 @@ def create_app(data_dir, api_key: str | None = None,
         appearance = str(persona.get("appearance") or "").strip()
         if appearance:
             parts.append(("appearance", _body.appearance_prompt(appearance)))
+        # HA1-PREWARM: client tool names are DEVICE-scoped and must not
+        # enter the cached prefix (a source-less prewarm vs a scoped turn
+        # diverged here and cost the whole first cache block); they ride the
+        # volatile client_tools_prompt block in run_chat_turn instead.
+        client_set = set(client_names or [])
+        hub_offered = [n for n in offered_names if n not in client_set]
         if offered_names:
-            parts.append(("tools_rules", tools_prompt(offered_names)))
+            parts.append(("tools_rules", tools_prompt(hub_offered)))
             # MCP Prompts (docs/API.md): server-provided instructions
             # (e.g. HA Assist's) + the HA speech hint
             mcp_notes = mcp_manager.prompt_notes(offered_names)
@@ -2052,6 +2080,12 @@ def create_app(data_dir, api_key: str | None = None,
         settings = captured.get("settings") or llm_settings()
         if not settings.get("base_url"):
             return ("err", 503, "LLM not configured")
+        # HA1: a warm-up for this persona still prefilling means going to
+        # the LLM NOW races it and BOTH miss the prompt cache (live
+        # 2026-11-30: warm finished 15:51:08, the turn that started
+        # 15:51:01 paid cached_tokens=0, ttft 26.8s). Wait it out (bounded)
+        # so the turn leads with the prefix the warm just built.
+        await_prewarm(pid)
 
         # docs/TIMERS.md "Reviewer additions": per-turn creation trace (the
         # asked-for fallback must tell "the model set one" from "she only
@@ -2114,6 +2148,11 @@ def create_app(data_dir, api_key: str | None = None,
                       "turn_timers_api": turn_timers_api},
             gate_texts=gate_texts, gate_record=timer is None)
         turn_tool_ids.extend(offered_names)
+        # HA1-PREWARM: the device-scoped client tool names — excluded from
+        # the stable tools_rules block, enumerated in the volatile block
+        # below so a device switch cannot poison the cached prefix.
+        client_offered = [s.name for s in specs
+                          if getattr(s, "source", "") == "client"]
 
         # ── prompt layout (docs/API.md "Prompt cache layout") ──────────
         # messages[0] = the STABLE blocks only (persona, emotes, appearance,
@@ -2123,8 +2162,11 @@ def create_app(data_dir, api_key: str | None = None,
         # pre-fetch results, the clock) rides a SECOND system message AFTER
         # the history, so consecutive turns share the longest byte-identical
         # prefix and the LLM server's content-hashed prefix cache hits.
-        stable = [t for _label, t in build_stable_system(persona, offered_names)]
+        stable = [t for _label, t in build_stable_system(
+            persona, offered_names, client_offered)]
         volatile: list[str] = []
+        if client_offered:
+            volatile.append(client_tools_prompt(client_offered))
         # docs/BODY.md: the body block only when an embodied client is online
         # AND the persona is embodied; the appearance line always (text-only
         # chats can describe her too) — that one is stable, see above.
@@ -3051,8 +3093,13 @@ def create_app(data_dir, api_key: str | None = None,
     # ── chat prewarm + prompt breakdown (docs/API.md "Chat prewarm",
     #    "Prompt cache layout") ───────────────────────────────────────────
     PREWARM_DEBOUNCE_S = 60.0
+    # HA1: how long a real turn waits for the persona's in-flight prewarm
+    # before going to the LLM anyway (a warm racing the turn gets cache 0
+    # on BOTH — the wait turns two cold calls into one cold + one cached)
+    PREWARM_TURN_WAIT_S = 30.0
     prewarm_lock = threading.Lock()
-    prewarm_state: dict = {"last_started": {}, "inflight": set()}
+    prewarm_state: dict = {"last_started": {}, "inflight": set(),
+                           "turn_wait_s": PREWARM_TURN_WAIT_S}
     # persona id -> monotonic ts of its last accepted warm (the debounce),
     # plus the set of personas with a warm request currently in flight.
 
@@ -3087,7 +3134,10 @@ def create_app(data_dir, api_key: str | None = None,
         # pack the sticky window is read (not consumed), so the warm and
         # the follow-up turn lead with the same tools array.
         gate_report = list(_caps.get("gate_report") or [])
-        stable = [t for _label, t in build_stable_system(persona, offered_names)]
+        client_offered = [s.name for s in _specs
+                          if getattr(s, "source", "") == "client"]
+        stable = [t for _label, t in build_stable_system(
+            persona, offered_names, client_offered)]
         # round M2: the pinned-facts block is part of the stable prefix —
         # the SAME helper the real turn uses, so the cached bytes match
         mem_cfg = memory_settings()
@@ -3165,6 +3215,37 @@ def create_app(data_dir, api_key: str | None = None,
             with prewarm_lock:
                 prewarm_state["inflight"].discard(pid)
 
+    def await_prewarm(pid: str) -> float:
+        """Block while persona `pid` has a prewarm in flight, up to
+        prewarm_state['turn_wait_s'] (default PREWARM_TURN_WAIT_S), then
+        proceed anyway. Returns the seconds waited (0.0 when nothing was
+        in flight). Called from run_chat_turn while holding
+        persona_lock_for(pid): prewarm never takes that lock, so this
+        cannot deadlock — and once the lock is held a fresh warm is skipped
+        as 'chat-in-flight', so the wait can never ping-pong. Poll instead
+        of Event to stay race-free with the warm thread's own bookkeeping.
+        Log on the print channel like every other [prewarm] line."""
+        limit = float(prewarm_state.get("turn_wait_s")
+                      or PREWARM_TURN_WAIT_S)
+        step = 0.1
+        waited = 0.0
+        while True:
+            with prewarm_lock:
+                busy = pid in prewarm_state["inflight"]
+            if not busy or waited >= limit:
+                break
+            time.sleep(step)
+            waited += step
+        waited = round(waited, 1)
+        if waited >= step:
+            if busy:
+                print(f"[prewarm] persona={pid} turn waited {waited}s — warm "
+                      f"still in flight, proceeding anyway", flush=True)
+            else:
+                print(f"[prewarm] persona={pid} turn waited {waited}s for the "
+                      f"in-flight warm (reusing its cache)", flush=True)
+        return waited
+
     @app.post("/api/chat/prewarm")
     async def post_chat_prewarm(request: Request):
         """Warm the LLM prompt cache for a persona's NEXT turn (202
@@ -3223,7 +3304,17 @@ def create_app(data_dir, api_key: str | None = None,
             if built is None:
                 return err(409, "chat disabled (llm.enabled off or api key unset)")
             _messages, tools, offered_names, gate_report = built
-        parts = build_stable_system(persona_row, offered_names)
+        # HA1-PREWARM: client tool names leave the stable block (see
+        # build_stable_system); rebuild them for this view — exactly from
+        # the turn's specs, or from the online client set for the no-text
+        # path (which went through build_prefix_payload).
+        client_offered = [s.name for s in _specs
+                          if getattr(s, "source", "") == "client"]
+        if not _specs:
+            _online = {s.name for s in clients_hub.online_tool_specs(source)}
+            client_offered = [n for n in offered_names if n in _online]
+        parts = build_stable_system(persona_row, offered_names,
+                                    client_offered)
         stable_chars = sum(len(t) for _label, t in parts)
         # the joined separator between blocks (not stored anywhere else)
         stable_chars += 2 * max(len(parts) - 1, 0)
@@ -3258,6 +3349,16 @@ def create_app(data_dir, api_key: str | None = None,
             row["chars"] += len(str(m.get("content") or ""))
         hist_chars = sum(r["chars"] for r in by_role.values())
         recall_block = str(turn_mem.get("recall_block") or "")
+        # HA1: 'history' used to report the raw llm.max_history store fetch
+        # (owner saw 'history.count: 200' on a turn that sent 16+summary).
+        # The block now leads with what the turn ACTUALLY sends — the M2
+        # window — with the rolling-summary size spelled out and the raw
+        # slice kept as a subordinate row.
+        summary_chars = sum(
+            len(str(m.get("content") or ""))
+            for m in turn_mem["window_messages"]
+            if str(m.get("content") or "").startswith(
+                "Earlier in this conversation:"))
         recall = {
             "included": bool(text.strip()),
             "est_tokens": (len(recall_block) // 4 + 4) if recall_block else 0,
@@ -3270,6 +3371,11 @@ def create_app(data_dir, api_key: str | None = None,
             name = (t.get("function") or {}).get("name") or "?"
             if name.startswith("mcp_"):
                 grp = "mcp:" + name[4:].split("__", 1)[0]
+            elif name in _ha_meta.META_TOOL_NAMES:
+                # HA1 meta-tools: they ARE the Home Assistant pack, just
+                # compact — keep them out of the hub:core bucket so the
+                # owner can compare the meta cost against the raw pack
+                grp = "mcp:homeassistant:meta"
             else:
                 # LAT2: split the hub bucket by gated group (hub:core,
                 # hub:music, …); client tools keep their kind + group
@@ -3300,11 +3406,18 @@ def create_app(data_dir, api_key: str | None = None,
                            "Earlier in this conversation:")
                            for m in turn_mem["window_messages"])},
             "recall": recall,
-            "history": {"count": len(history), "chars": hist_chars,
-                        "est_tokens": hist_chars // 4,
-                        "max_history": max_history, "by_role": by_role,
-                        "note": "raw store fetch — a real turn sends the "
-                                "'window' above, not this slice"},
+            "history": {"count": len(turn_mem["window_messages"]),
+                        "window_size": turn_mem["window_size"],
+                        "chars": win_chars, "est_tokens": win_chars // 4,
+                        "by_role": win_by_role,
+                        "summary_chars": summary_chars,
+                        "max_history": max_history,
+                        "raw_store_slice": {"count": len(history),
+                                            "chars": hist_chars},
+                        "note": "count/chars = the window a real turn "
+                                "actually sends (rolling summary + last "
+                                "window_size messages), NOT the raw "
+                                "llm.max_history store fetch"},
             "tools": {"count": len(tools), "chars": tools_chars,
                       "est_tokens": tools_chars // 4, "by_pack": packs},
             "total_est_tokens": (stable_chars + win_chars + tools_chars
@@ -3774,6 +3887,10 @@ def create_app(data_dir, api_key: str | None = None,
             # api_key is write-only and NEVER blanked by accident: an empty/absent
             # api_key leaves the stored key alone; only clear_api_key: true removes
             # it (then the env default applies — no way to force a keyless LLM).
+            # HA1 prefix-cache diagnostics (docs/API.md "Chat prewarm"):
+            # opt-in per-call [llm-prompt] hash lines in hub/brain.py
+            if "debug_prompt_hash" in llm:
+                saved_llm["debug_prompt_hash"] = bool(llm["debug_prompt_hash"])
             if "api_key" in llm:
                 value = str(llm["api_key"] or "")
                 if value.strip():

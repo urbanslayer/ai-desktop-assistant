@@ -7,6 +7,7 @@ angle-bracket token filters can eat literal copies of it in editors.
 """
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -36,6 +37,11 @@ class FakeHubLLM:
         # streamed reply per chat request; the LAST entry repeats, so a
         # runaway retry loop cannot hang a test that caps at one retry.
         self.script = None
+        # HA1 prewarm-wait test: seconds to sleep before answering a chat
+        # request (models calls unaffected), plus a monotonic event log of
+        # ("arrived"/"served", ts) per chat request to prove ordering.
+        self.delay = 0.0
+        self.log: list[tuple[str, float]] = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -68,6 +74,15 @@ class FakeHubLLM:
                 if self.path != "/v1/chat/completions":
                     return self._send({"error": "not found"}, 404)
                 outer.chat_requests.append(body)
+                outer.log.append(("arrived", time.monotonic()))
+                try:
+                    if outer.delay:  # simulate a slow cold prefill
+                        time.sleep(outer.delay)
+                    return self._respond(body)
+                finally:
+                    outer.log.append(("served", time.monotonic()))
+
+            def _respond(self, body):
                 if outer.fail:
                     return self._send({"error": {"message": "boom"}}, 500)
                 entry = outer._next_script()
