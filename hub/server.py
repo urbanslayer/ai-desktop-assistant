@@ -24,7 +24,8 @@ if str(_HERE) not in sys.path:  # `python server.py` inside hub/ must find its s
 
 import threading
 
-from fastapi import FastAPI, File, Form, Request, UploadFile  # noqa: E402
+from fastapi import (BackgroundTasks, FastAPI, File, Form, Request,  # noqa: E402
+                     UploadFile)
 from fastapi.concurrency import run_in_threadpool  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 
@@ -53,7 +54,8 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import tidal as _tidal
     from .tools import weather as _weather
     from .tools.memory_tools import build_memory_specs
-    from .tools.registry import build_hub_specs, hub_tool_info, permission_for, tools_prompt
+    from .tools.registry import (build_hub_specs, hub_tool_info, openai_tools,
+                                 permission_for, time_prompt, tools_prompt)
     from .tools.spotify_tools import build_spotify_specs
     from .tools.tidal_tools import build_tidal_specs
     from .tools import timers as _timers
@@ -88,7 +90,8 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     from tools import weather as _weather  # type: ignore[no-redef]
     from tools.memory_tools import build_memory_specs  # type: ignore[no-redef]
     from tools.registry import (build_hub_specs, hub_tool_info,  # type: ignore[no-redef]
-                                permission_for, tools_prompt)
+                                openai_tools, permission_for, time_prompt,
+                                tools_prompt)
     from tools.spotify_tools import build_spotify_specs  # type: ignore[no-redef]
     from tools.tidal_tools import build_tidal_specs  # type: ignore[no-redef]
     from tools import timers as _timers  # type: ignore[no-redef]
@@ -1701,6 +1704,138 @@ def create_app(data_dir, api_key: str | None = None,
                   "timezone": effective_timezone_name,
                   "local": due_at_local_from_utc_str}
 
+    def build_turn_specs(pid: str, tools_cfg: dict, mem_cfg: dict,
+                         timer: dict | None = None, client_source: str = "",
+                         captures: dict | None = None) -> tuple[list, list, dict]:
+        """The tools ONE turn offers: hub built-ins + memory/animation/timer/
+        music/reading packs + online client tools + MCP tools, minus anything
+        the permission table says `never` (docs/ROUNDS.md). Extracted from
+        run_chat_turn so POST /api/chat/prewarm and GET /api/prompt/breakdown
+        build the EXACT list the next real turn sends (docs/API.md "Chat
+        prewarm"). `captures` is the real turn's per-turn wiring (its
+        memory_writes list, timer turn_timers_api/timer_capture, anim_capture);
+        without it throwaways are built — a warm-up never executes a tool.
+        Client tools are scoped to the requesting client by `client_source`
+        (docs/API.md "Chat"). Returns (specs, offered_names, captures)."""
+        caps = dict(captures or {})
+        caps.setdefault("memory_writes", [])
+        caps.setdefault("anim_capture", {})
+        caps.setdefault("timer_capture", {"tool_ids": []})
+        caps.setdefault("turn_timers_api",
+                        dict(timers_api, create=lambda **kw: None))
+        memory_writes = caps["memory_writes"]
+        anim_capture = caps["anim_capture"]
+        timer_capture = caps["timer_capture"]
+        turn_timers_api = caps["turn_timers_api"]
+        captured = (timer or {}).get("captured") or {}
+        specs: list = []
+        if tools_cfg.get("enabled"):
+            permissions = tools_cfg.get("permissions") or {}
+            hub_specs = build_hub_specs(
+                tools_cfg,
+                location_ctx={"resolve": resolve_location,
+                              "label_name": location_label_name})
+            # memory round (docs/WALK_MEMORY.md M): remember/recall/
+            # forget_fact ride the tool loop, default permission always,
+            # and vanish when memory or tools are off
+            if mem_cfg.get("enabled"):
+                hub_specs += build_memory_specs(
+                    store, events, pid, memory_writes,
+                    auto_remember=bool(mem_cfg.get("auto_remember", True)))
+            # timers round (docs/TIMERS.md H): timer / list_timers /
+            # cancel_timer, same per-turn build as the memory tools.
+            # timer_capture is filled in once the turn's offered tool ids
+            # are known; a timer set during this turn stores it as `captured`.
+            # turn_timers_api also records creations for the fallback.
+            hub_specs += _anim_tools.build_animation_specs(
+                store, pid,
+                {"sha": lambda: anim_sha(pid),
+                 "auto_keep": lambda: bool(
+                     animations_settings().get("auto_keep"))},
+                anim_capture, events=events, motion=motion)
+            hub_specs += _timers.build_timer_specs(store, pid, turn_timers_api,
+                                                   lambda: timer_capture)
+            # music phase 1 (docs/SPOTIFY_NOTES.md): the spotify_* player
+            # tools ride the same per-turn build; they are LISTED while the
+            # tools are on but only OFFERED once Spotify is configured
+            # (ToolSpec.available -> toolloop/tool_prompt filtering).
+            hub_specs += build_spotify_specs(spotify_hub, tools_cfg)
+            # TIDAL (docs/ANDROID.md T1): listed while tools are on, only
+            # OFFERED once the app credentials are in the hub's .env;
+            # tidal_play hands off to the client tool tidal_play_local
+            hub_specs += build_tidal_specs(tidal_hub, tools_cfg,
+                                           clients_hub)
+            # read-aloud round (docs/READ_ALOUD.md): reading_list reads the
+            # hub's own owner-wide bookmark store; the read/session tools
+            # live on the desktop client
+            hub_specs += _reading_tools.build_reading_specs(store)
+            for s in hub_specs:
+                if permission_for(s.name, "hub", s.risk, permissions) != "never":
+                    specs.append(s)
+            for s in clients_hub.online_tool_specs(client_source):
+                if permission_for(s.name, "client", s.risk, permissions) != "never":
+                    specs.append(s)
+            # MCP tools (R2-M): mcp_<server>__<tool>, the manager's
+            # per-server tool_permissions override beats the map, the
+            # per-server default_permission beats the risk fallback
+            for s in mcp_manager.tool_specs():
+                if permission_for(s.name, "mcp", s.risk, permissions,
+                                  s.permission_override,
+                                  s.permission_default) != "never":
+                    specs.append(s)
+            if captured.get("tool_ids") is not None:
+                # fired timer: only the tools the set-turn had offered
+                allowed = set(captured["tool_ids"])
+                specs = [s for s in specs if s.name in allowed]
+        if timer is not None and not timers_settings().get("allow_chaining"):
+            # chain guard (docs/TIMERS.md "Reviewer additions"): a fired
+            # timer's turn answers, it does not schedule — the `timer` tool
+            # stays off the offer unless the owner enabled
+            # timers.allow_chaining (list_timers/cancel_timer remain)
+            specs = [s for s in specs if s.name != "timer"]
+        offered_names = [s.name for s in specs if s.available]
+        timer_capture["tool_ids"] = list(offered_names)
+        return specs, offered_names, caps
+
+    def build_stable_system(persona: dict,
+                            offered_names: list[str]) -> list[tuple[str, str]]:
+        """The STABLE system-prompt blocks (label, text) in order — the
+        cacheable prefix every chat prompt leads with (docs/API.md
+        "Prompt cache layout"): persona prompt, emote rules, appearance,
+        tool-usage rules (NO clock text — the date/time lines moved to the
+        volatile time_prompt so the prefix survives across minutes), MCP
+        server prompts, the homelab pack line and the owner's location.
+        Everything volatile (body/presence block, per-message hints, the
+        memory block, pre-act/prefetch results, the clock) rides its own
+        system message AFTER the history, built in run_chat_turn.
+        POST /api/chat/prewarm sends exactly these parts + history + the
+        same tools array, so a real turn hits the server's prefix cache."""
+        parts: list[tuple[str, str]] = [("persona", persona["system_prompt"])]
+        if persona.get("emotes"):
+            parts.append(("emotes", _emotion.PROMPT_RULE))
+        appearance = str(persona.get("appearance") or "").strip()
+        if appearance:
+            parts.append(("appearance", _body.appearance_prompt(appearance)))
+        if offered_names:
+            parts.append(("tools_rules", tools_prompt(offered_names)))
+            # MCP Prompts (docs/API.md): server-provided instructions
+            # (e.g. HA Assist's) + the HA speech hint
+            mcp_notes = mcp_manager.prompt_notes(offered_names)
+            if mcp_notes:
+                parts.append(("mcp_prompts", mcp_notes))
+            # Homelab (docs/HOMELAB.md Part B): one short block while a
+            # riko-ops MCP server is on offer; host aliases are names only
+            homelab_notes = homelab.prompt_block(offered_names)
+            if homelab_notes:
+                parts.append(("homelab", homelab_notes))
+        # weather round (docs/API.md "Weather"): one line naming the owner's
+        # place, whether or not tools are on — it also grounds time and
+        # local questions.
+        turn_loc = resolve_location()
+        if turn_loc and str(turn_loc.get("name") or "").strip():
+            parts.append(("location", _weather.location_prompt(turn_loc)))
+        return parts
+
     def fire_timer_turn(timer: dict) -> dict:
         """Scheduler callback: run the timer prompt as a normal chat turn
         (emotion, actions, speech, audio, memory and tools all apply), under
@@ -1764,91 +1899,42 @@ def create_app(data_dir, api_key: str | None = None,
                 tz_name=effective_timezone_name())
 
         # offered tools: hub built-ins + online client tools, minus anything
-        # the permission table says `never` (docs/ROUNDS.md)
+        # the permission table says `never` (docs/ROUNDS.md) — built by
+        # build_turn_specs, the SAME builder POST /api/chat/prewarm uses for
+        # its warm-up payload, so both turns offer identical tools. Client
+        # tools are scoped to the requesting client via `source`
+        # (docs/API.md "Chat").
         tools_cfg = tools_settings()
         mem_cfg = captured.get("memory") or memory_settings()
         memory_writes: list = []
-        specs: list = []
         turn_tool_ids: list = []
         timer_capture: dict = {"settings": settings, "memory": mem_cfg,
                                "tool_ids": []}
         # create_animation drops its preview play action here (server adds
         # it to the reply's actions — docs/SELF_ANIMATION.md)
         anim_capture: dict = {}
-        if tools_cfg.get("enabled"):
-            permissions = tools_cfg.get("permissions") or {}
-            hub_specs = build_hub_specs(
-                tools_cfg,
-                location_ctx={"resolve": resolve_location,
-                              "label_name": location_label_name})
-            # memory round (docs/WALK_MEMORY.md M): remember/recall/
-            # forget_fact ride the tool loop, default permission always,
-            # and vanish when memory or tools are off
-            if mem_cfg.get("enabled"):
-                hub_specs += build_memory_specs(
-                    store, events, pid, memory_writes,
-                    auto_remember=bool(mem_cfg.get("auto_remember", True)))
-            # timers round (docs/TIMERS.md H): timer / list_timers /
-            # cancel_timer, same per-turn build as the memory tools.
-            # timer_capture is filled in once the turn's offered tool ids
-            # are known; a timer set during this turn stores it as `captured`.
-            # turn_timers_api also records creations for the fallback.
-            hub_specs += _anim_tools.build_animation_specs(
-                store, pid,
-                {"sha": lambda: anim_sha(pid),
-                 "auto_keep": lambda: bool(
-                     animations_settings().get("auto_keep"))},
-                anim_capture, events=events, motion=motion)
-            hub_specs += _timers.build_timer_specs(store, pid, turn_timers_api,
-                                                   lambda: timer_capture)
-            # music phase 1 (docs/SPOTIFY_NOTES.md): the spotify_* player
-            # tools ride the same per-turn build; they are LISTED while the
-            # tools are on but only OFFERED once Spotify is configured
-            # (ToolSpec.available -> toolloop/tool_prompt filtering).
-            hub_specs += build_spotify_specs(spotify_hub, tools_cfg)
-            # TIDAL (docs/ANDROID.md T1): listed while tools are on, only
-            # OFFERED once the app credentials are in the hub's .env;
-            # tidal_play hands off to the client tool tidal_play_local
-            hub_specs += build_tidal_specs(tidal_hub, tools_cfg,
-                                           clients_hub)
-            # read-aloud round (docs/READ_ALOUD.md): reading_list reads the
-            # hub's own owner-wide bookmark store; the read/session tools
-            # live on the desktop client
-            hub_specs += _reading_tools.build_reading_specs(store)
-            for s in hub_specs:
-                if permission_for(s.name, "hub", s.risk, permissions) != "never":
-                    specs.append(s)
-            for s in clients_hub.online_tool_specs():
-                if permission_for(s.name, "client", s.risk, permissions) != "never":
-                    specs.append(s)
-            # MCP tools (R2-M): mcp_<server>__<tool>, the manager's
-            # per-server tool_permissions override beats the map, the
-            # per-server default_permission beats the risk fallback
-            for s in mcp_manager.tool_specs():
-                if permission_for(s.name, "mcp", s.risk, permissions,
-                                  s.permission_override,
-                                  s.permission_default) != "never":
-                    specs.append(s)
-            if captured.get("tool_ids") is not None:
-                # fired timer: only the tools the set-turn had offered
-                allowed = set(captured["tool_ids"])
-                specs = [s for s in specs if s.name in allowed]
-        if timer is not None and not timers_settings().get("allow_chaining"):
-            # chain guard (docs/TIMERS.md "Reviewer additions"): a fired
-            # timer's turn answers, it does not schedule — the `timer` tool
-            # stays off the offer unless the owner enabled
-            # timers.allow_chaining (list_timers/cancel_timer remain)
-            specs = [s for s in specs if s.name != "timer"]
-        offered_names = [s.name for s in specs if s.available]
+        specs, offered_names, _caps = build_turn_specs(
+            pid, tools_cfg, mem_cfg, timer=timer,
+            client_source=str(source or ""),
+            captures={"memory_writes": memory_writes,
+                      "anim_capture": anim_capture,
+                      "timer_capture": timer_capture,
+                      "turn_timers_api": turn_timers_api})
         turn_tool_ids.extend(offered_names)
-        timer_capture["tool_ids"] = list(offered_names)
 
-        system = persona["system_prompt"]
-        if persona.get("emotes"):
-            system += "\n\n" + _emotion.PROMPT_RULE
+        # ── prompt layout (docs/API.md "Prompt cache layout") ──────────
+        # messages[0] = the STABLE blocks only (persona, emotes, appearance,
+        # tool rules, MCP prompts, homelab, location) — build_stable_system,
+        # the same function prewarm warms with. Everything volatile (body /
+        # presence block, per-message hints, the memory block, pre-act /
+        # pre-fetch results, the clock) rides a SECOND system message AFTER
+        # the history, so consecutive turns share the longest byte-identical
+        # prefix and the LLM server's content-hashed prefix cache hits.
+        stable = [t for _label, t in build_stable_system(persona, offered_names)]
+        volatile: list[str] = []
         # docs/BODY.md: the body block only when an embodied client is online
         # AND the persona is embodied; the appearance line always (text-only
-        # chats can describe her too).
+        # chats can describe her too) — that one is stable, see above.
         body_actions = clients_hub.body_actions()
         # Custom animations on the model the clients are wearing
         # (docs/SELF_ANIMATION.md): [act:<name>] tags resolve against every
@@ -1893,21 +1979,21 @@ def create_app(data_dir, api_key: str | None = None,
         turn_preselect = bool(turn_ask and "generate_animation"
                               in offered_names)
         if persona.get("embodied", True) and body_actions:
-            system += "\n\n" + _body.body_prompt(
+            volatile.append(_body.body_prompt(
                 body_actions, custom_actions=custom_moves,
-                draft_actions=custom_drafts)
+                draft_actions=custom_drafts))
             # one-line nudge when this very message asks for a gesture:
             # cheap and raises tag compliance. An asked-for CUSTOM move
             # (kept or draft, matched by name words) gets the same nudge;
             # a built-in request wins when both match.
             asked_for = _body.detect_action_request(text, body_actions)
             if asked_for:
-                system += "\n\n" + _body.request_hint(asked_for)
+                volatile.append(_body.request_hint(asked_for))
             elif not turn_preselect:
                 asked_custom = _body.detect_custom_request(
                     text, custom_playable)
                 if asked_custom:
-                    system += "\n\n" + _body.custom_request_hint(asked_custom)
+                    volatile.append(_body.custom_request_hint(asked_custom))
         # pre-select generate_animation for a matched full-body/turning
         # move request (docs/SELF_ANIMATION.md round M3): the hint carries
         # the owner's words and names the keyframe trap; the model still
@@ -1916,21 +2002,19 @@ def create_app(data_dir, api_key: str | None = None,
         # conversation continues — the create_animation tool error catches
         # keyframe fakes anyway.
         if turn_preselect:
-            system += "\n\n" + _intents.turn_move_hint(turn_ask_text)
-        appearance = str(persona.get("appearance") or "").strip()
-        if appearance:
-            system += "\n\n" + _body.appearance_prompt(appearance)
+            volatile.append(_intents.turn_move_hint(turn_ask_text))
         # docs/TIMERS.md "Reviewer additions": the user message clearly asks
         # for a timer — nudge her to call the tool, not just talk about it
         # (same trick as the body request hint).
         if asked_timer:
-            system += "\n\n" + _timers.request_hint(asked_timer)
+            volatile.append(_timers.request_hint(asked_timer))
         if voice_flag:  # speech-recognised turn: never comment on misheard names
-            system += "\n\n" + voice_prompt(
-                [p["name"] for p in store.list_personas()])
+            volatile.append(voice_prompt(
+                [p["name"] for p in store.list_personas()]))
         # memory round: the "What you remember" block goes in even when the
         # tool loop is off (facts stay useful as notes); the memory tools
-        # themselves only exist while tools are on.
+        # themselves only exist while tools are on. The block is VOLATILE
+        # (it changes with retrieval) — after history, not in the prefix.
         memory_facts: list = []
         if mem_cfg.get("enabled"):
             ordered_facts = _memory.gather_facts(store, text, pid)
@@ -1940,38 +2024,12 @@ def create_app(data_dir, api_key: str | None = None,
                 any(s.name == "remember" for s in specs),
                 int(mem_cfg.get("prompt_budget_tokens") or 600))
             if block:
-                system += "\n\n" + block
+                volatile.append(block)
                 store.touch_facts([f["id"] for f in memory_facts])
-        if offered_names:
-            # local-time line (docs/TIMERS.md): she speaks times in the
-            # hub's configured timezone, never in raw UTC
-            tz_now = datetime.now(effective_timezone() or timezone.utc)
-            system += "\n\n" + tools_prompt(
-                offered_names,
-                now_local=tz_now.strftime("%Y-%m-%d %H:%M"),
-                tz_name=effective_timezone_name(),
-                local_note=("" if timer is None else
-                            " A timer you set has just fired: its prompt is the "
-                            "next user message — act on it now (remind, check, "
-                            "answer); do not schedule it again unless asked"))
-            # MCP Prompts (docs/API.md): server-provided instructions
-            # (e.g. HA Assist's) + the HA speech hint
-            mcp_notes = mcp_manager.prompt_notes(offered_names)
-            if mcp_notes:
-                system += "\n\n" + mcp_notes
-            # Homelab (docs/HOMELAB.md Part B): one short block while a
-            # riko-ops MCP server is on offer; host aliases are names only
-            homelab_notes = homelab.prompt_block(offered_names)
-            if homelab_notes:
-                system += "\n\n" + homelab_notes
-        # weather round (docs/API.md "Weather"): one line naming the owner's
-        # place, whether or not tools are on — it also grounds time and
-        # local questions. The local-time line above already follows the
-        # location zone when settings.timezone is blank (effective_timezone).
-        turn_loc = resolve_location()
-        if turn_loc and str(turn_loc.get("name") or "").strip():
-            system += "\n\n" + _weather.location_prompt(turn_loc)
 
+        # the owner's place for this turn (the stable location line lives in
+        # build_stable_system; the pre-fetch needs the resolved dict itself)
+        turn_loc = resolve_location()
         # weather pre-fetch (docs/API.md "Weather pre-fetch"): the message
         # asks about the weather, so the hub calls the weather tool itself
         # BEFORE the model and injects the result. The answer becomes one
@@ -2025,7 +2083,7 @@ def create_app(data_dir, api_key: str | None = None,
                                arguments=json.dumps(wx_args), ok=True,
                                error="", ms=ms,
                                approval="auto (hub pre-fetch)")
-                system += "\n\n" + _intents.weather_data_block(wx_prefetch)
+                volatile.append(_intents.weather_data_block(wx_prefetch))
                 place_name = str(((wx_prefetch.get("place") or {})
                                   .get("name") or "").strip()
                                  or place_ask or "their area")
@@ -2040,8 +2098,8 @@ def create_app(data_dir, api_key: str | None = None,
                                    arguments=json.dumps(wx_args), ok=False,
                                    error=wx_error, ms=ms,
                                    approval="auto (hub pre-fetch)")
-                system += "\n\n" + _intents.prefetch_hint(
-                    "weather" in offered_names)
+                volatile.append(_intents.prefetch_hint(
+                    "weather" in offered_names))
                 log.info("[turn] weather pre-fetch skipped persona=%s: %s",
                          pid, wx_error or "no location")
 
@@ -2116,9 +2174,9 @@ def create_app(data_dir, api_key: str | None = None,
                 ws_used = {"tool": ws_spec.name, "label": label,
                            "source": "client", "auto": True,
                            "args": dict(ws_args)}
-                system += "\n\n" + _intents.workspace_switch_block(
+                volatile.append(_intents.workspace_switch_block(
                     ws_ask["workspace"], ws_ask["monitor"],
-                    payload=out_ws.get("result"), error=ws_error)
+                    payload=out_ws.get("result"), error=ws_error))
                 log.info("[turn] workspace pre-act persona=%s target=%s "
                          "ok=%s ms=%d", pid, ws_ask["workspace"], ws_ok, ms)
 
@@ -2160,8 +2218,8 @@ def create_app(data_dir, api_key: str | None = None,
                                approval="auto (hub pre-act)")
                 state_used = {"tool": state_spec.name, "label": label,
                               "source": "client", "auto": True, "args": {}}
-                system += "\n\n" + _intents.workspace_state_block(
-                    out_state.get("result"), error=st_error)
+                volatile.append(_intents.workspace_state_block(
+                    out_state.get("result"), error=st_error))
                 log.info("[turn] workspace state read persona=%s tool=%s "
                          "ok=%s ms=%d", pid, state_spec.name, st_ok, ms)
 
@@ -2242,8 +2300,8 @@ def create_app(data_dir, api_key: str | None = None,
                 reading_used = {"tool": rd_spec.name, "label": rd_label,
                                 "source": "client", "auto": True,
                                 "args": dict(rd_args)}
-                system += "\n\n" + _intents.reading_block(
-                    rd_kind, rd_args, out_rd.get("result"), error=rd_error)
+                volatile.append(_intents.reading_block(
+                    rd_kind, rd_args, out_rd.get("result"), error=rd_error))
                 log.info("reading pre-act (%s): %s args=%s ok=%s %sms",
                          rd_kind, rd_spec.name,
                          json.dumps(rd_args, ensure_ascii=False),
@@ -2299,8 +2357,8 @@ def create_app(data_dir, api_key: str | None = None,
                     if st_ok and isinstance(st_result, dict):
                         reading_truth = (str(st_result.get("state") or "")
                                          .strip().lower() or None)
-                    system += "\n\n" + _intents.reading_status_block(
-                        st_result, error=st_error)
+                    volatile.append(_intents.reading_status_block(
+                        st_result, error=st_error))
                     log.info("[turn] reading state read persona=%s ok=%s "
                              "state=%s ms=%d", pid, st_ok, reading_truth, ms)
                 if reading_truth is None:
@@ -2313,8 +2371,24 @@ def create_app(data_dir, api_key: str | None = None,
                         reading_truth = (str(latest.get("status") or "")
                                          .strip().lower() or None)
 
-        messages = ([{"role": "system", "content": system}]
+        # local-time line (docs/TIMERS.md): she speaks times in the hub's
+        # configured timezone, never in raw UTC. It changes every minute, so
+        # it is VOLATILE — it rides the post-history system message, NOT the
+        # cached prefix (docs/API.md "Prompt cache layout").
+        if offered_names:
+            tz_now = datetime.now(effective_timezone() or timezone.utc)
+            volatile.append(time_prompt(
+                now_local=tz_now.strftime("%Y-%m-%d %H:%M"),
+                tz_name=effective_timezone_name(),
+                local_note=("" if timer is None else
+                            " A timer you set has just fired: its prompt is the "
+                            "next user message — act on it now (remind, check, "
+                            "answer); do not schedule it again unless asked")))
+        messages = ([{"role": "system",
+                      "content": "\n\n".join(stable)}]
                     + [{"role": m["role"], "content": m["content"]} for m in history]
+                    + ([{"role": "system",
+                         "content": "\n\n".join(volatile)}] if volatile else [])
                     + [{"role": "user", "content": text}])
 
         # retry-after-failure detection (docs/API.md "Retry-after-failure
@@ -2750,6 +2824,181 @@ def create_app(data_dir, api_key: str | None = None,
         if timer:
             data["timer"] = {"id": timer["id"], "label": timer["label"]}
         return ("ok", data)
+
+    # ── chat prewarm + prompt breakdown (docs/API.md "Chat prewarm",
+    #    "Prompt cache layout") ───────────────────────────────────────────
+    PREWARM_DEBOUNCE_S = 60.0
+    prewarm_lock = threading.Lock()
+    prewarm_state: dict = {"last_started": {}, "inflight": set()}
+    # persona id -> monotonic ts of its last accepted warm (the debounce),
+    # plus the set of personas with a warm request currently in flight.
+
+    def build_prefix_payload(pid: str, client_source: str = ""):
+        """(messages, tools, offered_names) — the EXACT stable prefix a real
+        turn from `client_source` will lead with (same build_turn_specs +
+        build_stable_system code path, same history window, same tools
+        array), closed by one short neutral user line; no volatile block,
+        no memory retrieval. POST /api/chat/prewarm sends this with
+        max_tokens=1 so the LLM server caches the prefix before the owner's
+        next real message (docs/API.md "Chat prewarm"). None when chat is
+        disabled — a warm-up never errors a persona that cannot talk."""
+        persona = store.get_persona(pid)
+        if persona is None:
+            return None
+        llm = llm_settings()
+        # same gate the real turn uses: an empty base_url means
+        # "LLM not configured" (hub/brain.py) and chat 503s — a warm-up
+        # quietly skips instead; an api_key is optional
+        if not llm.get("base_url"):
+            return None
+        _specs, offered_names, _caps = build_turn_specs(
+            pid, tools_settings(), memory_settings(),
+            client_source=client_source)
+        stable = [t for _label, t in build_stable_system(persona, offered_names)]
+        max_history = int(llm_settings().get("max_history") or 40)
+        history = store.recent_messages(pid, max_history)
+        messages = ([{"role": "system", "content": "\n\n".join(stable)}]
+                    + [{"role": m["role"], "content": m["content"]}
+                       for m in history]
+                    + [{"role": "user", "content": "(·)"}])
+        # the SAME array the real turn sends: hub/toolloop.py offers
+        # openai_tools(specs if available) on every step of the loop
+        tools = openai_tools([s for s in _specs if s.available])
+        return messages, tools, offered_names
+
+    def prewarm_persona(pid: str, source: str = "",
+                        reason: str = "manual") -> dict:
+        """One cache-warm request for `pid`: debounced per persona, skipped
+        while a real turn holds the persona lock (a warm-up must never
+        delay an answer), never stored in history, never spoken. Logged
+        with its token/cache numbers so the effect is measurable."""
+        now = time.monotonic()
+        with prewarm_lock:
+            last = prewarm_state["last_started"].get(pid, 0.0)
+            if (pid in prewarm_state["inflight"]
+                    or (now - last) < PREWARM_DEBOUNCE_S):
+                print(f"[prewarm] persona={pid} reason={reason} skipped: "
+                      f"debounced ({round(now - last, 1)}s ago)", flush=True)
+                return {"status": "skipped", "reason": "debounced",
+                        "seconds_since_last": round(now - last, 1)}
+            if persona_lock_for(pid).locked():
+                print(f"[prewarm] persona={pid} reason={reason} skipped: "
+                      f"chat-in-flight", flush=True)
+                return {"status": "skipped", "reason": "chat-in-flight"}
+            prewarm_state["inflight"].add(pid)
+            prewarm_state["last_started"][pid] = now
+        try:
+            built = build_prefix_payload(pid, source)
+            if built is None:
+                print(f"[prewarm] persona={pid} reason={reason} skipped: "
+                      f"chat disabled or persona gone", flush=True)
+                return {"status": "skipped", "reason": "chat-disabled"}
+            messages, tools, offered = built
+            t0 = time.monotonic()
+            try:
+                res = brain.prewarm(llm_settings(), messages, tools=tools,
+                                    label=f"riko-prewarm-{pid}")
+            except Exception as exc:  # noqa: BLE001 — a warm never fails
+                print(f"[prewarm] persona={pid} reason={reason} FAILED: "
+                      f"{str(exc)[:200]}", flush=True)
+                return {"status": "error", "reason": str(exc)[:200]}
+            ms = int((time.monotonic() - t0) * 1000)
+            # print, not the riko.hub logger: the container's stdout only
+            # carries print/uvicorn output (same channel as [hub] startup)
+            print(f"[prewarm] persona={pid} reason={reason} tools={len(offered)} "
+                  f"prompt_tokens={res.get('prompt_tokens')} "
+                  f"cached_tokens={res.get('cached_tokens')} ms={ms}", flush=True)
+            return {"status": "warmed", "ms": ms, "tools_offered": len(offered),
+                    "prompt_tokens": res.get("prompt_tokens"),
+                    "cached_tokens": res.get("cached_tokens")}
+        finally:
+            with prewarm_lock:
+                prewarm_state["inflight"].discard(pid)
+
+    @app.post("/api/chat/prewarm")
+    async def post_chat_prewarm(request: Request):
+        """Warm the LLM prompt cache for a persona's NEXT turn (202
+        immediately; the LLM request runs in the background and its answer
+        is discarded). Clients fire this on their wake word / voice capture
+        start — the seconds of recording + ASR are exactly the lead time a
+        cold ~30k-token prefix needs (owner report 'she takes quite a while
+        to respond', docs/API.md "Chat prewarm")."""
+        try:
+            raw = await request.body()
+            body = json.loads(raw) if raw else {}
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object")
+        persona_id = str(body.get("persona") or "").strip()
+        if not persona_id:
+            persona_id = str(store.active() or "").strip()
+        if not persona_id or store.get_persona(persona_id) is None:
+            return err(404, "persona not found")
+        source = str(body.get("source") or "")[:64]
+        reason = str(body.get("reason") or "manual")[:32]
+        threading.Thread(target=prewarm_persona,
+                         args=(persona_id, source, reason),
+                         daemon=True).start()
+        return JSONResponse(status_code=202,
+                            content={"status": "accepted",
+                                     "persona": persona_id})
+
+    @app.get("/api/prompt/breakdown")
+    def get_prompt_breakdown(persona: str = "", source: str = ""):
+        """Token-ish size breakdown of the prompt a real turn would send
+        next from `source` (docs/API.md "Prompt cache layout") — read-only,
+        sends nothing. est_tokens ~= chars/4; the server's tokenizer is the
+        authority. The volatile post-history blocks and the user message are
+        per-turn and deliberately not part of the cached prefix."""
+        pid = persona.strip() or str(store.active() or "").strip()
+        persona_row = store.get_persona(pid) if pid else None
+        if persona_row is None:
+            return err(404, "persona not found")
+        built = build_prefix_payload(pid, source)
+        if built is None:
+            return err(409, "chat disabled (llm.enabled off or api key unset)")
+        _messages, tools, offered = built
+        parts = build_stable_system(persona_row, offered)
+        stable_chars = sum(len(t) for _label, t in parts)
+        # the joined separator between blocks (not stored anywhere else)
+        stable_chars += 2 * max(len(parts) - 1, 0)
+        max_history = int(llm_settings().get("max_history") or 40)
+        history = store.recent_messages(pid, max_history)
+        by_role: dict = {}
+        for m in history:
+            row = by_role.setdefault(m.get("role") or "?",
+                                     {"count": 0, "chars": 0})
+            row["count"] += 1
+            row["chars"] += len(str(m.get("content") or ""))
+        hist_chars = sum(r["chars"] for r in by_role.values())
+        packs: dict = {}
+        for t in tools:
+            name = (t.get("function") or {}).get("name") or "?"
+            if name.startswith("mcp_"):
+                grp = "mcp:" + name[4:].split("__", 1)[0]
+            elif "__" in name:
+                grp = "client:" + name.split("__", 1)[0]
+            else:
+                grp = "hub"
+            p = packs.setdefault(grp, {"tools": 0, "chars": 0})
+            p["tools"] += 1
+            p["chars"] += len(json.dumps(t, ensure_ascii=False))
+        tools_chars = sum(p["chars"] for p in packs.values())
+        return {
+            "persona": pid, "source": source,
+            "stable_prefix": {
+                "chars": stable_chars, "est_tokens": stable_chars // 4,
+                "blocks": [{"label": label, "chars": len(text),
+                            "est_tokens": len(text) // 4}
+                           for label, text in parts]},
+            "history": {"count": len(history), "chars": hist_chars,
+                        "est_tokens": hist_chars // 4,
+                        "max_history": max_history, "by_role": by_role},
+            "tools": {"count": len(tools), "chars": tools_chars,
+                      "est_tokens": tools_chars // 4, "by_pack": packs},
+            "total_est_tokens": (stable_chars + hist_chars + tools_chars) // 4,
+        }
 
     @app.post("/api/chat")
     async def post_chat(request: Request):
@@ -5035,6 +5284,8 @@ def create_app(data_dir, api_key: str | None = None,
     app.state.brain = brain
     app.state.mcp = mcp_manager
     app.state.persona_lock_for = persona_lock_for  # tests: hold it to force reason=busy
+    app.state.prewarm = prewarm_persona    # tests + device-side wake hooks
+    app.state.prewarm_state = prewarm_state  # tests: peek the debounce clock
 
     # MCP servers from a previous run connect in the background as soon as
     # the app exists (works in local mode too, where the parent app may not

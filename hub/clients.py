@@ -141,15 +141,31 @@ class ClientHub:
         return out
 
     # ── tool visibility + dispatch ─────────────────────────────────────
-    def online_tool_specs(self) -> list[ToolSpec]:
+    def online_tool_specs(self, source: str = "") -> list[ToolSpec]:
         """ToolSpecs for every tool of every online client (last client to
-        register a name wins)."""
+        register a name wins).
+
+        Client scoping (docs/API.md "Chat"): when `source` — the chat turn's
+        client/source tag ("desktop", "android", a client_id) — names an
+        ONLINE client, only that client's tools are offered: the Echo Show
+        has no use for the desktop's tools and vice versa, and every offered
+        schema is prompt tokens on every turn. An empty or unmatched source
+        (web page, terminal, fired timer) keeps the old behaviour and offers
+        every online client's tools."""
         now = time.monotonic()
+        src = str(source or "").strip().lower()
         found: dict[str, tuple[dict, dict]] = {}
         with self._lock:
-            for rec in self._clients.values():
-                if not self._is_online(rec, now):
-                    continue
+            online = [rec for rec in self._clients.values()
+                      if self._is_online(rec, now)]
+            scoped = online
+            if src:
+                matched = [rec for rec in online
+                           if rec["kind"] == src
+                           or rec["client_id"].lower() == src]
+                if matched:
+                    scoped = matched
+            for rec in scoped:
                 for t in rec["tools"].values():
                     found[t["model_name"]] = (rec, t)
         return [ToolSpec(name=t["model_name"], display=t["name"],

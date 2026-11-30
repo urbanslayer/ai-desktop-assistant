@@ -14,6 +14,7 @@ import requests
 from hub import intents
 from test_hub_clients import FakeDesktop, LiveHub, api
 from test_hub_tools import ScriptedLLM, call_step
+from conftest import system_text
 
 # ── the workspace matcher table (the contract) ──────────────────────────────
 
@@ -312,7 +313,7 @@ def test_preact_runs_the_switch_and_injects_the_result(hub_ws):
     assert req["needs_approval"] is False
     # the result + instruction were already in the ONE model call
     assert len(llm.chat_requests) == 1
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert ("You just switched the owner's screen to workspace 4 via the "
             "desktop tool" in sysmsg)
     assert '"workspace": "4"' in sysmsg
@@ -342,7 +343,7 @@ def test_preact_error_path_injects_the_failure(hub_ws):
                             "error": "workspace 9 does not exist"})
     res = chat(hub, "switch to workspace 9")
     assert len(llm.chat_requests) == 1
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert ("it failed: workspace 9 does not exist" in sysmsg)
     assert "You just switched" not in sysmsg
     assert res["tools_used"] == [
@@ -486,7 +487,7 @@ def test_word_target_preacts_workspace_one_after_fillers(hub_ws):
     res = chat(hub, "And switch to workspace one.")
     assert desk.seen[0]["tool"] == "switch_workspace"
     assert desk.seen[0]["arguments"] == {"workspace": "1"}
-    sysmsg = llm.chat_requests[0]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[0]["messages"])
     assert ("You just switched the owner's screen to workspace 1 via the "
             "desktop tool") in sysmsg
     # the args ride on the trace so a later "try that again" can replay them
@@ -509,7 +510,7 @@ def test_repeat_reruns_the_same_switch(hub_ws):
     # one model call per turn; the second saw the fresh injected result
     assert len(llm.chat_requests) == 2
     assert ("You just switched the owner's screen to workspace 1"
-            in llm.chat_requests[1]["messages"][0]["content"])
+            in system_text(llm.chat_requests[1]["messages"]))
 
 
 def test_repeat_keeps_the_monitor_argument(hub_ws):
@@ -549,7 +550,7 @@ def test_complaint_reads_the_desktop_state(hub_ws):
     assert [r["tool"] for r in desk.seen] == ["switch_workspace",
                                               "desktop_monitors"]
     assert desk.seen[1]["needs_approval"] is False
-    sysmsg = llm.chat_requests[1]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[1]["messages"])
     assert ("The owner says the switch didn't show. Current state from "
             "the desktop:") in sysmsg
     assert ('{"monitors":[{"name":"DP-1","description":"Dell",'
@@ -588,7 +589,7 @@ def test_complaint_read_error_injects_the_failure(hub_ws):
         tools=[SWITCH_TOOL, MONITORS_TOOL], answer=answer)
     chat(hub, "switch to workspace 1")
     chat(hub, "it didn't work")
-    sysmsg = llm.chat_requests[1]["messages"][0]["content"]
+    sysmsg = system_text(llm.chat_requests[1]["messages"])
     assert "could not read the desktop state: desktop client timed out" \
         in sysmsg
     assert "Current state from the desktop" not in sysmsg

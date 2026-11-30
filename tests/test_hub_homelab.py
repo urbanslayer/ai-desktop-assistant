@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from hub import homelab as hl
 from hub.server import create_app
 from test_hub_tools import ScriptedLLM
+from conftest import system_text
 
 FAKE = str(Path(__file__).resolve().parent.parent / "scripts" / "fake_riko_ops.py")
 READY_DEADLINE_S = 45.0
@@ -444,7 +445,7 @@ def test_prompt_block_when_ready_names_only(tmp_path, ops):
     wait_state(client, "linux", "ready")
     # give the (async) refresh of host aliases a beat — done inside refresh
     client.post("/api/chat", json={"text": "is the nas up?"})
-    system = client._llm.chat_requests[0]["messages"][0]["content"]
+    system = system_text(client._llm.chat_requests[0]["messages"])
     assert "Home lab (read-only)" in system
     assert "run_command" in system and "asks the owner" in system
     assert "eve" in system and "media" in system
@@ -456,7 +457,7 @@ def test_prompt_block_when_ready_names_only(tmp_path, ops):
 def test_prompt_block_absent_when_not_ready(tmp_path):
     client = hub(tmp_path)                   # no riko-ops at all
     client.post("/api/chat", json={"text": "hi"})
-    system = client._llm.chat_requests[0]["messages"][0]["content"]
+    system = system_text(client._llm.chat_requests[0]["messages"])
     assert "Home lab (read-only)" not in system
 
 

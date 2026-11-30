@@ -198,19 +198,13 @@ def openai_tools(specs: list[ToolSpec]) -> list[dict]:
             for s in specs]
 
 
-def tools_prompt(spec_names: list[str], now_local: str = "",
-                 tz_name: str = "", local_note: str = "") -> str:
+def tools_prompt(spec_names: list[str]) -> str:
     """System-prompt block appended while tools are on (docs/ROUNDS.md).
-    `now_local`/`tz_name` (timers round H) add the owner's local-time line —
-    the model must speak times in the hub's configured timezone, never in
-    raw UTC."""
-    now = now_iso_static()
-    local = ""
-    if now_local:
-        local = (f" The owner's local time is {now_local}"
-                 + (f" ({tz_name})" if tz_name else "")
-                 + "; always speak times and dates in that timezone, never in "
-                   "UTC" + (local_note or "") + ".")
+    Cache layout (docs/API.md "Prompt cache layout"): this block is part of
+    the STABLE prefix, so it carries no clock text — the volatile date/time
+    lines live in time_prompt(), which the server places AFTER the history.
+    (The old `now_local`/`tz_name` params moved there with the timers-round
+    local-time rule now living on the volatile side.)"""
     return (
         "Tools: you can call these tools — " + ", ".join(spec_names) + ". "
         "Use them instead of guessing when you need facts you do not have. "
@@ -231,8 +225,23 @@ def tools_prompt(spec_names: list[str], now_local: str = "",
         + _commands_line(spec_names)
         + _music_line(spec_names)
         + _animation_line(spec_names)
-        + f"Current date/time: {now} (UTC)." + local
     )
+
+
+def time_prompt(now_local: str = "", tz_name: str = "",
+                local_note: str = "") -> str:
+    """The volatile clock block (docs/API.md "Prompt cache layout"): moved OUT
+    of tools_prompt so the stable system prefix never changes just because a
+    minute passed. The server appends it AFTER the history. `local_note`
+    (timers round H) rides the local-time line for fired-timer turns."""
+    now = now_iso_static()
+    local = ""
+    if now_local:
+        local = (f" The owner's local time is {now_local}"
+                 + (f" ({tz_name})" if tz_name else "")
+                 + "; always speak times and dates in that timezone, never in "
+                   "UTC" + (local_note or "") + ".")
+    return f"Current date/time: {now} (UTC)." + local
 
 
 def _animation_line(spec_names) -> str:

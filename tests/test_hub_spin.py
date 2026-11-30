@@ -27,6 +27,7 @@ from hub import intents as I               # noqa: E402
 from hub.server import create_app          # noqa: E402
 from test_hub_motion import FakeMotion     # noqa: E402
 from test_hub_tools import ScriptedLLM, call_step  # noqa: E402
+from conftest import system_text
 
 VRM_BYTES = b"glTF" + b"-test-vrm-" + b"\0" * 16
 
@@ -62,7 +63,7 @@ def register_body(client, name="desk1"):
 
 
 def sys_prompt(req):
-    return req["messages"][0]["content"]
+    return system_text(req["messages"])
 
 
 # ── request matcher: real transcript lines + negatives ──────────────────────
