@@ -215,6 +215,31 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
       PSS 321 MB. End state left on **wake word** — the owner's symptom — so a retry writes
       score/fire/replay lines to the log.
 
+- **Wake-window evidence + opt-in clip store (A7e, landed 2026-11-30):** owner retry — said
+  "hey Jahoda" twice in wake-word mode, nothing happened; the A7d log showed
+  `[prewarm] dispatch source=vad` + `segment ignored (not armed)` but **no score line at all** —
+  the A7d per-chunk rule only recorded scores ≥ 0.3, so a real-voice attempt scoring 0.29 looked
+  identical to 0.01 (heads are trained on synthetic TTS; thresholds 0.30–0.52 + sensitivity offset).
+  - `listen/WakeWindow`: one summary line per gated window (gate arm → gate close), logged
+    **whatever the scores are**: `window armed=yes 1.9s scored=23 max: jahoda=0.21/0.52
+    nicole=0.03/0.30 ...` — per-persona MAX head score vs the threshold in force, scored mel-chunk
+    count (`scored=0` = gate opened but the front end scored nothing). Replaces the A7d
+    `score persona=` per-chunk lines (cheaper AND lossless for tuning). Voiced-but-unarmed segments
+    keep the A7d `segment ignored (not armed)` line, so every voiced event leaves exactly one line.
+    PCM kept from the catch-up ring on, capped at the first ~2.5 s (the phrase sits at the window start).
+  - `listen/WakeClipStore` + Settings > Voice **"Save wake attempts for tuning"** (default **OFF**;
+    summary says plainly that short clips stay on the device): when ON, each closed window is saved
+    as a 16 kHz mono PCM16 WAV under `files/diag/wake/` (~2.5 s, ≈80 KB), score summary IN the
+    filename (`wake-20251130-131043.421Z_jahoda=0.213t0.52_...wav`), ring-replaced at 20 files.
+    **Never uploaded automatically** — pulling them needs the owner's consent (`run-as` + `adb pull`).
+    Toggling the switch applies to the very next window (the store is read at close time).
+  - Tests: `WakeWindowTest` — summary line format/armed/scored/max-vs-threshold with fake heads,
+    zero-scored and silent-head cases, cancel = no line, pipeline seam (window opens at arm,
+    closes exactly once AFTER the final frame is scored), WAV header + byte round-trip, ring cap at
+    20 oldest-first, default OFF in `AppSettings`.
+  - **Device check (2026-11-30, Echo Show 5):** see the round report — window lines appear in the
+    diag log on VAD activity and the new switch shows OFF in Settings > Voice.
+
 ### Kiosk / lock screen
 
 - `KioskActivity` declares `MAIN` + `HOME` + `DEFAULT` (it can be chosen as the home app), and
@@ -580,6 +605,7 @@ Two layers, each with the least code that does its job:
 | A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd). **A7c fixes it (2026-11-29):** VAD-gated front end (arm 0.2 / 1.5 s hang / 1.31 s ring catch-up) + scoring on a dedicated `riko-oww` worker; measured mic thread 14.8% + worker 0.05% in a quiet room (4 heads incl. asuka@0.50 now shipped), gated-vs-ungated parity |Δ|=0.0000, quantized front-end variants rejected on parity |**CPU target met** |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |
 | A7d | On-device rolling event log (`files/diag/riko-events.log`) + wake-path audit: late-fire replay, thinking/didn't-catch/still-thinking feedback, page status mirror, PTT-tap latch fix, busy watchdog | done 2026-11-30 on branch `android/a7d` (see *Voice input* A7d bullets incl. the device check) |
+| A7e | Wake-window diag: per-window max head score vs threshold for EVERY gated window + opt-in local-only wake-clip WAV store (`files/diag/wake/`, ring 20, default OFF) | done 2026-11-30 on branch `android/a7e` (see *Voice input* A7e bullets incl. the device check) |
 
 ### Round A1 scope (basic functionality)
 

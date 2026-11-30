@@ -149,6 +149,9 @@
     <string name="pref_wake_threshold_summary">Base score for heads that ship no threshold (default 0.5). Heads with a hub threshold use theirs plus the slider below.</string>
     <string name="pref_wake_sensitivity_title">Wake-word sensitivity</string>
     <string name="pref_wake_sensitivity_summary">Offset around each head\'s trained threshold: %1$s. Left hears more, right false-accepts less.</string>
+    <string name="pref_wake_save_clips_title">Save wake attempts for tuning</string>
+    <string name="pref_wake_save_clips_summary">Keep the audio of recent wake attempts on this device so wake thresholds can be tuned. Off = nothing is stored.</string>
+    <string name="pref_wake_save_clips_on_summary">On: the last 20 short clips (~2.5 s each) are stored on this device only — nothing is uploaded automatically.</string>
     <string name="wake_gate_text">text name gate</string>
     <string name="wake_gate_head">on-device: \"%1$s\"</string>
     <string name="wake_gate_pending">on-device: \"%1$s\" (not synced yet)</string>

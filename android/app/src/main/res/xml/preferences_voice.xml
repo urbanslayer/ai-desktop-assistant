@@ -50,6 +50,13 @@
         app:min="0"
         android:defaultValue="20" />
 
+    <!-- A7e: opt-in local-only store of recent wake attempts for tuning -->
+    <SwitchPreference
+        android:key="wake_save_clips"
+        android:persistent="false"
+        android:title="@string/pref_wake_save_clips_title"
+        android:summary="@string/pref_wake_save_clips_summary" />
+
     <EditTextPreference
         android:key="vad_threshold"
         android:persistent="false"

@@ -60,6 +60,11 @@ class AppSettings(private val store: KeyValueStore) {
     var vadSilenceMs: Int
         get() = store.getInt(KEY_VAD_SILENCE_MS, DEFAULT_VAD_SILENCE_MS)
         set(v) = store.putInt(KEY_VAD_SILENCE_MS, v.coerceIn(300, 5000))
+    /** A7e opt-in: keep the last 20 gated wake windows as local WAVs under
+     *  files/diag/wake/ for threshold tuning. Default OFF; never uploaded. */
+    var wakeSaveClips: Boolean
+        get() = store.getBoolean(KEY_WAKE_SAVE_CLIPS, DEFAULT_WAKE_SAVE_CLIPS)
+        set(v) = store.putBoolean(KEY_WAKE_SAVE_CLIPS, v)
 
     // ── Avatar ──────────────────────────────────────────────
     /** left | right | off (docs/ANDROID.md: A3 replaces the pane content only). */
@@ -191,6 +196,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_DASHBOARD_REFRESH = "dashboard_refresh_seconds"
         const val KEY_WAKE_THRESHOLD = "wake_word_threshold"
         const val KEY_WAKE_SENSITIVITY = "wake_word_sensitivity"
+        const val KEY_WAKE_SAVE_CLIPS = "wake_save_clips"
 
         const val DEFAULT_DASHBOARD_PAGES = 2
         const val MAX_DASHBOARD_PAGES = 3
@@ -215,6 +221,8 @@ class AppSettings(private val store: KeyValueStore) {
         const val DEFAULT_WAKE_THRESHOLD = 0.5f
         // A7b: sensitivity offset around the hub-shipped per-head threshold.
         const val DEFAULT_WAKE_SENSITIVITY = 0f
+        // A7e: wake-clip recording is opt-in (owner decides, local-only).
+        const val DEFAULT_WAKE_SAVE_CLIPS = false
 
         const val MODE_PUSH_TO_TALK = "push_to_talk"
         const val MODE_ALWAYS = "always"
