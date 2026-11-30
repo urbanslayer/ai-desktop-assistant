@@ -340,6 +340,25 @@ class Brain:
                 self._cache[(base_url, settings.get("api_key", ""))] = model
         return model
 
+    def plain(self, settings: dict, messages: list[dict]) -> str:
+        """Background helper call (memory worker, round M2): same plumbing
+        as chat() but returns the cleaned text verbatim — possibly empty,
+        never the EMPTY_REPLY placeholder (an empty summary must look
+        empty to the caller)."""
+        base_url = settings.get("base_url") or ""
+        if not base_url:
+            raise RuntimeError("LLM not configured")
+        client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings), timeout=120)
+        model = self._resolve_model(client, settings)
+        raw = _complete(
+            client, model, messages,
+            float(settings.get("temperature", 0.8)),
+            int(settings.get("max_tokens", 4096) or 4096),
+            reasoning_effort=settings.get("reasoning_effort") or None,
+            extra_body=settings.get("extra_body") or None,
+        )
+        return clean(raw)
+
     def chat(self, settings: dict, messages: list[dict]) -> str:
         """One model turn. `settings` is the merged llm settings object; `messages`
         is the full list including the leading system prompt. Raises on any
