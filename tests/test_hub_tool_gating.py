@@ -82,7 +82,8 @@ def install_pack(app, name, n_tools):
     app.state.mcp._servers[name] = rt
 
 
-def make_hub(tmp_path, steps=None, servers=None, pack_sizes=None):
+def make_hub(tmp_path, steps=None, servers=None, pack_sizes=None,
+             tools_defaults=None):
     """A hub with a scripted LLM, tools on, MCP `servers` saved (validated)
     and ready fake runtimes installed for `pack_sizes` (default PACKS).
     `servers=None` saves one plain config per installed pack (auto)."""
@@ -91,7 +92,8 @@ def make_hub(tmp_path, steps=None, servers=None, pack_sizes=None):
         servers = [fake_server_cfg(name) for name in sizes]
     llm = ScriptedLLM(steps or [{"content": "ok"}])
     app = create_app(tmp_path / "hubdata",
-                     llm_defaults={"base_url": llm.base_url, "model": "auto"})
+                     llm_defaults={"base_url": llm.base_url, "model": "auto"},
+                     tools_defaults=tools_defaults or {})
     _APPS.append(app)
     client = TestClient(app)
     if servers is not None:
@@ -164,10 +166,11 @@ def test_status_row_reports_effective_gating(tmp_path):
 
 # ── units: the gate itself ────────────────────────────────────────────────
 def _entry(server, gating, names, **kw):
-    tokens, phrases = tool_gate.pack_vocab(server, kw.pop("tool_names", None),
-                                           kw.pop("extra_vocab", None))
+    tokens, phrases, strong = tool_gate.pack_vocab(
+        server, kw.pop("tool_names", None), kw.pop("extra_vocab", None))
     return tool_gate.PackEntry(server=server, gating=gating, tokens=tokens,
-                               phrases=phrases, names=tuple(names))
+                               phrases=phrases, names=tuple(names),
+                               strong_tokens=strong)
 
 
 def test_gate_relevance_decisions():
@@ -371,3 +374,149 @@ def test_explicit_gating_overrides_default(tmp_path):
     install_pack(client.app, "homeassistant", 3)
     chat(client, "how are you?")
     assert not pack_names(offered_names(client), "homeassistant")
+
+
+# ── LAT2: harvested tool-name tokens (live incident) ───────────────────────
+#
+# "I was actually asking what the time was." opened the proxmox pack with
+# reason keyword:time — harvested from the tool name get_node_time — then
+# stuckiness kept 78 tools alive for 4 more turns. Harvested tokens now:
+# never generic words, current-turn offer only, no stickiness.
+
+def test_generic_tool_tokens_do_not_open_packs():
+    gate = tool_gate.PackGate()
+    px = _entry("proxmox", "relevant",
+                ["mcp_proxmox__get_node_time", "mcp_proxmox__list_targets"],
+                tool_names=["get_node_time", "list_targets", "get_status",
+                            "update_value", "check_state", "create_backup"])
+    for text in ("what time is it", "I was actually asking what the time was.",
+                 "what's the weather like?", "check the date"):
+        r = gate.decide("p", [px], [text], record=False)
+        assert "proxmox" not in r.offered, (text, r.offered)
+
+
+def test_harvested_toolname_hit_offers_once_without_stickiness():
+    gate = tool_gate.PackGate()
+    op = _entry("opnsense", "relevant", ["mcp_opnsense__list_rulesets"],
+                tool_names=["list_rulesets"])
+    r = gate.decide("p", [op], ["open the rulesets page please"], record=True)
+    assert "opnsense" in r.offered
+    assert r.offered["opnsense"].startswith("toolname:")
+    # the NEXT turn (inside the old 4-turn sticky window) gets nothing:
+    # harvested hits never record stickiness
+    r2 = gate.decide("p", [op], ["and now?"], record=True)
+    assert "opnsense" not in r2.offered
+
+
+def test_light_questions_never_pull_homelab_packs(tmp_path):
+    # the LAT2 regression list: none of these is about the homelab
+    light = ["what time is it", "what's the weather like?", "what's that",
+             "turn on the lamp", "set a timer", "play some music",
+             "I was actually asking what the time was."]
+    for i, text in enumerate(light):
+        client = make_hub(tmp_path / f"light{i}")   # fresh gate per case
+        chat(client, text)
+        names = offered_names(client)
+        assert not pack_names(names, "proxmox"), text
+        assert not pack_names(names, "opnsense"), text
+        assert pack_names(names, "homeassistant"), text  # owner: always on
+
+
+def test_homelab_questions_still_come_in(tmp_path):
+    cases = {"restart the plex vm": "proxmox",
+             "is the proxmox backup done": "proxmox",
+             "check the firewall rules": "opnsense"}
+    for i, (text, pack) in enumerate(sorted(cases.items())):
+        client = make_hub(tmp_path / f"lab{i}")
+        chat(client, text)
+        assert pack_names(offered_names(client), pack), text
+
+
+# ── LAT2: hub built-in groups (music/reading/animation/web) ────────────────
+
+WEB_TOOLS = {"searxng_url": "http://127.0.0.1:9"}
+
+
+def test_light_turn_gets_core_hub_tools_only(tmp_path):
+    client = make_hub(tmp_path, tools_defaults=WEB_TOOLS)
+    chat(client, "what time is it")
+    names = offered_names(client)
+    assert set(tool_gate.HUB_CORE_TOOLS) <= names     # clock/weather/memory/timers
+    for group in tool_gate.HUB_TOOL_GROUPS.values():
+        for name in group:
+            assert name not in names, (name, "gated group leaked")
+
+
+def test_hub_groups_come_in_when_the_message_is_about_them(tmp_path):
+    cases = {"what am i reading right now?": "reading_list",
+             "invent a dance for me please": "create_animation",
+             "look up the latest news about godot": "fetch_page"}
+    for i, (text, tool) in enumerate(sorted(cases.items())):
+        client = make_hub(tmp_path / f"grp{i}", tools_defaults=WEB_TOOLS)
+        chat(client, text)
+        assert tool in offered_names(client), text
+
+
+def test_music_group_reported_even_when_its_tools_are_unconfigured(tmp_path):
+    client = make_hub(tmp_path)     # no spotify/tidal creds -> tools absent
+    packs = _packs(client, "play some jazz on spotify")
+    assert packs["hub:music"]["offered"] is True
+    assert packs["hub:music"]["reason"].startswith("keyword:")
+    packs2 = _packs(client, "what time is it")
+    assert packs2["hub:music"]["offered"] is False
+    by_pack = client.get("/api/prompt/breakdown",
+                         params={"text": "what time is it"}).json()["tools"]["by_pack"]
+    assert "hub:core" in by_pack and "hub:music" not in by_pack
+
+
+def _packs(client, text):
+    b = client.get("/api/prompt/breakdown", params={"text": text}).json()
+    return {p["server"]: p for p in b["mcp_gating"]["packs"]}
+
+
+# ── LAT2: tool array order = cache-sharing prefix ──────────────────────────
+
+def _tool_names(req):
+    return [t["function"]["name"] for t in req.get("tools") or []]
+
+
+def test_tools_array_leads_with_the_always_set(tmp_path):
+    client = make_hub(tmp_path, tools_defaults=WEB_TOOLS)
+    chat(client, "what time is it")
+    base = _tool_names(client._llm.chat_requests[-1])
+    assert base[:len(tool_gate.HUB_CORE_TOOLS)] == list(tool_gate.HUB_CORE_TOOLS)
+    client._llm.chat_requests.clear()
+    chat(client, "look up the news")          # web group arrives mid-session
+    full = _tool_names(client._llm.chat_requests[-1])
+    assert full[:len(base)] == base           # cached prefix still shared
+    assert {"web_search", "fetch_page"} <= set(full) - set(base)
+
+
+def test_prewarm_tools_are_a_leading_slice_of_the_next_turn(tmp_path):
+    client = make_hub(tmp_path, tools_defaults=WEB_TOOLS)
+    warm = client.app.state.prewarm("riko", reason="test")
+    assert warm["status"] == "warmed"
+    warm_tools = _tool_names(client._llm.chat_requests[-1])
+    assert warm_tools[:len(tool_gate.HUB_CORE_TOOLS)] == list(
+        tool_gate.HUB_CORE_TOOLS)
+    chat(client, "what time is it")           # ungated turn == prewarm shape
+    assert _tool_names(client._llm.chat_requests[-1]) == warm_tools
+    client._llm.chat_requests.clear()
+    chat(client, "look up the news")          # gated turn extends, not reshuffles
+    assert _tool_names(client._llm.chat_requests[-1])[:len(warm_tools)] == warm_tools
+
+
+# ── LAT2: breakdown reports the real turn ──────────────────────────────────
+
+def test_breakdown_reports_window_recall_and_groups(tmp_path):
+    client = make_hub(tmp_path)
+    for i in range(20):
+        chat(client, f"small talk number {i}")
+    b = client.get("/api/prompt/breakdown").json()
+    # M2 window (memory.recent_messages, default 16), not the raw store fetch
+    assert b["window"]["count"] <= 16 < b["history"]["count"]
+    b2 = client.get("/api/prompt/breakdown",
+                    params={"text": "how is the cat doing?"}).json()
+    assert b2["recall"]["included"] is True
+    assert "hub:music" in {p["server"] for p in b2["mcp_gating"]["packs"]}
+    assert "hub:core" in b2["tools"]["by_pack"]

@@ -2451,23 +2451,55 @@ known machine counts as about its admin pack). **Sticky**: once a pack
 matched, it stays offered for the next 4 turns or 10 minutes (whichever ends
 first) so a multi-turn admin session keeps its tools mid-session.
 
+Round LAT2 tightened two things after the live incident "I was actually
+asking what the time was." opened proxmox with `keyword:time` (harvested
+from the tool name `get_node_time`) and then rode stickiness for 4 turns:
+
+* **generic words never identify a pack** — tool-name tokens are harvested
+  only when distinctive (length ≥ 5, off the generic-English/CLI stoplist:
+  time, date, status, list, get, set, run, …); the trigger vocab, server
+  name and host aliases are the *strong* half;
+* **only a strong hit starts the sticky window** — a harvested tool-name
+  hit offers the pack for that single turn with reason `toolname:<tok>` and
+  never records stickiness.
+
+**Hub built-in groups are gated too** (same gate, same sticky window, keys
+`hub:music`, `hub:reading`, `hub:animation`, `hub:web`): the measured ALWAYS
+set was still ~4.2k tokens of hub schemas every turn. Core hub tools
+(`HUB_CORE_TOOLS`: get_time, weather, remember, recall, forget_fact, timer,
+list_timers, cancel_timer) plus the client's persona/expression/desktop
+tools are offered every turn; a niche group joins only when the message
+carries its vocab (play/song/spotify/…; read/book/chapter/…; dance/wave/…;
+search/google/news/…). **Client tools are never gated** — say/emote/
+expression, desktop_*, read_aloud and the music handoffs are offered every
+turn (pre-acts like "Pause." while reading, or a fired timer starting music,
+carry no trigger vocab). Unknown hub tools stay core.
+
 Consequences worth knowing:
 
 * a model that calls a gated-out tool anyway gets the normal unknown-tool
   error (`unknown tool '<name>' (not offered this turn)`) — never a silent
   execution, never a crash;
-* the stable-prefix ordering from *Prompt cache layout* is kept: pack order
-  follows the configured-server list, so a gated pack appearing/disappearing
-  changes the tools array only on those turns — accepted; **`POST
-  /api/chat/prewarm` sends the ungated base set** on a cold conversation
-  (no user text to judge) and after a matched turn it *reads* the sticky
-  window without consuming it, so the warm and the next real turn lead with
-  the same tools array;
+* the stable-prefix ordering from *Prompt cache layout* is kept, and LAT2
+  made it a hard rule: the tools array leads with the ALWAYS set — core hub
+  tools in `HUB_CORE_TOOLS` order, core client tools, always packs — and
+  gated groups/packs are **appended at the end**, so a turn that adds a
+  group keeps the cached prefix up to the base set intact; **`POST
+  /api/chat/prewarm` sends exactly that always-set** (no user text to
+  judge) and after a matched turn it *reads* the sticky window without
+  consuming it, so the prewarm's tools array is always a **leading slice**
+  of the next real turn's array;
 * `GET /api/prompt/breakdown` reports the decision: `mcp_gating.packs[]` =
-  `{server, offered, reason}` (`reason` is the trigger — `keyword:backup`,
+  `{server, offered, reason}` for both MCP packs and `hub:<group>` rows
+  (`reason` is the trigger — `keyword:backup`, `toolname:rulesets`,
   `sticky: matched 1 turn(s) ago (3 left)`, `gating: always`, …). Add
   `&text=<message>` to see which packs a hypothetical turn would bring in;
-  without `text` the base set is reported.
+  without `text` the base set is reported. LAT2 also made the breakdown
+  report the **real** turn: `window` (the M2 history window actually sent,
+  incl. summary), `recall` (the recall block size + fact/episode ids used)
+  and `tools.by_pack` split into `hub:core`, `hub:<group>`,
+  `client:<kind>[:group]` and `mcp:<server>` — the old raw `history` slice
+  (200 messages) is still there but labelled as not what a turn sends.
 
 ```bash
 curl -s -H "$AUTH" "$HUB/api/prompt/breakdown?text=how%20is%20the%20proxmox%20backup" \

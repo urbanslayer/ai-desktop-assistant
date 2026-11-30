@@ -1875,12 +1875,12 @@ def create_app(data_dir, api_key: str | None = None,
             # hub's own owner-wide bookmark store; the read/session tools
             # live on the desktop client
             hub_specs += _reading_tools.build_reading_specs(store)
-            for s in hub_specs:
-                if permission_for(s.name, "hub", s.risk, permissions) != "never":
-                    specs.append(s)
-            for s in clients_hub.online_tool_specs(client_source):
-                if permission_for(s.name, "client", s.risk, permissions) != "never":
-                    specs.append(s)
+            hub_local = [s for s in hub_specs
+                         if permission_for(s.name, "hub", s.risk,
+                                           permissions) != "never"]
+            client_local = [s for s in clients_hub.online_tool_specs(client_source)
+                            if permission_for(s.name, "client", s.risk,
+                                              permissions) != "never"]
             # MCP tools (R2-M): mcp_<server>__<tool>, the manager's
             # per-server tool_permissions override beats the map, the
             # per-server default_permission beats the risk fallback.
@@ -1897,12 +1897,70 @@ def create_app(data_dir, api_key: str | None = None,
             entries = _tool_gate.pack_entries(
                 mcp_servers(), mcp_specs, mcp_manager.tool_names_by_server(),
                 extra_vocab=list(homelab.host_aliases))
-            gate = pack_gate.decide(pid, entries, gate_texts or [],
-                                    record=gate_record)
+            # LAT2: the niche hub tool GROUPS (music/reading/animation/web)
+            # go through the SAME gate as the MCP packs, so a "what time is
+            # it" turn pays for the core only and both gates share one
+            # per-turn counter + sticky window. Only HUB tool specs are
+            # classified — CLIENT tools (say/emote/expression, desktop_*,
+            # read_aloud, spotify/tidal handoffs) are the persona's own body
+            # and are offered every turn: the pre-acts ("Pause." while a
+            # book is open, a fired timer starting music) carry no trigger
+            # vocab and prewarm sends no text at all, so any client-side
+            # gating silently breaks those flows.
+            groups: dict[str, list] = {}
+            core_specs: list = []
+            for s in hub_local:
+                g = _tool_gate.hub_group_for(s.name)
+                if g:
+                    groups.setdefault(g, []).append(s)
+                else:
+                    core_specs.append(s)
+            # deterministic core order: HUB_CORE_TOOLS first, then whatever
+            # else is core (client tools) in build order
+            core_keys = _tool_gate.HUB_CORE_TOOLS
+            core_hub = sorted((s for s in core_specs if s.name in core_keys),
+                              key=lambda s: core_keys.index(s.name))
+            core_ids = {id(s) for s in core_hub}
+            core_rest = ([s for s in core_specs if id(s) not in core_ids]
+                         + client_local)
+            group_entries = _tool_gate.hub_group_entries(
+                {g: [s.name for s in lst] for g, lst in groups.items()})
+            gate = pack_gate.decide(pid, group_entries + entries,
+                                    gate_texts or [], record=gate_record)
             gated_names = gate.gated_names
-            caps["gated_out"] = set(gated_names)
+            # a FIRED TIMER carries the set-turn's captured tool ids but no
+            # user text to judge (docs/TIMERS.md): those ids are NOT gated
+            # out for this turn — the placement below offers their groups
+            # and the toolloop must execute them (gate_report still shows
+            # the relevance decision).
+            captured_ids = (set(captured.get("tool_ids") or [])
+                            if captured.get("tool_ids") is not None else set())
+            caps["gated_out"] = set(gated_names) - captured_ids
             caps["gate_report"] = gate.report
-            specs.extend(s for s in mcp_specs if s.name not in gated_names)
+            # CACHE-ORDER rule (docs/API.md "Prompt cache layout"): the
+            # ALWAYS set leads — core hub tools, core client tools, always
+            # MCP packs — then gated hub groups and gated MCP packs are
+            # APPENDED at the end, so a turn that adds a group still shares
+            # the cached prefix up to the base set and the prewarm's array
+            # is a leading slice of the next turn's array. A FIRED TIMER
+            # offers the groups/packs containing its captured ids (computed
+            # above); the final `captured.tool_ids` filter then narrows to
+            # exactly what the set-turn had (docs/TIMERS.md).
+            by_name = {s.name: s for s in hub_local + client_local + mcp_specs}
+            specs = core_hub + core_rest
+            for e in entries:                    # always packs, config order
+                if e.gating == "always" and e.server in gate.offered:
+                    specs += [by_name[n] for n in e.names if n in by_name]
+            for e in group_entries:              # offered groups, fixed order
+                if e.server in gate.offered or captured_ids & set(e.names):
+                    specs += [by_name[n] for n in e.names if n in by_name]
+            for e in entries:                    # offered gated packs
+                if e.gating != "always" and (e.server in gate.offered
+                                             or captured_ids & set(e.names)):
+                    specs += [by_name[n] for n in e.names if n in by_name]
+            placed = {s.name for s in specs}
+            specs += [s for s in mcp_specs if s.name not in placed
+                      and s.name not in gated_names]   # unclassified: keep
             if captured.get("tool_ids") is not None:
                 # fired timer: only the tools the set-turn had offered
                 allowed = set(captured["tool_ids"])
@@ -3151,6 +3209,7 @@ def create_app(data_dir, api_key: str | None = None,
         persona_row = store.get_persona(pid) if pid else None
         if persona_row is None:
             return err(404, "persona not found")
+        _specs: list = []
         if text.strip():
             if not llm_settings().get("base_url"):
                 return err(409, "chat disabled (llm.enabled off or api key unset)")
@@ -3170,6 +3229,27 @@ def create_app(data_dir, api_key: str | None = None,
         stable_chars += 2 * max(len(parts) - 1, 0)
         max_history = int(llm_settings().get("max_history") or 40)
         history = store.recent_messages(pid, max_history)
+        # LAT2: what a real turn actually SENDS is the M2 window (rolling
+        # summary + min(memory.recent_messages, llm.max_history) messages),
+        # not the raw max_history slice — reporting the store's 200-message
+        # fetch made every breakdown overstate the prompt. Report the real
+        # window and the recall block the turn would build.
+        mem_cfg = memory_settings()
+        turn_mem = _recall.build_turn_memory(
+            store, embed_holder, persona_id=pid, text=text.strip(),
+            mem_cfg=mem_cfg, max_history=max_history, history=history,
+            auto_remember=bool(mem_cfg.get("auto_remember", True)),
+            tools_offered=any(getattr(s, "name", "") == "remember"
+                              for s in (_specs if text.strip() else [])),
+            include_recall=bool(text.strip()))
+        win_chars = sum(len(str(m.get("content") or ""))
+                        for m in turn_mem["window_messages"])
+        win_by_role: dict = {}
+        for m in turn_mem["window_messages"]:
+            row = win_by_role.setdefault(str(m.get("role") or "?"),
+                                         {"count": 0, "chars": 0})
+            row["count"] += 1
+            row["chars"] += len(str(m.get("content") or ""))
         by_role: dict = {}
         for m in history:
             row = by_role.setdefault(m.get("role") or "?",
@@ -3177,15 +3257,28 @@ def create_app(data_dir, api_key: str | None = None,
             row["count"] += 1
             row["chars"] += len(str(m.get("content") or ""))
         hist_chars = sum(r["chars"] for r in by_role.values())
+        recall_block = str(turn_mem.get("recall_block") or "")
+        recall = {
+            "included": bool(text.strip()),
+            "est_tokens": (len(recall_block) // 4 + 4) if recall_block else 0,
+            "facts_used": len(turn_mem.get("used_fact_ids") or []),
+            "episodes_used": len(turn_mem.get("used_episode_ids") or []),
+            "preview": recall_block[:600],
+        }
         packs: dict = {}
         for t in tools:
             name = (t.get("function") or {}).get("name") or "?"
             if name.startswith("mcp_"):
                 grp = "mcp:" + name[4:].split("__", 1)[0]
-            elif "__" in name:
-                grp = "client:" + name.split("__", 1)[0]
             else:
-                grp = "hub"
+                # LAT2: split the hub bucket by gated group (hub:core,
+                # hub:music, …); client tools keep their kind + group
+                g = _tool_gate.hub_group_for(name)
+                if "__" in name:
+                    kind = name.split("__", 1)[0]
+                    grp = f"client:{kind}" + (f":{g}" if g else ":core")
+                else:
+                    grp = f"hub:{g}" if g else "hub:core"
             p = packs.setdefault(grp, {"tools": 0, "chars": 0})
             p["tools"] += 1
             p["chars"] += len(json.dumps(t, ensure_ascii=False))
@@ -3193,17 +3286,29 @@ def create_app(data_dir, api_key: str | None = None,
         return {
             "persona": pid, "source": source,
             "mcp_gating": {"packs": gate_report},
+            "tool_groups": {g: p for g, p in sorted(packs.items())},
             "stable_prefix": {
                 "chars": stable_chars, "est_tokens": stable_chars // 4,
                 "blocks": [{"label": label, "chars": len(text),
                             "est_tokens": len(text) // 4}
                            for label, text in parts]},
+            "window": {"count": len(turn_mem["window_messages"]),
+                       "window_size": turn_mem["window_size"],
+                       "chars": win_chars, "est_tokens": win_chars // 4,
+                       "by_role": win_by_role,
+                       "summary": any(str(m.get("content") or "").startswith(
+                           "Earlier in this conversation:")
+                           for m in turn_mem["window_messages"])},
+            "recall": recall,
             "history": {"count": len(history), "chars": hist_chars,
                         "est_tokens": hist_chars // 4,
-                        "max_history": max_history, "by_role": by_role},
+                        "max_history": max_history, "by_role": by_role,
+                        "note": "raw store fetch — a real turn sends the "
+                                "'window' above, not this slice"},
             "tools": {"count": len(tools), "chars": tools_chars,
                       "est_tokens": tools_chars // 4, "by_pack": packs},
-            "total_est_tokens": (stable_chars + hist_chars + tools_chars) // 4,
+            "total_est_tokens": (stable_chars + win_chars + tools_chars
+                                 + len(recall_block)) // 4,
         }
 
     @app.post("/api/chat")
