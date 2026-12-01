@@ -465,11 +465,17 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     /**
      * A6c (owner review of the A6b device screenshots): the mic and the
-     * gear live in the CONTENT column, never over the pane. The mic floats
-     * at the column's OUTER bottom corner — pane left/off → the screen's
-     * right edge, pane right → mirrored to the left — and the gear flips
-     * to the opposite end of the dots row, so the page dots stay centred
-     * between the gear and the mic footprint (mirrored with the side).
+     * gear live on the CONTENT side, never over the pane. UI2 (owner ask
+     * 1 Dec): the mic now floats in the SCREEN's outer bottom corner
+     * (root FrameLayout, 8 dp from the bottom and side edges — "lower it"),
+     * still FOLLOWING the side: pane left/off → the screen's right corner,
+     * pane right → mirrored to the left (a fixed bottom-right mic once sat
+     * on her feet). The gear flips to the opposite end of the dots row, so
+     * the page dots stay centred between the gear and the mic footprint
+     * (mirrored with the side). The mic's band now overlaps the bottom
+     * strip's outer edge, so the strip keeps a 112 dp
+     * (8 margin + 96 mic + 8 clearance) padding on the mic's side: her
+     * last line and the status chips never slide under it.
      */
     private fun applyMicCorner(side: String) {
         val micRight = side != AppSettings.AVATAR_RIGHT
@@ -479,6 +485,18 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         if (micLp.gravity != gravity) {
             micLp.gravity = gravity
             binding.micBtn.layoutParams = micLp
+        }
+        // UI2: reserve the mic's screen-corner footprint inside the strip.
+        val dp = resources.displayMetrics.density
+        val base = (12 * dp).toInt()
+        val reserve = (112 * dp).toInt()
+        val strip = binding.bottomStrip
+        val padStart = if (micRight) base else reserve
+        val padEnd = if (micRight) reserve else base
+        if (strip.paddingStart != padStart || strip.paddingEnd != padEnd) {
+            strip.setPaddingRelative(
+                padStart, strip.paddingTop, padEnd, strip.paddingBottom,
+            )
         }
         val bar = binding.dotsBar
         val gear = binding.gearBtn

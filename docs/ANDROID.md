@@ -376,21 +376,28 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   predate A6c — the strip lost the mic button, so the column grew slightly and `androidFrame` re-fits
   automatically on the resize; A6c device screenshots re-measure.
 - Controls vs the avatar (A6c contract, owner review of the A6b screenshots — the mic sat on her legs
-  with the pane on the right): **nothing but her speech bubble may ever cover the avatar.** The ≥96 dp
-  mic button and the settings gear live inside the **content column** (`contentCol`), at its OUTER
-  bottom corner: pane left/off → mic at the screen's right edge (as before); pane right → mirrored to
-  the screen's left edge (`KioskActivity.applyMicCorner` flips the mic gravity and mirrors the dots-row
-  order together). The gear sits beside the page dots inside the slim 32 dp dots row at the bottom of
-  the content column — never over the pane — with a `micSpace` (108 dp = mic + margin) mirroring the
-  mic footprint so the dots stay centred between the gear and the mic. The gear keeps its 48 dp touch
-  target and overflows the slim row by 8 dp above/below (`clipChildren=false`); the pages' own 12 dp
-  bottom padding keeps it clear of every tile. The pager fills the content column from the top down to
-  that dots row — no full-width mic band. The dashboard grid keeps the A6b weighted no-scroll plan and
-  reserves ONLY the mic corner: the bottom row of tiles ends before the mic's edge + 8 dp (the HA page
-  insets its last inner row), the rows above use the full width; clock text and now-playing art/
-  controls scale up into the freed height. Non-dashboard pages respect the corner too (the frame page's
-  idle-screen button parks in the opposite corner); the full-bleed photo may bleed under the floating
-  mic, and the idle full-screen frame hides the mic entirely.
+  with the pane on the right): **nothing but her speech bubble may ever cover the avatar.** UI2
+  (owner ask 1 Dec: "move the push-to-talk mic into the bottom right corner, lower it"): the ≥96 dp
+  mic button now floats in the **screen's** outer bottom corner — 8 dp from the bottom and the side
+  edges — as a root-level view in `activity_kiosk.xml` below the content column. The side rule is
+  KEPT (a fixed bottom-right mic once sat on her feet): pane left/off → mic at the screen's
+  bottom-right corner; pane right → mirrored to the bottom-left (`KioskActivity.applyMicCorner` flips
+  the mic gravity and mirrors the dots-row order together). The settings gear still lives inside the
+  **content column** (`contentCol`): it sits beside the page dots inside the slim 32 dp dots row at
+  the bottom of the content column — never over the pane — with a `micSpace` (108 dp = mic + margin
+  + slack) mirroring the mic footprint so the dots stay centred between the gear and the mic. The
+  gear keeps its 48 dp touch target and overflows the slim row by 8 dp above/below
+  (`clipChildren=false`); the pages' own 12 dp bottom padding keeps it clear of every tile. The pager
+  fills the content column from the top down to that dots row — no full-width mic band. The lowered
+  mic's band overlaps only the reserved outer end of the bottom strip: `applyMicCorner` keeps a
+  112 dp (8 margin + 96 mic + 8 clearance) padding on the strip's mic side, so her last line and the
+  status chips never slide under it. The dashboard grid keeps the A6b weighted no-scroll plan and
+  reserves ONLY the mic corner: the bottom row of tiles ends before the mic's edge + 8 dp (112 dp
+  from the column's mic-side edge; the HA page insets its last inner row), the rows above use the
+  full width; clock text and now-playing art/controls scale up into the freed height. Non-dashboard
+  pages respect the corner too (the frame page's idle-screen button parks in the opposite corner);
+  the full-bleed photo may bleed under the floating mic, and the idle full-screen frame hides the mic
+  entirely (as does the strip going away with it).
 - She lip-syncs to her voice the way the desktop does: while the pane runs, `KioskActivity.avatarPane()`
   exposes it (LIVE plays at once, LOADING rides the 20 s voice-gate wait so a greeting that fires
   mid-load still reaches her mouth) and every reply AND greeting clip goes through the page

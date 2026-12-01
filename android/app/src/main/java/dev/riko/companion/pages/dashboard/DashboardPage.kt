@@ -145,10 +145,12 @@ class DashboardPage internal constructor(
             TileLayout.parse(Riko.settings.dashboardTilePages, Riko.settings.dashboardPages),
             pageNumber,
         )
-        // A6c: the floating mic's keep-out on the bottom row (mic 96 dp +
-        // 8 dp clearance; the mic's own 12 dp margin matches the page's).
+        // A6c: the floating mic's keep-out on the bottom row. UI2: the mic
+        // floats in the SCREEN's bottom corner (8 dp edge margin), so the
+        // row stops before mic edge + 8 dp clearance = 96 + 8 + 8 = 112 dp
+        // from the column's mic-side edge.
         micRight = Riko.settings.avatarSide != dev.riko.companion.core.AppSettings.AVATAR_RIGHT
-        micInset = ctx.dp(96) + ctx.dp(8)
+        micInset = ctx.dp(96) + ctx.dp(8) + ctx.dp(8)
         val column = binding.tileColumn
         val grid = TileLayout.gridForPage(tiles)
         for ((rowIdx, row) in grid.withIndex()) {
