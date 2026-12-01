@@ -255,6 +255,31 @@ def client_tools_prompt(spec_names: list[str]) -> str:
     )
 
 
+def music_default_prompt(prefs: dict | None,
+                         offered_names: list[str]) -> str:
+    """One volatile line: the asking DEVICE's default music service
+    (docs/ANDROID.md round T2 — owner: "make TIDAL the default, on the
+    Show, for music"). A client declares it in its registration `prefs`
+    (hub/clients.py); the hub speaks it only while BOTH the hub-side
+    tidal_play and a tidal_play_local client tool are actually offered,
+    so it never steers a turn that cannot play TIDAL. VOLATILE by design:
+    it is device-scoped text and must not touch the cached stable prefix
+    (docs/API.md "Prompt cache layout", skill riko-hub-prompt-cache)."""
+    prefs = prefs if isinstance(prefs, dict) else {}
+    if str(prefs.get("music_default") or "").strip().lower() != "tidal":
+        return ""
+    names = [str(n) for n in (offered_names or [])]
+    has_play = any(n == "tidal_play" or n.endswith("__tidal_play")
+                   for n in names)
+    has_local = any(n.endswith("tidal_play_local") for n in names)
+    if not (has_play and has_local):
+        return ""
+    return ("This device's default music service is TIDAL: when the owner "
+            "asks for music WITHOUT naming a service here, use "
+            "tidal_search/tidal_play (tidal_play_local plays it on this "
+            "device); use Spotify only when she names Spotify. ")
+
+
 def time_prompt(now_local: str = "", tz_name: str = "",
                 local_note: str = "") -> str:
     """The volatile clock block (docs/API.md "Prompt cache layout"): moved OUT

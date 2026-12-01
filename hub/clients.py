@@ -10,6 +10,11 @@ requests wait up to 120 s, then the outcome is "not approved".
 The model sees client tools as `<kind>__<name>` (e.g. `desktop__open_url`).
 A client may also register a `body` (body.actions / body.expressions,
 docs/BODY.md); the union over online clients is the body set (`body_actions()`).
+A client may also register `prefs` (docs/ANDROID.md round T2): a tiny
+whitelisted preferences object — currently only `music_default`
+("tidal" | "spotify"), the owner's default music service ON THAT DEVICE, which
+the hub turns into one short VOLATILE post-history prompt line (never the
+cached stable prefix — docs/API.md "Prompt cache layout").
 """
 import json
 import re
@@ -28,6 +33,11 @@ APPROVAL_TIMEOUT_S = 120  # an approval nobody answers is a "not approved"
 CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 KIND_RE = re.compile(r"^[a-z0-9]{1,16}$")
 MAX_REQUESTS_PER_POLL = 20
+
+# Per-device preferences a client may declare at registration (round T2).
+# Unknown keys are dropped and unknown values ignored — a bad prefs object
+# never 422s a registration (old hub + new client must keep working).
+MUSIC_SERVICES = ("tidal", "spotify")
 
 
 class _Pending:
@@ -54,7 +64,7 @@ class ClientHub:
 
     # ── registration ───────────────────────────────────────────────────
     def register(self, client_id: str, name: str, kind: str, tools: list,
-                 body: dict | None = None) -> dict:
+                 body: dict | None = None, prefs: dict | None = None) -> dict:
         client_id = str(client_id or "").strip()
         kind = str(kind or "").strip().lower()
         if not CLIENT_ID_RE.match(client_id):
@@ -62,6 +72,7 @@ class ClientHub:
         if not KIND_RE.match(kind):
             raise ValueError("kind must match ^[a-z0-9]{1,16}$ (desktop, android, …)")
         clean_body = _clean_body(body)
+        clean_prefs = _clean_prefs(prefs)
         clean_tools: dict[str, dict] = {}
         for raw in tools or []:
             if not isinstance(raw, dict):
@@ -91,7 +102,7 @@ class ClientHub:
             }
         record = {"client_id": client_id, "name": str(name or client_id)[:100],
                   "kind": kind, "tools": clean_tools, "last_seen": time.monotonic(),
-                  "body": clean_body, "queued": []}
+                  "body": clean_body, "prefs": clean_prefs, "queued": []}
         with self._lock:
             old = self._clients.get(client_id)
             # a re-register must not lose requests queued since the last poll
@@ -123,8 +134,24 @@ class ClientHub:
     def _public_locked(self, rec: dict) -> dict:
         return {"client_id": rec["client_id"], "name": rec["name"], "kind": rec["kind"],
                 "seconds_since_seen": round(now_elapsed(rec["last_seen"]), 1),
-                "body": dict(rec["body"]),
+                "body": dict(rec["body"]), "prefs": dict(rec.get("prefs") or {}),
                 "tools": [dict(t) for t in rec["tools"].values()]}
+
+    def client_prefs(self, source: str) -> dict:
+        """Prefs of the ONLINE client the turn's `source` names (client_id or
+        kind, like online_tool_specs scoping); {} for a source-less turn or a
+        source that matches no online client (round T2, music_default)."""
+        src = str(source or "").strip().lower()
+        if not src:
+            return {}
+        now = time.monotonic()
+        with self._lock:
+            for rec in self._clients.values():
+                if (self._is_online(rec, now)
+                        and (rec["kind"] == src
+                             or rec["client_id"].lower() == src)):
+                    return dict(rec.get("prefs") or {})
+        return {}
 
     def body_actions(self) -> list[str]:
         """The BODY SET (docs/BODY.md §1): union of every ONLINE client's
@@ -308,6 +335,18 @@ def now_elapsed(mono: float) -> float:
 
 
 BODY_NAME_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+
+
+def _clean_prefs(raw) -> dict:
+    """Normalise a registration `prefs` object into a whitelisted dict.
+    None / absent / non-dict / bad values = {} (never an error)."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    service = str(raw.get("music_default") or "").strip().lower()
+    if service in MUSIC_SERVICES:
+        out["music_default"] = service
+    return out
 
 
 def _clean_body(raw) -> dict:

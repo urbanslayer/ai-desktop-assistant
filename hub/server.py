@@ -60,7 +60,8 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from .tools import weather as _weather
     from .tools.memory_tools import build_memory_specs
     from .tools.registry import (build_hub_specs, client_tools_prompt,
-                                 hub_tool_info, openai_tools, permission_for,
+                                 hub_tool_info, music_default_prompt,
+                                 openai_tools, permission_for,
                                  time_prompt, tools_prompt)
     from .tools.spotify_tools import build_spotify_specs
     from .tools.tidal_tools import build_tidal_specs
@@ -101,7 +102,8 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     from tools import weather as _weather  # type: ignore[no-redef]
     from tools.memory_tools import build_memory_specs  # type: ignore[no-redef]
     from tools.registry import (build_hub_specs, client_tools_prompt,  # type: ignore[no-redef]
-                                hub_tool_info, openai_tools, permission_for,
+                                hub_tool_info, music_default_prompt,
+                                openai_tools, permission_for,
                                 time_prompt, tools_prompt)
     from tools.spotify_tools import build_spotify_specs  # type: ignore[no-redef]
     from tools.tidal_tools import build_tidal_specs  # type: ignore[no-redef]
@@ -2167,6 +2169,13 @@ def create_app(data_dir, api_key: str | None = None,
         volatile: list[str] = []
         if client_offered:
             volatile.append(client_tools_prompt(client_offered))
+        # round T2 (docs/ANDROID.md): the asking device's default music
+        # service — device-scoped text, so it rides the VOLATILE block, never
+        # the cached stable prefix (docs/API.md "Prompt cache layout").
+        _md = music_default_prompt(clients_hub.client_prefs(str(source or "")),
+                                   offered_names)
+        if _md:
+            volatile.append(_md)
         # docs/BODY.md: the body block only when an embodied client is online
         # AND the persona is embodied; the appearance line always (text-only
         # chats can describe her too) — that one is stable, see above.
@@ -5575,7 +5584,8 @@ def create_app(data_dir, api_key: str | None = None,
             out = clients_hub.register(client_id, str(body.get("name") or ""),
                                        str(body.get("kind") or ""),
                                        body.get("tools") or [],
-                                       body=body.get("body"))
+                                       body=body.get("body"),
+                                       prefs=body.get("prefs"))
         except ValueError as e:
             return err(422, str(e))
         return out
