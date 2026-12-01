@@ -311,18 +311,113 @@ def _complete(client, model, messages, temperature, max_tokens,
     return text
 
 
-class Brain:
-    """One Brain per hub app. Resolves model 'auto' against the server's /v1/models
-    and caches the answer until the LLM settings change (settings PUT calls
-    invalidate()); everything else is a per-call OpenAI client."""
+# docs/MODEL_AUTO.md: how long a resolved 'auto' answer stays fresh. Short
+# enough that a deliberate model switch on the fleet is followed within
+# seconds, long enough that a conversation does not hit /v1/models per turn.
+AUTO_MODELS_TTL_S = 5.0
 
-    def __init__(self):
-        self._cache = {}  # (base_url, api_key) -> resolved model id
+
+class NoResidentModel(RuntimeError):
+    """`model: "auto"` found no resident model on the fleet (everything
+    parked/cold). Prewarm and background work MUST NOT ask the fleet to
+    load one — the load evicts whatever the owner loaded on purpose
+    (docs/MODEL_AUTO.md); they wait instead."""
+
+
+def _entry_field(entry, name):
+    """Read `name` from a /v1/models entry of ANY shape: a plain dict (raw
+    JSON in tests), or an OpenAI-SDK Model whose extra fields (`state`,
+    `capabilities`) land in `model_extra` / `__pydantic_extra__` because
+    the class allows extras. Plain servers simply lack the fields -> None."""
+    if isinstance(entry, dict):
+        return entry.get(name)
+    for attr in ("model_extra", "__pydantic_extra__"):
+        try:
+            extra = getattr(entry, attr, None)
+        except Exception:
+            extra = None
+        if isinstance(extra, dict) and extra.get(name) is not None:
+            return extra[name]
+    dump = getattr(entry, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump()
+        except Exception:
+            data = None
+        if isinstance(data, dict) and data.get(name) is not None:
+            return data[name]
+    val = getattr(entry, name, None)
+    return None if callable(val) else val
+
+
+def _entry_view(entry) -> dict:
+    """Normalise one /v1/models entry to {id, chat, state} (docs/MODEL_AUTO.md
+    step 2): no `capabilities` at all means a plain OpenAI-compatible server
+    — assume chat, exactly as before."""
+    caps = _entry_field(entry, "capabilities")
+    if caps is None:
+        chat = True
+    elif isinstance(caps, dict):
+        chat = bool(caps.get("chat"))
+    else:
+        chat = bool(getattr(caps, "chat", False))
+    state = _entry_field(entry, "state")
+    return {"id": _entry_field(entry, "id"), "chat": chat,
+            "state": str(state) if state else None}
+
+
+def _pick_chat_model(entries: list[dict], last_used: str | None,
+                     purpose: str, base_url: str) -> str:
+    """The 'auto' resolution rules of docs/MODEL_AUTO.md over normalised
+    chat-capable entries. `purpose` is "turn" (chat / chat_tools / test — a
+    turn needs an answer, so it MAY load a parked model) or anything else
+    (prewarm / background — never loads: raises NoResidentModel when the
+    fleet lists no resident model)."""
+    ids = [str(e["id"]) for e in entries if e.get("id")]
+    if any(e["state"] for e in entries):  # radiance-style fleet: state-aware
+        residents = [str(e["id"]) for e in entries
+                     if e["state"] == "resident" and e.get("id")]
+        if residents:
+            # sticky: keep what we last used while it is still resident
+            return last_used if last_used in residents else residents[0]
+        if purpose != "turn":
+            raise NoResidentModel(
+                f"{base_url} has no resident model (all parked/cold); "
+                "'auto' waits instead of loading one for background work")
+        # a real turn needs an answer: last-used while still listed, else
+        # the first parked (cheapest load), else simply the first listed
+        if last_used in ids:
+            return last_used
+        parked = [str(e["id"]) for e in entries
+                  if e["state"] == "parked" and e.get("id")]
+        return parked[0] if parked else ids[0]
+    # plain server (vLLM, llama.cpp, OpenRouter...): unchanged first-id
+    # behaviour, sticky to the last used id while it is still listed
+    return last_used if last_used in ids else ids[0]
+
+
+class Brain:
+    """One Brain per hub app. Resolves model 'auto' against the server's
+    /v1/models per docs/MODEL_AUTO.md — it follows the model that is already
+    loaded on the fleet and never causes a model switch itself; prewarm and
+    background work raise NoResidentModel while nothing is resident. The
+    resolution is cached for AUTO_MODELS_TTL_S (constructor-overridable) and
+    the last-used id is remembered per (base_url, api_key) for stickiness;
+    settings PUT calls invalidate() and clears both. Everything else is a
+    per-call OpenAI client."""
+
+    def __init__(self, models_ttl_s: float = AUTO_MODELS_TTL_S):
+        self._ttl = max(0.0, float(models_ttl_s))
+        self._cache = {}  # (base_url, api_key) -> (resolved id, monotonic deadline)
+        self._last = {}   # (base_url, api_key) -> last id that was resolved for a request
         self._lock = threading.Lock()
 
     def invalidate(self):
+        """LLM settings changed: drop the TTL cache AND the sticky last-used
+        id so the next call re-resolves against the (possibly new) server."""
         with self._lock:
             self._cache.clear()
+            self._last.clear()
 
     def cached_model(self, settings: dict) -> str | None:
         """What we believe the model is right now, without touching the network:
@@ -331,53 +426,77 @@ class Brain:
         if model != "auto":
             return model
         with self._lock:
-            return self._cache.get((settings.get("base_url", ""), settings.get("api_key", "")))
+            return self._last.get((settings.get("base_url", ""), settings.get("api_key", "")))
 
-    def _resolve_model(self, client: OpenAI, settings: dict) -> str:
+    def _resolve_model(self, client: OpenAI, settings: dict,
+                       purpose: str = "turn") -> str:
+        """Purpose is "turn" (chat/chat_tools/test) or "prewarm"/"background";
+        only turns may load a parked model (docs/MODEL_AUTO.md)."""
         model = settings.get("model") or "auto"
         if model != "auto":
             return model
-        key = (settings.get("base_url", ""), settings.get("api_key", ""))
+        base_url = settings.get("base_url", "")
+        key = (base_url, settings.get("api_key", ""))
+        now = time.monotonic()
         with self._lock:
             hit = self._cache.get(key)
-        if hit:
-            return hit
-        models = [m.id for m in client.models.list()]
-        if not models:
-            raise RuntimeError(f"{settings.get('base_url')} lists no models; set the model in the hub settings")
+            if hit and hit[1] > now:
+                return hit[0]
+            last_used = self._last.get(key)
+        entries = [_entry_view(m) for m in client.models.list()]
+        if not entries:
+            raise RuntimeError(f"{base_url} lists no models; set the model in the hub settings")
+        chat_entries = [e for e in entries if e["chat"] and e["id"]]
+        if not chat_entries:
+            raise RuntimeError(f"{base_url} lists no chat-capable models; "
+                               "set the model in the hub settings")
+        chosen = _pick_chat_model(chat_entries, last_used, purpose, base_url)
         with self._lock:
-            self._cache[key] = models[0]
-        return models[0]
+            self._cache[key] = (chosen, time.monotonic() + self._ttl)
+            self._last[key] = chosen
+        return chosen
 
     def test(self, settings: dict) -> str:
         """Cheap reachability/auth check for POST /api/settings/test: always
         hits /v1/models over the network (bad base_url/key surface there),
-        resolves 'auto' and refreshes the cache. Returns the model that would
-        be used; raises on any transport/auth failure."""
+        resolves 'auto' with the TURN rules of docs/MODEL_AUTO.md (resident
+        first; last-used/parked/first-listed when nothing is resident — a
+        test, like a turn, may load a model) and refreshes the cache.
+        Returns the model that would be used; raises on any transport/auth
+        failure."""
         base_url = settings.get("base_url") or ""
         if not base_url:
             raise RuntimeError("LLM not configured")
         client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings), timeout=30)
-        models = [m.id for m in client.models.list()]
+        entries = [_entry_view(m) for m in client.models.list()]
         model = settings.get("model") or "auto"
         if model == "auto":
-            if not models:
+            if not entries:
                 raise RuntimeError(f"{base_url} lists no models; set the model in the hub settings")
-            model = models[0]
+            chat_entries = [e for e in entries if e["chat"] and e["id"]]
+            if not chat_entries:
+                raise RuntimeError(f"{base_url} lists no chat-capable models; "
+                                   "set the model in the hub settings")
+            key = (base_url, settings.get("api_key", ""))
             with self._lock:
-                self._cache[(base_url, settings.get("api_key", ""))] = model
+                last_used = self._last.get(key)
+            model = _pick_chat_model(chat_entries, last_used, "turn", base_url)
+            with self._lock:
+                self._cache[key] = (model, time.monotonic() + self._ttl)
+                self._last[key] = model
         return model
 
     def plain(self, settings: dict, messages: list[dict]) -> str:
         """Background helper call (memory worker, round M2): same plumbing
         as chat() but returns the cleaned text verbatim — possibly empty,
         never the EMPTY_REPLY placeholder (an empty summary must look
-        empty to the caller)."""
+        empty to the caller). Background purpose: under 'auto' it raises
+        NoResidentModel instead of loading a parked model (docs/MODEL_AUTO.md)."""
         base_url = settings.get("base_url") or ""
         if not base_url:
             raise RuntimeError("LLM not configured")
         client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings), timeout=120)
-        model = self._resolve_model(client, settings)
+        model = self._resolve_model(client, settings, purpose="background")
         log_prompt_hashes("plain", settings, messages, None)
         raw = _complete(
             client, model, messages,
@@ -440,13 +559,15 @@ class Brain:
         `label` rides OpenRouter's `session_id` field (radiance accepts it as
         a conversation label) so the prewarm line is recognisable in the
         server log. Raises on transport failures; falls back to no-tools once
-        when the server 400s the `tools` parameter."""
+        when the server 400s the `tools` parameter. Under 'auto' a fleet with nothing
+        resident raises NoResidentModel BEFORE any request goes out: a warm
+        must never load a model (docs/MODEL_AUTO.md)."""
         base_url = settings.get("base_url") or ""
         if not base_url:
             raise RuntimeError("LLM not configured")
         client = OpenAI(base_url=base_url, api_key=_api_key_arg(settings),
                         timeout=600)
-        model = self._resolve_model(client, settings)
+        model = self._resolve_model(client, settings, purpose="prewarm")
         log_prompt_hashes(f"prewarm {label}".strip(), settings, messages,
                           tools)
         extra_body = dict(settings.get("extra_body") or {})
