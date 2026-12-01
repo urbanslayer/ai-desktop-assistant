@@ -1,6 +1,8 @@
 # `model: "auto"` follows the loaded model (round MA1)
 
-Status: contract written, implementation pending.
+Status: implemented (round MA1) — hub/brain.py resolution, prewarm skip in
+hub/server.py, memory-worker deferral in hub/memory_worker.py; covered by
+tests/test_hub_model_auto.py.
 
 ## Why
 

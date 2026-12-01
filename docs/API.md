@@ -171,8 +171,11 @@ facts the turn saved via `remember` — render it as a "remembered" chip (see
 `version` increments on **any** change: switch, persona create/edit/delete,
 avatar upload, new message, history cleared, settings change, memory add/edit/
 forget. `llm_model` is
-the currently believed model id (for `model: "auto"` it appears after the
-first successful chat).
+the currently believed model id. For `model: "auto"` it is the model the hub
+actually uses — the one **loaded** on the server (resident on a radiance
+fleet; docs/MODEL_AUTO.md), followed within seconds of a deliberate switch
+(the `/v1/models` list is cached ~5 s) — and it appears after the first
+chat/test that resolves it.
 
 ## The polling pattern (how clients stay in sync)
 
@@ -671,6 +674,11 @@ prefix into its cache; the real turn then starts warm. Guarantees:
   returns — devices should not think about this);
 * **never delays a real turn**: while a chat turn holds the persona lock
   the warm is skipped;
+* **never loads a model**: with `model: "auto"` against a radiance fleet
+  whose models are all parked/cold the warm is skipped (202 still returns,
+  nothing hits `/v1/chat/completions`) — logged
+  `[prewarm] persona=… reason=… skipped: no resident model`
+  (docs/MODEL_AUTO.md);
 * logged with its token numbers: `[prewarm] persona=… reason=… tools=N
   prompt_tokens=… cached_tokens=… ms=…` — the radiance log's matching
   `done … prompt=… (cache …) ttft=…` line shows the cache effect.
@@ -1154,8 +1162,15 @@ merged settings plus one breeze `GET /health`, and returns
 `{"ok": false, "error": "<reason>", "tts": {"ok": false, "error": "<reason>"}}`
 (e.g. `"RuntimeError: LLM not configured"`, `"TTS not configured"`, `"TTS
 disabled in settings"`; auth failures surface here). Never reveals the key.
+For `model: "auto"` the `<resolved id>` is picked with the **turn rules** of
+docs/MODEL_AUTO.md: the resident model if one exists (sticky to the last one
+used), else the last-used model while still listed, else the first `parked`,
+else the first listed — so a settings test, like a real turn, may ask a
+radiance fleet to load a model. Prewarm and memory-worker calls never do
+(they wait for the owner to load one).
 
-Changing any LLM setting re-resolves `model: "auto"` on the next chat; the
+Changing any LLM setting drops the 5-second `model: "auto"` resolution cache
+and its sticky last-used id, so the next chat re-resolves from scratch; the
 state `version` bumps on every `PUT` and on a `reset` that actually removed
 something.
 
