@@ -59,6 +59,11 @@ class AlwaysListenController(
     /** "yes?" listen window after a wake word with nothing after it
      *  (docs/ANDROID.md A7: up to 6 s — NOT the follow-up-window setting). */
     private val wakeListenMs: Long = WAKE_LISTEN_WINDOW_MS,
+    /** A7g: hard cap on the armed capture after a fire — continuous speech
+     *  (a TV/video never pauses for the VAD's silence rule) must not run to
+     *  the segmenter's 30 s ceiling; the clip is cut at this length, sent,
+     *  and the ASR name check decides. */
+    private val wakeMaxCaptureMs: Long = WAKE_MAX_CAPTURE_MS,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ListenController, FrameSource.Listener {
 
@@ -98,6 +103,8 @@ class AlwaysListenController(
     // ── A7 wake-word capture arming (reader-thread only) ──
     private var armed = false
     private var lastWakePersona = ""
+    /** A7g: frames left of [wakeMaxCaptureMs] once armed; -1 = unused. */
+    private var armedCapFrames = -1
     @Volatile
     private var listenUntilMs = 0L
 
@@ -191,6 +198,7 @@ class AlwaysListenController(
                 segmenter.reset()
                 wake?.reset()      // A7: the resume gets fresh detector state
                 armed = false
+                armedCapFrames = -1
                 lastDroppedEnd = null
                 // A7f BUG 1: an OPEN post-"yes?" listen window survives the
                 // echo hold. It is a promise to the owner ("say it now"),
@@ -264,7 +272,32 @@ class AlwaysListenController(
         lastSpeech = speaking
         expireListenWindow()
         if (wake != null && mode == ListenMode.WAKE_WORD) {
-            if (end != null) routeWakeSegment(end)
+            if (end != null) {
+                routeWakeSegment(end)
+                return
+            }
+            // A7g: armed and the speaker never pauses (video/TV speech) —
+            // the VAD's silence rule would run the segment to its 30 s
+            // ceiling (device log: 28 s of video captured behind one fire).
+            // Cut at the cap, send what is there, let the ASR name check
+            // decide in the session.
+            if (armed && armedCapFrames >= 0 && segmenter.speaking()) {
+                armedCapFrames -= 1
+                if (armedCapFrames <= 0) {
+                    armedCapFrames = -1
+                    val cut = segmenter.forceClose()
+                    if (cut != null) {
+                        Diag.event(
+                            "wake",
+                            "capture cap %.1fs reached — cut and sent (%.2fs voiced)"
+                                .format(wakeMaxCaptureMs / 1000.0, cut.voicedSeconds),
+                        )
+                        routeWakeSegment(cut)
+                    } else {
+                        armed = false
+                    }
+                }
+            }
             return
         }
         if (end == null) return
@@ -283,6 +316,7 @@ class AlwaysListenController(
         when {
             armed -> {
                 armed = false
+                armedCapFrames = -1            // A7g: cap served (or disarmed)
                 lastDroppedEnd = null
                 if (end.audio == null) {
                     Log.i(TAG, "wake armed, only %.2fs voiced — nothing followed"
@@ -347,10 +381,13 @@ class AlwaysListenController(
         callback.onWake(personaId, score)
         if (segmenter.speaking()) {
             armed = true
+            armedCapFrames = Vad.frameCount(wakeMaxCaptureMs.toDouble())  // A7g
             listenUntilMs = 0
             lastDroppedEnd = null
-            Log.i(TAG, "wake: capture armed through VAD end")
-            Diag.event("wake", "fire persona=$personaId score=%.2f — armed through VAD end".format(score))
+            Log.i(TAG, "wake: capture armed through VAD end (cap %.0fs)"
+                .format(wakeMaxCaptureMs / 1000.0))
+            Diag.event("wake", "fire persona=$personaId score=%.2f — armed through VAD end, "
+                .format(score) + "cap %.0fs".format(wakeMaxCaptureMs / 1000.0))
         } else {
             val dropped = lastDroppedEnd
             val late = dropped != null && clock() - lastDroppedAtMs <= LATE_FIRE_REPLAY_MS
@@ -432,5 +469,10 @@ class AlwaysListenController(
          *  window after an accepted reply is the Settings knob
          *  followUpSeconds, a different thing). */
         const val WAKE_LISTEN_WINDOW_MS = 6_000L
+
+        /** A7g: max speech captured after a wake fire (owner log: 28 s of
+         *  video speech rode one fire to ASR). Continuous speech is cut and
+         *  sent at this length; the session's name check decides. */
+        const val WAKE_MAX_CAPTURE_MS = 12_000L
     }
 }

@@ -272,6 +272,42 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
     sequence), `WakeDetectorTest` (single-frame peak fires, patience/refractory/warm-up
     suppression reasons + rate limit).
 
+- **ASR-verified wake + capture cap (A7g, landed 2026-12-01):** owner: watched a YouTube video
+  on the PC speakers and Jahoda answered **twice** — the log showed `[wake] fire` →
+  `turn accepted … name not required` on transcripts that were pure video speech (no name), one
+  clip carrying **28 s** of continuous video audio (the armed capture rode the VAD silence rule
+  to the segmenter's 30 s ceiling); she even stored false "facts". Head scores alone cannot tell
+  "Hey Jahoda" from TV talk — only the words can. Fixes:
+  - **Second-stage verification (the fire is a hypothesis, the transcript is the proof):**
+    `KioskSession.runWakeTurn` only trusts a `wake` clip when its OWN ASR transcript addresses
+    the fired persona — `NameGate.wakeNameMatches(transcript, names)` = the existing fuzzy
+    `mentions` over name/keywords/aliases, plus a deliberately tiny `NameGate.ASR_MISHEARINGS`
+    table (currently `jahoda → yehoda/yehuda/jehuda`, spellings that sit BELOW the fuzzy floor;
+    `yahoda`/`johoda`/`jehoda`/`"ya hoda"` already pass fuzzy). The table is wake-only: a stray
+    "yehuda" in ordinary talk still cannot open the text gate. No name → the turn dies
+    **silently** (no "yes?", no chat, no bubble): `[wake] rejected: name not in transcript
+    (chars=N, score=S)`. The post-"yes?" `wake_follow` keeps "name not required" — the wake that
+    opened it was already verified; late-fire replay clips are `wake` and pass the same check.
+    Empty `names` (no roster loaded) accepts — the app must never swallow audio blind.
+  - **`WAKE_MAX_CAPTURE_MS = 12_000`:** the armed capture is cut after 12 s of speech even when
+    the VAD never closes (`VadEngine.forceClose`, no overhang dropped), logged `capture cap
+    12.0s reached — cut and sent`; the name check then decides. The fired persona + score are
+    tracked through the window (`WakeWindow.noteFire` → `WakeSummary.firePersona/fireScore`) so
+    the session knows WHO the transcript must name.
+  - **Accepted/rejected clips for retraining:** when "Save wake attempts for tuning" is ON, a
+    window that CONTAINED a fire is parked in `listen/WakeClipTagger` (bounded: 4 pending,
+    60 s expiry, verdict-free parks never touch disk) until the session's verdict, then stored
+    into the same ring tagged `_accepted` / `_rejected` (hard negatives) — tag appended AFTER
+    the timestamp prefix so name-sort pruning stays correct. Unfired windows store untagged
+    exactly as before (A7e).
+  - Tests: `NameGateTest` accept/reject transcript table (video-like sentences reject;
+    "Hey Jahoda.", "Hey Yahoda, …", mishearing-table spellings accept), `WakeCaptureTest`
+    (12 s cap cuts exactly once, normal clips untouched), `WakeClipTaggerTest` (park → tagged
+    save, switch-off never writes, expiry drops silently), `WakeEndToEndTest` (name-verified
+    wake chats; video-speech fire rejected silently with the reject line + rejected verdict;
+    phrase-only wake still asks "yes?"), `WakeWindowTest` (fire rides the summary, tagged
+    names keep the timestamp prefix).
+
 ### Kiosk / lock screen
 
 - `KioskActivity` declares `MAIN` + `HOME` + `DEFAULT` (it can be chosen as the home app), and

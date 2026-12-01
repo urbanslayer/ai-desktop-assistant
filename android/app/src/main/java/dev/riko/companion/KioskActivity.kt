@@ -670,12 +670,23 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             // (Settings > Voice, default OFF) and local-only — never uploaded.
             val window = WakeWindow(loaded.map { it.personaId }, detector::thresholdFor)
             val clipDir = java.io.File(filesDir, "diag/wake")
+            // A7g: a window that CONTAINED a head fire is parked until the
+            // session's ASR-name verdict, then stored tagged accepted/rejected
+            // (hard negatives for retraining). Unfired windows store untagged.
+            wakeClipTagger = dev.riko.companion.listen.WakeClipTagger(
+                dev.riko.companion.listen.WakeClipStore(clipDir),
+                saveEnabled = { Riko.settings.wakeSaveClips },
+            )
             window.onClose = { summary, pcm ->
                 dev.riko.companion.core.Diag.event("wake", summary.line())
                 if (Riko.settings.wakeSaveClips && pcm.isNotEmpty()) {
-                    val f = WakeClipStore(clipDir)
-                        .save(pcm, summary, System.currentTimeMillis())
-                    if (f == null) android.util.Log.w("Riko", "wake clip save failed")
+                    if (summary.firePersona != null) {
+                        wakeClipTagger?.onFireWindow(summary, pcm)
+                    } else {
+                        val f = WakeClipStore(clipDir)
+                            .save(pcm, summary, System.currentTimeMillis())
+                        if (f == null) android.util.Log.w("Riko", "wake clip save failed")
+                    }
                 }
             }
             createWakePipeline(front, loaded, detector, window = window)
@@ -722,9 +733,10 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
         override fun onWake(personaId: String, score: Float) {
             // A7 (reader thread): a persona's head fired — switch if needed;
-            // the armed capture runs inside the controller. UX1 latency: the
-            // request follows the wake in a breath — prewarm now.
-            binding.root.post { session.onWakeAddressed(personaId); session.prewarm("wake") }
+            // the armed capture runs inside the controller. A7g: the session
+            // records persona + score for the second-stage name check.
+            // UX1 latency: the request follows the wake in a breath — prewarm now.
+            binding.root.post { session.onWakeAddressed(personaId, score); session.prewarm("wake") }
         }
 
         override fun onWakeNothing(personaId: String) {
@@ -734,6 +746,17 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     /** A7: session asks for the "yes?" response (phrase, nothing after). */
     override fun onYesPrompt() = showYesPrompt()
+
+    /**
+     * A7g: the session verdicted a wake fire (ASR transcript names her or
+     * not) — the parked wake window becomes a tagged WAV in the tuning ring.
+     */
+    override fun onWakeVerdict(personaId: String, accepted: Boolean) {
+        wakeClipTagger?.onVerdict(personaId, accepted)
+    }
+
+    /** A7g: parked fire windows between window-close and session verdict. */
+    private var wakeClipTagger: dev.riko.companion.listen.WakeClipTagger? = null
 
     private var wakeChime: android.media.MediaPlayer? = null
 

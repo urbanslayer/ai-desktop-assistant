@@ -389,6 +389,7 @@ class OwwScorer(
         // score>=0.3 lines, which missed every sub-0.3 real-life attempt.
         window?.chunk(results)
         val fired = detector.update(results)
+        if (fired != null) window?.noteFire(fired, results.getValue(fired))  // A7g tag
         val ms = (System.nanoTime() - t0) / 1e6
         chunks += 1
         if (ms > CHUNK_BUDGET_MS) lateChunks += 1

@@ -34,6 +34,9 @@ class WakeWindow(
     private val maxScores = HashMap<String, Float>()
     private val pcm = ArrayList<ShortArray>()
     private var pcmSamples = 0
+    // A7g: the head fire INSIDE this window (persona + winning score), if any
+    private var firePersona: String? = null
+    private var fireScore = 0f
 
     /** fired on the worker thread when a window closes (diag line + clip) */
     var onClose: ((WakeSummary, ShortArray) -> Unit)? = null
@@ -46,6 +49,8 @@ class WakeWindow(
         maxScores.clear()
         pcm.clear()
         pcmSamples = 0
+        firePersona = null
+        fireScore = 0f
         catchUp.forEach { append(it) }
     }
 
@@ -69,6 +74,20 @@ class WakeWindow(
         open = false
         pcm.clear()
         pcmSamples = 0
+        firePersona = null
+        fireScore = 0f
+    }
+
+    /**
+     * A7g: [OwwScorer] reports the head fire that happened inside this open
+     * window (worker thread — same owner as the window). The tag rides the
+     * summary so the clip store can park the audio until the session's
+     * ASR-name verdict decides `accepted` / `rejected`.
+     */
+    fun noteFire(personaId: String, score: Float) {
+        if (!open) return
+        firePersona = personaId
+        fireScore = score
     }
 
     /**
@@ -84,6 +103,8 @@ class WakeWindow(
             entries = headPersonaIds.map {
                 WakeSummary.Entry(it, maxScores[it] ?: 0f, thresholdOf(it))
             },
+            firePersona = firePersona,
+            fireScore = fireScore,
         )
         val out = ShortArray(pcmSamples)
         var off = 0
@@ -105,6 +126,10 @@ data class WakeSummary(
     val durationMs: Long,
     val scoredChunks: Int,
     val entries: List<Entry>,
+    /** A7g: persona whose head fired inside this window (null = no fire) */
+    val firePersona: String? = null,
+    /** A7g: the winning score of that fire */
+    val fireScore: Float = 0f,
 ) {
     data class Entry(val personaId: String, val maxScore: Float, val threshold: Float)
 
