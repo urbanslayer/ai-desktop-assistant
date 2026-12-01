@@ -59,6 +59,15 @@ object TidalHandoff {
         /** Best-effort start on the active session; true when a route fired. */
         fun startPlayback(): Boolean
 
+        /**
+         * Last resort for the opened-but-idle case (device evidence 2026-12-01:
+         * after a VIEW hand-off TIDAL shows the item with PlaybackState NONE,
+         * and neither transport play() nor a dispatched media key starts it —
+         * only MEDIA_PLAY_FROM_SEARCH, which the app also declares, queues
+         * and plays). True when the intent was accepted.
+         */
+        fun playFromSearch(query: String): Boolean
+
         /** Bring Riko's own UI back to the front (the Show stays on Riko). */
         fun bringRikoFront()
     }
@@ -119,7 +128,13 @@ object TidalHandoff {
         }
         host.sleep(OPEN_SETTLE_MS)
         // TIDAL usually opens the item WITHOUT auto-playing; only then nudge.
-        if (!host.isPlaying()) host.startPlayback()
+        var query = title.ifBlank { "" }
+        if (query.isNotEmpty() && artist.isNotBlank()) query = "$query $artist"
+        if (!host.isPlaying()) {
+            host.startPlayback()
+            host.sleep(600L)
+            if (!host.isPlaying() && query.isNotEmpty()) host.playFromSearch(query)
+        }
         host.sleep(PLAY_SETTLE_MS)
         host.bringRikoFront()
         var waited = 0L
@@ -142,6 +157,19 @@ object TidalHandoff {
 
     /** The device seams: real intents, real sleeps, real media sessions. */
     class DeviceHost(private val context: Context) : Host {
+        override fun playFromSearch(query: String): Boolean = try {
+            // TIDAL 2.220.1 declares android.media.action.MEDIA_PLAY_FROM_SEARCH
+            context.startActivity(
+                Intent("android.media.action.MEDIA_PLAY_FROM_SEARCH")
+                    .setPackage(TIDAL_PACKAGE)
+                    .putExtra("android.intent.extra.MEDIA_SEARCH", query)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        } catch (e: Exception) {
+            false
+        }
+
         override fun open(url: String): Boolean = try {
             context.startActivity(buildViewIntent(url))
             true

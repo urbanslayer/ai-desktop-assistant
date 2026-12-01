@@ -21,9 +21,11 @@ class TidalHandoffTest {
         var playingAfterStart: Boolean = true,
         var alreadyPlaying: Boolean = false,
         var startWorks: Boolean = true,
+        var searchWorks: Boolean = true,
     ) : TidalHandoff.Host {
         val opened = mutableListOf<String>()
         val sleeps = mutableListOf<Long>()
+        val searches = mutableListOf<String>()
         var rikoBrought = 0
         var starts = 0
         private var playing = alreadyPlaying
@@ -43,6 +45,12 @@ class TidalHandoffTest {
             starts++
             if (startWorks) playing = playingAfterStart
             return startWorks
+        }
+
+        override fun playFromSearch(query: String): Boolean {
+            searches += query
+            if (searchWorks) playing = playingAfterStart
+            return searchWorks
         }
 
         override fun bringRikoFront() {
@@ -118,6 +126,7 @@ class TidalHandoffTest {
         val h = FakeHost(setOf("https://tidal.com/browse/album/9"), alreadyPlaying = false)
         val r = TidalHandoff.play(args(kind = "album", id = "9", url = "https://tidal.com/album/9"), h)
         assertEquals(1, h.starts)
+        assertTrue("nudge worked: no search needed", h.searches.isEmpty())
         assertEquals("Playing Wind of Change — Scorpions", r.getString("line"))
         assertTrue(h.rikoBrought > 0)
     }
@@ -128,6 +137,7 @@ class TidalHandoffTest {
             setOf("https://tidal.com/browse/track/42"),
             playingAfterStart = false,
             startWorks = false,
+            searchWorks = false,
         )
         val r = TidalHandoff.play(args(artist = ""), h)
         assertTrue(
@@ -137,6 +147,19 @@ class TidalHandoffTest {
         assertEquals("Opened Wind of Change in TIDAL — I could not confirm playback", r.getString("line"))
         assertTrue("still brought Riko back", h.rikoBrought > 0)
         assertTrue("waited the verify budget", h.sleeps.sum() >= TidalHandoff.VERIFY_BUDGET_MS)
+    }
+
+    @Test
+    fun `idle session nudges fail, search route starts it and reports Playing`() {
+        val h = FakeHost(
+            setOf("https://tidal.com/browse/track/42"),
+            playingAfterStart = true,
+            startWorks = false,
+        )
+        val r = TidalHandoff.play(args(), h)
+        assertEquals(1, h.starts)
+        assertEquals(listOf("Wind of Change Scorpions"), h.searches)
+        assertEquals("Playing Wind of Change — Scorpions", r.getString("line"))
     }
 
     @Test
