@@ -1,5 +1,6 @@
 package dev.riko.companion.media
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -7,9 +8,15 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import dev.riko.companion.KioskActivity
+import dev.riko.companion.Riko
+import dev.riko.companion.kiosk.KioskPresentReceiver
+import dev.riko.companion.kiosk.KioskRecovery
+import dev.riko.companion.music.MemWatch
 import dev.riko.companion.pages.dashboard.LocalMedia
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -28,8 +35,67 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class MediaWatch : NotificationListenerService() {
 
+    /** MEM1 watchdog: one scheduled poll for reaper + reclaim while granted. */
+    private var watchdog: java.util.concurrent.ScheduledFuture<*>? = null
+
+    /** MEM1: runtime USER_PRESENT receiver (manifest variant is banned in bg). */
+    private var unlockReceiver: BroadcastReceiver? = null
+
     override fun onListenerConnected() {
         refresh(applicationContext, force = true)
+        if (unlockReceiver == null) {
+            unlockReceiver = KioskPresentReceiver()
+            runCatching {
+                androidx.core.content.ContextCompat.registerReceiver(
+                    applicationContext, unlockReceiver!!,
+                    android.content.IntentFilter(Intent.ACTION_USER_PRESENT),
+                    androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            }
+        }
+        // MEM1: the system rebinds this service within ~1 min after a
+        // low-memory kill and restarts the process for it (measured on the
+        // Show: am_proc_start "for service MediaWatch", ~20 s). From that
+        // restarted process a DIRECT activity start is dropped
+        // (BOUND_FOREGROUND_SERVICE is not an exemption on this ROM) —
+        // KioskRecovery therefore resumes the HOME task (Riko is the
+        // default HOME app) when nothing is playing.
+        if (!KioskActivity.resumedTop &&
+            Riko.settings.kioskRecoveryOn &&
+            SystemClock.elapsedRealtime() - PROCESS_STARTED_AT < RECONNECT_WINDOW_MS &&
+            !isPlayingNow(applicationContext)
+        ) {
+            KioskRecovery.bringToFront(applicationContext, "listener-reconnect", needsExemption = false)
+        }
+        watchdog?.cancel(false)
+        watchdog = watchThread.scheduleWithFixedDelay(
+            { tick(applicationContext) },
+            WATCH_TICK_MS, WATCH_TICK_MS, java.util.concurrent.TimeUnit.MILLISECONDS,
+        )
+    }
+
+    override fun onListenerDisconnected() {
+        watchdog?.cancel(false)
+        watchdog = null
+        unlockReceiver?.let { runCatching { unregisterReceiver(it) } }
+        unlockReceiver = null
+    }
+
+    /**
+     * MEM1 periodic pass (watchdog thread): observe every media session for
+     * the idle-player reaper (Settings > Music, default ON) and let the
+     * reclaim policy raise the kiosk when a silent player owns the screen.
+     */
+    private fun tick(ctx: Context) = runCatching {
+        val states = sessionStates(ctx)
+        MemWatch.observe(states)
+        MemWatch.evaluate(ctx, rikoInFront = KioskActivity.resumedTop, force = false)
+        if (Riko.settings.kioskRecoveryOn) {
+            MemWatch.noteSessions(states)
+            if (MemWatch.reclaimDue(KioskActivity.resumedTop)) {
+                KioskRecovery.bringToFront(ctx, "idle-player-watchdog", needsExemption = true)
+            }
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -163,6 +229,47 @@ class MediaWatch : NotificationListenerService() {
          *  T2 verifies TIDAL playback after the hand-off). */
         fun isPlayingNow(context: Context): Boolean =
             refreshNow(context)?.playing == true
+
+        /** Fresh per-package answer for the idle reaper (never kills these). */
+        fun isPlayingNow(context: Context, packageName: String): Boolean =
+            sessionStates(context)[packageName] == true
+
+        /**
+         * MEM1: every media session on the device as pkg → playing, Riko's
+         * own package excluded. Empty without the notification-listener grant
+         * (SecurityException) or without sessions.
+         */
+        fun sessionStates(context: Context): Map<String, Boolean> {
+            val mgr = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+                ?: return emptyMap()
+            val name = ComponentName(context, MediaWatch::class.java)
+            val controllers: List<MediaController> = try {
+                mgr.getActiveSessions(name)
+            } catch (e: Exception) {
+                emptyList()
+            }
+            val out = LinkedHashMap<String, Boolean>()
+            for (c in controllers) {
+                val pkg = c.packageName ?: continue
+                if (pkg == context.packageName) continue
+                val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
+                out[pkg] = (out[pkg] == true) || playing
+            }
+            return out
+        }
+
+        // ── MEM1 watchdog plumbing ─────────────────────────────
+        /** Process lifetime anchor: a listener reconnect right after a start
+         *  means the SYSTEM restarted this process (e.g. after an lmkd kill). */
+        private val PROCESS_STARTED_AT = SystemClock.elapsedRealtime()
+        private const val RECONNECT_WINDOW_MS = 5 * 60_000L
+        private const val WATCH_TICK_MS = 15_000L
+
+        private val watchThread by lazy {
+            Executors.newSingleThreadScheduledExecutor {
+                Thread(it, "RikoMemWatch").apply { isDaemon = true }
+            }
+        }
 
         /**
          * Start playback on the active session WITHOUT ever pausing it

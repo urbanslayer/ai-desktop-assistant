@@ -114,6 +114,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        live = this   // MEM1: process-wide seam (debug injector, reclaim gate)
         dev.riko.companion.core.Diag.event(
             "app",
             "start mode=${Riko.settings.listenMode} avatar=${Riko.settings.avatarSide} " +
@@ -161,6 +162,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     override fun onStart() {
         super.onStart()
+        resumedTop = true   // MEM1: reclaim gate — Riko is the front screen
         applyLockScreenFlags()
         // UI2: re-assert our orientation every time the kiosk comes back
         // (also picks up a Settings > Kiosk change made while we were away).
@@ -181,6 +183,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     override fun onStop() {
         super.onStop()
+        resumedTop = false  // MEM1: something else owns the screen now
         micRevive.onBackgrounded()   // T2: our AudioRecord may freeze at zeros
         // A4 memory rule: hidden ≠ decodes (docs/ANDROID.md "Photo frame").
         FrameController.frameVisible = false
@@ -195,6 +198,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     override fun onDestroy() {
         presenceHandler.removeCallbacks(presenceTicker)
         presence = null
+        if (live === this) live = null
         session.stop()
         listen?.stop()
         listen = null
@@ -795,10 +799,14 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         }
 
         override fun onWake(personaId: String, score: Float) {
-            // A7 (reader thread): a persona's head fired — switch if needed;
-            // the armed capture runs inside the controller. A7g: the session
-            // records persona + score for the second-stage name check.
-            // UX1 latency: the request follows the wake in a breath — prewarm now.
+            // A7 (reader thread): a persona's head fired. MEM1: the session
+            // only RECORDS the fire here (persona + score for the A7g name
+            // check) — no persona switch, no avatar reload, no controller
+            // rebuild, no prewarm of another persona — until the ASR
+            // transcript verified the name; KioskSession switches only after
+            // acceptance. The armed capture runs inside the controller.
+            // UX1 latency: the request follows the wake in a breath — prewarm
+            // the CURRENT persona (fire and forget, never a different one).
             binding.root.post { session.onWakeAddressed(personaId, score); session.prewarm("wake") }
         }
 
@@ -1244,5 +1252,32 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     companion object {
         private const val REQ_MIC = 41
         private const val REQ_CAMERA = 42
+
+        /**
+         * MEM1: live kiosk shell for process-wide helpers (the debug wake
+         * injector, media watchdog reclaim decisions). Set in onCreate,
+         * cleared in onDestroy — a singleTask kiosk, one instance at a time.
+         */
+        @Volatile
+        var live: KioskActivity? = null
+
+        /** True while the kiosk UI is resumed (in front, interactive). */
+        @Volatile
+        var resumedTop = false
+            internal set
+    }
+
+    /**
+     * MEM1 debug entry (debug builds only — see src/debug's DebugWakeReceiver):
+     * replay a wake fire, optionally with a synthetic transcript so the A7g
+     * verdict path (accept → persona switch, reject → log only) can be
+     * exercised on device while PSS is sampled. No audio, no ASR call.
+     */
+    fun debugInjectWake(personaId: String, transcript: String?) {
+        runOnUiThread {
+            session.onWakeAddressed(personaId, 0.90f)
+            session.prewarm("wake")
+            if (transcript != null) session.debugWakeVerdict(transcript)
+        }
     }
 }

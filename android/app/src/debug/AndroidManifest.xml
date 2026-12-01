@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MEM1: DEBUG-BUILD-ONLY receiver that injects a synthetic wake fire
+     (plus an optional synthetic transcript for the A7g verdict) so PSS can
+     be sampled around the wake/turn path on device without playing audio:
+
+       adb shell am broadcast -n dev.riko.companion/dev.riko.companion.debug.DebugWakeReceiver
+         -e persona nicole -e transcript "television chatter" -ez allow_turn true
+
+     (no transcript = fire only; adb spells the boolean extra as the double
+     dash form of "ez"). The receiver class lives in src/debug, so
+     release builds contain neither.
+
+     MEM1 SECURITY (owner: the debug build is the Show's daily app): the
+     receiver stays exported so `adb shell am broadcast` reaches it, but
+     android:permission=DUMP (signature|privileged|development) means only
+     adb shell / the system may broadcast into it — a TIDAL/Spotify/Aurora
+     install can no longer fake a wake or push a transcript into Home
+     Assistant control. Defence in depth inside the class: a transcript is
+     dropped unless the boolean extra allow_turn=true is set, and even then
+     the injected transcript only runs the A7g verdict (accept/reject +
+     persona switch) — the debug seam never starts a hub chat turn. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".debug.DebugWakeReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="dev.riko.companion.DEBUG_WAKE" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

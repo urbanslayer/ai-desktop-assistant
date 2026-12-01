@@ -23,6 +23,22 @@
         android:persistent="false"
         android:title="@string/pref_device_owner_title" />
 
+    <!-- MEM1: bring the kiosk back after a system kill / a silent player
+         that kept the screen (see kiosk.KioskRecovery). -->
+    <SwitchPreference
+        android:key="kiosk_recovery_on"
+        android:persistent="false"
+        android:title="@string/pref_kiosk_recovery_title"
+        android:summary="@string/pref_kiosk_recovery_summary" />
+
+    <!-- MEM1: status of "Display over other apps" + the button that opens
+         the system screen for it. The periodic recovery attempt needs it on
+         this ROM; the listener-reconnect and screen-unlock paths do not. -->
+    <Preference
+        android:key="overlay_status"
+        android:persistent="false"
+        android:title="@string/pref_overlay_title" />
+
     <SwitchPreference
         android:key="lockdown"
         android:persistent="false"

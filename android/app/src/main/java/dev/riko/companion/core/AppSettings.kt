@@ -172,6 +172,26 @@ class AppSettings(private val store: KeyValueStore) {
             KEY_MUSIC_DEFAULT,
             if (v == MUSIC_TIDAL || v == MUSIC_SPOTIFY) v else "",
         )
+    /**
+     * MEM1 (Settings > Music "Close idle music apps", default ON): Riko
+     * evicts any music app whose MediaSession it has seen sitting NOT
+     * playing for 10 min while Riko is in front, and immediately on a
+     * memory-pressure trim (see music.IdlePlayerReaper). Never kills a
+     * playing one.
+     */
+    var musicCloseIdle: Boolean
+        get() = store.getBoolean(KEY_MUSIC_CLOSE_IDLE, true)
+        set(v) = store.putBoolean(KEY_MUSIC_CLOSE_IDLE, v)
+
+    /**
+     * MEM1 (Settings > Kiosk): after a system kill / a stranded player UI,
+     * Riko tries to bring itself back to the front (listener reconnect,
+     * USER_PRESENT, and — with "Display over other apps" granted — the
+     * idle-player watchdog). Default ON; off = never start from background.
+     */
+    var kioskRecoveryOn: Boolean
+        get() = store.getBoolean(KEY_KIOSK_RECOVERY, true)
+        set(v) = store.putBoolean(KEY_KIOSK_RECOVERY, v)
 
     // ── Identity ────────────────────────────────────────────
     /** Stable registration id, `android-<8 hex>`, minted on first start. */
@@ -217,6 +237,8 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_PRESENCE_DEBUG = "presence_debug_line"
         const val KEY_PRESENCE_LAST_GREET = "presence_last_greeting_ms"
         const val KEY_MUSIC_DEFAULT = "music_default"
+        const val KEY_MUSIC_CLOSE_IDLE = "music_close_idle"
+        const val KEY_KIOSK_RECOVERY = "kiosk_recovery_on"
         const val KEY_DASHBOARD_PAGES = "dashboard_pages"
         const val KEY_DASHBOARD_TILES = "dashboard_tile_pages"
         const val KEY_DASHBOARD_REFRESH = "dashboard_refresh_seconds"

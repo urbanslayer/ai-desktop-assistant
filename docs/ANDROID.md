@@ -688,6 +688,64 @@ Two layers, each with the least code that does its job:
     entitlements.read playback search.read. Redirect URI must be registered EXACTLY — the hub uses
     `http://127.0.0.1:8912/callback` (paste-back fallback, like Spotify's 8911 flow).
 
+### MEM1: the 12:55Z low-memory kill (owner incident 2026-12-01)
+
+> `12:55:03` a TV-voice false fire scored 0.54 on the nicole head while Jahoda was active. The old
+> `onWakeAddressed` switched persona **before** the A7g ASR-name verdict could reject it (it rejected
+> at `12:55:04.848`, "name not in transcript") — the switch paid an avatar reload + listen-controller
+> rebuild (fresh ORT sessions; the old controller's were never released — the killed process carried
+> two generations) + a prewarm round-trip. `12:55:08.314` lmkd killed idle TIDAL (oom_adj 200, swap
+> 39% and thrashing), `12:55:09.561` it killed **Riko itself** (oom_adj 0, TOP — "min watermark is
+> breached even after kill"), and `12:55:10.633` restarted the next task in the stack: **TIDAL's
+> portrait phone UI took the Show**. TIDAL sat there not playing (PlaybackState NONE) with its
+> MusicService foreground notification holding ~135 MB PSS after its restart; Riko normally runs
+> ~340–400 MB total PSS, camerahalserver ~110 MB, device 1 GB RAM.
+
+Four fixes, all on `android/mem1`:
+
+- **Wake side effects only after verification.** `onWakeAddressed` now only records fired
+  persona+score (zero allocation). Persona switch moved into `runWakeTurn` **after**
+  `NameGate.wakeNameMatches` accepts the transcript; rejected fires produce only the diag line —
+  no chips, no `POST /api/active`, no avatar reload, no controller rebuild, no prewarm of another
+  persona (`prewarm("wake")` warms the *current* persona). Tests: `WakeSideEffectTest` (replays the
+  incident against MockWebServer), `MemTeardownTest`.
+- **Native teardown.** `FrameScorer`/`WakeFeed` gained `close()`; `AlwaysListenController.stop()`
+  (terminal) closes the wake front-end + VAD scorer exactly once, releasing their ONNX Runtime
+  sessions (the shared `OrtEnvironment` singleton stays open). Previously every controller rebuild
+  leaked a full model set.
+- **Idle music apps get closed** (Settings > Music "Close idle music apps", default ON):
+  `music.IdlePlayerReaper` + `music.MemWatch`, fed by a 15 s MediaWatch watchdog over all media
+  sessions: a package Riko saw sitting NOT playing for 10 min while Riko is in front, or any
+  not-playing one the moment `onTrimMemory(RUNNING_LOW/CRITICAL)` fires, is evicted with
+  `ActivityManager.killBackgroundProcesses(pkg)` (`KILL_BACKGROUND_PROCESSES`, normal permission) —
+  log `[mem] stopped idle <pkg> (idle Xm)`. A fresh per-package PLAYING recheck right before the
+  kill means a playing app is never touched; a PLAYING sighting re-arms the timer.
+- **The screen comes back to Riko.** `kiosk.KioskRecovery` raises the kiosk from three triggers, all
+  behind Settings > Kiosk "Return to Riko after a system kill" (default ON): (a) MediaWatch
+  `onListenerConnected` — measured: the system restarts the process for the listener rebind ~20 s
+  after a kill (`am_proc_start … for service MediaWatch`), so Riko is alive again without any
+  permission; (b) a RUNTIME `ACTION_USER_PRESENT` receiver inside MediaWatch — measured: the MANIFEST
+  variant is never delivered while the app is in background on this ROM (`BroadcastQueue: Background
+  execution not allowed`), runtime registrations are exempt from that ban; (c) the 15 s reclaim check
+  (`kiosk.KioskReclaimPolicy`: a seen session, Riko not in front, no hand-off within 45 s, silence
+  ≥ 30 s or playback never seen, ≤ 1 attempt/min). **Measured on the Show without the overlay: every
+  app-initiated start — the direct `KioskActivity` start AND the HOME intent (Riko is the default
+  launcher; the HOME *button* is exempt only because system_server itself resumes home) — is dropped:
+  `Background activity start [callingUidProcState: BOUND_FOREGROUND_SERVICE; isBgStartWhitelisted:
+  false]`. So on this ROM "Display over other apps" IS the requirement for the screen part (the
+  process restart and the mic recovery need nothing). The code gates the timer-driven attempt on
+  `Settings.canDrawOverlays()`; with the grant every trigger works, including raising the kiosk over
+  a silent TIDAL. The Settings > Kiosk row shows the status and opens the system screen — the owner
+  grants it there himself, Riko never does. `SYSTEM_ALERT_WINDOW` is only declared so that toggle
+  exists.
+- TIDAL's own portrait phone layout: nothing Riko can do (UI2 keeps *Riko* landscape); recovery just
+  gets the kiosk back over it.
+
+Debug-only PSS seam (debug builds, `src/debug`): `adb shell am broadcast -n
+dev.riko.companion/dev.riko.companion.debug.DebugWakeReceiver -e persona <id> [-e transcript "..."]`
+injects a fire (+ the A7g transcript) so PSS can be sampled around the wake/turn path without
+playing audio.
+
 ### Later rounds
 
 - A7 openWakeWord (above). A8 embedded Tailscale (BACKLOG Planned 1, needs the owner's tailnet answers)
@@ -706,6 +764,7 @@ Two layers, each with the least code that does its job:
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | done 2026-11-29 on branch `android/a6` (swipeable dashboard pages, 1–3, Settings picks tile page + refresh 5–600 s; now playing prefers the local MediaWatch session over the hub Spotify snapshot with controls routed per layer; HA tiles via the W1 pinned proxy with pin-hint and offline wording; her clips duck via `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`; owner still needs the one-time listener grant in Settings > Dashboard; device-verified on the Show — pages swipe/scroll, clock ticks, pin hint shown, PSS ~378 MB with avatar + presence, no lmkd hits) |
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
+| MEM1 | Android: memory round after the 12:55Z lmkd kill (wake side effects only after A7g verify, ORT teardown, idle music-app eviction, kiosk recovery — see "MEM1" section) | done 2026-12-01 on branch `android/mem1` (device: rejected fire PSS flat 201 MB vs the old fire→avatar-reload spike; `stopped idle com.aspiro.tidal` kill via `killBackgroundProcesses` verified, TIDAL 135→51 MB and oom_adj 200→700; recovery: process restart via MediaWatch rebind works permission-free, app-initiated activity start needs "Display over other apps" on this ROM — gated on `canDrawOverlays()`, owner decides in Settings > Kiosk) |
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
 | A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd). **A7c fixes it (2026-11-29):** VAD-gated front end (arm 0.2 / 1.5 s hang / 1.31 s ring catch-up) + scoring on a dedicated `riko-oww` worker; measured mic thread 14.8% + worker 0.05% in a quiet room (4 heads incl. asuka@0.50 now shipped), gated-vs-ungated parity |Δ|=0.0000, quantized front-end variants rejected on parity |**CPU target met** |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |

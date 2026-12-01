@@ -115,6 +115,13 @@
     <string name="pref_pin_summary_set">PIN set (type a new one to change, blank to clear)</string>
     <string name="pref_pin_summary_unset">Not set — Settings opens without asking</string>
     <string name="pref_android_settings_title">Open Android settings</string>
+    <!-- MEM1: kiosk recovery after a low-memory kill -->
+    <string name="pref_kiosk_recovery_title">Return to Riko after a system kill</string>
+    <string name="pref_kiosk_recovery_summary">When the system kills Riko under memory pressure (or a silent music app kept the screen), bring the kiosk back: on screen unlock and when the system restarts Riko. The timed check additionally needs the permission below.</string>
+    <string name="pref_overlay_title">Display over other apps</string>
+    <string name="overlay_granted">granted — Riko may also reclaim the screen on its timed check</string>
+    <string name="overlay_not_granted">not granted — Riko returns on screen unlock / system restart only. Tap to open the system screen; you may grant it if the Show still gets stuck on a music app.</string>
+    <string name="overlay_screen_unavailable">This Android version has no overlay settings screen.</string>
     <string name="lockdown_started">Locked to Riko. Press the gear + PIN to get out.</string>
     <string name="lockdown_stopped">Lock released.</string>
 
@@ -216,6 +223,9 @@
     <string name="tidal_not_installed">not installed — the TIDAL player tool is not offered</string>
     <string name="pref_music_now_playing_summary">pause / next / volume work from the now-playing tile; play/pause/next also work through Android media keys without any grant</string>
     <string name="chip_tidal_opening">opening TIDAL…</string>
+    <!-- MEM1: idle music app eviction -->
+    <string name="pref_music_close_idle_title">Close idle music apps</string>
+    <string name="pref_music_close_idle_summary">A music app Riko saw (TIDAL, Spotify…) that sat not playing for 10 minutes gets closed while Riko is on screen, and immediately when memory runs low. Never while it is playing.</string>
     <string name="dash_clock">Clock</string>
     <string name="dash_now_playing">Now playing</string>
     <string name="dash_timers">Timers</string>
