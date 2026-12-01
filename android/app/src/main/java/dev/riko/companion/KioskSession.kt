@@ -566,7 +566,11 @@ class KioskSession(private val context: Context, private val ui: Ui) {
      * "name not required": the wake that OPENED it was already verified.
      * Late-fire replay clips arrive as "wake" and pass the same check.
      */
-    private suspend fun runWakeTurn(heard: String, source: String) {
+    private suspend fun runWakeTurn(
+        heard: String,
+        source: String,
+        debugVerdictOnly: Boolean = false,
+    ) {
         val firedId = lastWakePersonaId.ifEmpty { activePersona?.id ?: "" }
         val names = namesForPersona(firedId)
         if (source == "wake" && !NameGate.wakeNameMatches(heard, names)) {
@@ -576,6 +580,9 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     "score=%.2f)".format(lastWakeScore),
             )
             post { ui.onWakeVerdict(firedId, false) }
+            if (debugVerdictOnly) {
+                android.util.Log.i("Riko.debug", "[debug] injected verdict=rejected, chat skipped")
+            }
             return
         }
         // MEM1: the deferred persona switch. The fired head's name was just
@@ -626,6 +633,16 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         if (source == "wake") {
             Diag.event("wake", "turn accepted chars=${stripped.length} name verified")
             post { ui.onWakeVerdict(firedId, true) }
+            if (debugVerdictOnly) {
+                // MEM1 security (owner: debug build is the Show's daily app):
+                // a transcript injected through DebugWakeReceiver may exercise
+                // the A7g verdict + persona switch ONLY — the hub chat turn a
+                // real wake would open here is skipped, so a stray broadcast
+                // can never drive Home Assistant through a fake "turn off the
+                // lights"-style transcript.
+                android.util.Log.i("Riko.debug", "[debug] injected verdict=accepted, chat skipped")
+                return
+            }
         } else {
             Diag.event("wake", "turn accepted chars=${stripped.length} name not required")
         }
@@ -857,10 +874,12 @@ class KioskSession(private val context: Context, private val ui: Ui) {
      * MEM1 debug seam: run the wake-turn A7g verdict for a GIVEN transcript
      * without ASR (the debug-only DebugWakeReceiver injects synthetic fires
      * so PSS can be measured around the fire/verdict path on device without
-     * playing audio). Never called from release code paths.
+     * playing audio). Never called from release code paths. MEM1 security:
+     * runs in verdict-only mode — accept/reject (+ persona switch) then stop;
+     * a debug-injected transcript NEVER opens a hub chat turn.
      */
     fun debugWakeVerdict(heard: String) {
-        io { runWakeTurn(heard, "wake") }
+        io { runWakeTurn(heard, "wake", debugVerdictOnly = true) }
     }
 
     /** Settings "Test connection": hub health + ASR reachability. */
