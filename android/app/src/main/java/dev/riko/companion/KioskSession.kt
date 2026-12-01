@@ -70,6 +70,14 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         /** A7: "yes?" — the wake phrase had nothing after it (bubble+chime). */
         fun onYesPrompt() {}
 
+        /**
+         * A7g: the second-stage ASR-name check verdicted a wake fire for
+         * this persona (true = the transcript names her). The shell parks the
+         * wake window audio and stores it tagged accepted/rejected when
+         * "Save wake attempts for tuning" is on.
+         */
+        fun onWakeVerdict(personaId: String, accepted: Boolean) {}
+
         /** A3: avatar_version of the active persona (drives the pane cache key). */
         fun onPersonaVersion(version: Int) {}
 
@@ -478,18 +486,35 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         sendText(heard, voice = true)
     }
 
-    /** A7: transcript of a wake-armed clip ("wake") or the post-"yes?"
-     *  follow-up ("wake_follow") — addressed by construction. */
+    /**
+     * A7: transcript of a wake-armed clip ("wake") or the post-"yes?"
+     * follow-up ("wake_follow"). A7g: a "wake" fire is only trusted when
+     * the clip's own transcript addresses the fired persona (fuzzy NameGate
+     * match incl. the ASR mishearings) — video speech in the room fires the
+     * head (owner: two false turns, 2026-12-01), and only the words tell it
+     * apart. A fire without the name is dropped silently: no "yes?", no
+     * chat, no bubble. The "wake_follow" after "yes?" keeps
+     * "name not required": the wake that OPENED it was already verified.
+     * Late-fire replay clips arrive as "wake" and pass the same check.
+     */
     private suspend fun runWakeTurn(heard: String, source: String) {
-        val active = activePersona
-        val names = if (active != null) {
-            NameGate.personaNames(
-                active.name, active.keywords, aliasesForActive()[active.id] ?: emptyList(),
+        val firedId = lastWakePersonaId.ifEmpty { activePersona?.id ?: "" }
+        val names = namesForPersona(firedId)
+        if (source == "wake" && !NameGate.wakeNameMatches(heard, names)) {
+            Diag.event(
+                "wake",
+                "rejected: name not in transcript (chars=${heard.length}, " +
+                    "score=%.2f)".format(lastWakeScore),
             )
-        } else personaNames
+            post { ui.onWakeVerdict(firedId, false) }
+            return
+        }
         val stripped = NameGate.stripVocative(heard, names)
         if (TranscriptFilter.emptyReason(stripped) != null) {
             if (source == "wake") {
+                // the name WAS there and nothing after it: a real wake asking
+                // for attention — "yes?" + chime + 6 s listen (docs/ANDROID.md)
+                post { ui.onWakeVerdict(firedId, true) }
                 android.util.Log.i("Riko", "[wake] phrase only — yes? + 6 s listen")
                 Diag.event("wake", "turn: phrase only — yes? + listen window")
                 post { ui.onYesPrompt() }
@@ -504,7 +529,12 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             }
             return
         }
-        Diag.event("wake", "turn accepted chars=${stripped.length} name not required")
+        if (source == "wake") {
+            Diag.event("wake", "turn accepted chars=${stripped.length} name verified")
+            post { ui.onWakeVerdict(firedId, true) }
+        } else {
+            Diag.event("wake", "turn accepted chars=${stripped.length} name not required")
+        }
         gateWindow.restart()
         post { ui.onChip(str(R.string.chip_thinking)) }
         onHeardByUi(stripped)
@@ -515,8 +545,13 @@ class KioskSession(private val context: Context, private val ui: Ui) {
      * A7: the on-device head for this persona fired. If it is NOT the active
      * persona, switch to her first (same rule as the text gate's mention of
      * another persona); the armed clip is submitted independently.
+     * A7g: also remembers WHICH head fired and with what score — the
+     * second-stage ASR-name verification needs both (reject log line, and
+     * the name list of the FIRED persona, not the active one).
      */
-    fun onWakeAddressed(personaId: String) {
+    fun onWakeAddressed(personaId: String, score: Float = 0f) {
+        lastWakePersonaId = personaId
+        lastWakeScore = score
         val active = activePersona
         if (active != null && personaId != active.id && settings.nameGateAnyPersona) {
             android.util.Log.i("Riko", "[wake] addressed $personaId: switching from ${active.id}")
@@ -525,6 +560,22 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                 if (!ok) toast(message)
             }
         }
+    }
+
+    /** A7g: the fire the current wake turn came from (reader thread writes). */
+    @Volatile
+    private var lastWakePersonaId = ""
+
+    @Volatile
+    private var lastWakeScore = 0f
+
+    /** Everything that answers to one persona by id (roster > active > loaded). */
+    private fun namesForPersona(personaId: String): List<String> {
+        val p = allPersonas.firstOrNull { it.id == personaId } ?: activePersona
+            ?: return personaNames
+        return NameGate.personaNames(
+            p.name, p.keywords, aliasesForActive()[p.id] ?: emptyList(),
+        )
     }
 
     /** A7: the follow-up window right now (the controller's composition hook). */

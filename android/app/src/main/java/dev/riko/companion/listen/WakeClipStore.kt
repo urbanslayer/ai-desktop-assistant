@@ -28,10 +28,13 @@ class WakeClipStore(
      * Write one clip WAV; returns the file, or null on any IO failure
      * (diagnostics must never take the pipeline down). Always prunes back to
      * [maxClips] files so the store cannot grow unbounded (≈20 × 80 KB).
+     * A7g: [tag] (`accepted` / `rejected`) is appended to the filename so
+     * fire clips can serve as training positives / hard negatives; the tag
+     * sits AFTER the timestamp prefix, so name-sort pruning stays correct.
      */
-    fun save(pcm: ShortArray, summary: WakeSummary, timestampMs: Long): File? = runCatching {
+    fun save(pcm: ShortArray, summary: WakeSummary, timestampMs: Long, tag: String? = null): File? = runCatching {
         dir.mkdirs()
-        val f = File(dir, nameFor(timestampMs, summary))
+        val f = File(dir, nameFor(timestampMs, summary, tag))
         f.outputStream().use { out ->
             writeWavHeader(out, pcm.size, sampleRate)
             for (s in pcm) {                       // PCM16 little-endian
@@ -61,13 +64,14 @@ class WakeClipStore(
         private fun sanitize(id: String): String =
             id.replace(Regex("[^A-Za-z0-9._-]"), "_").take(24)
 
-        internal fun nameFor(timestampMs: Long, summary: WakeSummary): String {
+        internal fun nameFor(timestampMs: Long, summary: WakeSummary, tag: String? = null): String {
             val scores = if (summary.scoredChunks == 0) "nochunks" else
                 summary.entries.joinToString("_") {
                     // Float.toString is locale-independent (no String.format)
                     "${sanitize(it.personaId)}=${it.maxScore}t${it.threshold}"
                 }
-            val safe = "$PREFIX${NAME_TIME.format(Instant.ofEpochMilli(timestampMs))}_$scores"
+            val safe = "$PREFIX${NAME_TIME.format(Instant.ofEpochMilli(timestampMs))}_$scores" +
+                (tag?.takeIf { it.isNotBlank() }?.let { "_${sanitize(it)}" } ?: "")
             return (if (safe.length > 200) safe.take(200) else safe) + ".wav"
         }
 

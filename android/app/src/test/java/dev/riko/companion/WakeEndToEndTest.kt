@@ -26,13 +26,14 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * A7d session leg of the wake chain (owner: "she wouldn't respond on the
- * wake word setting", and PTT gave no sign of life): a clip that the wake
- * HEAD already accepted (source="wake") must reach ASR and chat WITHOUT
- * the name gate demanding the persona name again — after a wake word the
- * name must NOT be required. Plus the A7d feedback chips: "didn't catch
- * that" for an unheard post-"yes?" follow-up, and the diag log lines the
- * whole turn leaves on disk.
+ * A7d/A7g session leg of the wake chain (owner: "she wouldn't respond on the
+ * wake word setting", PTT gave no sign of life, then PC video fired her
+ * twice): a "wake" clip whose transcript NAMES the fired persona must reach
+ * ASR and chat without the name required again in the sent text; a "wake"
+ * fire whose transcript does not name her is video speech — dropped silently
+ * with a reject line and a `rejected` verdict for the clip store (A7g); the
+ * post-"yes?" "wake_follow" clip stays name-free (the wake that opened it
+ * was verified). Plus the A7d feedback chips and the diag log lines.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(qualifiers = "w960dp-h480dp-land-mdpi")
@@ -53,6 +54,7 @@ class WakeEndToEndTest {
         val busy = mutableListOf<Boolean>()
         val yes = mutableListOf<Unit>()
         val personas = mutableListOf<Pair<String, String>>()
+        val verdicts = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Boolean>>())
         var pane: AvatarPane? = null
 
         override fun onBubble(text: String) {}
@@ -64,6 +66,9 @@ class WakeEndToEndTest {
         override fun onConnection(state: String) {}
         override fun onBusy(busy: Boolean) { this.busy += busy }
         override fun onYesPrompt() { yes += Unit }
+        override fun onWakeVerdict(personaId: String, accepted: Boolean) {
+            verdicts += personaId to accepted
+        }
         override fun avatarPane(): AvatarPane? = pane
     }
 
@@ -213,12 +218,18 @@ class WakeEndToEndTest {
     }
 
     @Test
-    fun `wake clip reaches asr and chat without the name in the text`() {
+    fun `name-verified wake clip reaches asr and chat without the name in the text`() {
         val ui = Ui()
+        asrText = "hey jahoda what time is it"   // real wake: names her (A7g)
         val pane = ScriptedPane().also { ui.pane = it }
         val session = startSession(ui)
         try {
-            session.wakeActive = true   // the wake head fired (mode wake_word)
+            // persona names must be loaded: the second-stage check and
+            // stripVocative both need them (connectOnce -> refreshState)
+            awaitUntil("state refresh (hits=${stateHits.get()})") { stateHits.get() > 0 }
+            Thread.sleep(300)
+            session.onWakeAddressed("jahoda", 0.83f)   // the head fired (mode wake_word)
+            session.wakeActive = true
             session.submitClip(pcm(), source = "wake", voicedSeconds = 1.2, meanProb = 0.9)
             awaitUntil("chat POST (chips=${ui.chips})") { chatBodies.isNotEmpty() }
             main.idle()
@@ -234,7 +245,10 @@ class WakeEndToEndTest {
             // runs and idle once it is over.
             assertTrue("thinking page state expected: ${pane.statuses}",
                 pane.statuses.contains("thinking"))
-            assertEquals("busy must end: ${ui.busy}", listOf(true, false), ui.busy)
+            assertTrue(
+                "busy must end (greeting/prewarm may interleave extra trues): ${ui.busy}",
+                ui.busy.isNotEmpty() && ui.busy.last() == false,
+            )
             // A7d diag log: the whole chain is reconstructable from disk
             val logFile = File(logDir, "riko-events.log")
             awaitLog(logFile, "[chat] end")
@@ -243,10 +257,11 @@ class WakeEndToEndTest {
             assertTrue("asr end missing:\n$text", Regex("""\[asr] end ok ms=\d+ chars=\d+""").containsMatchIn(text))
             assertTrue("chat line missing:\n$text", Regex("""\[chat] start chars=\d+""").containsMatchIn(text))
             assertTrue("chat end missing:\n$text", Regex("""\[chat] end ok ms=\d+""").containsMatchIn(text))
-            assertTrue("wake-accept namegate line missing:\n$text",
-                Regex("""\[namegate]""").containsMatchIn(text) ||
-                    Regex("""\[wake] turn accepted""").containsMatchIn(text))
-            assertTrue("no transcript text may hit the log:\n$text",
+            assertTrue("wake-accept line must carry the name proof:\n$text",
+                Regex("""\[wake] turn accepted chars=\d+ name verified""").containsMatchIn(text))
+            assertEquals("verdict must reach the clip store: ${ui.verdicts}",
+                listOf("jahoda" to true), ui.verdicts)
+            assertTrue("no transcript text may hit the log:\\n$text",
                 !text.contains("what time is it") && !text.contains("senpai"))
         } finally {
             session.stop()
@@ -295,6 +310,66 @@ class WakeEndToEndTest {
             val text = logFile.readText()
             assertTrue("failed asr must log:\n$text",
                 Regex("""\[asr] end fail ms=\d+""").containsMatchIn(text))
+        } finally {
+            session.stop()
+        }
+    }
+
+    // ── A7g: ASR-verified wake — video speech behind a fire dies silently ──
+
+    @Test
+    fun `video speech behind a wake fire is dropped silently and verdicted rejected`() {
+        val ui = Ui()
+        // synthetic video talk: fires the head, names nobody
+        asrText = "so anyway the whole episode was about property taxes"
+        val session = startSession(ui)
+        try {
+            awaitUntil("state refresh (hits=${stateHits.get()})") { stateHits.get() > 0 }
+            Thread.sleep(300)
+            session.onWakeAddressed("jahoda", 0.74f)   // the head fired on room audio
+            session.wakeActive = true
+            session.submitClip(pcm(), source = "wake", voicedSeconds = 1.4, meanProb = 0.9)
+            val logFile = File(logDir, "riko-events.log")
+            awaitUntil("reject line in the diag log") {
+                logFile.exists() && logFile.readText()
+                    .contains("[wake] rejected: name not in transcript")
+            }
+            Thread.sleep(250)
+            main.idle()
+            assertTrue("video speech must not start a chat: $chatBodies", chatBodies.isEmpty())
+            assertTrue("no yes? for a rejected fire: ${ui.yes.size}", ui.yes.isEmpty())
+            assertTrue("no unheard chip either: ${ui.chips}",
+                ui.chips.none { it.contains("didn't catch") })
+            assertTrue("ears must be released: ${ui.busy}",
+                ui.busy.isNotEmpty() && ui.busy.last() == false)
+            val text = logFile.readText()
+            assertTrue("reject line must carry chars + fire score:\n$text",
+                Regex("""\[wake] rejected: name not in transcript \(chars=\d+, score=0\.74\)""")
+                    .containsMatchIn(text))
+            assertEquals("rejected verdict for the clip store: ${ui.verdicts}",
+                listOf("jahoda" to false), ui.verdicts)
+            assertTrue("the video transcript may not hit the log:\n$text",
+                !text.contains("property taxes"))
+        } finally {
+            session.stop()
+        }
+    }
+
+    @Test
+    fun `phrase-only wake passes the name check and opens the yes window`() {
+        val ui = Ui()
+        asrText = "Hey Jahoda."   // phrase only — the classic bare wake
+        val session = startSession(ui)
+        try {
+            awaitUntil("state refresh (hits=${stateHits.get()})") { stateHits.get() > 0 }
+            Thread.sleep(300)
+            session.onWakeAddressed("jahoda", 0.83f)
+            session.wakeActive = true
+            session.submitClip(pcm(), source = "wake", voicedSeconds = 0.9, meanProb = 0.9)
+            awaitUntil2({ "yes=${ui.yes.size} chips=${ui.chips}" }) { ui.yes.isNotEmpty() }
+            assertTrue("a bare wake must not chat", chatBodies.isEmpty())
+            assertEquals("accepted verdict before the yes?: ${ui.verdicts}",
+                listOf("jahoda" to true), ui.verdicts)
         } finally {
             session.stop()
         }

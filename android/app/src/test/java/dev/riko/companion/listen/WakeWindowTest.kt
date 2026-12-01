@@ -239,4 +239,42 @@ class WakeWindowTest {
         s.wakeSaveClips = false
         assertFalse(s.wakeSaveClips)
     }
+
+    // ── A7g: the fire rides the summary → accepted/rejected clip tags ──
+
+    @Test
+    fun `a fire inside the window rides the summary for the clip tag`() {
+        val w = window()
+        w.arm()
+        w.chunk(mapOf("jahoda" to 0.10f, "nicole" to 0.01f))
+        assertNull("unfired window: nothing to tag", w.close()!!.firePersona)
+
+        w.arm()
+        w.noteFire("jahoda", 0.83f)
+        val s = w.close()!!
+        assertEquals("jahoda", s.firePersona)
+        assertEquals(0.83f, s.fireScore, 0f)
+
+        // cancel and re-arm forget the fire: the next window is a new event
+        w.arm()
+        w.noteFire("jahoda", 0.83f)
+        w.cancel()
+        w.arm()
+        assertNull(w.close()!!.firePersona)
+    }
+
+    @Test
+    fun `tagged clip names keep the timestamp prefix first`() {
+        val s = WakeSummary(
+            500L, 1, listOf(WakeSummary.Entry("jahoda", 0.40f, 0.52f)), "jahoda", 0.40f,
+        )
+        val name = WakeClipStore.nameFor(1_764_508_243_421L, s, "rejected")
+        assertTrue(name, name.contains("_jahoda=0.4t0.52_rejected.wav"))
+        assertTrue(name, name.startsWith("wake-20251130-131043.421Z_"))
+        // no tag (unfired windows, A7e behaviour): exactly the old name
+        assertEquals(
+            "wake-20251130-131043.421Z_jahoda=0.4t0.52.wav",
+            WakeClipStore.nameFor(1_764_508_243_421L, s, null),
+        )
+    }
 }

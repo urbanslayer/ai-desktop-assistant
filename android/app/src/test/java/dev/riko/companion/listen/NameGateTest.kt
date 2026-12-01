@@ -220,4 +220,53 @@ class NameGateTest {
         val m = NameGate.findMention("mister sparkles, a word", entries)
         assertEquals("ms", m.active?.id)
     }
+
+    // ── A7g: ASR-verified wake (second stage) — transcript table ──
+    //
+    // Video speech in the room fires the head (owner, 2026-12-01: two false
+    // turns on transcripts that never named her). A fire is only trusted
+    // when the wake clip's OWN transcript addresses the persona. Sentences
+    // below are synthetic video talk, not the owner's transcripts.
+
+    private val jahodaNames = NameGate.personaNames("Jahoda", emptyList(), emptyList())
+
+    @Test
+    fun `wake transcript accepts the address forms the matcher knows`() {
+        for (t in listOf(
+            "Hey Jahoda.",                                   // phrase only
+            "hey jahoda what's the time",                    // phrase + request
+            "Hey Yahoda, open the blinds",                   // fuzzy (asr mishears)
+            "johoda, are you there",                         // fuzzy
+            "Hey Jehoda",                                    // fuzzy
+            "ya hoda what time is it",                       // split mishearing
+            "Yehoda are you awake",                          // mishearing table
+            "Jehuda, a quick question",                      // mishearing table
+            "Jahoda",                                        // bare name
+            "ok jahoda, one more thing",                     // vocative 'ok'
+        )) assertTrue("wake check must ACCEPT: $t", NameGate.wakeNameMatches(t, jahodaNames))
+    }
+
+    @Test
+    fun `wake transcript rejects video speech without the name`() {
+        for (t in listOf(
+            "no tickets for the finals and no photos of the old house",
+            "that really gets under your skin, all three of them",
+            "so anyway the whole episode was about property taxes",
+            "Marina said she would handle the paperwork tomorrow",   // guard word
+            "hey you, over here",
+            "what time is it anyway",
+            "",                                                     // ASR heard nothing
+        )) assertFalse("wake check must REJECT: $t", NameGate.wakeNameMatches(t, jahodaNames))
+    }
+
+    @Test
+    fun `wake check accepts before the roster loaded and mishearings never arm the text gate`() {
+        // no roster yet: never swallow audio (same rule as the A2 text gate)
+        assertTrue(NameGate.wakeNameMatches("anything at all", emptyList()))
+        // the mishearing table is wake-only: a stray 'yehuda' in ordinary
+        // conversation must not open the text gate…
+        assertFalse(NameGate.mentions("yehuda went to the market", jahodaNames))
+        // …but after a fire it counts as her name.
+        assertTrue(NameGate.wakeNameMatches("yehuda, what's up", jahodaNames))
+    }
 }

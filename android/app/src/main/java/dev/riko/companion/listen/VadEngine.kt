@@ -100,6 +100,16 @@ class Segmenter(
     /** A5 presence seam: true from the moment VAD believes speech started. */
     fun speaking(): Boolean = active
 
+    /**
+     * A7g: end the OPEN segment now (wake capture cap reached while the
+     * speaker never pauses). Null when nothing is open. Unlike the
+     * silence-driven close it drops no overhang — the cut is the end.
+     */
+    fun forceClose(): SegmentEnd? {
+        if (!active) return null
+        return close()
+    }
+
     fun push(frame: ShortArray, prob: Double): SegmentEnd? {
         require(frame.size == Vad.FRAME_SAMPLES)
         pushRing(frame)

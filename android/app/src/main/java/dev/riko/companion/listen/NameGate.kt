@@ -159,6 +159,36 @@ object NameGate {
         return false
     }
 
+    /**
+     * A7g: known ASR mishearings that the [wordHit] fuzzy layer still misses
+     * (owner: video speech fires the head; a real wake must be provable from
+     * the transcript). Deliberately tiny and conservative — only variants of
+     * persona names whose difflib/Jaro-Winkler score sits BELOW
+     * [FUZZY_MIN_RATIO], so ordinary English words never enter the wake
+     * vocabulary ('yahoda', 'johoda', 'jehoda', 'hoda' (in "ya hoda") and the
+     * single-letter-shift spellings already pass the fuzzy layer on their
+     * own and need no entry here). Keyed by the lowercase name; consulted
+     * only by [wakeNameMatches] after a head fired — never by the text gate,
+     * so a random "yehuda" in a conversation still cannot open it.
+     */
+    val ASR_MISHEARINGS: Map<String, List<String>> = mapOf(
+        "jahoda" to listOf("yehoda", "yehuda", "jehuda"),
+    )
+
+    /**
+     * A7g second-stage wake verification: does this wake clip's ASR
+     * transcript actually address the fired persona (her name / keyword /
+     * alias, fuzzy [mentions], plus the [ASR_MISHEARINGS] spellings)?
+     * Empty `names` (no roster loaded yet) accepts — like the A2 text gate,
+     * the app must never swallow audio before it knows who it talks to.
+     */
+    fun wakeNameMatches(transcript: String, names: List<String>): Boolean {
+        if (names.isEmpty()) return true
+        val all = ArrayList(names)
+        for (n in names) ASR_MISHEARINGS[n.trim().lowercase()]?.let { all += it }
+        return mentions(transcript, all)
+    }
+
     /** Everything that answers to one persona: name + keywords + aliases. */
     fun personaNames(name: String, keywords: List<String>, aliases: List<String>): List<String> {
         val out = ArrayList<String>()

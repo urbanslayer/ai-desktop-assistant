@@ -141,6 +141,52 @@ class WakeCaptureTest {
         c.stop()
     }
 
+    // ── A7g capture cap (owner log: 28 s of video speech rode one fire) ──
+
+    @Test
+    fun `armed capture is cut at the 12s cap when speech never pauses`() {
+        controller().start()
+        quiet(10)
+        speech(8)
+        wake.fire("p1")
+        // continuous video speech: the VAD silence rule never fires, so the
+        // cap must cut. 375 frames after the fire (12 000 ms / 32 ms).
+        val capFrames = Vad.frameCount(AlwaysListenController.WAKE_MAX_CAPTURE_MS.toDouble())
+        speech(capFrames + 25)
+        assertEquals("the cap must deliver exactly one cut clip", 1, rec.clips.size)
+        assertEquals("wake", rec.clips[0].first)
+        // length: pre-roll (10 frames) + the 8 frames before the fire + cap
+        val frames = Vad.frameCount(VadConfig().preRollMs) + 8 + capFrames
+        assertEquals(
+            "cut clip must be pre-roll + speech-before-fire + cap, not the 30 s ceiling",
+            frames * Vad.FRAME_SAMPLES * 2, rec.clips[0].third,
+        )
+        // the tail of the same speech run segments unarmed: no second clip
+        quiet(30)
+        assertEquals(1, rec.clips.size)
+        // a fresh fire re-arms with a fresh cap
+        speech(8)
+        wake.fire("p1")
+        speech(20)
+        quiet(30)
+        assertEquals(2, rec.clips.size)
+        assertEquals("wake", rec.clips[1].first)
+        c.stop()
+    }
+
+    @Test
+    fun `a normal-length wake clip is untouched by the cap`() {
+        controller().start()
+        quiet(10)
+        speech(8)
+        wake.fire("p1")
+        speech(20)                    // ~0.6 s more than enough for the request
+        quiet(30)                     // VAD end well before the cap
+        assertEquals(1, rec.clips.size)
+        assertEquals("wake", rec.clips[0].first)
+        c.stop()
+    }
+
     @Test
     fun `fire during an utterance arms the clip through vad end, pre-roll included`() {
         controller().start()
