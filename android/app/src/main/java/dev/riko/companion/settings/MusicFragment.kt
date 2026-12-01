@@ -39,6 +39,15 @@ class MusicFragment : PreferenceFragmentCompat() {
             if (tidalInstalled) getString(R.string.tidal_installed)
             else getString(R.string.tidal_not_installed)
 
+        // MEM1: idle music app eviction (default ON, see music.IdlePlayerReaper)
+        findPreference<androidx.preference.SwitchPreference>("music_close_idle")?.apply {
+            isChecked = s.musicCloseIdle
+            setOnPreferenceChangeListener { _, value ->
+                s.musicCloseIdle = value as Boolean
+                true
+            }
+        }
+
         findPreference<Preference>("media_listener_status")?.apply {
             summary = if (MediaWatch.isGranted(requireContext())) {
                 getString(R.string.listener_granted)

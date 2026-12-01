@@ -688,6 +688,58 @@ Two layers, each with the least code that does its job:
     entitlements.read playback search.read. Redirect URI must be registered EXACTLY — the hub uses
     `http://127.0.0.1:8912/callback` (paste-back fallback, like Spotify's 8911 flow).
 
+### MEM1: the 12:55Z low-memory kill (owner incident 2026-12-01)
+
+> `12:55:03` a TV-voice false fire scored 0.54 on the nicole head while Jahoda was active. The old
+> `onWakeAddressed` switched persona **before** the A7g ASR-name verdict could reject it (it rejected
+> at `12:55:04.848`, "name not in transcript") — the switch paid an avatar reload + listen-controller
+> rebuild (fresh ORT sessions; the old controller's were never released — the killed process carried
+> two generations) + a prewarm round-trip. `12:55:08.314` lmkd killed idle TIDAL (oom_adj 200, swap
+> 39% and thrashing), `12:55:09.561` it killed **Riko itself** (oom_adj 0, TOP — "min watermark is
+> breached even after kill"), and `12:55:10.633` restarted the next task in the stack: **TIDAL's
+> portrait phone UI took the Show**. TIDAL sat there not playing (PlaybackState NONE) with its
+> MusicService foreground notification holding ~135 MB PSS after its restart; Riko normally runs
+> ~340–400 MB total PSS, camerahalserver ~110 MB, device 1 GB RAM.
+
+Four fixes, all on `android/mem1`:
+
+- **Wake side effects only after verification.** `onWakeAddressed` now only records fired
+  persona+score (zero allocation). Persona switch moved into `runWakeTurn` **after**
+  `NameGate.wakeNameMatches` accepts the transcript; rejected fires produce only the diag line —
+  no chips, no `POST /api/active`, no avatar reload, no controller rebuild, no prewarm of another
+  persona (`prewarm("wake")` warms the *current* persona). Tests: `WakeSideEffectTest` (replays the
+  incident against MockWebServer), `MemTeardownTest`.
+- **Native teardown.** `FrameScorer`/`WakeFeed` gained `close()`; `AlwaysListenController.stop()`
+  (terminal) closes the wake front-end + VAD scorer exactly once, releasing their ONNX Runtime
+  sessions (the shared `OrtEnvironment` singleton stays open). Previously every controller rebuild
+  leaked a full model set.
+- **Idle music apps get closed** (Settings > Music "Close idle music apps", default ON):
+  `music.IdlePlayerReaper` + `music.MemWatch`, fed by a 15 s MediaWatch watchdog over all media
+  sessions: a package Riko saw sitting NOT playing for 10 min while Riko is in front, or any
+  not-playing one the moment `onTrimMemory(RUNNING_LOW/CRITICAL)` fires, is evicted with
+  `ActivityManager.killBackgroundProcesses(pkg)` (`KILL_BACKGROUND_PROCESSES`, normal permission) —
+  log `[mem] stopped idle <pkg> (idle Xm)`. A fresh per-package PLAYING recheck right before the
+  kill means a playing app is never touched; a PLAYING sighting re-arms the timer.
+- **The screen comes back to Riko.** `kiosk.KioskRecovery` starts `KioskActivity`
+  (`NEW_TASK|REORDER_TO_FRONT`, singleTask HOME) from three triggers, all behind Settings > Kiosk
+  "Return to Riko after a system kill" (default ON): (a) MediaWatch `onListenerConnected` — the
+  system rebinds the notification listener ~60 s after a kill, which is a real
+  background-activity-start exemption on API 30 and needs no permission (measured on G0911B0592620T24,
+  see device notes); (b) `ACTION_USER_PRESENT` manifest receiver (system broadcast, exempt, and never
+  fires while something is playing); (c) the 15 s reclaim check (`kiosk.KioskReclaimPolicy`: a seen
+  session, Riko not in front, no hand-off within 45 s, silence ≥ 30 s or playback never seen, ≤ 1
+  attempt/min) — that timer-driven one is the only start **without** an exemption, so the code gates
+  it on `Settings.canDrawOverlays()`. The owner chose NOT to grant "Display over other apps"; the
+  Settings > Kiosk row shows its status and a button opening the system screen anyway.
+  `SYSTEM_ALERT_WINDOW` is only declared so that toggle exists.
+- TIDAL's own portrait phone layout: nothing Riko can do (UI2 keeps *Riko* landscape); recovery just
+  gets the kiosk back over it.
+
+Debug-only PSS seam (debug builds, `src/debug`): `adb shell am broadcast -n
+dev.riko.companion/dev.riko.companion.debug.DebugWakeReceiver -e persona <id> [-e transcript "..."]`
+injects a fire (+ the A7g transcript) so PSS can be sampled around the wake/turn path without
+playing audio.
+
 ### Later rounds
 
 - A7 openWakeWord (above). A8 embedded Tailscale (BACKLOG Planned 1, needs the owner's tailnet answers)

@@ -12,7 +12,20 @@
          VIEW intents on tidal.com links. -->
     <queries>
         <package android:name="com.aspiro.tidal" />
+        <package android:name="com.spotify.music" />
     </queries>
+
+    <!-- MEM1 (owner incident 2026-12-01 12:55Z: an idle TIDAL service ate
+         the last swap and lmkd killed Riko itself, leaving TIDAL's portrait
+         UI on the Show). Normal permissions, install-time, no runtime grant:
+         killBackgroundProcesses evicts idle not-playing music apps (see
+         music.IdlePlayerReaper). SYSTEM_ALERT_WINDOW is NOT requested at
+         install via runtime prompt — declaring it only puts the toggle in
+         the system "Display over other apps" list so the owner CAN grant it
+         from Settings > Kiosk; without it the periodic kiosk-recovery
+         attempt is skipped (see kiosk.KioskRecovery). -->
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:name=".RikoApp"
@@ -71,6 +84,18 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- MEM1: after a low-memory kill the screen stays on the app lmkd
+             left behind (TIDAL). USER_PRESENT still reaches a manifest
+             receiver cold and carries a background-activity-start exemption
+             on stock rules (see kiosk.KioskRecovery). -->
+        <receiver
+            android:name=".kiosk.KioskPresentReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.USER_PRESENT" />
+            </intent-filter>
+        </receiver>
 
         <!-- Device-admin receiver: with `adb shell dpm set-device-owner
              dev.riko.companion/.kiosk.KioskAdminReceiver` it becomes device

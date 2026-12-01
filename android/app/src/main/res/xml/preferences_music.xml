@@ -14,6 +14,15 @@
         app:defaultValue=""
         app:iconSpaceReserved="false" />
 
+    <!-- MEM1: evict music apps seen idle (not playing) for 10 min while
+         Riko is in front, and immediately on memory pressure. -->
+    <SwitchPreference
+        app:key="music_close_idle"
+        android:persistent="false"
+        app:title="@string/pref_music_close_idle_title"
+        app:summary="@string/pref_music_close_idle_summary"
+        app:iconSpaceReserved="false" />
+
     <Preference
         app:key="tidal_app_status"
         app:title="TIDAL app"

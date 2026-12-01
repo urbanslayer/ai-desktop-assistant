@@ -62,6 +62,40 @@ class KioskFragment : PreferenceFragmentCompat() {
                 getString(R.string.device_owner_no)
             }
 
+        // MEM1: kiosk recovery after a system kill (see kiosk.KioskRecovery)
+        findPreference<SwitchPreference>("kiosk_recovery_on")?.apply {
+            isChecked = s.kioskRecoveryOn
+            setOnPreferenceChangeListener { _, value ->
+                s.kioskRecoveryOn = value as Boolean
+                true
+            }
+        }
+
+        // MEM1: "Display over other apps" status + the system screen for it.
+        // The owner grants it there himself; Riko never does it silently.
+        findPreference<Preference>("overlay_status")?.apply {
+            val granted = runCatching {
+                android.provider.Settings.canDrawOverlays(requireContext())
+            }.getOrDefault(false)
+            summary = getString(
+                if (granted) R.string.overlay_granted else R.string.overlay_not_granted,
+            )
+            setOnPreferenceClickListener {
+                val intent = android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:${requireContext().packageName}"),
+                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                val ok = runCatching { startActivity(intent) }.isSuccess
+                if (!ok) {
+                    AlertDialog.Builder(requireContext())
+                        .setMessage(R.string.overlay_screen_unavailable)
+                        .setPositiveButton(android.R.string.ok, null)
+                        .show()
+                }
+                true
+            }
+        }
+
         findPreference<SwitchPreference>("lockdown")?.apply {
             isEnabled = KioskLockdown.isDeviceOwner(requireContext())
             isChecked = KioskLockdown.isLocked(requireContext())
