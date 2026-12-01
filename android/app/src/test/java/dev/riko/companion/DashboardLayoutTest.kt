@@ -73,8 +73,10 @@ class DashboardLayoutTest {
         return controller to layout
     }
 
-    /** A6c: the mic + gear sit in the content column's bottom band, on the
-     *  two sides of the dots row, and NEVER over the avatar pane. */
+    /** UI2: the mic floats in the SCREEN's outer bottom corner (8 dp edge
+     *  margins, ≥96 dp), the gear rides the dots row on the opposite end,
+     *  and neither ever touches the avatar pane, the dots, or the strip's
+     *  bubble/chip block. */
     private fun assertMicAndGearInContentColumn(activity: KioskActivity, side: String) {
         val dp = activity.resources.displayMetrics.density
         val mic = activity.findViewById<View>(R.id.micBtn)
@@ -86,22 +88,28 @@ class DashboardLayoutTest {
         val gearR = ownRect(gear)
         val paneR = ownRect(pane)
 
-        // Nothing but the bubble/chip block may ever cover her (contract 1).
+        // Nothing but the bubble/chip block may ever cover her (contract 1),
+        // and the mic must never reach the pane's column.
         assertTrue("side=$side: mic $micR sits over the pane $paneR", overlapArea(micR, paneR) == 0L)
         assertTrue("side=$side: gear $gearR sits over the pane $paneR", overlapArea(gearR, paneR) == 0L)
 
-        // Both live inside the content column, mic ≥ 96 dp (spec line 98).
+        // UI2: the mic floats horizontally inside the content column (so it
+        // can never reach the pane) but hangs BELOW it, in the screen's
+        // bottom corner. The gear stays inside the column. Mic ≥ 96 dp
+        // (spec line 98).
         val tol = 2
+        val screenH = activity.resources.displayMetrics.heightPixels
         assertTrue("side=$side: mic $micR outside content column $col",
             micR.left >= col.left - tol && micR.right <= col.right + tol &&
-                micR.top >= col.top - tol && micR.bottom <= col.bottom + tol)
+                micR.top >= col.top - tol && micR.bottom <= screenH + tol)
         assertTrue("side=$side: gear $gearR outside content column $col",
             gearR.left >= col.left - tol && gearR.right <= col.right + tol)
         assertTrue("side=$side: mic ${micR.width()}x${micR.height()} < 96 dp",
             micR.width() >= (96 * dp).toInt() - tol && micR.height() >= (96 * dp).toInt() - tol)
 
-        // Mic at the OUTER bottom corner: screen-right edge with the pane on
-        // the left, screen-left edge (mirrored) with the pane on the right.
+        // Mic at the OUTER bottom corner of the SCREEN: screen-right edge
+        // with the pane on the left, screen-left edge (mirrored) with the
+        // pane on the right, 8 dp in from the bottom edge.
         if (side == "right") {
             assertTrue("side=$side: mic $micR not at the column's left edge $col",
                 micR.left - col.left <= (14 * dp).toInt())
@@ -113,15 +121,26 @@ class DashboardLayoutTest {
             assertTrue("side=$side: gear $gearR not opposite the mic (col $col)",
                 gearR.left <= col.left + (16 * dp).toInt())
         }
-        // Mic bottom-anchored, gear riding the dots row's centre line.
-        assertTrue("side=$side: mic $micR not bottom-anchored in $col",
-            col.bottom - micR.bottom <= (10 * dp).toInt())
+        assertTrue("side=$side: mic $micR not anchored to the screen's bottom edge ($screenH)",
+            kotlin.math.abs(screenH - micR.bottom - (8 * dp).toInt()) <= 2)
         val barMid = (bar.top + bar.bottom) / 2
         val gearMid = (gearR.top + gearR.bottom) / 2
         assertTrue("side=$side: gear $gearR not centred on the dots row $bar",
             kotlin.math.abs(gearMid - barMid) <= 2)
         // Gear and mic never touch each other (dots row belongs to the dots).
         assertTrue("side=$side: mic $micR overlaps gear $gearR", overlapArea(micR, gearR) == 0L)
+        // UI2: the lowered mic also never touches the page dots or the
+        // strip's bubble/chip block (micSpace + the strip's mic-side
+        // padding reserve its footprint).
+        val dots = ownRect(activity.findViewById(R.id.pageDots))
+        val bubble = ownRect(activity.findViewById(R.id.bubble))
+        val chips = ownRect(activity.findViewById(R.id.chipRow))
+        assertTrue("side=$side: mic $micR overlaps the page dots $dots",
+            overlapArea(micR, dots) == 0L)
+        assertTrue("side=$side: mic $micR overlaps her last line $bubble",
+            overlapArea(micR, bubble) == 0L)
+        assertTrue("side=$side: mic $micR overlaps the status chips $chips",
+            overlapArea(micR, chips) == 0L)
     }
 
     private fun assertGridFillsScreenNoScroll(side: String) {

@@ -81,12 +81,16 @@
 
         <!-- A6c content column (owner review of the A6b device screenshots):
              the mic button and the settings gear NEVER sit over the avatar,
-             so they live HERE, in the column beside her, at its OUTER bottom
-             corner. Pane left/off → mic at the screen's right edge; pane
-             right → mirrored to the left (KioskActivity.applyMicCorner flips
-             the mic gravity and the dots-row order together). The dashboard
-             grid reserves only this corner: its bottom row ends before the
-             mic edge + 8 dp, the rows above use the full width. -->
+             so the gear lives HERE, in the column beside her. UI2 (owner
+             ask 1 Dec): the 96 dp mic moved OUT of this column down into the
+             SCREEN's outer bottom corner (root FrameLayout, see micBtn at
+             the bottom of this file), 8 dp from the bottom and side edges.
+             It still follows the side rule (KioskActivity.applyMicCorner
+             flips the mic gravity and the dots-row order together): pane
+             left/off → screen's right corner; pane right → mirrored to the
+             left — never over the avatar column. The dashboard grid reserves
+             that corner band: its bottom row ends before the mic edge
+             + 8 dp, the rows above use the full width. -->
         <FrameLayout
             android:id="@+id/contentCol"
             android:layout_width="0dp"
@@ -142,30 +146,15 @@
                         android:gravity="center"
                         android:orientation="horizontal" />
 
+                    <!-- UI2: mirrors the floating mic's screen-corner footprint
+                         (96 dp mic + 8 dp edge margin = 104 dp, + 4 dp slack) so
+                         the dots stay centred between the gear and the mic. -->
                     <Space
                         android:id="@+id/micSpace"
                         android:layout_width="108dp"
                         android:layout_height="match_parent" />
                 </LinearLayout>
             </LinearLayout>
-
-            <!-- Mic ≥ 96 dp (docs/ANDROID.md touch spec): floats over the
-                 content column's outer bottom corner — over the dashboard
-                 corner the grid reserves, over the full-bleed photo frame
-                 (accepted), and hidden while the idle full-screen frame
-                 runs. It can never reach the avatar column. -->
-            <ImageButton
-                android:id="@+id/micBtn"
-                android:layout_width="96dp"
-                android:layout_height="96dp"
-                android:layout_gravity="bottom|end"
-                android:layout_marginEnd="12dp"
-                android:layout_marginBottom="8dp"
-                android:background="@drawable/bg_mic"
-                android:contentDescription="@string/cd_mic"
-                android:padding="24dp"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_mic" />
         </FrameLayout>
     </LinearLayout>
 
@@ -184,8 +173,10 @@
 
     <!-- Bottom strip (FROZEN contract): her last line + the status chips,
          under the avatar column — the pane reaches down to just above the
-         chip row (applyPaneReach). The mic LEFT this strip in A6c so it can
-         float inside the content column instead of the screen corner. -->
+         chip row (applyPaneReach). UI2: the mic floats in the SCREEN corner
+         beside this strip, so KioskActivity.applyMicCorner keeps a
+         112 dp = margin+mic+clearance padding on the strip's mic side —
+         her line and the chips never slide under it. -->
     <LinearLayout
         android:id="@+id/bottomStrip"
         android:layout_width="match_parent"
@@ -261,6 +252,29 @@
         </LinearLayout>
     </LinearLayout>
     </LinearLayout>
+
+    <!-- Push-to-talk mic ≥ 96 dp (docs/ANDROID.md touch spec). UI2 (owner
+         ask 1 Dec, "move it into the bottom right corner, lower"): floats in
+         the SCREEN's outer bottom corner — 8 dp from the bottom and the side
+         edges, below the content column so it overlaps only the reserved end
+         of the bottom strip (applyMicCorner pads the strip on the mic side).
+         Side rule unchanged (A6c): pane left/off → screen's bottom-right,
+         pane right → mirrored bottom-left, never over the avatar. The
+         dashboard grid + micSpace keep their keep-outs; it floats over the
+         full-bleed photo frame (accepted) and hides with the idle
+         full-screen frame. Before nightOverlay so blanking still covers it. -->
+    <ImageButton
+        android:id="@+id/micBtn"
+        android:layout_width="96dp"
+        android:layout_height="96dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="8dp"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/bg_mic"
+        android:contentDescription="@string/cd_mic"
+        android:padding="24dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_mic" />
 
     <!-- A4: night-blanking overlay (PhotoFrame's sleep blackout). Last child
          so it covers everything; KioskActivity shows it + drops screen

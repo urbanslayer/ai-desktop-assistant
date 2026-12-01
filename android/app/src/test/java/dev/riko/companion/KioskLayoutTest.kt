@@ -314,11 +314,13 @@ abstract class KioskLayoutTestBase {
     }
 
     /**
-     * A6c layout contract (docs/ANDROID.md "Pane layout", owner review of
-     * the A6b device screenshots): the mic floats in the CONTENT column's
-     * outer bottom corner — screen right with the pane left, mirrored with
-     * the pane right — the gear rides the dots row on the opposite end,
-     * and neither ever intersects the avatar pane column. The idle
+     * A6c + UI2 layout contract (docs/ANDROID.md "Pane layout"): the mic
+     * floats in the SCREEN's outer bottom corner, 8 dp from the bottom and
+     * side edges (owner: "move it into the bottom right corner, lower") —
+     * still FOLLOWING the side (pane left → screen right, pane right →
+     * mirrored left) and never intersecting the avatar pane. The gear rides
+     * the dots row on the opposite end; the bottom strip keeps a mic-side
+     * padding so the bubble and chips never sit under the mic. The idle
      * full-screen frame hides the floating mic (the photo owns the screen).
      */
     @Test
@@ -348,9 +350,14 @@ abstract class KioskLayoutTestBase {
                     val paneR = box(pane)
                     assertEquals("side=$side: mic must be visible on the dashboard",
                         View.VISIBLE, mic.visibility)
-                    // Inside the content column, at its outer bottom corner.
+                    // UI2: horizontally still inside the content column
+                    // (never over the pane), anchored in the SCREEN's bottom
+                    // corner: 8 dp margin from the screen's bottom edge.
                     assertTrue("side=$side: mic $micR outside the content column $col",
-                        micR.left >= col.left && micR.right <= col.right && micR.bottom <= col.bottom)
+                        micR.left >= col.left && micR.right <= col.right)
+                    val screenH = activity.resources.displayMetrics.heightPixels
+                    assertTrue("side=$side: mic $micR not in the screen's bottom corner ($screenH)",
+                        kotlin.math.abs(screenH - micR.bottom - (8 * dp).toInt()) <= 2)
                     if (side == "right") {
                         assertTrue("side=$side: mic $micR not at the column's left edge",
                             micR.left - col.left <= (14 * dp).toInt())
@@ -362,11 +369,25 @@ abstract class KioskLayoutTestBase {
                         assertTrue("side=$side: gear $gearR not at the column's left edge",
                             gearR.left - col.left <= (16 * dp).toInt())
                     }
-                    assertTrue("side=$side: mic $micR not bottom-anchored",
-                        col.bottom - micR.bottom <= (10 * dp).toInt())
+                    assertTrue("side=$side: mic ${micR.width()}x${micR.height()} < 96 dp",
+                        micR.width() >= (96 * dp).toInt() - 2 &&
+                            micR.height() >= (96 * dp).toInt() - 2)
                     // Never over the avatar (the whole point of A6c).
                     assertTrue("side=$side: mic $micR covers the pane $paneR", !overlap(micR, paneR))
                     assertTrue("side=$side: gear $gearR covers the pane $paneR", !overlap(gearR, paneR))
+                    // UI2: the strip's mic-side padding keeps her last line,
+                    // the chips and the page dots clear of the lowered mic.
+                    val bubble = box(activity.findViewById(R.id.bubble))
+                    val chips = box(activity.findViewById(R.id.chipRow))
+                    val dots = box(activity.findViewById(R.id.pageDots))
+                    assertTrue("side=$side: mic $micR covers her last line $bubble",
+                        !overlap(micR, bubble))
+                    assertTrue("side=$side: mic $micR covers the status chips $chips",
+                        !overlap(micR, chips))
+                    assertTrue("side=$side: mic $micR covers the page dots $dots",
+                        !overlap(micR, dots))
+                    assertTrue("side=$side: mic $micR overlaps the gear $gearR",
+                        !overlap(micR, gearR))
                     // Idle full-screen frame: mic goes away, comes back.
                     activity.showFrameAsIdleScreen()
                     forceLayout(activity)
