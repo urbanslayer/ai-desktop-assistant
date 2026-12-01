@@ -1,5 +1,6 @@
 package dev.riko.companion.media
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,6 +14,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import dev.riko.companion.KioskActivity
 import dev.riko.companion.Riko
+import dev.riko.companion.kiosk.KioskPresentReceiver
 import dev.riko.companion.kiosk.KioskRecovery
 import dev.riko.companion.music.MemWatch
 import dev.riko.companion.pages.dashboard.LocalMedia
@@ -36,14 +38,28 @@ class MediaWatch : NotificationListenerService() {
     /** MEM1 watchdog: one scheduled poll for reaper + reclaim while granted. */
     private var watchdog: java.util.concurrent.ScheduledFuture<*>? = null
 
+    /** MEM1: runtime USER_PRESENT receiver (manifest variant is banned in bg). */
+    private var unlockReceiver: BroadcastReceiver? = null
+
     override fun onListenerConnected() {
         refresh(applicationContext, force = true)
-        // MEM1: the system rebinds this service ~1 min after a low-memory
-        // kill of the process — the strongest background-activity-start
-        // exemption we have without the overlay permission. If the kiosk is
-        // gone (process was restarted) and nothing is playing, try to take
-        // the screen back from whatever the kill left up (TIDAL's portrait
-        // UI in the 12:55Z incident).
+        if (unlockReceiver == null) {
+            unlockReceiver = KioskPresentReceiver()
+            runCatching {
+                androidx.core.content.ContextCompat.registerReceiver(
+                    applicationContext, unlockReceiver!!,
+                    android.content.IntentFilter(Intent.ACTION_USER_PRESENT),
+                    androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            }
+        }
+        // MEM1: the system rebinds this service within ~1 min after a
+        // low-memory kill and restarts the process for it (measured on the
+        // Show: am_proc_start "for service MediaWatch", ~20 s). From that
+        // restarted process a DIRECT activity start is dropped
+        // (BOUND_FOREGROUND_SERVICE is not an exemption on this ROM) —
+        // KioskRecovery therefore resumes the HOME task (Riko is the
+        // default HOME app) when nothing is playing.
         if (!KioskActivity.resumedTop &&
             Riko.settings.kioskRecoveryOn &&
             SystemClock.elapsedRealtime() - PROCESS_STARTED_AT < RECONNECT_WINDOW_MS &&
@@ -61,6 +77,8 @@ class MediaWatch : NotificationListenerService() {
     override fun onListenerDisconnected() {
         watchdog?.cancel(false)
         watchdog = null
+        unlockReceiver?.let { runCatching { unregisterReceiver(it) } }
+        unlockReceiver = null
     }
 
     /**

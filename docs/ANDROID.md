@@ -720,18 +720,24 @@ Four fixes, all on `android/mem1`:
   `ActivityManager.killBackgroundProcesses(pkg)` (`KILL_BACKGROUND_PROCESSES`, normal permission) —
   log `[mem] stopped idle <pkg> (idle Xm)`. A fresh per-package PLAYING recheck right before the
   kill means a playing app is never touched; a PLAYING sighting re-arms the timer.
-- **The screen comes back to Riko.** `kiosk.KioskRecovery` starts `KioskActivity`
-  (`NEW_TASK|REORDER_TO_FRONT`, singleTask HOME) from three triggers, all behind Settings > Kiosk
-  "Return to Riko after a system kill" (default ON): (a) MediaWatch `onListenerConnected` — the
-  system rebinds the notification listener ~60 s after a kill, which is a real
-  background-activity-start exemption on API 30 and needs no permission (measured on G0911B0592620T24,
-  see device notes); (b) `ACTION_USER_PRESENT` manifest receiver (system broadcast, exempt, and never
-  fires while something is playing); (c) the 15 s reclaim check (`kiosk.KioskReclaimPolicy`: a seen
-  session, Riko not in front, no hand-off within 45 s, silence ≥ 30 s or playback never seen, ≤ 1
-  attempt/min) — that timer-driven one is the only start **without** an exemption, so the code gates
-  it on `Settings.canDrawOverlays()`. The owner chose NOT to grant "Display over other apps"; the
-  Settings > Kiosk row shows its status and a button opening the system screen anyway.
-  `SYSTEM_ALERT_WINDOW` is only declared so that toggle exists.
+- **The screen comes back to Riko.** `kiosk.KioskRecovery` raises the kiosk from three triggers, all
+  behind Settings > Kiosk "Return to Riko after a system kill" (default ON): (a) MediaWatch
+  `onListenerConnected` — measured: the system restarts the process for the listener rebind ~20 s
+  after a kill (`am_proc_start … for service MediaWatch`), so Riko is alive again without any
+  permission; (b) a RUNTIME `ACTION_USER_PRESENT` receiver inside MediaWatch — measured: the MANIFEST
+  variant is never delivered while the app is in background on this ROM (`BroadcastQueue: Background
+  execution not allowed`), runtime registrations are exempt from that ban; (c) the 15 s reclaim check
+  (`kiosk.KioskReclaimPolicy`: a seen session, Riko not in front, no hand-off within 45 s, silence
+  ≥ 30 s or playback never seen, ≤ 1 attempt/min). **Measured on the Show without the overlay: every
+  app-initiated start — the direct `KioskActivity` start AND the HOME intent (Riko is the default
+  launcher; the HOME *button* is exempt only because system_server itself resumes home) — is dropped:
+  `Background activity start [callingUidProcState: BOUND_FOREGROUND_SERVICE; isBgStartWhitelisted:
+  false]`. So on this ROM "Display over other apps" IS the requirement for the screen part (the
+  process restart and the mic recovery need nothing). The code gates the timer-driven attempt on
+  `Settings.canDrawOverlays()`; with the grant every trigger works, including raising the kiosk over
+  a silent TIDAL. The Settings > Kiosk row shows the status and opens the system screen — the owner
+  grants it there himself, Riko never does. `SYSTEM_ALERT_WINDOW` is only declared so that toggle
+  exists.
 - TIDAL's own portrait phone layout: nothing Riko can do (UI2 keeps *Riko* landscape); recovery just
   gets the kiosk back over it.
 
@@ -758,6 +764,7 @@ playing audio.
 | A6 | Dashboard widgets: clock, timers, Spotify (hub) + local media sessions (any player on the Show), Home Assistant tiles (W1), audio-focus ducking | done 2026-11-29 on branch `android/a6` (swipeable dashboard pages, 1–3, Settings picks tile page + refresh 5–600 s; now playing prefers the local MediaWatch session over the hub Spotify snapshot with controls routed per layer; HA tiles via the W1 pinned proxy with pin-hint and offline wording; her clips duck via `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`; owner still needs the one-time listener grant in Settings > Dashboard; device-verified on the Show — pages swipe/scroll, clock ticks, pin hint shown, PSS ~378 MB with avatar + presence, no lmkd hits) |
 | T1 | Hub: TIDAL credentials, login, search + play tools | done, deployed to eve 2026-11-28, live search verified (creds in eve's hub .env; owner: register redirect `http://127.0.0.1:8912/callback`) |
 | T2 | Android: play TIDAL ids on the Show (TIDAL app hand-off, Player SDK only if needed) | planned |
+| MEM1 | Android: memory round after the 12:55Z lmkd kill (wake side effects only after A7g verify, ORT teardown, idle music-app eviction, kiosk recovery — see "MEM1" section) | done 2026-12-01 on branch `android/mem1` (device: rejected fire PSS flat 201 MB vs the old fire→avatar-reload spike; `stopped idle com.aspiro.tidal` kill via `killBackgroundProcesses` verified, TIDAL 135→51 MB and oom_adj 200→700; recovery: process restart via MediaWatch rebind works permission-free, app-initiated activity start needs "Display over other apps" on this ROM — gated on `canDrawOverlays()`, owner decides in Settings > Kiosk) |
 | T3 | Desktop: TIDAL Hi-Fi as the PC player (`tidal_play_local`), MPRIS duck, hub picks the asking device | done, merged + hub deployed 2026-11-28 (real TIDAL Hi-Fi check pending) |
 | A7 | On-device openWakeWord "hey <name>" (A7a Android runtime, A7b training on eve + hub route) | done 2026-11-29 on branch `hub/a7b` (heads trained on eve run #3; jahoda@0.52 FA 0.18/h recall 0.70 aug/0.98 clean, nicole@0.30 FA 0.35/h 0.90/1.00, riko@0.40 FA 0.44/h 0.85/0.98 shipped with per-head thresholds in the persona JSON; asuka's head scores her bare own name 0.87 > every allowed threshold → she keeps the text gate; hub deployed to eve, heads uploaded + sha/ETag verified; device: app downloads the 3 heads, Settings shows on-device gate per persona, push-to-talk restored. **CPU miss: mic thread 74.5% of one core with the front end + 3 heads** (target was 14+10%; pipeline avg 56 ms of the 80 ms chunk budget, 3/123 chunks late, no drops, no ASR traffic while silent, PSS 329 MB, no lmkd). **A7c fixes it (2026-11-29):** VAD-gated front end (arm 0.2 / 1.5 s hang / 1.31 s ring catch-up) + scoring on a dedicated `riko-oww` worker; measured mic thread 14.8% + worker 0.05% in a quiet room (4 heads incl. asuka@0.50 now shipped), gated-vs-ungated parity |Δ|=0.0000, quantized front-end variants rejected on parity |**CPU target met** |
 | A8 | Embedded Tailscale, phone ↔ PC hand-off | planned (needs owner answers) |

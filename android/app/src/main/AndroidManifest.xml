@@ -85,17 +85,12 @@
             </intent-filter>
         </service>
 
-        <!-- MEM1: after a low-memory kill the screen stays on the app lmkd
-             left behind (TIDAL). USER_PRESENT still reaches a manifest
-             receiver cold and carries a background-activity-start exemption
-             on stock rules (see kiosk.KioskRecovery). -->
-        <receiver
-            android:name=".kiosk.KioskPresentReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.USER_PRESENT" />
-            </intent-filter>
-        </receiver>
+        <!-- MEM1: USER_PRESENT is handled by a RUNTIME receiver inside
+             MediaWatch — on this ROM (LineageOS 18.1) a manifest receiver
+             is never delivered the broadcast while the app is in the
+             background ("Background execution not allowed"), measured
+             2026-12-01; runtime registrations are exempt. See
+             kiosk.KioskRecovery. -->
 
         <!-- Device-admin receiver: with `adb shell dpm set-device-owner
              dev.riko.companion/.kiosk.KioskAdminReceiver` it becomes device
