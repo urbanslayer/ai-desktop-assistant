@@ -46,6 +46,10 @@ object SettingsRegistry {
             { DashboardFragment() },
         ),
         SectionSpec(
+            "music", R.string.cat_music, R.string.pref_music_default_title,
+            { MusicFragment() },
+        ),
+        SectionSpec(
             "kiosk", R.string.cat_kiosk, R.string.pref_keep_screen_on_title,
             { KioskFragment() },
         ),

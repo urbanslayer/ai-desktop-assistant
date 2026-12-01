@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- T2 Settings > Music (docs/ANDROID.md round T2): the device's default
+     music service (sent to the hub as registration prefs `music_default`),
+     plus the TIDAL-app and media-listener status rows the hand-off and the
+     now-playing verification depend on. -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <ListPreference
+        app:key="music_default"
+        app:title="@string/pref_music_default_title"
+        app:entries="@array/music_default_entries"
+        app:entryValues="@array/music_default_values"
+        app:defaultValue=""
+        app:iconSpaceReserved="false" />
+
+    <Preference
+        app:key="tidal_app_status"
+        app:title="TIDAL app"
+        app:iconSpaceReserved="false" />
+
+    <Preference
+        app:key="media_listener_status"
+        app:title="@string/pref_listener_title"
+        app:iconSpaceReserved="false" />
+
+    <Preference
+        app:key="music_now_playing_hint"
+        app:title="@string/dash_now_playing"
+        app:iconSpaceReserved="false" />
+
+</PreferenceScreen>

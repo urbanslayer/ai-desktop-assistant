@@ -219,19 +219,26 @@ class HubClient(
         return EventsPage.from(getJson(pollClient, path))
     }
 
-    /** POST /api/clients/{id}/register — kind "android", tools [] for A1.
+    /** POST /api/clients/{id}/register — kind "android".
      *  A3: when the avatar pane reported its gesture library, tell the hub
      *  (the desktop registers the same `body` shape, docs/API.md), so the
-     *  prompt offers reply actions she can actually perform. */
+     *  prompt offers reply actions she can actually perform.
+     *  T2: `tools` carries the client tools this device can run right now
+     *  (docs/API.md "Client tool channel" — e.g. tidal_play_local while the
+     *  TIDAL app is installed) and `prefs` the per-device preferences the
+     *  hub turns into one volatile prompt line (music_default). */
     fun register(
         clientId: String,
         name: String,
         body: Pair<List<String>, List<String>>? = null,
+        tools: List<JSONObject> = emptyList(),
+        prefs: JSONObject? = null,
     ): Int {
         val reg = JSONObject()
             .put("name", name)
             .put("kind", "android")
-            .put("tools", JSONArray())
+            .put("tools", JSONArray(tools))
+        if (prefs != null && prefs.length() > 0) reg.put("prefs", prefs)
         if (body != null && body.first.isNotEmpty()) {
             reg.put(
                 "body",
@@ -252,6 +259,31 @@ class HubClient(
     fun unregister(clientId: String) {
         val request = Request.Builder().url(url("/api/clients/$clientId")).delete().authorize().build()
         execute(callClient, request).close()
+    }
+
+    /** GET /api/clients/{id}/requests?wait= — long-poll for tool calls to
+     *  run here (docs/API.md "Client tool channel", round T2). */
+    fun clientRequests(clientId: String, waitSeconds: Int = 25): JSONArray {
+        val o = getJson(pollClient, "/api/clients/$clientId/requests?wait=$waitSeconds")
+        return o.optJSONArray("requests") ?: JSONArray()
+    }
+
+    /** POST /api/clients/{id}/results — answer one tool request. */
+    fun submitResult(
+        clientId: String,
+        requestId: String,
+        ok: Boolean,
+        result: JSONObject? = null,
+        error: String? = null,
+        approved: Boolean? = null,
+    ) {
+        val body = JSONObject()
+            .put("request_id", requestId)
+            .put("ok", ok)
+        if (result != null) body.put("result", result)
+        if (error != null) body.put("error", error)
+        if (approved != null) body.put("approved", approved)
+        postJson(callClient, "/api/clients/$clientId/results", body)
     }
 
     /** GET /api/clients — who is online (who-speaks rule for timer turns). */

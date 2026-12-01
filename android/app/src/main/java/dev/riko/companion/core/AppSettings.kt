@@ -148,6 +148,20 @@ class AppSettings(private val store: KeyValueStore) {
             .coerceIn(MIN_DASHBOARD_REFRESH_S, 600)
         set(v) = store.putInt(KEY_DASHBOARD_REFRESH, v.coerceIn(MIN_DASHBOARD_REFRESH_S, 600))
 
+    // ── Music (T2) ──────────────────────────────────────────
+    /**
+     * Settings > Music default service: "" = automatic (TIDAL while the TIDAL
+     * app is installed — the owner's 2026-12-01 ask — else Spotify),
+     * "tidal" or "spotify" = explicit. The app sends the resolved value to
+     * the hub as registration prefs `music_default` (docs/API.md).
+     */
+    var musicDefault: String
+        get() = store.getString(KEY_MUSIC_DEFAULT, "")
+        set(v) = store.putString(
+            KEY_MUSIC_DEFAULT,
+            if (v == MUSIC_TIDAL || v == MUSIC_SPOTIFY) v else "",
+        )
+
     // ── Identity ────────────────────────────────────────────
     /** Stable registration id, `android-<8 hex>`, minted on first start. */
     var clientId: String
@@ -191,6 +205,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_PRESENCE_SENS = "presence_sensitivity"
         const val KEY_PRESENCE_DEBUG = "presence_debug_line"
         const val KEY_PRESENCE_LAST_GREET = "presence_last_greeting_ms"
+        const val KEY_MUSIC_DEFAULT = "music_default"
         const val KEY_DASHBOARD_PAGES = "dashboard_pages"
         const val KEY_DASHBOARD_TILES = "dashboard_tile_pages"
         const val KEY_DASHBOARD_REFRESH = "dashboard_refresh_seconds"
@@ -227,6 +242,9 @@ class AppSettings(private val store: KeyValueStore) {
         const val MODE_PUSH_TO_TALK = "push_to_talk"
         const val MODE_ALWAYS = "always"
         const val MODE_WAKE_WORD = "wake_word"
+
+        const val MUSIC_TIDAL = "tidal"
+        const val MUSIC_SPOTIFY = "spotify"
 
         const val AVATAR_LEFT = "left"
         const val AVATAR_RIGHT = "right"

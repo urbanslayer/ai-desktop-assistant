@@ -7,6 +7,13 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
 
+    <!-- T2 package visibility (Android 11+): the app checks whether the TIDAL
+         app is installed before registering tidal_play_local, and hands it
+         VIEW intents on tidal.com links. -->
+    <queries>
+        <package android:name="com.aspiro.tidal" />
+    </queries>
+
     <application
         android:name=".RikoApp"
         android:allowBackup="false"

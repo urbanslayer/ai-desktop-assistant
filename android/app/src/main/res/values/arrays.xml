@@ -78,6 +78,15 @@
     </string-array>
 
     <!-- A6 dashboard -->
+    <string-array name="music_default_entries">
+        <item>@string/music_default_auto</item>
+        <item>@string/music_default_tidal</item>
+        <item>@string/music_default_spotify</item>
+    </string-array>
+    <string-array name="music_default_values">
+        <item></item><item>tidal</item><item>spotify</item>
+    </string-array>
+
     <string-array name="dash_pages_entries">
         <item>1</item><item>2</item><item>3</item>
     </string-array>

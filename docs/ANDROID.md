@@ -609,6 +609,28 @@ Two layers, each with the least code that does its job:
   layer 2 — test on the device whether the TIDAL app accepts either from another app); only if neither
   works, embed the TIDAL Android Player SDK (more code, its own login, memory next to the avatar).
   Control and now-playing come free from layer 2 either way.
+- **T2 landed (2026-12-01, Echo Show device test):** the app registers `tidal_play_local` (only while
+  `com.aspiro.tidal` is installed) plus registration `prefs.music_default` (Settings > Music, default
+  TIDAL when installed; the hub renders it as one VOLATILE prompt line — prewarm prefix untouched), and
+  long-polls the client-tool requests channel. Hand-off: VIEW intent with `setPackage(com.aspiro.tidal)`
+  — on 2.220.1 both `https://tidal.com/browse/<kind>/<id>` and the sharing form resolve to TIDAL's
+  LoginFragmentActivity (forwards to MainActivity logged in); a track id opened its ALBUM page and did
+  NOT auto-play. Playback start after hand-off: the granted MediaWatch listener's `MediaController
+  .transportControls.play()` and the `AudioManager.dispatchMediaKeyEvent` route BOTH work once the app
+  has a loaded item (verified PAUSED→PLAYING via a dispatched media-play key) — but from the opened-but-
+  idle state (PlaybackState NONE) neither key nor `play()` starts anything; `MEDIA_PLAY_FROM_SEARCH`
+  (which TIDAL also declares) starts the queue and verified PLAYING. `tidal_play_local` therefore reports
+  the honest `{line, link}`: "Playing …" only after PLAYING is verified on the session, else "Opened …
+  could not confirm", and always brings KioskActivity back to the front (Show stays on Riko; playback
+  rides the session, verified STOP key → state NONE with Riko in front).
+- **T2 mic revive (reviewer must-fix):** Android 11's while-in-use rule froze the backgrounded mic stream
+  during a TIDAL hand-off (`vad alive peak=-120 dBFS`, "mic muted" chip, no recovery on return). Fix:
+  `listen/MicRevive` gates one in-place `AlwaysListenController.reopenStream()` per return-to-foreground
+  and per digital-silence episode while resumed (≥10 s apart); the chip clears only when real samples
+  return through the new stream. Device: `[mic] stream reopened` + `revive requested (resume after
+  background)` in the diag log, `vad alive` peaks back at −59…−68 dBFS with no app restart. A
+  microphone-type foreground service (kept the stream alive while TIDAL was in front at all) is NOT
+  implemented — first notification + new permission in the app, left as a follow-up.
 - **Desktop round T3 (owner request 2026-11-28): TIDAL Hi-Fi as the PC's TIDAL player.** The owner runs
   TIDAL Hi-Fi (Mastermindzh/tidal-hifi, Electron wrapper of TIDAL's web player; AUR `tidal-hifi-bin`
   9.0.1; launcher `tidal-hifi.desktop`) with its local API on (`api: true`, `127.0.0.1:47836`, config in

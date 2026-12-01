@@ -1014,3 +1014,87 @@ def test_debug_prompt_hash_logs_hashes_not_content(tmp_path, fake_llm, capsys):
     assert int(m.group(4)) >= 2
     # no prompt/persona content leaks into the debug line
     assert "tsundere" not in line and "hi" not in line.replace("msgs=", "")
+
+
+# ── round T2: the device music default rides the VOLATILE block ────────────
+
+def _music_default_hub(tmp_path, fake_llm):
+    """Tools on + TIDAL configured + an ONLINE Android Show that registered
+    tidal_play_local with prefs.music_default=tidal, and a desktop with the
+    same tool but NO prefs."""
+    app = create_app(
+        tmp_path / "hubmd",
+        llm_defaults={"base_url": fake_llm.base_url, "model": "auto",
+                      "max_tokens": 1024},
+        tools_defaults={"enabled": True},
+        tidal_defaults={"client_id": "CID", "client_secret": "SECRET"})
+    c = TestClient(app)
+    r = c.post("/api/clients/show1/register", json={
+        "name": "Echo Show", "kind": "android",
+        "tools": [{"name": "tidal_play_local", "risk": "act",
+                   "description": "open this TIDAL item in the TIDAL app",
+                   "permission_default": "always"}],
+        "prefs": {"music_default": "tidal"}})
+    assert r.status_code in (200, 201), r.text
+    r = c.post("/api/clients/pc1/register", json={
+        "name": "Riko PC", "kind": "desktop",
+        "tools": [{"name": "tidal_play_local", "risk": "act"}]})
+    assert r.status_code in (200, 201), r.text
+    return c
+
+
+def _volatile_text(req):
+    return "\n\n".join(m["content"] for m in req["messages"][1:-1]
+                         if m.get("role") == "system")
+
+
+def test_music_default_line_is_volatile_not_prefix(tmp_path, fake_llm):
+    # "play some music" from the Show: the music group is offered (the tidal
+    # tools too), the default-service line rides the VOLATILE block AFTER the
+    # history, and the cached stable prefix (messages[0]) stays clean.
+    c = _music_default_hub(tmp_path, fake_llm)
+    fake_llm.chat_requests.clear()
+    r = c.post("/api/chat", json={"persona": "riko",
+                                  "text": "play some music",
+                                  "source": "android"})
+    assert r.status_code == 200, r.text
+    req = fake_llm.chat_requests[-1]
+    names = _tnames(req)
+    assert "tidal_play" in names and "tidal_search" in names
+    assert "android__tidal_play_local" in names
+    volatile = _volatile_text(req)
+    assert "default music service is TIDAL" in volatile
+    assert "default music service is TIDAL" not in req["messages"][0]["content"]
+    # the line is device-scoped: the desktop (no prefs) never sees it
+    fake_llm.chat_requests.clear()
+    r = c.post("/api/chat", json={"persona": "riko",
+                                  "text": "play some music",
+                                  "source": "desktop"})
+    assert r.status_code == 200, r.text
+    req = fake_llm.chat_requests[-1]
+    assert "default music service is TIDAL" not in _volatile_text(req)
+
+
+def test_music_default_line_absent_without_a_music_ask(tmp_path, fake_llm):
+    # tidal_play is gated out of a non-music turn, so the hint is silent too
+    # (the volatile block stays cheap on ordinary turns).
+    c = _music_default_hub(tmp_path, fake_llm)
+    fake_llm.chat_requests.clear()
+    r = c.post("/api/chat", json={"persona": "riko",
+                                  "text": "what time is it",
+                                  "source": "android"})
+    assert r.status_code == 200, r.text
+    req = fake_llm.chat_requests[-1]
+    assert "tidal_play" not in _tnames(req)
+    assert "default music service is TIDAL" not in _volatile_text(req)
+
+
+def test_music_default_prewarm_prefix_parity(tmp_path, fake_llm):
+    # With a prefs-carrying client online, the scoped prewarm and the real
+    # turn must STILL lead byte-identically (the hint is volatile-only).
+    c = _music_default_hub(tmp_path, fake_llm)
+    pid = "riko"
+    pre, real = _prewarm_then_turn(c, fake_llm, pid,
+                                   {"persona": pid, "source": "android"})
+    assert real["messages"][0] == pre["messages"][0]
+    assert real["tools"] == pre["tools"]

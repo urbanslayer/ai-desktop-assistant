@@ -645,3 +645,73 @@ def test_tidal_play_spec_offers_the_device_argument(hub_app):
     props = spec.parameters["properties"]
     assert "device" in props and spec.parameters["required"] == ["query_or_id"]
     assert "device" in spec.description.lower()
+
+
+# ── round T2: per-device music default (owner 2026-12-01: "make TIDAL the
+#    default, on the Show, for music") — registration prefs + the one-line
+#    VOLATILE prompt hint (docs/API.md "Client tool channel") ───────────────
+
+def test_register_prefs_round_trip_and_sanitizing(tmp_path):
+    from hub.clients import ClientHub  # here for the whitelist, not the import
+    del ClientHub
+    app = create_app(tmp_path / "hubprefs")
+    c = TestClient(app)
+    r = c.post("/api/clients/show1/register", json={
+        "name": "Echo Show", "kind": "android",
+        "tools": [{"name": "tidal_play_local", "risk": "act",
+                   "permission_default": "always"}],
+        "prefs": {"music_default": "tidal", "unknown_key": 42}})
+    assert r.status_code in (200, 201), r.text
+    row = next(x for x in c.get("/api/clients").json()["clients"]
+               if x["client_id"] == "show1")
+    assert row["prefs"] == {"music_default": "tidal"}
+    # an unknown service value is dropped, never a failed registration
+    c.post("/api/clients/show1/register", json={
+        "name": "Echo Show", "kind": "android", "tools": [],
+        "prefs": {"music_default": "apple-music"}})
+    row = next(x for x in c.get("/api/clients").json()["clients"]
+               if x["client_id"] == "show1")
+    assert row["prefs"] == {}
+    # a non-dict prefs object is tolerated too
+    r = c.post("/api/clients/show1/register", json={
+        "name": "Echo Show", "kind": "android", "tools": [],
+        "prefs": "tidal"})
+    assert r.status_code in (200, 201), r.text
+    # no prefs at all = {} (a client that never speaks of prefs)
+    c.post("/api/clients/show1/register", json={
+        "name": "Echo Show", "kind": "android", "tools": []})
+    row = next(x for x in c.get("/api/clients").json()["clients"]
+               if x["client_id"] == "show1")
+    assert row["prefs"] == {}
+
+
+def test_client_prefs_matches_kind_and_client_id():
+    from hub.clients import ClientHub
+    ch = ClientHub()
+    ch.register("show1", "Echo Show", "android", [],
+                prefs={"music_default": "tidal"})
+    assert ch.client_prefs("android") == {"music_default": "tidal"}
+    assert ch.client_prefs("SHOW1") == {"music_default": "tidal"}
+    assert ch.client_prefs("desktop") == {}    # another device's turn
+    assert ch.client_prefs("") == {}           # source-less turn
+    assert ch.client_prefs("web") == {}        # unmatched source
+
+
+def test_music_default_prompt_only_when_tidal_is_playable():
+    from hub.tools.registry import music_default_prompt
+    tidal = {"music_default": "tidal"}
+    both = ["spotify_play", "tidal_play", "android__tidal_play_local"]
+    line = music_default_prompt(tidal, both)
+    assert "TIDAL" in line and "Spotify" in line
+    assert "http" not in line
+    assert music_default_prompt({}, both) == ""
+    assert music_default_prompt({"music_default": "spotify"}, both) == ""
+    assert music_default_prompt(tidal, None) == ""
+    # tidal_play gated out of the turn (no music ask): no hint either
+    assert music_default_prompt(
+        tidal, ["android__tidal_play_local", "get_time"]) == ""
+    # no online TIDAL player: pointing at TIDAL would strand the turn
+    assert music_default_prompt(tidal, ["tidal_play", "spotify_play"]) == ""
+    # the desktop's player counts for a desktop-sourced turn
+    assert "TIDAL" in music_default_prompt(
+        tidal, ["tidal_play", "desktop__tidal_play_local"])

@@ -71,7 +71,12 @@ class HubDashboardFetcher(private val context: Context) : DashboardFetcher {
 
     override fun controlNowPlaying(button: String, local: Boolean) {
         if (local) {
-            if (!MediaWatch.transport(button)) throw Exception("no local media session")
+            // T2: without the listener grant (or a live MediaController) the
+            // AudioManager media-key route still drives the active session —
+            // play/pause/next/previous need no permission at all.
+            if (!MediaWatch.transport(button) &&
+                !dev.riko.companion.music.MediaKeys.dispatch(context, button)
+            ) throw Exception("no local media session")
         } else {
             spotifyActionFor(button)?.let { hub().spotifyControl(it) }
         }

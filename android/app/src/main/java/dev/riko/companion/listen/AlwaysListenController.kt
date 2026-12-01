@@ -83,6 +83,12 @@ class AlwaysListenController(
     @Volatile
     var muted = false
         private set
+    // T2 mic revive: when the mute started, and whether the current mute
+    // episode survived a stream reopen (then the signal-back line says so).
+    @Volatile
+    private var mutedSinceMs = 0L
+    @Volatile
+    private var reopenedWhileMuted = false
     @Volatile
     private var running = false
     private var errorReported = false
@@ -135,6 +141,30 @@ class AlwaysListenController(
         Diag.event("listen", "stop mode=$mode")
         source.stop()   // joins the reader thread; it alone releases the mic
         wake?.stop()    // A7c: the openWakeWord worker ends with the controller
+    }
+
+    /**
+     * T2 mic revive (reviewer must-fix): Android 11's while-in-use mic rule
+     * freezes a backgrounded app's AudioRecord into pure digital zeros, and
+     * the stream STAYS at zeros after the app returns — only reopening heals
+     * it. Reopening the stream in place suffices: the controller, models and
+     * wake pipeline stay warm. The mute state survives the reopen, so the
+     * "mic muted" chip clears only when real samples come back through the
+     * new stream. Callers rate-limit (MicRevive, >= 10 s) and must not call
+     * this from a frame callback. Returns the silence duration so far in ms
+     * (0 when not currently muted); throws like start() when the mic dies.
+     */
+    @Synchronized
+    fun reopenStream(): Long {
+        if (!running) return 0L
+        val silentMs = if (muted) System.currentTimeMillis() - mutedSinceMs else 0L
+        source.stop()
+        silenceAccumMs = 0.0
+        segmenter.reset()
+        source.start(this)
+        reopenedWhileMuted = muted
+        Diag.event("mic", "stream reopened (muted=$muted)")
+        return silentMs.coerceAtLeast(0L)
     }
 
     /** She started thinking/speaking (true) or her clip hit its terminal. */
@@ -238,14 +268,28 @@ class AlwaysListenController(
             silenceAccumMs = 0.0
             if (muted) {
                 muted = false
-                Log.i(TAG, "mic signal back — resuming segmentation")
-                Diag.event("mic", "signal back — segmentation resumed")
+                if (reopenedWhileMuted) {
+                    reopenedWhileMuted = false
+                    val silentS =
+                        (System.currentTimeMillis() - mutedSinceMs).coerceAtLeast(0L) / 1000.0
+                    Log.i(TAG, "mic reopened after background (was silent %.1fs) — signal back"
+                        .format(silentS))
+                    Diag.event(
+                        "mic",
+                        "[mic] reopened after background (was silent %.0fs) — signal back"
+                            .format(silentS),
+                    )
+                } else {
+                    Log.i(TAG, "mic signal back — resuming segmentation")
+                    Diag.event("mic", "signal back — segmentation resumed")
+                }
                 callback.onMutedChanged(false)
             }
         } else {
             silenceAccumMs += Vad.FRAME_MS
             if (!muted && silenceAccumMs >= cfg.muteAfterMs) {
                 muted = true
+                mutedSinceMs = System.currentTimeMillis()
                 segmenter.reset()   // pause segmenting; the mic stays warm
                 Log.i(TAG, "mic muted (digital silence %.1fs) — pausing segmentation"
                     .format(silenceAccumMs))
