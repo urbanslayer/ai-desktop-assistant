@@ -29,6 +29,8 @@ import dev.riko.companion.listen.NameGate
 import dev.riko.companion.listen.NoiseFilter
 import dev.riko.companion.listen.TranscriptFilter
 import dev.riko.companion.listen.parseAliasText
+import dev.riko.companion.music.AndroidClientTools
+import dev.riko.companion.music.TidalHandoff
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,6 +99,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     private var loopJob: Job? = null
     private var heartbeatJob: Job? = null
     private var eventsJob: Job? = null
+    private var requestsJob: Job? = null
     private val player: VoicePlayer = Riko.player
 
     @Volatile
@@ -172,7 +175,8 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             } catch (e: Exception) { /* the hub marks us offline anyway */ }
         }
         loopJob?.cancel(); heartbeatJob?.cancel(); eventsJob?.cancel()
-        loopJob = null; heartbeatJob = null; eventsJob = null
+        requestsJob?.cancel()
+        loopJob = null; heartbeatJob = null; eventsJob = null; requestsJob = null
         player.onFinished = null
         scope = null
     }
@@ -224,7 +228,19 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             val body = ui.avatarPane()?.reportedActions?.let {
                 it to ui.avatarPane()?.reportedExpressions.orEmpty()
             }
-            val hb = client.register(clientId, settings.deviceName, body)
+            // T2 (docs/API.md client tool channel): offer the tools this
+            // device can run right now — tidal_play_local only while the TIDAL
+            // app is installed — and declare this device's default music
+            // service (Settings > Music); the hub turns it into one VOLATILE
+            // prompt line. The 15 s re-register below picks up installs and
+            // Settings changes without a restart.
+            val hb = client.register(
+                clientId, settings.deviceName, body,
+                tools = AndroidClientTools.tools(context),
+                prefs = AndroidClientTools.prefs(
+                    settings, TidalHandoff.isInstalled(context),
+                ),
+            )
             if (hb > 0) heartbeatSeconds = hb
             refreshState(client)
             greetIfNeeded(client)
@@ -242,6 +258,8 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             }
             eventsJob?.cancel()
             eventsJob = io { eventsLoop() }
+            requestsJob?.cancel()
+            requestsJob = io { requestsLoop() }
             true
         } catch (e: HubException) {
             post {
@@ -265,6 +283,54 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             }
         } catch (e: Exception) {
             // dropped: the connect loop re-enters on the next pass
+        }
+    }
+
+    /**
+     * T2 client-tool long-poll (docs/API.md "Client tool channel"): tool
+     * calls the hub routes here (tidal_play_local right now). Answers always
+     * go back — an unanswered call would burn the hub's 20 s wait.
+     */
+    private suspend fun kotlinx.coroutines.CoroutineScope.requestsLoop() {
+        val client = hub()
+        try {
+            while (isActive) {
+                val reqs = client.clientRequests(clientId)
+                for (i in 0 until reqs.length()) {
+                    handleToolRequest(client, reqs.optJSONObject(i) ?: continue)
+                }
+            }
+        } catch (e: Exception) {
+            // dropped: the connect loop re-registers and re-enters
+        }
+    }
+
+    private suspend fun handleToolRequest(client: HubClient, req: JSONObject) {
+        val requestId = req.optString("request_id")
+        val tool = req.optString("tool")
+        val args = req.optJSONObject("arguments") ?: JSONObject()
+        // The Show has no approval dialog; this device auto-approves its own
+        // single act tool (registered permission_default "always" — an owner
+        // "ask" rule still reaches the approval log on the hub).
+        val approved = if (req.optBoolean("needs_approval")) true else null
+        try {
+            when (tool) {
+                "tidal_play_local" -> {
+                    post { ui.onChip(str(R.string.chip_tidal_opening)) }
+                    val out = TidalHandoff.playOnDevice(context, args)
+                    client.submitResult(clientId, requestId, true, out, null, approved)
+                }
+                "__approval__" ->
+                    client.submitResult(clientId, requestId, true, null, null, true)
+                else ->
+                    client.submitResult(clientId, requestId, false, null,
+                        "this device cannot run '$tool'", approved)
+            }
+        } catch (e: Exception) {
+            runCatching {
+                client.submitResult(clientId, requestId, false, null,
+                    e.message ?: e.javaClass.simpleName, approved)
+            }
         }
     }
 

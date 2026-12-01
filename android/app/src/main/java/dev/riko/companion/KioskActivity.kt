@@ -160,6 +160,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         applyLockScreenFlags()
         applyAvatarPane()
         applyListenMode()   // (re)build the A2 controller for the current mode
+        // T2 mic revive: Android 11's while-in-use mic rule feeds the frozen
+        // AudioRecord pure digital zeros once another app came to the front
+        // (TIDAL hand-off, Aurora, …) and the stream STAYS at zeros when we
+        // return — one rate-limited reopen of the recorder heals it.
+        if (micRevive.onResume()) reviveMic("resume after background")
         session.start(lifecycleScope)
         updateFrameVisibility()
         refreshPagesIfNeeded()
@@ -169,6 +174,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     override fun onStop() {
         super.onStop()
+        micRevive.onBackgrounded()   // T2: our AudioRecord may freeze at zeros
         // A4 memory rule: hidden ≠ decodes (docs/ANDROID.md "Photo frame").
         FrameController.frameVisible = false
         // A6: no page visible → no dashboard poll either.
@@ -530,6 +536,30 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
      * The Silero model load runs off the main thread and a generation
      * counter drops it if the user changed the mode again meanwhile.
      */
+    /**
+     * T2: T2 mic-reopen decision gate (see listen/MicRevive). The heal log
+     * line `[mic] reopened after background (was silent Xs)` is written by
+     * the controller when real samples return through the reopened stream.
+     */
+    private val micRevive = dev.riko.companion.listen.MicRevive()
+
+    /**
+     * T2 mic revive: reopen the possibly-frozen AudioRecord in place (the
+     * controller + models stay warm). If the reopen itself dies, fall back
+     * to the full controller rebuild.
+     */
+    private fun reviveMic(reason: String) {
+        val l = listen as? dev.riko.companion.listen.AlwaysListenController ?: return
+        try {
+            l.reopenStream()
+            dev.riko.companion.core.Diag.event("mic", "revive requested ($reason)")
+        } catch (e: Exception) {
+            dev.riko.companion.core.Diag.event(
+                "mic", "revive failed ($reason): ${e.message} — rebuilding controller")
+            applyListenMode(force = true)
+        }
+    }
+
     private fun applyListenMode(force: Boolean = false) {
         val mode = if (micDead) ListenMode.PUSH_TO_TALK
         else ListenPolicy.effectiveMode(Riko.settings.listenMode)
@@ -728,6 +758,14 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         override fun onMutedChanged(muted: Boolean) {
             binding.root.post {
                 binding.micMutedChip.visibility = if (muted) View.VISIBLE else View.GONE
+                // T2 mic revive: a zero-stream while Riko is in front is
+                // indistinguishable from a hardware mute by samples alone,
+                // so just try one rate-limited reopen (MicRevive >= 10 s).
+                if (muted && !micDead && micGranted &&
+                    lifecycle.currentState.isAtLeast(
+                        androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                    micRevive.onSilence()
+                ) reviveMic("digital silence while resumed")
             }
         }
 

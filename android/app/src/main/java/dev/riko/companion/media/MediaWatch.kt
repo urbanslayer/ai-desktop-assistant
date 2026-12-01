@@ -159,6 +159,30 @@ class MediaWatch : NotificationListenerService() {
             meta?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
                 .ifBlank { meta?.description?.subtitle?.toString().orEmpty() }
 
+        /** True when a local session is PLAYING right now (fresh query —
+         *  T2 verifies TIDAL playback after the hand-off). */
+        fun isPlayingNow(context: Context): Boolean =
+            refreshNow(context)?.playing == true
+
+        /**
+         * Start playback on the active session WITHOUT ever pausing it
+         * (T2: after the TIDAL hand-off). True when a session answered (or
+         * was already playing), false with no session / no grant — the
+         * caller falls back to the media-key route ([MediaKeys]).
+         */
+        fun playIfIdle(): Boolean {
+            val c = controller ?: return false
+            return try {
+                if (c.playbackState?.state == PlaybackState.STATE_PLAYING) true
+                else {
+                    c.transportControls.play()
+                    true
+                }
+            } catch (e: Exception) {
+                false
+            }
+        }
+
         /**
          * play_pause | next | prev on the active session (the now-playing
          * tile's buttons when the source is LOCAL). False with no session.
