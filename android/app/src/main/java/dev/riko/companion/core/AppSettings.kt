@@ -93,6 +93,17 @@ class AppSettings(private val store: KeyValueStore) {
     var showOverLock: Boolean
         get() = store.getBoolean(KEY_SHOW_OVER_LOCK, true)
         set(v) = store.putBoolean(KEY_SHOW_OVER_LOCK, v)
+    /**
+     * UI2: "auto" | "landscape" | "portrait"; "" = unset → the
+     * device-appropriate default (see core.ScreenOrientation: landscape on
+     * naturally-landscape panels like the Show, auto on phones).
+     */
+    var screenOrientation: String
+        get() = store.getString(KEY_SCREEN_ORIENT, "")
+        set(v) = store.putString(
+            KEY_SCREEN_ORIENT,
+            if (v == "landscape" || v == "portrait" || v == "auto") v else "",
+        )
     /** Salted PBKDF2 hash (see [PinHash]); "" = no PIN. */
     var pinHash: String
         get() = store.getString(KEY_PIN_HASH, "")
@@ -212,6 +223,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_WAKE_THRESHOLD = "wake_word_threshold"
         const val KEY_WAKE_SENSITIVITY = "wake_word_sensitivity"
         const val KEY_WAKE_SAVE_CLIPS = "wake_save_clips"
+        const val KEY_SCREEN_ORIENT = "screen_orientation"
 
         const val DEFAULT_DASHBOARD_PAGES = 2
         const val MAX_DASHBOARD_PAGES = 3

@@ -11,6 +11,13 @@
         android:persistent="false"
         android:title="@string/pref_show_over_lock_title" />
 
+    <ListPreference
+        android:key="screen_orientation"
+        android:persistent="false"
+        android:title="@string/pref_screen_orientation_title"
+        android:entries="@array/screen_orientation_entries"
+        android:entryValues="@array/screen_orientation_values" />
+
     <Preference
         android:key="device_owner_status"
         android:persistent="false"

@@ -314,6 +314,14 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   `showWhenLocked` + `turnScreenOn` (API 27+ attributes; on API 26 the equivalent window flags), keeps the
   screen on while kiosk mode is on, runs immersive sticky fullscreen, and is `singleTask` +
   `excludeFromRecents`-safe. Being the home app also makes it start after a reboot.
+- **Screen orientation (UI2, owner incident 1 Dec):** system auto-rotate came back ON outside the app and
+  spun the Show into portrait under KioskActivity. The app is robust instead: Settings > Kiosk
+  "Screen orientation" (Auto (follow system) / Landscape / Portrait), applied via `requestedOrientation`
+  by `KioskActivity` (create + start) and `SettingsActivity` (create + resume), and live when changed in
+  Settings. Default when unset: **Landscape (`SCREEN_ORIENTATION_SENSOR_LANDSCAPE`) on devices whose
+  natural orientation is landscape** (the Show panel is 960x480 landscape and every layout contract is
+  built for it), **Auto on phones** (`core/ScreenOrientation`). `OrientationPolicyTest` pins the
+  resolution + application. Never touch the owner's `accelerometer_rotation`/`user_rotation` to prove it.
 - **Full lockdown (optional):** `KioskAdminReceiver` (a `DeviceAdminReceiver`). When the app is device
   owner (`adb shell dpm set-device-owner dev.riko.companion/.kiosk.KioskAdminReceiver`), Settings offers
   "Lock this device to Riko": `setLockTaskPackages` + `startLockTask`, `addPersistentPreferredActivity` for

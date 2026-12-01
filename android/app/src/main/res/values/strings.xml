@@ -104,6 +104,7 @@
 
     <!-- Settings: kiosk -->
     <string name="pref_keep_screen_on_title">Keep screen on</string>
+    <string name="pref_screen_orientation_title">Screen orientation</string>
     <string name="pref_show_over_lock_title">Show over the lock screen</string>
     <string name="pref_device_owner_title">Device owner</string>
     <string name="pref_lockdown_title">Lock this device to Riko</string>

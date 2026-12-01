@@ -124,6 +124,10 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         setContentView(binding.root)
 
         applyLockScreenFlags()
+        // UI2: the kiosk keeps its own orientation (default landscape on
+        // naturally-landscape panels like the Show) — a stray system
+        // auto-rotate can no longer spin the dashboard under her.
+        dev.riko.companion.core.ScreenOrientation.applyTo(this)
         if (Riko.settings.keepScreenOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
@@ -158,6 +162,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     override fun onStart() {
         super.onStart()
         applyLockScreenFlags()
+        // UI2: re-assert our orientation every time the kiosk comes back
+        // (also picks up a Settings > Kiosk change made while we were away).
+        dev.riko.companion.core.ScreenOrientation.applyTo(this)
         applyAvatarPane()
         applyListenMode()   // (re)build the A2 controller for the current mode
         // T2 mic revive: Android 11's while-in-use mic rule feeds the frozen

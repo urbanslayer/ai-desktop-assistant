@@ -21,6 +21,19 @@
         <item>right</item>
         <item>off</item>
     </string-array>
+    <!-- UI2: Settings > Kiosk "Screen orientation". The default (unset) is
+         resolved by core.ScreenOrientation and shown as Landscape on
+         naturally-landscape panels, Auto on phones. -->
+    <string-array name="screen_orientation_entries">
+        <item>Auto (follow system)</item>
+        <item>Landscape</item>
+        <item>Portrait</item>
+    </string-array>
+    <string-array name="screen_orientation_values">
+        <item>auto</item>
+        <item>landscape</item>
+        <item>portrait</item>
+    </string-array>
 
     <!-- A4 photo frame -->
     <string-array name="frame_source_entries">

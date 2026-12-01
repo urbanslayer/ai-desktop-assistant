@@ -41,6 +41,20 @@ class KioskFragment : PreferenceFragmentCompat() {
             }
         }
 
+        // UI2: Screen orientation. Unset = the device-appropriate default
+        // (landscape on the Show's naturally-landscape panel, auto on
+        // phones); picking a value stores it and re-applies it live.
+        findPreference<androidx.preference.ListPreference>("screen_orientation")?.apply {
+            value = dev.riko.companion.core.ScreenOrientation.resolve(requireContext())
+            setOnPreferenceChangeListener { _, value ->
+                s.screenOrientation = value as String
+                (activity as? android.app.Activity)?.let {
+                    dev.riko.companion.core.ScreenOrientation.applyTo(it)
+                }
+                true
+            }
+        }
+
         findPreference<Preference>("device_owner_status")?.summary =
             if (KioskLockdown.isDeviceOwner(requireContext())) {
                 getString(R.string.device_owner_yes)

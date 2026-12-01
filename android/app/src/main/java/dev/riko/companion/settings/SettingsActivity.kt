@@ -15,6 +15,9 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // UI2: follow the same orientation policy as the kiosk so opening
+        // Settings on the Show can never spin the screen under the owner.
+        dev.riko.companion.core.ScreenOrientation.applyTo(this)
         binding = ActivitySettingsBinding.inflate(layoutInflater)
         setContentView(binding.root)
         setSupportActionBar(binding.toolbar)
@@ -27,6 +30,13 @@ class SettingsActivity : AppCompatActivity() {
                 .replace(R.id.settingsContainer, SettingsRootFragment())
                 .commit()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // UI2: re-assert (a change in KioskFragment applies live, but the
+        // ROM may also have spun the sensor while we were away).
+        dev.riko.companion.core.ScreenOrientation.applyTo(this)
     }
 
     fun openSection(spec: SectionSpec) {
