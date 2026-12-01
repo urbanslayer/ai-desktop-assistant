@@ -141,7 +141,17 @@ class AlwaysListenController(
         Diag.event("listen", "stop mode=$mode")
         source.stop()   // joins the reader thread; it alone releases the mic
         wake?.stop()    // A7c: the openWakeWord worker ends with the controller
+        // MEM1: stop() is terminal — free the native models too. Before this
+        // every persona-switch/mode rebuild leaked its Silero + front-end +
+        // head ORT sessions on top of the next generation's set.
+        wake?.close()
+        if (!scorerClosed) {          // reopenStream never stops the scorer
+            scorerClosed = true
+            scorer.close()
+        }
     }
+
+    private var scorerClosed = false
 
     /**
      * T2 mic revive (reviewer must-fix): Android 11's while-in-use mic rule

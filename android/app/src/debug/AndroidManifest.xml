@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MEM1: DEBUG-BUILD-ONLY receiver that injects a synthetic wake fire
+     (plus an optional synthetic transcript for the A7g verdict) so PSS can
+     be sampled around the wake/turn path on device without playing audio:
+
+       adb shell am broadcast -n dev.riko.companion/dev.riko.companion.debug.DebugWakeReceiver
+         -e persona nicole -e transcript "television chatter"
+
+     (no transcript = fire only). The receiver class lives in src/debug, so
+     release builds contain neither. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".debug.DebugWakeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.riko.companion.DEBUG_WAKE" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

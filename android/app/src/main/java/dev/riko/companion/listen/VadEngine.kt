@@ -34,6 +34,9 @@ object Vad {
 interface FrameScorer {
     fun prob(frame: ShortArray): Float
     fun reset() {}
+
+    /** MEM1: release native (ONNX Runtime) resources. Safe to call twice. */
+    fun close() {}
 }
 
 /** One closed segment: audio (null = blip too short to count as speech). */
@@ -258,9 +261,13 @@ class SileroVad private constructor(
         context = FloatArray(contextLen)
     }
 
-    fun close() {
+    /**
+     * MEM1: release the Silero session. The OrtEnvironment is the shared
+     * process singleton (the wake heads use the SAME one) — only the session
+     * is ours to close. Safe to call twice.
+     */
+    override fun close() {
         runCatching { session.close() }
-        runCatching { env.close() }
     }
 
     companion object {

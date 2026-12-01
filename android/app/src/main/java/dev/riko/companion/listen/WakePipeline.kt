@@ -50,7 +50,14 @@ class OwwHead private constructor(
         }
     }
 
-    fun close() = session.close()
+    /** MEM1: idempotent — controller.stop + pipeline.close must not double-free. */
+    private var closed = false
+
+    fun close() {
+        if (closed) return
+        closed = true
+        session.close()
+    }
 
     companion object {
         fun create(personaId: String, modelBytes: ByteArray): OwwHead {
@@ -433,9 +440,14 @@ class OwwScorer(
     }
 
     override fun close() {
+        if (closed) return
+        closed = true
         heads.forEach { it.close() }
         frontEnd.close()
     }
+
+    /** MEM1: stop() + close() must free the ORT sessions exactly once. */
+    private var closed = false
 
     companion object {
         private const val TAG = "Riko"
@@ -459,6 +471,14 @@ interface WakeFeed {
     fun reset()
     /** tear the worker down; safe to call once after [onFrame] stopped flowing */
     fun stop() {}
+
+    /**
+     * MEM1: release the ONNX sessions (front end + heads). [stop] only ends
+     * the worker thread; every controller rebuild (persona switch, mode
+     * change) used to leak the whole set — the 12:55Z incident process
+     * carried TWO generation sets when the killer took it. Safe to call twice.
+     */
+    fun close() {}
 }
 
 /**
@@ -570,6 +590,9 @@ class WakePipeline(
         queue.offer(StopJob)
         worker.join(2_000)
         if (droppedFrames > 0) Log.i(TAG, "wake worker dropped $droppedFrames stale frames")
+        // MEM1: after the worker is done, free the ORT sessions too —
+        // close() is idempotent and the controller never restarts after stop.
+        close()
     }
 
     private fun run() {
@@ -601,7 +624,13 @@ class WakePipeline(
         for (f in fires) pendingFires.add(f.personaId to f.score)
     }
 
-    fun close() = scorer.close()
+    private var closed = false
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        scorer.close()
+    }
 
     companion object {
         private const val TAG = "Riko"

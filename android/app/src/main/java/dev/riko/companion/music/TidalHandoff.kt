@@ -29,6 +29,22 @@ object TidalHandoff {
 
     const val TIDAL_PACKAGE = "com.aspiro.tidal"
 
+    /**
+     * MEM1: wall-clock ms of the last started hand-off. MediaWatch's reclaim
+     * policy reads it — TIDAL's own UI coming up right after a hand-off is
+     * expected, and Riko returns to the front at T2 (PLAY_SETTLE later);
+     * a PLAYING sighting with no recent hand-off is the "resumed without a
+     * hand-off" case the 30 s reclaim rule waits on.
+     */
+    @Volatile
+    var lastHandoffAtMs = 0L
+        private set
+
+    /** Call at the start of every hand-off (KioskActivity does it). */
+    fun markHandoff() {
+        lastHandoffAtMs = System.currentTimeMillis()
+    }
+
     /** Kinds the TIDAL app browses by id (the hub contract adds none). */
     val BROWSE_KINDS = setOf("track", "album", "playlist", "mix", "artist")
 

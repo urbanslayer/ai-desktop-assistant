@@ -146,9 +146,15 @@ class OwwFrontEnd private constructor(
     }
 
     fun close() {
+        // MEM1: idempotent — the wake pipeline's stop() closes it, and
+        // owners (tests, controller) may still close it again on teardown.
+        if (closed) return
+        closed = true
         melSession.close()
         embSession.close()
     }
+
+    private var closed = false
 
     // ── internals ─────────────────────────────────────────────────────
 

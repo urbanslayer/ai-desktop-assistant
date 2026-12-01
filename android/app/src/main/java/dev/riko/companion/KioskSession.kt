@@ -317,6 +317,9 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             when (tool) {
                 "tidal_play_local" -> {
                     post { ui.onChip(str(R.string.chip_tidal_opening)) }
+                    // MEM1: stamp the hand-off so the reclaim policy lets
+                    // TIDAL's UI come up without fighting it.
+                    TidalHandoff.markHandoff()
                     val out = TidalHandoff.playOnDevice(context, args)
                     client.submitResult(clientId, requestId, true, out, null, approved)
                 }
@@ -575,6 +578,31 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             post { ui.onWakeVerdict(firedId, false) }
             return
         }
+        // MEM1: the deferred persona switch. The fired head's name was just
+        // VERIFIED in the transcript (A7g) — only NOW may a fire addressed
+        // to another persona switch the active one (the old on-fire switch
+        // paid an avatar reload + controller rebuild for TV speech). The
+        // "wake_follow" after "yes?" rides whoever is active now.
+        if (source == "wake" && firedId.isNotEmpty() &&
+            activePersona?.id != firedId && settings.nameGateAnyPersona
+        ) {
+            android.util.Log.i("Riko", "[wake] verified $firedId: switching from ${activePersona?.id}")
+            Diag.event("wake", "persona switch after verify -> $firedId")
+            gateWindow.close()
+            try {
+                hub().setActive(firedId)
+                activePersona = null
+                refreshState(hub())
+            } catch (e: Exception) {
+                post {
+                    ui.onChip(
+                        (e as? HubException)?.chipText()
+                            ?: str(R.string.chip_error_generic).format(e.message ?: "error"),
+                    )
+                }
+                return
+            }
+        }
         val stripped = NameGate.stripVocative(heard, names)
         if (TranscriptFilter.emptyReason(stripped) != null) {
             if (source == "wake") {
@@ -608,24 +636,19 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     }
 
     /**
-     * A7: the on-device head for this persona fired. If it is NOT the active
-     * persona, switch to her first (same rule as the text gate's mention of
-     * another persona); the armed clip is submitted independently.
-     * A7g: also remembers WHICH head fired and with what score — the
-     * second-stage ASR-name verification needs both (reject log line, and
-     * the name list of the FIRED persona, not the active one).
+     * A7: the on-device head for this persona fired. MEM1 (owner incident
+     * 2026-12-01 12:55Z): a false TV fire for a NON-active persona used to
+     * switch persona here — BEFORE the A7g ASR-name check had even seen the
+     * transcript — which reloaded the avatar, force-rebuilt the whole listen
+     * controller (new ORT sessions) and prewarmed the wrong persona; the
+     * memory spike helped the low-memory killer take Riko itself. Now a fire
+     * has ZERO side effects here: it only records WHO fired for the
+     * second-stage verification; [runWakeTurn] switches persona after the
+     * transcript verified the name. A rejected fire ends as a log line.
      */
     fun onWakeAddressed(personaId: String, score: Float = 0f) {
         lastWakePersonaId = personaId
         lastWakeScore = score
-        val active = activePersona
-        if (active != null && personaId != active.id && settings.nameGateAnyPersona) {
-            android.util.Log.i("Riko", "[wake] addressed $personaId: switching from ${active.id}")
-            gateWindow.close()
-            switchPersona(personaId) { ok, message ->
-                if (!ok) toast(message)
-            }
-        }
     }
 
     /** A7g: the fire the current wake turn came from (reader thread writes). */
@@ -828,6 +851,16 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         } catch (e: Exception) {
             null // silence allowed: the bubble still shows the reply
         }
+    }
+
+    /**
+     * MEM1 debug seam: run the wake-turn A7g verdict for a GIVEN transcript
+     * without ASR (the debug-only DebugWakeReceiver injects synthetic fires
+     * so PSS can be measured around the fire/verdict path on device without
+     * playing audio). Never called from release code paths.
+     */
+    fun debugWakeVerdict(heard: String) {
+        io { runWakeTurn(heard, "wake") }
     }
 
     /** Settings "Test connection": hub health + ASR reachability. */
