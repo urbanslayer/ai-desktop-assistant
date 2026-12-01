@@ -3207,6 +3207,14 @@ def create_app(data_dir, api_key: str | None = None,
             try:
                 res = brain.prewarm(llm_settings(), messages, tools=tools,
                                     label=f"riko-prewarm-{pid}")
+            except _brain.NoResidentModel:
+                # docs/MODEL_AUTO.md: 'auto' never loads a model for a warm.
+                # Everything parked/cold -> skip quietly; the caller's 202
+                # contract is unchanged and the next resident model (or the
+                # real turn itself) does the warming.
+                print(f"[prewarm] persona={pid} reason={reason} skipped: "
+                      f"no resident model", flush=True)
+                return {"status": "skipped", "reason": "no-resident-model"}
             except Exception as exc:  # noqa: BLE001 — a warm never fails
                 print(f"[prewarm] persona={pid} reason={reason} FAILED: "
                       f"{str(exc)[:200]}", flush=True)

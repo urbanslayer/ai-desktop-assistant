@@ -43,6 +43,20 @@ log = logging.getLogger("hub-memory-worker")
 MIN_LLM_GAP_S = 2.0     # contract: >= 2 s between worker LLM calls
 TICK_S = 2.0
 
+# docs/MODEL_AUTO.md: a 'no resident model' deferral must not spam the log —
+# at most one line per this many seconds however many jobs defer.
+DEFERRAL_LOG_GAP_S = 180.0
+
+
+def _is_no_resident(exc: BaseException) -> bool:
+    """Is `exc` hub.brain's NoResidentModel? brain is imported lazily so a
+    fake-brain test run never needs the openai SDK (lazy-import discipline)."""
+    try:
+        from . import brain as _brain
+    except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+        import brain as _brain  # type: ignore[no-redef]
+    return isinstance(exc, _brain.NoResidentModel)
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -83,6 +97,20 @@ class MemoryWorker:
         self._warmed = False
         # episode ids whose failure we already logged (log once, retry quiet)
         self._logged_fail: set[tuple] = set()
+        # docs/MODEL_AUTO.md: rate clock for 'no resident model' deferral lines
+        self._last_deferral_log = -1e18
+
+    def _defer(self, what: str, ident) -> None:
+        """brain.NoResidentModel hit (docs/MODEL_AUTO.md): the job stays
+        pending/unconsumed — it is NOT a failure, never written to
+        last_error or the episode row — and we log at most one line per
+        DEFERRAL_LOG_GAP_S so an all-parked fleet stays quiet."""
+        now = time.monotonic()
+        if now - self._last_deferral_log >= DEFERRAL_LOG_GAP_S:
+            self._last_deferral_log = now
+            log.info("[memory] %s %s deferred: no resident model "
+                     "('auto' will not load one for background work)",
+                     what, ident)
 
     # ── lifecycle (per app instance) ───────────────────────────────────
     def start(self):
@@ -200,8 +228,16 @@ class MemoryWorker:
             # spill the request builder sends, see hub/recall.py)
             if len(uncovered) < _ep.ROLLING_MIN_NEW_MSGS:
                 continue
-            title, summary = self._summarise(
-                uncovered, prior=ep.get("summary") or "")
+            try:
+                title, summary = self._summarise(
+                    uncovered, prior=ep.get("summary") or "")
+            except Exception as e:
+                if _is_no_resident(e):
+                    # docs/MODEL_AUTO.md: parked fleet, not a failure — the
+                    # uncovered messages stay uncovered until a later tick
+                    self._defer("rolling summary", pid)
+                    return
+                raise
             if not summary:
                 continue
             fields = {"summary": summary, "rolling_through_msg_id": uncovered[-1]["id"]}
@@ -237,6 +273,12 @@ class MemoryWorker:
         try:
             title, summary = self._summarise(messages, prior="")
         except Exception as e:
+            if _is_no_resident(e):
+                # docs/MODEL_AUTO.md: fleet parked — 'auto' must not load a
+                # model for background work. The episode stays pending (no
+                # error written, last_error untouched); retry on a later tick.
+                self._defer("episode", ep["id"])
+                return
             err = f"{type(e).__name__}: {e}"[:300]
             self.store.update_episode(ep["id"], error=err)
             self.last_error = err
@@ -294,6 +336,11 @@ class MemoryWorker:
                                               "with ONLY a JSON array of short sentences."},
                 {"role": "user", "content": _ep.reflect_prompt(messages, date)}])
         except Exception as e:
+            if _is_no_resident(e):
+                # docs/MODEL_AUTO.md: try again later, not a failure (the
+                # episode is already summarised; facts wait for a resident model)
+                self._defer("reflect", ep["id"])
+                return
             err = f"reflect {ep['id']}: {type(e).__name__}: {e}"[:300]
             self.last_error = err
             if ("reflect", ep["id"], err) not in self._logged_fail:
