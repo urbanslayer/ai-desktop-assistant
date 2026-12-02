@@ -1,6 +1,6 @@
 # Context budget: tool loading, schemas, outputs, sub-loops (rounds CB1 + CB2)
 
-Status: **contract written, rounds CB1/CB2 dispatched.**
+Status: **CB1 + CB2 implemented and deployed (2026-12-02).** Measured prewarm ("hello", desktop): 4900 -> 3931 real prompt tokens, cold ttft 2.04 s -> 1.34 s.
 
 Goal: the smallest byte-stable initial prompt for every turn, and tool turns that do not
 bloat the context, without changing what Riko can do. The hub stays model-agnostic
