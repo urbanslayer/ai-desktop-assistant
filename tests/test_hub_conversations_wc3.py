@@ -557,6 +557,8 @@ def test_auto_title_worker_rules(hub):
                    if message_text(r["messages"][0]).startswith("You write short titles")]
     assert len(title_calls) == 1
     assert title_calls[0]["max_tokens"] == C.AUTO_TITLE_MAX_TOKENS
+    # no hidden thinking on a 24-token budget (live radiance finding)
+    assert title_calls[0]["reasoning_effort"] == "none"
     assert "temporary line" not in json.dumps(title_calls)
     evs = c.get("/api/events", params={"after": 0, "wait": 0}).json()["events"]
     assert any(e["type"] == "conversation_changed" and e.get("id") == a["id"]

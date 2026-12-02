@@ -418,7 +418,12 @@ class MemoryWorker:
             raw = self._llm_chat(
                 [{"role": "system", "content": _conv.AUTO_TITLE_SYSTEM},
                  {"role": "user", "content": _conv.auto_title_prompt(msgs)}],
-                max_tokens=_conv.AUTO_TITLE_MAX_TOKENS)
+                max_tokens=_conv.AUTO_TITLE_MAX_TOKENS,
+                # 24 tokens leave no room for hidden thinking: a reasoning
+                # model at effort 'low' spent all of them thinking and
+                # answered '' (live radiance check, WC3). 'none' answers in
+                # ~4 tokens; a server that rejects it gets the plain retry.
+                effort="none")
         except Exception as e:
             if _is_no_resident(e):
                 self._defer("auto title", cid)
@@ -490,15 +495,16 @@ class MemoryWorker:
             self.sleep(min(0.2, max(0.01, self.min_llm_gap_s)))
         return False
 
-    def _llm_chat(self, messages: list[dict], max_tokens: int = 400) -> str:
+    def _llm_chat(self, messages: list[dict], max_tokens: int = 400,
+                  effort: str = "low") -> str:
         settings = dict(self.get_llm() or {})
         if not settings.get("base_url"):
             raise RuntimeError("LLM not configured")
         # low reasoning effort for background bookkeeping (contract); an
         # explicit owner setting wins, and a server that rejects the
         # parameter gets one clean retry without it
-        if not settings.get("reasoning_effort"):
-            settings["reasoning_effort"] = "low"
+        if effort == "none" or not settings.get("reasoning_effort"):
+            settings["reasoning_effort"] = effort
         try:
             settings["temperature"] = min(0.4, float(settings.get("temperature") or 0.2))
         except (TypeError, ValueError):
@@ -508,7 +514,7 @@ class MemoryWorker:
         try:
             return self.brain.plain(settings, messages)
         except Exception as e:
-            if settings.get("reasoning_effort") == "low" and \
+            if settings.get("reasoning_effort") in ("low", "none") and \
                     "reasoning_effort" in str(e):
                 settings.pop("reasoning_effort", None)
                 return self.brain.plain(settings, messages)

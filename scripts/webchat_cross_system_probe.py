@@ -590,6 +590,11 @@ def serve_forever():
     """--serve: a scratch hub + fake LLM for tests/webchat/capture.py --hub-url."""
     llm = FakeLLM()
     hub = ScratchHub(llm.base_url)
+    # SIGTERM (process managers) cleans up like Ctrl-C: hub killed, data removed
+    def _term(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one cleanup only
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
     try:
         hub.wait_ready()
         print(json.dumps({"hub_url": hub.chat, "key": KEY, "main": hub.base,
