@@ -688,6 +688,40 @@ Two layers, each with the least code that does its job:
     entitlements.read playback search.read. Redirect URI must be registered EXACTLY — the hub uses
     `http://127.0.0.1:8912/callback` (paste-back fallback, like Spotify's 8911 flow).
 
+#### Music Assistant player (MA2, docs/MUSIC_ASSISTANT.md)
+
+**The TIDAL-app hand-off (T2) was removed from the Android app in MA2.** TIDAL now plays on the Show
+through Music Assistant into an in-app Sendspin player. The generic MediaWatch/IdlePlayerReaper layer
+stays, for Spotify and other apps.
+
+- `music/SendspinPlayer.kt` runs the vendored SendSpinDroid engine (`android/third_party/sendspin/`)
+  in the kiosk process. Settings → Music → "Music Assistant player" (default on) starts it from
+  KioskSession. It listens on :8928 and advertises `_sendspin._tcp` as "Riko Show" (editable; never
+  the persona name). The optional "Music Assistant server" URL switches it to dialling MA instead.
+- It requests no audio focus, so her clips never pause it. `LocalDuck` drops its gain to 0.2 while
+  any clip plays and restores it on ended/error/stopped and on a persona switch. Device volume is
+  never touched: MA's player volume maps to the AudioTrack gain (squared).
+- Registration carries `music_player: {"kind":"sendspin","name":…}`. Dashboard: no new tile. Pin
+  MA's `media_player.riko_show` as an HA media tile (existing dashboard pinning).
+- Logs: `Riko.music` on state changes and errors only (connected/disconnected, stream start, duck
+  on/off). The library's DEBUG/VERBOSE lines (every protocol message and time-sync burst) are dropped
+  by the vendored logging shim.
+- **Device check 2026-12-02 (Echo Show 5, LineageOS 18.1, debug APK 44.6 MB, was 41.9 MB):**
+  - **Connection:** no crash (`logcat -b crash` empty). The owner's MA connected about 1 s after
+    launch and auto-approved the guest player. Dial-mode fallback also connected to the real MA; the
+    setting was restored to blank afterwards.
+  - **Idle PSS, fresh start, live avatar, player connected:** TOTAL PSS 344–349 MB. The main-branch
+    APK at the same point measured 350–352 MB; Graphics varies by ±20 MB between launches. Non-graphics
+    cost of the player is about +16 MB (Java +1.6, Native +6, Code +8).
+  - **Idle CPU:** `top` 45–70 % of one core, against 36–63 % for main (avatar + mic dominate).
+  - **Playing** (a 48 kHz FLAC stream of digital silence from a local `sendspin serve` test server, to
+    exercise the decode path without sound in the house): PSS 360–366 MB and process CPU 52–97 %.
+    Threads: `SendSpinAudio` ~3 %; `media.swcodec` 1–3 % (silence is cheap to decode; real music will
+    cost more there).
+  - **System:** MemAvailable 130–156 MB, no lmkd kills in `logcat -b events`.
+  - **Not measured:** audible MA playback (MA's API needs a token), FLAC-vs-Opus CPU on real music, and
+    the 5-minute playing soak. The reviewer drives these through HA.
+
 ### MEM1: the 12:55Z low-memory kill (owner incident 2026-12-01)
 
 > `12:55:03` a TV-voice false fire scored 0.54 on the nicole head while Jahoda was active. The old
@@ -771,6 +805,7 @@ playing audio.
 | A7d | On-device rolling event log (`files/diag/riko-events.log`) + wake-path audit: late-fire replay, thinking/didn't-catch/still-thinking feedback, page status mirror, PTT-tap latch fix, busy watchdog | done 2026-11-30 on branch `android/a7d` (see *Voice input* A7d bullets incl. the device check) |
 | A7e | Wake-window diag: per-window max head score vs threshold for EVERY gated window + opt-in local-only wake-clip WAV store (`files/diag/wake/`, ring 20, default OFF) | done 2026-11-30 on branch `android/a7e` (see *Voice input* A7e bullets incl. the device check) |
 | A7f | Wake fixes: post-"yes?" listen window survives the echo tail; single-frame patience default; `fire suppressed:` diag lines (patience/refractory/warm-up/hold/busy) | done 2026-11-30 on branch `android/a7f` (see *Voice input* A7f bullets incl. the device check) |
+| MA2 | Music Assistant (Sendspin) player in the app, local duck, `music_player` registration; TIDAL-app hand-off removed; toolchain AGP 8.13.1 / Kotlin 2.2.21 / compileSdk 36 (docs/MUSIC_ASSISTANT.md) | on the Show 2026-12-02, branch `ma2-android`: MA discovers + connects "Riko Show"; MA-driven playback pending the reviewer (see *Music Assistant player (MA2)*) |
 
 ### Round A1 scope (basic functionality)
 

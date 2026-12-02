@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "dev.riko.companion"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "dev.riko.companion"
@@ -36,9 +36,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
     }
     buildFeatures {
         viewBinding = true
@@ -72,6 +69,12 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
@@ -93,6 +96,10 @@ dependencies {
     // A4 SMB source (ported from PhotoFrame). LGPL-2.1, see android/README.md;
     // pulls slf4j-api and bouncycastle transitively (both licence-clean for us).
     implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
+
+    // MA2 (docs/MUSIC_ASSISTANT.md): vendored Sendspin player (MIT,
+    // third_party/sendspin/README.md) so Music Assistant can stream here.
+    implementation(project(":sendspin-player"))
 
     testImplementation("junit:junit:4.13.2")
     // Real org.json on the JVM test classpath (Android's copy is stubbed there).

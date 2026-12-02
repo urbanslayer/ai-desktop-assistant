@@ -30,7 +30,6 @@ import dev.riko.companion.listen.NoiseFilter
 import dev.riko.companion.listen.TranscriptFilter
 import dev.riko.companion.listen.parseAliasText
 import dev.riko.companion.music.AndroidClientTools
-import dev.riko.companion.music.TidalHandoff
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -156,6 +155,9 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         gateWindow = FollowWindow(settings.followUpSeconds.toDouble().coerceIn(0.0, 600.0))
         // the bubble hides 6 s after each clip of hers ends (A3 rule)
         player.onFinished = { post { ui.onBubbleVoiceEnd() } }
+        // MA2: the Music Assistant (Sendspin) player lives with the kiosk
+        // (Settings > Music "Music Assistant player", default on).
+        Riko.applyMusicPlayer()
         loopJob?.cancel()
         loopJob = io {
             while (isActive) {
@@ -179,6 +181,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         loopJob = null; heartbeatJob = null; eventsJob = null; requestsJob = null
         player.onFinished = null
         scope = null
+        Riko.stopMusicPlayer()
     }
 
     /** Settings changed / persona switched: re-probe right away. */
@@ -228,18 +231,16 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             val body = ui.avatarPane()?.reportedActions?.let {
                 it to ui.avatarPane()?.reportedExpressions.orEmpty()
             }
-            // T2 (docs/API.md client tool channel): offer the tools this
-            // device can run right now — tidal_play_local only while the TIDAL
-            // app is installed — and declare this device's default music
-            // service (Settings > Music); the hub turns it into one VOLATILE
-            // prompt line. The 15 s re-register below picks up installs and
-            // Settings changes without a restart.
+            // T2/MA2 (docs/API.md client tool channel): this device's
+            // default music service (Settings > Music; the hub turns it into
+            // one VOLATILE prompt line) and, while the Music Assistant player
+            // is on, `music_player` so the hub routes TIDAL plays to it via
+            // MA. The 15 s re-register picks up Settings changes.
             val hb = client.register(
                 clientId, settings.deviceName, body,
-                tools = AndroidClientTools.tools(context),
-                prefs = AndroidClientTools.prefs(
-                    settings, TidalHandoff.isInstalled(context),
-                ),
+                tools = AndroidClientTools.tools(),
+                prefs = AndroidClientTools.prefs(settings),
+                musicPlayer = AndroidClientTools.musicPlayer(settings),
             )
             if (hb > 0) heartbeatSeconds = hb
             refreshState(client)
@@ -288,7 +289,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
 
     /**
      * T2 client-tool long-poll (docs/API.md "Client tool channel"): tool
-     * calls the hub routes here (tidal_play_local right now). Answers always
+     * calls the hub routes here (none since MA2 — only approvals). Answers always
      * go back — an unanswered call would burn the hub's 20 s wait.
      */
     private suspend fun kotlinx.coroutines.CoroutineScope.requestsLoop() {
@@ -309,20 +310,11 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         val requestId = req.optString("request_id")
         val tool = req.optString("tool")
         val args = req.optJSONObject("arguments") ?: JSONObject()
-        // The Show has no approval dialog; this device auto-approves its own
-        // single act tool (registered permission_default "always" — an owner
-        // "ask" rule still reaches the approval log on the hub).
+        // The Show has no approval dialog; anything routed here is
+        // auto-approved (an owner "ask" rule still reaches the hub's log).
         val approved = if (req.optBoolean("needs_approval")) true else null
         try {
             when (tool) {
-                "tidal_play_local" -> {
-                    post { ui.onChip(str(R.string.chip_tidal_opening)) }
-                    // MEM1: stamp the hand-off so the reclaim policy lets
-                    // TIDAL's UI come up without fighting it.
-                    TidalHandoff.markHandoff()
-                    val out = TidalHandoff.playOnDevice(context, args)
-                    client.submitResult(clientId, requestId, true, out, null, approved)
-                }
                 "__approval__" ->
                     client.submitResult(clientId, requestId, true, null, null, true)
                 else ->
@@ -367,6 +359,9 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     // a persona switch closes the follow-up window (both the
                     // app's own and a hub-side one — name_gate rule)
                     gateWindow.close()
+                    // MA2: the previous persona's clip must not leave the
+                    // Music Assistant player ducked.
+                    dev.riko.companion.music.LocalDuck.shared.reset()
                 }
                 // the wake gate needs keywords for EVERY persona (A2)
                 allPersonas = runCatching { client.personas() }.getOrDefault(allPersonas)

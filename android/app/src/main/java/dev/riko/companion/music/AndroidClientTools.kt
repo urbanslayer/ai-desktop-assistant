@@ -1,95 +1,51 @@
 package dev.riko.companion.music
 
-import android.content.Context
 import dev.riko.companion.core.AppSettings
-import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * The client tools this device offers over the hub's client-tool channel
- * (docs/API.md "Client tool channel"), plus the per-device music default the
- * app declares in its registration `prefs` (round T2 — the hub turns
- * `music_default` into one volatile prompt line, never the stable prefix).
+ * What this device declares in its hub registration (docs/API.md "Client
+ * tool channel"): client tools, the per-device music default in `prefs`
+ * (round T2 — the hub turns `music_default` into one volatile prompt line,
+ * never the stable prefix), and since MA2 the `music_player` it hosts.
+ *
+ * MA2 (docs/MUSIC_ASSISTANT.md): the TIDAL-app hand-off and its
+ * `tidal_play_local` tool are gone from Android; TIDAL plays through Music
+ * Assistant on the in-app Sendspin player ([SendspinPlayer]), which the hub
+ * finds by the registered `music_player` name.
  */
 object AndroidClientTools {
 
-    /**
-     * The `tidal_play_local` registration entry, exactly the docs/API.md
-     * contract (same five string fields the hub sends as the desktop T3 tool
-     * declares), permission_default "always": starting the music the owner
-     * just asked for is no surprise; an owner-set permission still wins.
-     */
-    fun tidalPlayLocalSchema(): JSONObject = JSONObject()
-        .put("name", "tidal_play_local")
-        .put("risk", "act")
-        .put("permission_default", "always")
-        .put(
-            "description",
-            "Open this resolved TIDAL item in the TIDAL app on this Echo " +
-                "Show and start it playing (kind track|album|playlist|" +
-                "artist with its id and sharing url). The Show stays on " +
-                "Riko afterwards. Trust only the returned line — it comes " +
-                "from the device.",
-        )
-        .put(
-            "parameters",
-            JSONObject()
-                .put("type", "object")
-                .put(
-                    "properties",
-                    JSONObject()
-                        .put(
-                            "kind",
-                            JSONObject()
-                                .put("type", "string")
-                                .put(
-                                    "enum",
-                                    JSONArray(listOf("track", "album", "playlist", "artist")),
-                                ),
-                        )
-                        .put(
-                            "id",
-                            JSONObject()
-                                .put("type", "string")
-                                .put("description", "TIDAL id (digits or playlist UUID)"),
-                        )
-                        .put(
-                            "url",
-                            JSONObject()
-                                .put("type", "string")
-                                .put("description", "https://tidal.com/<kind>/<id> sharing link"),
-                        )
-                        .put("title", JSONObject().put("type", "string"))
-                        .put(
-                            "artist",
-                            JSONObject()
-                                .put("type", "string")
-                                .put("description", "artist names, comma separated (may be empty)"),
-                        ),
-                ),
-        )
-
-    /** Tools to register now: TIDAL only while the TIDAL app is installed. */
-    fun tools(context: Context): List<JSONObject> =
-        if (TidalHandoff.isInstalled(context)) listOf(tidalPlayLocalSchema()) else emptyList()
+    /** Client tools this device runs. None since MA2 (the hub drives MA). */
+    fun tools(): List<JSONObject> = emptyList()
 
     /**
-     * The registration prefs object (round T2). `music_default` is the
-     * owner's choice from Settings > Music; with no explicit choice it is
-     * TIDAL whenever the TIDAL app is installed (the owner's 2026-12-01 ask:
-     * "make TIDAL the default, on the Show, for music"), else Spotify.
+     * The registration prefs object. `music_default` is the owner's choice
+     * from Settings > Music: "tidal" = Music Assistant (the hub's TIDAL
+     * catalogue played through MA on this Show), "spotify" = Spotify. With
+     * no explicit choice it is Music Assistant while the MA player is on,
+     * else Spotify.
      */
-    fun prefs(settings: AppSettings, tidalInstalled: Boolean): JSONObject =
+    fun prefs(settings: AppSettings): JSONObject =
         JSONObject().put(
             "music_default",
-            effectiveMusicDefault(settings.musicDefault, tidalInstalled),
+            effectiveMusicDefault(settings.musicDefault, settings.maPlayerOn),
         )
 
     /** Pure default resolution (JVM-tested): explicit choice always wins. */
-    fun effectiveMusicDefault(pref: String, tidalInstalled: Boolean): String =
+    fun effectiveMusicDefault(pref: String, maPlayerOn: Boolean): String =
         when (pref.trim().lowercase()) {
             AppSettings.MUSIC_TIDAL -> AppSettings.MUSIC_TIDAL
             AppSettings.MUSIC_SPOTIFY -> AppSettings.MUSIC_SPOTIFY
-            else -> if (tidalInstalled) AppSettings.MUSIC_TIDAL else AppSettings.MUSIC_SPOTIFY
+            else -> if (maPlayerOn) AppSettings.MUSIC_TIDAL else AppSettings.MUSIC_SPOTIFY
         }
+
+    /**
+     * MA2 registration field `music_player: {"kind":"sendspin","name":…}`
+     * while Settings > Music "Music Assistant player" is on (null = omit).
+     * The name is the MA player's name — never the persona's.
+     */
+    fun musicPlayer(settings: AppSettings): JSONObject? =
+        if (!settings.maPlayerOn) null
+        else JSONObject().put("kind", "sendspin").put("name", settings.maPlayerName)
 }

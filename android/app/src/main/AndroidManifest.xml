@@ -7,13 +7,18 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
 
-    <!-- T2 package visibility (Android 11+): the app checks whether the TIDAL
-         app is installed before registering tidal_play_local, and hands it
-         VIEW intents on tidal.com links. -->
+    <!-- Package visibility (Android 11+): the Spotify app (dashboard /
+         media layer). MA2 removed the TIDAL-app entry with its hand-off. -->
     <queries>
-        <package android:name="com.aspiro.tidal" />
         <package android:name="com.spotify.music" />
     </queries>
+
+    <!-- MA2 (docs/MUSIC_ASSISTANT.md): the in-app Sendspin player listens for
+         Music Assistant on the LAN and advertises itself over mDNS (NSD needs
+         the multicast lock to hear MA's queries). Normal permissions. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- MEM1 (owner incident 2026-12-01 12:55Z: an idle TIDAL service ate
          the last swap and lmkd killed Riko itself, leaving TIDAL's portrait

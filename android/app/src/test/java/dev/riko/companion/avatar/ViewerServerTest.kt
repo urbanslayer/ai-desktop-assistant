@@ -240,7 +240,9 @@ class ViewerServerTest {
         assertEquals(200, code)
         assertTrue(JSONObject(body).getBoolean("ok"))
         val (_, anims) = req("GET", "/animations.json?t=${server.token}")
-        assertEquals(JSONArray(JSONObject(anims).getJSONArray("animations")).length(), 0)
+        // Kotlin 2 resolves JSONArray(JSONArray) to the Object (array)
+        // constructor, which throws — read the parsed array directly.
+        assertEquals(JSONObject(anims).getJSONArray("animations").length(), 0)
     }
 
     @Test

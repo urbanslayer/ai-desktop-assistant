@@ -1,17 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- T2 Settings > Music (docs/ANDROID.md round T2): the device's default
-     music service (sent to the hub as registration prefs `music_default`),
-     plus the TIDAL-app and media-listener status rows the hand-off and the
-     now-playing verification depend on. -->
+<!-- Settings > Music. MA2 (docs/MUSIC_ASSISTANT.md): the in-app Music
+     Assistant (Sendspin) player rows first, then the device's default music
+     service (registration prefs `music_default`), idle-app eviction (MEM1)
+     and the media-listener status. Every row's summary is bound from the
+     stored value in MusicFragment (no static summaries hiding it). -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
+    <SwitchPreference
+        app:key="ma_player_on"
+        android:persistent="false"
+        app:title="@string/pref_ma_player_title"
+        app:iconSpaceReserved="false" />
+
+    <EditTextPreference
+        app:key="ma_player_name"
+        android:persistent="false"
+        app:title="@string/pref_ma_player_name_title"
+        app:dialogTitle="@string/pref_ma_player_name_title"
+        app:iconSpaceReserved="false" />
+
+    <EditTextPreference
+        app:key="ma_server_url"
+        android:persistent="false"
+        app:title="@string/pref_ma_server_title"
+        app:dialogTitle="@string/pref_ma_server_title"
+        app:dialogMessage="@string/pref_ma_server_dialog"
+        app:iconSpaceReserved="false" />
+
+    <ListPreference
+        app:key="ma_codec"
+        android:persistent="false"
+        app:title="@string/pref_ma_codec_title"
+        app:entries="@array/ma_codec_entries"
+        app:entryValues="@array/ma_codec_values"
+        app:iconSpaceReserved="false" />
+
     <ListPreference
         app:key="music_default"
+        android:persistent="false"
         app:title="@string/pref_music_default_title"
         app:entries="@array/music_default_entries"
         app:entryValues="@array/music_default_values"
-        app:defaultValue=""
         app:iconSpaceReserved="false" />
 
     <!-- MEM1: evict music apps seen idle (not playing) for 10 min while
@@ -21,11 +51,6 @@
         android:persistent="false"
         app:title="@string/pref_music_close_idle_title"
         app:summary="@string/pref_music_close_idle_summary"
-        app:iconSpaceReserved="false" />
-
-    <Preference
-        app:key="tidal_app_status"
-        app:title="TIDAL app"
         app:iconSpaceReserved="false" />
 
     <Preference
