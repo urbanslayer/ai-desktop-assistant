@@ -5,7 +5,7 @@ WebUI-like chat page with separate chats ("sessions"), each keeping its own cont
 memory as today. It runs on its own port; the existing hub page (`:8002`) stays the configuration
 page.
 
-Status: WC1 ⏳ · WC2 ⏳ · WC3 ⏳ (reviewer updates this line; children leave it alone)
+Status: WC1 ✅ merged (433c090) · WC2 ✅ merged (433c090) · WC3 🔄 in progress · not deployed yet (reviewer updates this line; children leave it alone)
 
 ## Owner decisions (2026-12-02)
 
