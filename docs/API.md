@@ -2064,6 +2064,44 @@ nothing is sent. Otherwise (no MA target, a named non-MA device such as
 the PC, an idle player, or the asking client's own player unavailable)
 Spotify handles it exactly as before.
 
+**Wrong-tool redirect (round MA1c).** The Show is not a Spotify Connect
+device, so the hub backs an explicit request when the model reaches for
+Spotify anyway:
+
+- `spotify_play` with a `device` whose EVERY significant word appears in
+  a `music_player` client's id / name / MA player name ("the Show", "Echo
+  Show", "Riko Show"; filler words like "the/my/on" are ignored) is
+  redirected BEFORE any Spotify device lookup: the same `query`/`kind`
+  goes through the TIDAL catalogue + `play_media` on that client's player
+  (the `tidal_play` MA flow above, offline/unconfirmed lines included).
+  The line names the player and the path: "Playing “Chill Buster” by DJ
+  Cutman on Riko Show (TIDAL via Music Assistant)."; the result also
+  carries `redirected_from: "spotify"`. Only literal words count here
+  (no phone/speaker→android expansion), and the Spotify desktop player's
+  own name (Settings `device_name`, default "Riko") never matches, so real
+  Connect devices ("Living Room Echo", "Riko") stay on Spotify.
+- Spotify answers "no Spotify Connect device named …" (`SpotifyNoDevice`)
+  → a looser match (ANY word, show↔echo) against the `music_player`
+  clients, then any MA player whose name carries every word, redirects
+  instead of failing. With no match the Spotify error stands.
+- No `device`, and the turn comes FROM a client whose registration
+  `prefs.music_default` is `tidal` and that registered a `music_player`
+  (MA available) → the same redirect to that client's player, unless the
+  owner said "Spotify": the hub checks the turn's own user text (chat
+  turns pass it to the tools as `user_text`) and the tool's `query` (a
+  Spotify URI/link counts as naming Spotify).
+- `spotify_control` with a named device resolves the same way (every
+  word; the looser match only when no online Spotify device has that
+  name). A named MA player never falls through to Spotify: nothing to act
+  on → "Nothing to pause on Riko Show right now (Music Assistant player is
+  idle)."; `volume` also works on an idle player; seek/shuffle say they
+  aren't available there.
+- `spotify_transfer` to such a device can't move a Spotify stream: the hub
+  plays Spotify's current track (title + artists) from TIDAL on that
+  player and pauses Spotify only once the player confirms it ("… on Riko
+  Show (TIDAL via Music Assistant). Spotify paused."); nothing playing on
+  Spotify → a plain line.
+
 **Token safety.** Only relative `/api/...` paths on `RIKO_HA_URL`'s own
 origin are requested, redirects are never followed (a 3xx is an error),
 URIs or artwork in HA answers are never fetched, and the token never

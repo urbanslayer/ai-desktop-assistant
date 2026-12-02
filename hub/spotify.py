@@ -113,6 +113,11 @@ class SpotifyNotConfigured(SpotifyError):
     """No client id yet: the Developer Dashboard app is missing."""
 
 
+class SpotifyNoDevice(SpotifyError):
+    """No online Connect device has the requested name (round MA1c: the
+    spotify_* tools then try a Music Assistant player of that name)."""
+
+
 class SpotifyNotConnected(SpotifyError):
     """Configured but nobody has done the OAuth dance yet."""
 
@@ -1045,7 +1050,7 @@ class SpotifyHub:
         if len(hits) > 1:
             raise SpotifyError(f"device “{name_or_id}” matches several "
                                f"devices: {named}")
-        raise SpotifyError(f"no Spotify Connect device named “{needle}” is "
+        raise SpotifyNoDevice(f"no Spotify Connect device named “{needle}” is "
                            f"online right now — online: {named}. On the "
                            f"desktop, start the player from the tray: Music "
                            f"> Start player")
