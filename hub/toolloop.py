@@ -124,6 +124,30 @@ def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
                 results = list(pool.map(
                     lambda c: execute_call(c, by_name, permissions, cap, ctx), calls))
         msgs.extend(results)
+        # CB1 find_tools append-only offer hook, part 2/2: names a tool
+        # result carried (stashed by execute_call above) are APPENDED at the
+        # END of the offered list for the rest of this turn — never
+        # reordering, never re-offering a name already there (the prompt
+        # cache prefix through the previous array stays byte-identical).
+        # Gated-out specs are not in `specs`, so the gate's discovery index
+        # supplies shims built from the same module constants (byte-equal
+        # JSON to the spec a normal turn would offer); the names leave
+        # ctx["gated_out"] so the calls are executable now.
+        _added = ctx.pop("_offer_tools_extra", None)
+        if use_tools and _added:
+            try:
+                from . import tool_gate as _tg
+            except (ImportError, SystemError):  # standalone hub/
+                import tool_gate as _tg  # type: ignore[no-redef]
+            for _n in _added:
+                _s = by_name.get(_n) or _tg.offerable_spec(_n)
+                if _s is None or not getattr(_s, "available", True):
+                    continue
+                if not any(getattr(_o, "name", "") == _n for _o in offered):
+                    offered.append(_s)
+                _gated = ctx.get("gated_out")
+                if isinstance(_gated, set):
+                    _gated.discard(_n)
 
     return {"text": text or _brain.EMPTY_REPLY, "tools_used": tools_used,
             "steps": steps, "tools_rejected": rejected_reported}
@@ -192,6 +216,16 @@ def execute_call(call: dict, by_name: dict, permissions: dict, cap: int,
                  if name in gated_out else f"unknown tool '{name}'")
 
     ms = int((time.monotonic() - t0) * 1000)
+    # CB1 find_tools append-only offer hook (docs/CONTEXT_BUDGET.md),
+    # part 1/2 (the consumer is in run_turn): a hub tool payload may carry
+    # `_offer_tools: [names]` — stash the names on the turn ctx and strip
+    # the key, so the model sees a clean result.
+    if isinstance(payload, dict) and payload.get("_offer_tools"):
+        _extra = ctx.setdefault("_offer_tools_extra", [])
+        for _n in payload["_offer_tools"]:
+            if str(_n) not in _extra:
+                _extra.append(str(_n))
+        payload = {k: v for k, v in payload.items() if k != "_offer_tools"}
     ok = error is None
     events.publish("tool_finished", call_id=call_id, tool=name, ok=ok, ms=ms)
     log(persona=ctx["persona"], tool=name, source=source, arguments=raw_args,

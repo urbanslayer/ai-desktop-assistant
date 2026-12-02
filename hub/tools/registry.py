@@ -83,13 +83,11 @@ HUB_TOOL_DESCRIPTIONS = {
     "fetch_page": ("Read one http(s) page: title, readable text and links. "
                    "Use for a page the user named or a search result you "
                    "need more of."),
-    "get_time": ("Current date and time (ISO) plus the weekday, optionally in "
-                 "an IANA timezone. Your only reliable clock."),
-    "weather": ("Current conditions and a short forecast (Open-Meteo). Always "
-                "call this for weather — never guess it. place: omit it to use "
-                "the location saved in Settings (the result names the place "
-                "you answered for). days: 1-7 (default 1 = today). hourly: "
-                "true adds the next 12 hours."),
+    "get_time": ("Current date/time (ISO) + weekday, optional IANA "
+                 "timezone. Your only reliable clock."),
+    "weather": ("Current conditions and a short forecast (Open-Meteo). "
+                "Always call for weather — never guess. Place defaults to "
+                "the Settings location."),
     "remember": ("Save one lasting fact to long-term memory so it survives "
                  "across conversations (scope 'user' shared, 'persona' private "
                  "to this persona). Never store secrets or one-off trivia."),
@@ -97,18 +95,64 @@ HUB_TOOL_DESCRIPTIONS = {
                "[{id, text, scope, pinned}]."),
     "forget_fact": ("Delete a fact from long-term memory, by id or by its "
                     "exact text when it clearly matches one fact."),
-    "timer": ("Schedule ONE future chat turn for this persona (a reminder, a "
-              "check-in). Max 30 days ahead, max 50 pending timers. Confirm "
-              "the fire time in the user's local timezone (the result carries "
-              "due_at_local)."),
-    "list_timers": ("List this persona's open timers "
+    "timer": ("Schedule ONE future chat turn (reminder/check-in), up to 30 "
+              "days ahead, max 50 pending. Confirm the fire time in the "
+              "user's local timezone."),
+    "list_timers": ("List open timers "
                     "[{id, label, status, due_at, due_at_local, cancel_on}]."),
     "reading_list": ("List the owner's in-progress read-aloud documents "
                      "(title, chapter, progress, last read) — the answer to "
                      "'what am I reading', 'where did we stop'. Reading "
                      "itself runs on the desktop (read_aloud client tools)."),
     "cancel_timer": "Cancel one pending timer by id or label.",
+    # CB1 discovery meta-tool (docs/CONTEXT_BUDGET.md): the niche groups and
+    # device packs are gated off most turns; find_tools is the always-on way
+    # back in, so gating can stay aggressive without losing reach.
+    "find_tools": ("Find a tool NOT offered this turn (music, reading, "
+                   "animation, web, device packs like proxmox). Returns up "
+                   "to 3 signatures; a found tool is callable the rest of "
+                   "this turn — call it directly."),
 }
+
+# CB1: web_search.max_results dropped from the advertised schema (module
+# level so the find_tools discovery index reads the same dict the spec uses).
+WEB_SEARCH_BUDGET_SCHEMA = {
+    **web.WEB_SEARCH_SCHEMA,
+    "properties": {k: v for k, v in web.WEB_SEARCH_SCHEMA["properties"].items()
+                   if k != "max_results"},
+}
+FIND_TOOLS_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string",
+                             "description": "what you want to do"}},
+    "required": ["query"],
+}
+
+
+def _find_tools_run(args: dict, ctx: dict) -> dict:
+    """find_tools executor (CB1): rank this turn's gated-out hub-group and
+    MCP-pack tools against the query; the `_offer_tools` key is consumed by
+    the toolloop's append-only offer hook and stripped before the model
+    sees the result."""
+    try:
+        from .. import tool_gate as _tg
+    except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+        import tool_gate as _tg  # type: ignore[no-redef]
+    q = str((args or {}).get("query") or "").strip()
+    gated = set((ctx or {}).get("gated_out") or ())
+    index = _tg.search_index()
+    cands = [n for n in index if n in gated]
+    ranked = _tg.rank_for_query(q, cands) if q and cands else []
+    top = ranked[:3]
+    if top:
+        # CB1-3: a find_tools match counts as a keyword hit -> the pack
+        # stays offered through the normal sticky window.
+        _tg.record_found(str((ctx or {}).get("persona") or ""), top)
+    out = {"found": bool(top),
+           "tools": [_tg.signature(n, index[n]) for n in top]}
+    if top:
+        out["_offer_tools"] = top
+    return out
 
 
 def build_hub_specs(tools_cfg: dict, memory_ctx: dict | None = None,
@@ -140,14 +184,17 @@ def build_hub_specs(tools_cfg: dict, memory_ctx: dict | None = None,
                 place = ""
         return f"checking the weather in {place or 'their area'}"
 
+    # CB1: web_search.max_results dropped from the advertised schema (rarely
+    # set, model never picked a useful value); the executor hardcodes the
+    # default 5. A caller still sending the old param keeps working.
     specs = [
         ToolSpec(
             name="web_search", display="web_search",
             description=HUB_TOOL_DESCRIPTIONS["web_search"],
-            parameters=web.WEB_SEARCH_SCHEMA, source="hub", risk="read",
+            parameters=WEB_SEARCH_BUDGET_SCHEMA, source="hub", risk="read",
             available=bool(searxng),
             run=lambda args: web.web_search(
-                args.get("query", ""), args.get("max_results", 5), searxng),
+                args.get("query", ""), 5, searxng),
             label=lambda args: f"searching the web for “{str(args.get('query', ''))[:80]}”",
         ),
         ToolSpec(
@@ -170,6 +217,21 @@ def build_hub_specs(tools_cfg: dict, memory_ctx: dict | None = None,
             parameters=_weather.WEATHER_SCHEMA, source="hub", risk="read",
             run=lambda args: _weather.weather_tool(args, loc_ctx),
             label=_weather_label,
+        ),
+        ToolSpec(
+            # CB1 discovery meta-tool: searches this turn's GATED-OUT hub
+            # groups + MCP packs (the gate's discovery index), returns up to
+            # 3 TypeScript-style signatures and opens them for the rest of
+            # the turn via the toolloop's `_offer_tools` append-only hook.
+            # needs_ctx: reads ctx["gated_out"] — what THIS turn did not
+            # offer; other devices' client tools are never indexed.
+            name="find_tools", display="find_tools",
+            description=HUB_TOOL_DESCRIPTIONS["find_tools"],
+            parameters=FIND_TOOLS_SCHEMA, source="hub", risk="read",
+            needs_ctx=True,
+            run=_find_tools_run,
+            label=lambda args: "finding tools for: "
+                               + str((args or {}).get("query") or "")[:60],
         ),
     ]
     if memory_ctx:

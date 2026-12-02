@@ -197,6 +197,7 @@ class PackEntry:
     phrases: frozenset
     names: tuple[str, ...] = ()      # model-facing tool names of this pack
     strong_tokens: frozenset = frozenset()
+    anchor: str = ""                 # CB1: prose for the semantic gate ('' = lexical only)
 
 
 @dataclasses.dataclass
@@ -227,6 +228,34 @@ class PackGate:
         self._time = time_fn
         self._lock = threading.Lock()
         self._state: dict[str, dict] = {}   # pid -> {turns, hits: pack->(turn, ts)}
+        self._avec_cache: dict[int, list[float]] = {}  # CB1 anchor vectors
+
+    def _sem_score(self, texts: list[str], anchor: str) -> float:
+        """Max cosine(query, anchor) over the turn's texts (0.0 when the
+        embedder is not ready). Anchor vectors are cached per anchor text.
+        CALLER MUST HOLD self._lock (decide does) — this method takes it
+        not, so it must never lock itself (non-reentrant lock)."""
+        holder = _embed_holder
+        if holder is None or not anchor:
+            return 0.0
+        key = hash(anchor)
+        avec = self._avec_cache.get(key)
+        if avec is None:
+            avec = holder.embed_one(anchor[:900])
+            if avec is None:
+                return 0.0
+            self._avec_cache[key] = avec
+        try:  # dual import (house script-mode style)
+            from .embed import cosine_matrix  # local import: numpy
+        except (ImportError, SystemError):
+            from embed import cosine_matrix  # type: ignore[no-redef]
+        best = 0.0
+        for t in texts:
+            qvec = holder.embed_one(str(t)[:400])
+            if not qvec:
+                continue
+            best = max(best, max(cosine_matrix(qvec, [avec])))
+        return best
 
     def forget(self, pid: str) -> None:
         with self._lock:
@@ -234,6 +263,18 @@ class PackGate:
 
     def _book(self, pid: str) -> dict:
         return self._state.setdefault(pid, {"turns": 0, "hits": {}})
+
+    def note_found(self, pid: str, packs: list[str]) -> None:
+        """CB1: a find_tools match counts as a keyword hit for stickiness
+        (docs/CONTEXT_BUDGET.md CB1-3) — the pack stays offered through the
+        normal sticky window after the discovery turn."""
+        if not packs:
+            return
+        now = self._time()
+        with self._lock:
+            book = self._book(pid)
+            for p in packs:
+                book["hits"][p] = (book["turns"], now)
 
     def decide(self, pid: str, entries: list[PackEntry],
                texts: list[str] | None = None, *,
@@ -251,6 +292,7 @@ class PackGate:
                 book["turns"] += 1
             turn = book["turns"]
             hits: dict = book["hits"]
+            sem_cands: list[tuple[float, str]] = []   # CB1 semantic scoring
             for e in entries:
                 if not e.names:
                     continue        # no ready tools: nothing to offer anyway
@@ -291,12 +333,51 @@ class PackGate:
                         continue
                     if age_turns > self.sticky_turns or age_s > self.sticky_ttl_s:
                         del hits[e.server]
+                # CB1: the semantic floor — the message is phrased around the
+                # anchor but clearly about this pack. This turn only, no
+                # stickiness (a weaker signal than explicit vocab; prewarm
+                # sends no texts, so it never sees semantic offers). Scored
+                # here, decided after the sweep: only a STRICT unique winner
+                # over the floor opens (a flat/degenerate embedder scores
+                # every anchor equally and then opens nothing at all).
+                if texts and e.anchor and _embed_holder is not None:
+                    sem_cands.append((self._sem_score(texts, e.anchor),
+                                      e.server))
                 res.gated_out[e.server] = (
                     "gating: relevant — no homelab keyword in the last "
                     "3 user messages and not sticky")
+        best = None
+        for score, srv in sem_cands:
+            if score >= SEM_GATE_FLOOR and (best is None or score > best[0]):
+                best = (score, srv)
+        if best is not None and not any(
+                s == best[0] and sv != best[1] for s, sv in sem_cands):
+            res.offered[best[1]] = f"semantic: {best[0]:.2f}"
+            res.gated_out.pop(best[1], None)
         res.gated_names = frozenset(
             n for e in entries if e.server in res.gated_out for n in e.names)
         return res
+
+
+# CB1 (docs/CONTEXT_BUDGET.md): the Home Assistant META pack splits. The
+# body's eyes/hands (ha_state, ha_control) stay always-on; the rarely-used
+# admin trio rides the same relevance gate as a homelab pack, as a virtual
+# pack appended at the END when a turn is about it (logs, history,
+# integrations, health, templates). Explicit admin nouns only — never words
+# harvested off tool names ('status' stays generic). find_tools reaches it
+# and a match makes it sticky like any keyword hit.
+HA_ADMIN_PACK = "hub:ha_admin"
+HA_ADMIN_TOOLS = ("ha_history", "ha_logs", "ha_admin")
+_HA_ADMIN_TRIGGERS = frozenset({
+    "history", "logs", "log", "error", "errors", "warning", "warnings",
+    "integration", "integrations", "supervisor", "addon", "add-on",
+    "template", "jinja", "reboot", "rebooting", "startup", "health",
+    "config", "config_entries", "admin", "backend", "yaml",
+}) | {  # multi-word
+    "error log", "error logs", "system health", "home assistant logs",
+    "check the logs", "read the logs", "when did", "last time",
+    "restart home assistant", "ha logs", "entity history",
+}
 
 
 def pack_entries(servers: list[dict], specs: list,
@@ -307,10 +388,19 @@ def pack_entries(servers: list[dict], specs: list,
     same inputs always produce the same prefix — docs/API.md 'Prompt cache
     layout'). Servers with no ready specs are skipped."""
     by_server: dict[str, list[str]] = {}
+    by_server_specs: dict[str, list] = {}
     for s in specs:
         srv = str(getattr(s, "server", "") or "")
         if srv:
             by_server.setdefault(srv, []).append(s.name)
+            by_server_specs.setdefault(srv, []).append(s)
+            # CB1 discovery index: gated-out pack tools stay findable; the
+            # meta carries exactly what offerable_spec/openai_tools need.
+            _pack_index[s.name] = {
+                "description": str(getattr(s, "description", "") or ""),
+                "parameters": getattr(s, "parameters", None)
+                or {"type": "object", "properties": {}},
+                "pack": srv, "source": "mcp"}
     names = tool_names_by_server or {}
     entries: list[PackEntry] = []
     seen: set[str] = set()
@@ -321,11 +411,31 @@ def pack_entries(servers: list[dict], specs: list,
         seen.add(server)
         tokens, phrases, strong = pack_vocab(server, names.get(server),
                                              extra_vocab)
+        srv_names = tuple(by_server[server])
+        # CB1: split the HA meta pack — the admin trio rides the gate as
+        # its own virtual pack right after the always-on core duo.
+        admin = tuple(n for n in srv_names if n in HA_ADMIN_TOOLS)
+        if server.lower() == "homeassistant" and admin:
+            srv_names = tuple(n for n in srv_names if n not in admin)
         entries.append(PackEntry(server=server,
                                  gating=effective_gating(cfg),
                                  tokens=tokens, phrases=phrases,
-                                 names=tuple(by_server[server]),
-                                 strong_tokens=strong))
+                                 names=srv_names,
+                                 strong_tokens=strong,
+                                 anchor=_anchor_for_specs(
+                                     [s for s in by_server_specs[server]
+                                      if s.name in srv_names])))
+        if admin:
+            admin_specs = [s for s in by_server_specs[server]
+                           if s.name in admin]
+            for s in admin_specs:
+                _pack_index[s.name]["pack"] = HA_ADMIN_PACK
+            phrases = {p for p in _HA_ADMIN_TRIGGERS if " " in p}
+            entries.append(PackEntry(
+                server=HA_ADMIN_PACK, gating="relevant",
+                tokens=frozenset(_HA_ADMIN_TRIGGERS - phrases), phrases=phrases,
+                names=admin, strong_tokens=_HA_ADMIN_TRIGGERS,
+                anchor=_anchor_for_specs(admin_specs)))
     return entries
 
 
@@ -345,7 +455,7 @@ def pack_entries(servers: list[dict], specs: list,
 # prompt cache, docs/API.md "Prompt cache layout")
 HUB_CORE_TOOLS = (
     "get_time", "weather", "remember", "recall", "forget_fact",
-    "timer", "list_timers", "cancel_timer",
+    "timer", "list_timers", "cancel_timer", "find_tools",
 )
 
 # group key -> (client-facing order, model-facing names of the hub tools in
@@ -438,13 +548,212 @@ def hub_group_entries(group_names: dict[str, list[str]]) -> list[PackEntry]:
     sticky window). `group_names` maps group key -> model-facing names.
     Every trigger is explicit vocab, so any hit may start stickiness."""
     entries: list[PackEntry] = []
+    meta = _group_tool_meta()
     for group in HUB_GROUP_ORDER:
         names = [n for n in group_names.get(group) or [] if n]
         if not names:
             continue
         tokens, phrases = HUB_GROUP_TRIGGERS[group]
+        for n in names:
+            m = meta.get(n)
+            if m:
+                _pack_index[n] = {"description": m[0], "parameters": m[1],
+                                  "pack": f"hub:{group}", "source": "hub"}
         entries.append(PackEntry(server=f"hub:{group}", gating="relevant",
                                  tokens=tokens, phrases=phrases,
                                  names=tuple(names),
-                                 strong_tokens=tokens))
+                                 strong_tokens=tokens,
+                                 anchor=HUB_GROUP_ANCHORS.get(group, "")))
     return entries
+
+
+# ── CB1: semantic gate floor + the find_tools discovery index ─────────────
+# The lexical vocab keeps the deterministic first pass (docs/API.md "Tool-pack
+# gating"); a message phrased around it ("can you do a backflip", "shuffle my
+# favorites") used to pay a wrong "no" and lose the group for the turn. When
+# an embedder is loaded (hub/embed.py holder — same bge-small-en-v1.5 the
+# memory round runs), a gated-out entry whose ANCHOR text is semantically
+# about the message is offered for that turn only (no stickiness, like a
+# tool-name hit; only explicit vocab starts the sticky window).
+#
+# SEM_GATE_FLOOR is calibrated on the real BAAI/bge-small-en-v1.5 (CPU, raw
+# cosine, this file's anchors; pairs in docs/CONTEXT_BUDGET.md "CB1 notes"):
+#   semantic-only relevant pairs:          0.621 .. 0.742
+#   irrelevant pairs (incl. cross-anchor): 0.306 .. 0.587 max
+#   regression phrases stay closed:        time 0.553 / weather 0.540 /
+#                                          timer 0.501 / lamp 0.495 (max)
+# 0.60 (the same floor round M2's recall uses) separates them; the one
+# accepted over-offer is "what am i reading" also opening the small web
+# group (0.710) — over-offering one small group is cheap.
+SEM_GATE_FLOOR = 0.60
+
+# per-group anchor prose (hand-written: never trigger words harvested off
+# tool names — see _TOOL_TOKEN_STOP above); MCP packs anchor on their own
+# tool descriptions, joined in pack_entries().
+HUB_GROUP_ANCHORS = {
+    "music": "Play music on Spotify or TIDAL: start a song, artist, album "
+             "or playlist, pause, resume or skip, change the volume, move "
+             "playback to another speaker, list playlists, like the current "
+             "track.",
+    "reading": "Read-aloud books on the desktop narrator: which book the "
+               "owner is reading, its chapter and progress, where they "
+               "stopped, continue or stop reading aloud.",
+    "animation": "Invent or generate a new full-body move or dance for the "
+                 "3D avatar: spin, twirl, wave, bow, curtsy, pose; preview "
+                 "it, keep or delete it.",
+    "web": "Search the web and read web pages: look up news, prices, "
+           "facts, open a link and read its text.",
+}
+
+# discovery index for find_tools (docs/CONTEXT_BUDGET.md CB1): gated-out hub
+# group and MCP pack tools -> {"description", "parameters", "pack",
+# "source"}. Refreshed every turn by pack_entries()/hub_group_entries();
+# CLIENT tools are never indexed (find_tools searches hub groups + packs
+# only — another device's camera is not something this turn can start).
+_pack_index: dict[str, dict] = {}
+
+# the memory round's embedder holder (hub/embed.py); None = embeddings off
+# and the gate keeps its deterministic vocab behaviour alone.
+_embed_holder = None
+
+
+def set_embedder(holder) -> None:
+    """Bind the hub app's EmbedderHolder for semantic gating + find_tools
+    ranking (tests inject a fake; None disables both)."""
+    global _embed_holder
+    _embed_holder = holder
+
+
+# the hub app's PackGate (bound in create_app) so the find_tools executor
+# can record a discovery hit as a sticky keyword hit (CB1-3).
+_gate = None
+
+
+def set_gate(gate) -> None:
+    global _gate
+    _gate = gate
+
+
+def record_found(pid: str, names: list[str]) -> None:
+    """Map found tool names to their packs and record the sticky hit."""
+    if _gate is None or not str(pid or ""):
+        return
+    packs: list[str] = []
+    for n in names:
+        p = (_pack_index.get(str(n)) or {}).get("pack")
+        if p and p not in packs:
+            packs.append(str(p))
+    _gate.note_found(pid, packs)
+
+
+def search_index() -> dict[str, dict]:
+    """Snapshot of the discovery index (name -> meta)."""
+    return dict(_pack_index)
+
+
+def _group_tool_meta() -> dict[str, tuple[str, dict]]:
+    """name -> (description, parameters) for the gated hub-group tools,
+    read off the tool modules themselves (the same strings the specs carry,
+    so a find_tools-added spec is byte-identical to a normally-offered one).
+    Lazy import: registry imports this module at top level."""
+    try:
+        from .tools import (animation_tools, reading_tools, spotify_tools,
+                            tidal_tools, web, registry)
+    except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+        from tools import (animation_tools, reading_tools, spotify_tools,
+                           tidal_tools, web, registry)  # type: ignore
+    meta: dict[str, tuple[str, dict]] = {
+        "web_search": (registry.HUB_TOOL_DESCRIPTIONS["web_search"],
+                       registry.WEB_SEARCH_BUDGET_SCHEMA),
+        "fetch_page": (registry.HUB_TOOL_DESCRIPTIONS["fetch_page"],
+                       web.FETCH_PAGE_SCHEMA),
+        "reading_list": (reading_tools.DESCRIPTION,
+                         reading_tools.PARAMETERS),
+    }
+    for name, _risk, params, _label in spotify_tools.SPECS:
+        meta[name] = (spotify_tools.DESCRIPTIONS[name], params)
+    for name, _risk, params, _label in tidal_tools.SPECS:
+        meta[name] = (tidal_tools.DESCRIPTIONS[name], params)
+    meta.update(animation_tools.animation_meta())
+    return meta
+
+
+def _anchor_for_specs(specs: list) -> str:
+    """MCP pack anchor text: the pack's own tool descriptions (server-owned
+    prose, not harvested tool names), capped to keep one embed cheap."""
+    parts = [str(getattr(s, "description", "") or "")[:200] for s in specs]
+    return " ".join(p for p in parts if p)[:900]
+
+
+def signature(name: str, meta: dict) -> str:
+    """One compact TypeScript-style signature line for find_tools:
+    `spotify_play(query: string, kind?: "track"|"album") — short intent`."""
+    params = (meta or {}).get("parameters") or {}
+    props = params.get("properties") or {}
+    required = list(params.get("required") or [])
+    order = [k for k in required if k in props] + \
+            [k for k in props if k not in required]
+    parts = []
+    for k in order[:6]:
+        p = props[k] or {}
+        if p.get("enum"):
+            t = "|".join('"%s"' % v for v in p["enum"][:6])
+        else:
+            t = str(p.get("type") or "any")
+        parts.append(f"{k}{'?' if k not in required else ''}: {t}")
+    desc = str((meta or {}).get("description") or "").strip()
+    first = desc.split(". ")[0].split("\n")[0]
+    if len(first) > 64:
+        first = first[:61].rstrip() + "..."
+    return f"{name}({', '.join(parts)}) — {first}" if first \
+        else f"{name}({', '.join(parts)})"
+
+
+def rank_for_query(query: str, names: list[str]) -> list[str]:
+    """Rank discovery candidates for a find_tools query: semantic cosine
+    (query vs each tool's own description) when the embedder is ready,
+    lexical token overlap otherwise; a hybrid max() keeps both working."""
+    if not names:
+        return []
+    qtok = tokenize(query)
+    def lex(n: str) -> int:
+        meta = _pack_index.get(n) or {}
+        return len(qtok & (tokenize(n.replace("_", " "))
+                           | tokenize(str(meta.get("description") or ""))))
+    vecs = None
+    holder = _embed_holder
+    if holder is not None:
+        qv = holder.embed_one(str(query)[:400])
+        if qv:
+            vecs = {n: holder.embed_one(
+                str((_pack_index.get(n) or {}).get("description") or "")[:400])
+                for n in names}
+            if any(v is None for v in vecs.values()):
+                vecs = None
+            else:
+                try:  # dual import (house script-mode style)
+                    from .embed import cosine_matrix  # local: needs numpy
+                except (ImportError, SystemError):
+                    from embed import cosine_matrix  # type: ignore[no-redef]
+                sims = cosine_matrix(qv, [vecs[n] for n in names])
+                return [n for _, n in sorted(zip([-s for s in sims], names))]
+    scored = sorted(names, key=lambda n: (-lex(n), n))
+    return [n for n in scored if lex(n) > 0] or sorted(names)
+
+
+def offerable_spec(name: str):
+    """A minimal spec stand-in (name/description/parameters/available) for
+    the toolloop's find_tools hook: openai_tools() reads exactly these
+    fields, and description/parameters come from the live module constants,
+    so the emitted JSON matches what a normally-offered spec would produce."""
+    meta = _pack_index.get(name)
+    if not meta:
+        return None
+    import types
+    return types.SimpleNamespace(
+        name=name, display=name,
+        description=meta.get("description") or "",
+        parameters=meta.get("parameters") or {"type": "object",
+                                              "properties": {}},
+        source=meta.get("source") or "hub", risk="read",
+        available=True)

@@ -264,13 +264,11 @@ WEATHER_SCHEMA = {
     "type": "object",
     "properties": {
         "place": {"type": "string",
-                  "description": "place name to ask about (e.g. 'Tokyo'); "
-                                 "omit to use the location saved in Settings"},
+                  "description": "e.g. 'Tokyo'; omit = Settings location"},
         "days": {"type": "integer",
-                 "description": f"days to include, {MIN_DAYS}-{MAX_DAYS} "
-                                "(default 1 = today; 2 includes tomorrow)"},
+                 "description": f"{MIN_DAYS}-{MAX_DAYS} (default 1)"},
         "hourly": {"type": "boolean",
-                   "description": "true adds a next-12-hours summary"},
+                   "description": "true adds the next 12 hours"},
     },
 }
 

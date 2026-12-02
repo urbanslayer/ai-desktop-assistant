@@ -784,6 +784,11 @@ def create_app(data_dir, api_key: str | None = None,
     # MCP tool-pack offering (hub/tool_gate.py): homelab packs are offered
     # only on turns that are about them; homeassistant and hub tools always.
     pack_gate = _tool_gate.PackGate()
+    # CB1 semantic gate floor + find_tools ranking read the memory round's
+    # embedder holder (tests inject theirs via create_app(embedder=...));
+    # set_gate lets the find_tools executor record a hit as sticky (CB1-3).
+    _tool_gate.set_embedder(embed_holder)
+    _tool_gate.set_gate(pack_gate)
 
     def stored_mcp() -> dict:
         saved = store.get_json("mcp", {})

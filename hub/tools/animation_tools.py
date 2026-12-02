@@ -118,6 +118,86 @@ TOOL_DESCRIPTIONS = {
                        "already work on every model).",
 }
 
+# CB1: the offered-spec texts + schemas, module-level so the find_tools
+# discovery index (hub/tool_gate.py) reads the SAME dicts the specs build
+# from. ANIMATION_INTROS are the model-facing base descriptions; the
+# offered create_animation desc appends the conditional generate-preference
+# line and the measured pose cookbook (_animation_doc_description).
+NAME_PROP = {"type": "string",
+             "description": "the animation's name (snake_case)"}
+ANIMATION_INTROS = {
+    "create_animation": (
+        "Invent a new move or dance: hand-write keyframes; the hub "
+        "validates, clamps, saves; you perform it now as a preview, then "
+        "ask to keep it. "),
+    "generate_animation": (
+        "Generate a real full-body move or dance with the text-to-motion "
+        "model (PREFERRED for 'make up / invent a move or dance' asks "
+        "while offered — it is the only tool that can spin, turn around "
+        "or walk): the hub rewrites the description into a motion prompt, "
+        "renders a .vrma clip that plays on EVERY avatar, saves it as a "
+        "draft and you perform it now as a preview, then ask to keep it."),
+    "keep_animation": (
+        "Keep a drafted animation (the owner said yes) so it becomes a "
+        "permanent move of this model."),
+    "delete_animation": (
+        "Delete an animation of this model (the owner said no, or wants "
+        "it gone)."),
+    "list_animations": (
+        "List the persona's custom animations across models: name, status "
+        "(kept|draft), duration, whether each is on the model you are "
+        "wearing."),
+    "adapt_animation": (
+        "Bring a hand-authored (keyframe) animation made for another VRM "
+        "model onto the current one, re-clamped to this body's limits. "
+        "Generated (VRMA) clips need no adapt."),
+}
+ANIMATION_PARAMS = {
+    "create_animation": {
+        "type": "object", "properties": {
+            "animation": {"type": "object",
+                          "description": "the animation doc"}},
+        "required": ["animation"]},
+    "generate_animation": {
+        "type": "object", "properties": {
+            "name": NAME_PROP,
+            "description": {"type": "string",
+                            "description": "the move in plain "
+                                           "words (no names)"},
+            "seconds": {"type": "number",
+                        "description": "clip length 1..8 "
+                                       "(default 4)"},
+            "loop": {"type": "boolean",
+                     "description": "loop the clip (default "
+                                    "false)"}},
+        "required": ["name", "description"]},
+    "keep_animation": {"type": "object", "properties": {"name": NAME_PROP},
+                       "required": ["name"]},
+    "delete_animation": {"type": "object", "properties": {"name": NAME_PROP},
+                         "required": ["name"]},
+    "list_animations": {"type": "object", "properties": {}},
+    "adapt_animation": {
+        "type": "object", "properties": {
+            "name": NAME_PROP,
+            "from_model": {"type": "string",
+                           "description": "source model_sha256 "
+                           "(only needed when the name exists on "
+                           "several models)"}},
+        "required": ["name"]},
+}
+
+
+def animation_meta() -> dict[str, tuple[str, dict]]:
+    """name -> (description, parameters) for the offered specs; the
+    create_animation description carries the measured pose cookbook (minus
+    the per-turn generate-preference line)."""
+    out = {n: (ANIMATION_INTROS[n], ANIMATION_PARAMS[n])
+           for n in ANIMATION_INTROS}
+    out["create_animation"] = (
+        ANIMATION_INTROS["create_animation"] + _animation_doc_description(),
+        ANIMATION_PARAMS["create_animation"])
+    return out
+
 
 def inline_animation_doc(clean: dict) -> dict | None:
     """The validated animation JSON the preview reply carries inline, or None
@@ -457,85 +537,44 @@ def build_animation_specs(store: Any, persona_id: str,
         return lambda args: f"{verb} {(str(args.get('name') or '')).strip()}"
 
     doc_desc = _animation_doc_description()
-    name_prop = {"type": "string",
-                 "description": "the animation's name (snake_case)"}
+    name_prop = NAME_PROP
     specs = [
         ToolSpec(name="create_animation", display="create_animation",
-                 description="Invent a new move or dance: hand-write "
-                             "keyframes; the hub validates, clamps, saves; "
-                             "you perform it now as a preview, then ask to "
-                             "keep it. "
+                 description=ANIMATION_INTROS["create_animation"]
                              + ("If generate_animation is offered, prefer "
                                 "IT for invent/make-up asks (real generated "
                                 "motion); use create_animation only for "
                                 "simple pose-authored moves. " if motion_on
                                 else "")
                              + doc_desc,
-                 parameters={"type": "object", "properties": {
-                     "animation": {"type": "object",
-                                   "description": "the animation doc"}},
-                     "required": ["animation"]},
+                 parameters=ANIMATION_PARAMS["create_animation"],
                  source="hub", risk="act", run=run_create,
                  label=lambda args: "invent a move"),
         ToolSpec(name="generate_animation", display="generate_animation",
-                 description="Generate a real full-body move or dance with "
-                             "the text-to-motion model (PREFERRED for "
-                             "'make up / invent a move or dance' asks while "
-                             "offered — it is the only tool that can spin, "
-                             "turn around or walk): the hub rewrites the "
-                             "description into a motion prompt, renders a "
-                             ".vrma clip that plays on EVERY avatar, saves "
-                             "it as a draft and you perform it now as a "
-                             "preview, then ask to keep it.",
-                 parameters={"type": "object", "properties": {
-                     "name": name_prop,
-                     "description": {"type": "string",
-                                     "description": "the move in plain "
-                                     "words (no names)"},
-                     "seconds": {"type": "number",
-                                 "description": "clip length 1..8 "
-                                                "(default 4)"},
-                     "loop": {"type": "boolean",
-                              "description": "loop the clip (default "
-                                             "false)"}},
-                     "required": ["name", "description"]},
+                 description=ANIMATION_INTROS["generate_animation"],
+                 parameters=ANIMATION_PARAMS["generate_animation"],
                  source="hub", risk="act", run=run_generate,
                  label=lambda args: "generate a move",
                  available=motion_on),
         ToolSpec(name="keep_animation", display="keep_animation",
-                 description="Keep a drafted animation (the owner said yes) "
-                             "so it becomes a permanent move of this model.",
-                 parameters={"type": "object", "properties":
-                             {"name": name_prop}, "required": ["name"]},
+                 description=ANIMATION_INTROS["keep_animation"],
+                 parameters=ANIMATION_PARAMS["keep_animation"],
                  source="hub", risk="act", run=run_keep,
                  label=label_of("keep")),
         ToolSpec(name="delete_animation", display="delete_animation",
-                 description="Delete an animation of this model (the owner "
-                             "said no, or wants it gone).",
-                 parameters={"type": "object", "properties":
-                             {"name": name_prop}, "required": ["name"]},
+                 description=ANIMATION_INTROS["delete_animation"],
+                 parameters=ANIMATION_PARAMS["delete_animation"],
                  source="hub", risk="danger", run=run_delete,
                  label=label_of("delete"),
                  permission_default="ask"),
         ToolSpec(name="list_animations", display="list_animations",
-                 description="List the persona's custom animations across "
-                             "models: name, status (kept|draft), duration, "
-                             "whether each is on the model you are wearing.",
-                 parameters={"type": "object", "properties": {}},
+                 description=ANIMATION_INTROS["list_animations"],
+                 parameters=ANIMATION_PARAMS["list_animations"],
                  source="hub", risk="read", run=run_list,
                  label=lambda args: "list animations"),
         ToolSpec(name="adapt_animation", display="adapt_animation",
-                 description="Bring a hand-authored (keyframe) animation "
-                             "made for another VRM model onto the current "
-                             "one, re-clamped to this body's limits. "
-                             "Generated (VRMA) clips need no adapt.",
-                 parameters={"type": "object", "properties": {
-                     "name": name_prop,
-                     "from_model": {"type": "string",
-                                    "description": "source model_sha256 "
-                                    "(only needed when the name exists on "
-                                    "several models)"}},
-                     "required": ["name"]},
+                 description=ANIMATION_INTROS["adapt_animation"],
+                 parameters=ANIMATION_PARAMS["adapt_animation"],
                  source="hub", risk="act", run=run_adapt,
                  label=label_of("adapt")),
     ]

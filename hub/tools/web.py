@@ -40,7 +40,7 @@ FETCH_PAGE_SCHEMA = {
 GET_TIME_SCHEMA = {
     "type": "object",
     "properties": {"timezone": {"type": "string",
-                                "description": "IANA timezone name, e.g. Asia/Tokyo (optional)"}},
+                                "description": "IANA name, e.g. Asia/Tokyo"}},
 }
 
 # ── web_search ──────────────────────────────────────────────────────────────

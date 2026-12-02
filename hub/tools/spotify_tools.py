@@ -94,10 +94,9 @@ SPECS = (
      lambda a: "liking the current track"),
     ("spotify_playlists", "read", {
         "type": "object",
-        "properties": {
-            "query": {"type": "string",
-                      "description": "optional name filter"},
-        },
+        # CB1: `query` name-filter dropped (listing all is the intent);
+        # the executor still forwards it when sent
+        "properties": {},
     }, lambda a: (f"listing Spotify playlists matching "
                   f"“{str((a or {}).get('query', ''))[:40]}”"
                   if (a or {}).get("query") else "listing Spotify playlists")),

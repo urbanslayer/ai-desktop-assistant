@@ -364,7 +364,7 @@ def _map_admin(args: dict) -> tuple[str, dict]:
 
 _TARGET_PROPS = {
     "name": {"type": "string", "description": "device name"},
-    "area": {"type": "string", "description": "room/area (targets the whole area)"},
+    "area": {"type": "string", "description": "room/area (all its devices)"},
     "domain": {"type": "string", "description": "light, switch, cover, fan, climate, media_player…"},
     "device_class": {"type": "string"},
     "floor": {"type": "string"},
@@ -373,7 +373,9 @@ _TARGET_PROPS = {
 _STATE_SCHEMA = {
     "type": "object",
     "properties": {
-        **{k: _TARGET_PROPS[k] for k in ("name", "area", "domain")},
+        # CB1: area/domain filters dropped (the full live state is compact
+        # and names everything; executor still honors them when sent)
+        "name": _TARGET_PROPS["name"],
     },
 }
 
@@ -381,15 +383,16 @@ _CONTROL_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {"type": "string"},  # enum filled per server at build time
-        **{k: _TARGET_PROPS[k] for k in ("name", "area", "domain",
-                                         "device_class", "floor")},
+        # CB1: device_class/floor target filters dropped from the advertised
+        # schema (rarely set; the executor still forwards them)
+        **{k: _TARGET_PROPS[k] for k in ("name", "area", "domain")},
         "brightness": {"type": "integer", "description": "0-100 (set_light)"},
-        "color": {"type": "string", "description": "named color or hex"},
+        "color": {"type": "string", "description": "name or hex"},
         "color_temperature": {"type": "integer", "description": "mireds, 153-500 (set_light)"},
-        "temperature": {"type": "number", "description": "target temperature"},
+        "temperature": {"type": "number"},
         "position": {"type": "integer", "description": "0-100, 0 closed (set_position)"},
-        "volume": {"type": "integer", "description": "0-100 (set_volume)"},
-        "message": {"type": "string", "description": "announcement text"},
+        "volume": {"type": "integer", "description": "0-100 (media)"},
+        "message": {"type": "string", "description": "text (broadcast)"},
     },
     "required": ["action"],
 }
@@ -397,11 +400,11 @@ _CONTROL_SCHEMA = {
 _HISTORY_SCHEMA = {
     "type": "object",
     "properties": {
-        "name": {"type": "string", "description": "device name (resolved to entity ids)"},
+        "name": {"type": "string", "description": "device name"},
         "entity_ids": {"type": "string", "description": "comma-separated entity ids"},
         "start_time": {"type": "string", "description": "ISO datetime"},
-        "end_time": {"type": "string", "description": "ISO datetime"},
-        "period": {"type": "number", "description": "look-back window"},
+        # CB1: end_time/period dropped — the backend's default window is
+        # what the model virtually always wants (executor still forwards)
     },
 }
 
@@ -410,9 +413,8 @@ _LOGS_SCHEMA = {
     "properties": {
         "action": {"type": "string", "enum": ["core", "supervisor"]},
         "level": {"type": "string", "enum": ["ERROR", "WARNING", "INFO"]},
-        "logger": {"type": "string", "description": "dotted logger name"},
-        "contains": {"type": "string", "description": "substring filter"},
-        "limit": {"type": "integer"},
+        # CB1: logger/contains/limit filters dropped (rarely set); the
+        # executor still forwards them when a caller sends them
     },
 }
 
@@ -420,30 +422,29 @@ _ADMIN_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {"type": "string"},  # enum filled per server at build time
-        "query": {"type": "string", "description": "search text"},
-        "type": {"type": "string", "description": "search type: entities, devices, areas"},
-        "domain": {"type": "string", "description": "integration domain"},
-        "status": {"type": "string"},
+        "query": {"type": "string"},
+        "type": {"type": "string",
+                 "description": "search type: entities, devices, areas"},
+        # CB1: domain/status dropped (rare integration-search filters)
         "entry_id": {"type": "string"},
-        "target_action": {"type": "string", "description": "action id to run (call_action)"},
-        "target": {"type": "string", "description": "JSON: target entity/device/area (call_action)"},
-        "data": {"type": "string", "description": "JSON: action data (call_action)"},
-        "template": {"type": "string", "description": "Jinja2 template (render_template)"},
+        "target_action": {"type": "string", "description": "action id (call_action)"},
+        "target": {"type": "string", "description": "JSON target (call_action)"},
+        "data": {"type": "string", "description": "JSON action data (call_action)"},
+        "template": {"type": "string", "description": "Jinja2 (render_template)"},
     },
     "required": ["action"],
 }
 
 _DESCRIPTIONS = {
-    "ha_state": ("Home Assistant live state: the voice-exposed devices with "
-                 "their states (on/off, brightness, temperature, sensors, "
-                 "open/closed) and areas. The ONE source for what exists — "
-                 "never guess names."),
-    "ha_control": ("Control Home Assistant devices (voice-exposed ones "
-                   "only). Target by name or area."),
-    "ha_history": ("Past states of Home Assistant devices. Give a device "
-                   "name or entity ids."),
-    "ha_logs": ("Home Assistant error/warning logs (core integration log or "
-                "supervisor/add-on log)."),
+    "ha_state": ("Live state of the voice-exposed Home Assistant devices "
+                 "and areas (on/off, brightness, temperature, sensors) — "
+                 "the ONE source for device names, never guess."),
+    "ha_control": ("Control voice-exposed Home Assistant devices. Target "
+                   "by name or area."),
+    "ha_history": ("Past states of a Home Assistant device (by name or "
+                   "entity ids)."),
+    "ha_logs": ("Home Assistant error/warning logs (core or "
+                "supervisor/add-on)."),
     "ha_admin": ("Home Assistant admin: date/time, system health, "
                  "integrations, entity/action search, running an action, "
                  "rendering a template."),

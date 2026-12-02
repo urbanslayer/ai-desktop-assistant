@@ -408,9 +408,12 @@ def test_e2e_meta_pack_replaces_raw_pack(tmp_path, monkeypatch):
         assert res["reply"] == "done"
         first = client._mcp_llm.chat_requests[0]
         names = [t["function"]["name"] for t in first["tools"]]
-        # the meta pack is on offer…
-        assert {"ha_state", "ha_control", "ha_history", "ha_logs",
-                "ha_admin"} <= set(names)
+        # the meta pack is on offer… CB1 (docs/CONTEXT_BUDGET.md) split it:
+        # the state/control duo is always-on, the admin trio is gated and
+        # only appended on turns about logs/history/admin (find_tools
+        # discovers it otherwise).
+        assert {"ha_state", "ha_control"} <= set(names)
+        assert not ({"ha_history", "ha_logs", "ha_admin"} & set(names))
         # …and the 21 raw schemas are GONE
         assert not any(n.startswith("mcp_homeassistant__") for n in names)
         system = system_text(first["messages"])
@@ -420,7 +423,8 @@ def test_e2e_meta_pack_replaces_raw_pack(tmp_path, monkeypatch):
         # breakdown attributes the meta pack to the HA pack, not hub:core
         bd = client.get("/api/prompt/breakdown").json()
         assert "mcp:homeassistant:meta" in bd["tools"]["by_pack"]
-        assert bd["tools"]["by_pack"]["mcp:homeassistant:meta"]["tools"] == 5
+        # CB1: the base array carries only the always-on duo (admin gated)
+        assert bd["tools"]["by_pack"]["mcp:homeassistant:meta"]["tools"] == 2
         # the dispatches the fake HA actually received, in order
         calls = read_calls(call_log)
         tools = [c["tool"] for c in calls]
