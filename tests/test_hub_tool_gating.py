@@ -236,6 +236,39 @@ def test_gate_sticky_window_turns_and_ttl():
     assert "proxmox" not in gate.decide("p", [px], ["thanks"]).offered
 
 
+def test_gate_embeds_each_turn_text_once_per_decide(monkeypatch):
+    # CB-int perf fix: the query texts are embedded ONCE per decide() and
+    # reused across anchors (anchor vectors stay cached on the gate).
+    # N texts x M anchors must cost N + M embed calls on the first decide
+    # and N on later ones — NOT the old N*M while the gate lock is held.
+    class CountingEmb:
+        def __init__(self):
+            self.n = 0
+
+        def embed_one(self, text):
+            self.n += 1
+            return [1.0, 0.0]      # flat vector: the strict-winner rule
+                                   # opens nothing, but every embed counts
+    emb = CountingEmb()
+    monkeypatch.setattr(tool_gate, "_embed_holder", emb)
+    gate = tool_gate.PackGate()
+    entries = [tool_gate.PackEntry(server=f"pack{i}", gating="relevant",
+                                   tokens=frozenset(), phrases=frozenset(),
+                                   names=(f"mcp_pack{i}__tool",),
+                                   anchor=f"anchor prose number {i}")
+               for i in range(4)]
+    texts = ["hello there", "how are you", "tell me something nice"]
+    emb.n = 0
+    gate.decide("p", entries, texts)
+    assert emb.n == len(texts) + len(entries)   # N queries + M fresh anchors
+    emb.n = 0
+    gate.decide("p", entries, texts)
+    assert emb.n == len(texts)                  # anchors cached; texts once more
+    emb.n = 0
+    gate.decide("p", entries, texts, record=False)
+    assert emb.n == len(texts)
+
+
 def test_gate_record_false_reads_without_consuming():
     gate = tool_gate.PackGate()
     px = _entry("proxmox", "relevant", ["mcp_proxmox__status"])

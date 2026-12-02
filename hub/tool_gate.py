@@ -230,13 +230,29 @@ class PackGate:
         self._state: dict[str, dict] = {}   # pid -> {turns, hits: pack->(turn, ts)}
         self._avec_cache: dict[int, list[float]] = {}  # CB1 anchor vectors
 
-    def _sem_score(self, texts: list[str], anchor: str) -> float:
-        """Max cosine(query, anchor) over the turn's texts (0.0 when the
-        embedder is not ready). Anchor vectors are cached per anchor text.
-        CALLER MUST HOLD self._lock (decide does) — this method takes it
-        not, so it must never lock itself (non-reentrant lock)."""
+    def _query_vectors(self, texts: list[str]) -> list:
+        """CB-int perf fix: embed each turn text ONCE per decide() — the
+        caller computes these before the entry sweep and passes them to
+        every _sem_score, so M anchors cost M embeds total, not N*M while
+        the gate lock is held. CALLER MUST HOLD self._lock (decide does)."""
         holder = _embed_holder
-        if holder is None or not anchor:
+        if holder is None:
+            return []
+        vecs = []
+        for t in texts:
+            qvec = holder.embed_one(str(t)[:400])
+            if qvec:
+                vecs.append(qvec)
+        return vecs
+
+    def _sem_score(self, qvecs: list, anchor: str) -> float:
+        """Max cosine(query, anchor) over the turn's PRECOMPUTED query
+        vectors (0.0 when the embedder is not ready). Anchor vectors are
+        cached per anchor text. CALLER MUST HOLD self._lock (decide does) —
+        this method takes it not, so it must never lock itself
+        (non-reentrant lock)."""
+        holder = _embed_holder
+        if holder is None or not anchor or not qvecs:
             return 0.0
         key = hash(anchor)
         avec = self._avec_cache.get(key)
@@ -250,10 +266,7 @@ class PackGate:
         except (ImportError, SystemError):
             from embed import cosine_matrix  # type: ignore[no-redef]
         best = 0.0
-        for t in texts:
-            qvec = holder.embed_one(str(t)[:400])
-            if not qvec:
-                continue
+        for qvec in qvecs:
             best = max(best, max(cosine_matrix(qvec, [avec])))
         return best
 
@@ -287,6 +300,11 @@ class PackGate:
         now = self._time()
         res = GateResult()
         with self._lock:
+            # CB-int perf fix: embed every turn text EXACTLY ONCE per
+            # decide() (the old code re-embedded all N texts inside every
+            # anchor's scoring pass: N*M embeds under the gate lock).
+            qvecs = (self._query_vectors(texts)
+                     if texts and _embed_holder is not None else [])
             book = self._book(pid)
             if record:
                 book["turns"] += 1
@@ -340,8 +358,8 @@ class PackGate:
                 # here, decided after the sweep: only a STRICT unique winner
                 # over the floor opens (a flat/degenerate embedder scores
                 # every anchor equally and then opens nothing at all).
-                if texts and e.anchor and _embed_holder is not None:
-                    sem_cands.append((self._sem_score(texts, e.anchor),
+                if qvecs and e.anchor:
+                    sem_cands.append((self._sem_score(qvecs, e.anchor),
                                       e.server))
                 res.gated_out[e.server] = (
                     "gating: relevant — no homelab keyword in the last "
