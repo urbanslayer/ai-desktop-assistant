@@ -480,17 +480,13 @@ def build_animation_specs(store: Any, persona_id: str,
         ToolSpec(name="generate_animation", display="generate_animation",
                  description="Generate a real full-body move or dance with "
                              "the text-to-motion model (PREFERRED for "
-                             "'make up / invent / generate a move, dance "
-                             "or animation' asks while offered): the hub "
-                             "rewrites the description into a motion-model "
-                             "prompt, renders a .vrma clip that plays on "
-                             "EVERY avatar, saves it as a draft and you "
-                             "perform it now as a preview, then ask to "
-                             "keep it. description: what the body does in "
-                             "plain words (e.g. 'waves hello with the "
-                             "right hand'); the hub turns it into 'a "
-                             "person …' form itself. The clip works on "
-                             "any model — no adapt step.",
+                             "'make up / invent a move or dance' asks while "
+                             "offered — it is the only tool that can spin, "
+                             "turn around or walk): the hub rewrites the "
+                             "description into a motion prompt, renders a "
+                             ".vrma clip that plays on EVERY avatar, saves "
+                             "it as a draft and you perform it now as a "
+                             "preview, then ask to keep it.",
                  parameters={"type": "object", "properties": {
                      "name": name_prop,
                      "description": {"type": "string",
@@ -532,15 +528,13 @@ def build_animation_specs(store: Any, persona_id: str,
                  description="Bring a hand-authored (keyframe) animation "
                              "made for another VRM model onto the current "
                              "one, re-clamped to this body's limits. "
-                             "Generated (VRMA) clips need no adapt: they "
-                             "already work on every model. from_model is "
-                             "optional (needed only when the name exists "
-                             "on several models).",
+                             "Generated (VRMA) clips need no adapt.",
                  parameters={"type": "object", "properties": {
                      "name": name_prop,
                      "from_model": {"type": "string",
                                     "description": "source model_sha256 "
-                                    "(or 'default')"}},
+                                    "(only needed when the name exists on "
+                                    "several models)"}},
                      "required": ["name"]},
                  source="hub", risk="act", run=run_adapt,
                  label=label_of("adapt")),

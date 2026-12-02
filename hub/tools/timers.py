@@ -517,16 +517,21 @@ def build_timer_specs(store: Any, persona_id: str,
             parameters={
                 "type": "object", "properties": {
                     "prompt": {"type": "string",
-                               "description": "the instruction to run when the timer fires"},
+                               "description": "what to do when it fires "
+                                              "(write it so future-you knows "
+                                              "what the user asked)"},
                     "time": {"type": "string",
                              "description": 'when to fire: relative ("20 seconds", "+10s", '
                                             '"5m", "1h", "2d", "in 10 minutes") or RFC 3339 '
-                                            'WITH timezone ("2026-11-05T14:30:00+00:00")'},
+                                            'WITH timezone ("2026-11-05T14:30:00+00:00"); '
+                                            'a bare local time is refused'},
                     "label": {"type": "string",
                               "description": "short human name (optional)"},
-                    "cancel_on": {"type": "array", "items": {"type": "string"},
-                                  "description": 'events that cancel it: "chat.user_message", '
-                                                 '"chat.read"'},
+                    "cancel_on": {"type": "array", "items": {
+                                      "type": "string",
+                                      "enum": ["chat.user_message",
+                                               "chat.read"]},
+                                  "description": 'events that cancel it'},
                 },
                 "required": ["prompt", "time"],
             },

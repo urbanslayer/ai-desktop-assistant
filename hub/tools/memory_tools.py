@@ -157,9 +157,8 @@ def build_memory_specs(store, events, persona_id: str, writes: list,
                          "survives across conversations." + auto +
                          "Never store secrets, passwords or one-off trivia. "
                          "scope 'user' = about the user, shared with every "
-                         "persona (default). scope 'persona' = a private note "
-                         "only this persona sees. Repeating a known fact "
-                         "updates it instead of duplicating it."),
+                         "persona (default); 'persona' = a note only this "
+                         "persona sees."),
             parameters=REMEMBER_SCHEMA,
             source="hub", risk="act", run=_remember,
             label=lambda args: "remembering: " + str((args or {}).get("text") or "")[:40],
@@ -167,10 +166,9 @@ def build_memory_specs(store, events, persona_id: str, writes: list,
         ToolSpec(
             name="recall", display="recall",
             description=("Search long-term memory by keywords. Returns "
-                         "[{id, text, scope, pinned}] — facts about the user "
-                         "(shared) and this persona's private notes. Use it "
-                         "before claiming you don't know something, and to "
-                         "find a fact's id before forgetting it."),
+                         "[{id, text, scope, pinned}]. Use it before "
+                         "claiming you don't know something, and to find a "
+                         "fact's id before forgetting it."),
             parameters=RECALL_SCHEMA,
             source="hub", risk="read", run=_recall,
             label=lambda args: "searching memory for “" + str((args or {}).get("query") or "")[:40] + "”",

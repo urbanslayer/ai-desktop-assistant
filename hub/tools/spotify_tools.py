@@ -20,23 +20,19 @@ from .registry import ToolSpec
 DESCRIPTIONS = {
     "spotify_play": (
         "Play music on Spotify: query is a song, artist, album or playlist "
-        "name (or 'some <mood>'-style search words). kind: track (default) | "
-        "album | playlist | artist. For the owner's own playlists (\\\"my X "
-        "playlist\\\") use kind=playlist — the owner's library is searched "
-        "first (catalogue search misses private playlists). 'my liked "
-        "songs'/'saved tracks' plays the saved songs. shuffle: true shuffles "
-        "(used for liked songs). device: a Spotify Connect device name — "
-        "omit it to use the desktop player named in Settings (default "
-        "'Riko'). Resolves the best hit and starts it; the result names "
-        "what is now playing and where. Requires Spotify Premium. A "
-        "spotify:<type>:<id> URI or open.spotify.com link plays DIRECTLY "
-        "(no search). When her reply will be spoken aloud, the result may "
-        "instead say the track is QUEUED and starts right after she "
-        "finishes speaking — announce it; do not claim it is playing yet."),
+        "name (or 'some <mood>'-style search words); a spotify:<type>:<id> "
+        "URI or open.spotify.com link plays DIRECTLY (no search). For the "
+        "owner's own playlists (\\\"my X playlist\\\") use kind=playlist — "
+        "the owner's library is searched first (catalogue search misses "
+        "private playlists). 'my liked songs'/'saved tracks' plays the "
+        "saved songs. Requires Spotify Premium. When your reply will be "
+        "spoken aloud, the result may instead say the track is QUEUED and "
+        "starts right after you finish speaking — announce it; do not claim "
+        "it is playing yet."),
     "spotify_control": (
-        "Control Spotify playback: action = pause | resume | next | prev | "
-        "seek | volume | shuffle. value: seconds from track start for seek, "
-        "0-100 for volume, true/false for shuffle (ignored otherwise)."),
+        "Control Spotify playback: pause | resume | next | prev | seek | "
+        "volume | shuffle. value: seconds from track start (seek), 0-100 "
+        "(volume), true/false (shuffle)."),
     "spotify_now_playing": (
         "What Spotify is playing right now (track, artists, device, "
         "position) — the only honest answer to 'what is this song'."),
@@ -45,15 +41,14 @@ DESCRIPTIONS = {
         "— check before naming a device the owner's Echo or phone happens to "
         "be called."),
     "spotify_transfer": (
-        "Move Spotify playback to another Connect device by name "
+        "Move Spotify playback to another online Connect device by name "
         "(e.g. 'Echo Kitchen'); playback keeps going there."),
     "spotify_like_current": (
         "Like (save to the library) the track Spotify is playing right now."),
     "spotify_playlists": (
         "List the owner's own Spotify playlists by name with track counts — "
-        "the answer to 'what playlists do I have?'. query (optional) filters "
-        "by name. To play one use spotify_play with kind=playlist — the "
-        "owner's library is searched first."),
+        "the answer to 'what playlists do I have?'. To play one use "
+        "spotify_play with kind=playlist."),
 }
 
 SPECS = (

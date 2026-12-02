@@ -76,22 +76,20 @@ def permission_for(name: str, source: str, risk: str, permissions: dict,
 
 
 HUB_TOOL_DESCRIPTIONS = {
-    "web_search": ("Search the web (the owner's private SearXNG). Returns "
+    "web_search": ("Search the owner's private SearXNG. Returns "
                    '[{"title","url","snippet"}]. Use for anything current: news, '
-                   "weather, prices, 'what is X'. Never invent URLs from memory — "
+                   "prices, 'what is X'. Never invent URLs from memory — "
                    "search first."),
-    "fetch_page": ("Download one http(s) page and return its readable text, title "
-                   "and links. Use it to actually read a page the user named or a "
-                   "search result you need more of."),
-    "get_time": ("Current date and time (ISO) plus the weekday, optionally in an "
-                 "IANA timezone. The only reliable clock you have."),
-    "weather": ("Current conditions and a short forecast, fast (Open-Meteo). "
-                "place: a place name — omit it to use the location saved in "
-                "Settings (the result names the place you answered for). "
-                "days: 1-7 (default 1 = today, 2 includes tomorrow). "
-                "hourly: true adds the next 12 hours. Metric (°C, km/h, mm) "
-                "unless the hub settings say imperial. Always call this for "
-                "weather — never guess it from memory."),
+    "fetch_page": ("Read one http(s) page: title, readable text and links. "
+                   "Use for a page the user named or a search result you "
+                   "need more of."),
+    "get_time": ("Current date and time (ISO) plus the weekday, optionally in "
+                 "an IANA timezone. Your only reliable clock."),
+    "weather": ("Current conditions and a short forecast (Open-Meteo). Always "
+                "call this for weather — never guess it. place: omit it to use "
+                "the location saved in Settings (the result names the place "
+                "you answered for). days: 1-7 (default 1 = today). hourly: "
+                "true adds the next 12 hours."),
     "remember": ("Save one lasting fact to long-term memory so it survives "
                  "across conversations (scope 'user' shared, 'persona' private "
                  "to this persona). Never store secrets or one-off trivia."),
@@ -100,25 +98,16 @@ HUB_TOOL_DESCRIPTIONS = {
     "forget_fact": ("Delete a fact from long-term memory, by id or by its "
                     "exact text when it clearly matches one fact."),
     "timer": ("Schedule ONE future chat turn for this persona (a reminder, a "
-              "check-in). time: relative (\"20 seconds\", \"+10s\", \"5m\", "
-              "\"1h\", \"2d\", \"in 10 minutes\") or RFC 3339 WITH a timezone "
-              "(\"2026-11-05T14:30:00+00:00\") — a bare local time is refused. "
-              "prompt: what to do when it fires (write it so future-you knows "
-              "what the user asked). cancel_on: events that cancel it — "
-              "[\"chat.user_message\"] = any new owner message cancels it, "
-              "[\"chat.read\"] = opening the chat cancels it. Max 30 days "
-              "ahead, max 50 pending timers. Confirm the fire time in the "
-              "user's local timezone (the result carries due_at_local)."),
+              "check-in). Max 30 days ahead, max 50 pending timers. Confirm "
+              "the fire time in the user's local timezone (the result carries "
+              "due_at_local)."),
     "list_timers": ("List this persona's open timers "
                     "[{id, label, status, due_at, due_at_local, cancel_on}]."),
     "reading_list": ("List the owner's in-progress read-aloud documents "
-                     "(bookmarks the desktop narrator keeps on the hub): "
-                     "title, chapter, progress and when it was last read. "
-                     "Use for 'what am I reading', 'what were we reading', "
-                     "'where did we stop'. Reading itself runs on the "
-                     "desktop (read_aloud / reading_control client tools)."),
-    "cancel_timer": ("Cancel one pending timer by id or label "
-                     "(check list_timers first if unsure which it means)."),
+                     "(title, chapter, progress, last read) — the answer to "
+                     "'what am I reading', 'where did we stop'. Reading "
+                     "itself runs on the desktop (read_aloud client tools)."),
+    "cancel_timer": "Cancel one pending timer by id or label.",
 }
 
 

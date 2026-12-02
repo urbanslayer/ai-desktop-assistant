@@ -365,7 +365,7 @@ def _map_admin(args: dict) -> tuple[str, dict]:
 _TARGET_PROPS = {
     "name": {"type": "string", "description": "device name"},
     "area": {"type": "string", "description": "room/area (targets the whole area)"},
-    "domain": {"type": "string", "description": "domain: light, switch, cover, fan, climate, media_player…"},
+    "domain": {"type": "string", "description": "light, switch, cover, fan, climate, media_player…"},
     "device_class": {"type": "string"},
     "floor": {"type": "string"},
 }
@@ -434,13 +434,12 @@ _ADMIN_SCHEMA = {
 }
 
 _DESCRIPTIONS = {
-    "ha_state": ("Home Assistant live state: voice-exposed devices with "
+    "ha_state": ("Home Assistant live state: the voice-exposed devices with "
                  "their states (on/off, brightness, temperature, sensors, "
                  "open/closed) and areas. The ONE source for what exists — "
                  "never guess names."),
-    "ha_control": ("Control Home Assistant devices (voice-exposed ones only). "
-                   "Target by name or area. broadcast announces a message on "
-                   "the smart speakers."),
+    "ha_control": ("Control Home Assistant devices (voice-exposed ones "
+                   "only). Target by name or area."),
     "ha_history": ("Past states of Home Assistant devices. Give a device "
                    "name or entity ids."),
     "ha_logs": ("Home Assistant error/warning logs (core integration log or "
