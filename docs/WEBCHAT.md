@@ -5,7 +5,7 @@ WebUI-like chat page with separate chats ("sessions"), each keeping its own cont
 memory as today. It runs on its own port; the existing hub page (`:8002`) stays the configuration
 page.
 
-Status: WC1 ✅ · WC2 ✅ · WC3 ✅ (all merged; reviewer updates the deploy line; children leave it alone)
+Status: WC1 ✅ · WC2 ✅ · WC3 ✅ — merged and **deployed to eve 2026-12-02** (hub :8002 + chat :8005; live DB migrated v13→v15, backup `hub.db.bak-webchat-20261202`)
 
 Notes from building (reviewer accepted):
 - `messages_fts` landed in schema **v15**, not v14 (WC1 never created it); the v14→v15 migration is
