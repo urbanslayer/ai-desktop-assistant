@@ -1,7 +1,7 @@
 # Music Assistant: full TIDAL playback on the Show without the TIDAL app
 
-Status: MA1 (hub) and MA2 (Android) dispatched 2026-12-02. Owner live test pending on Music Assistant
-being installed.
+Status: MA1 (hub) and MA2 (Android) dispatched 2026-12-02. MA2 is on the Show: "Riko Show" is
+discovered and connected by the owner's MA. Playback through MA/HA is pending the reviewer's check.
 
 ## Why
 
@@ -34,6 +34,21 @@ The new path moves TIDAL off the Show:
 3. HA Settings → Devices & services: add the **Music Assistant** integration (usually auto-discovered).
 4. The Show's player appears in MA (Settings → Players) as **"Riko Show"**. Enable it if MA lists it
    as disabled. Its HA entity then appears as `media_player.riko_show` (or similar).
+
+**The Show needs no owner step (MA2, verified live 2026-12-02 against MA 2.10.15).** Riko advertises
+`_sendspin._tcp` ("Riko Show", port 8928, TXT `path=/sendspin`). MA's Sendspin provider finds it and
+connects within about a second. The Noise handshake runs with the sentinel PSK. The Show's
+`client/hello` offers `unpaired_access.enabled: true`, so MA's `_auto_trust_guest_access` approves the
+playback-only player itself (admission `AWAITING_APPROVAL` → `READY`, roles player/controller/
+metadata). No pairing and no PIN are needed. The player id is the Show's Sendspin public key, kept in
+the app's encrypted store, so MA sees the same player after restarts and reinstalls (`-r`).
+
+- If mDNS doesn't cross the network, set the Show's Settings → Music → "Music Assistant server" to
+  `ws://<MA host>:8927/sendspin`. The Show then dials MA instead of advertising (verified live too).
+- If a SECOND Sendspin server takes the Show over (e.g. a `sendspin serve` test party), MA is told
+  `another_server`. MA then does not reconnect on mDNS. It dials the Show again the next time playback is
+  started on "Riko Show" (aiosendspin's playback reclaim). Until then the Show's status row says
+  "waiting for Music Assistant". This is expected behaviour, not a fault.
 
 Nothing new goes into eve's `.env`: the hub reuses `RIKO_HA_URL` / `RIKO_HA_TOKEN`.
 
@@ -97,6 +112,27 @@ TIDAL card), `docs/API.md`, `tests/test_hub_music_assistant*.py`, fake under `te
      and that no token goes to a non-HA host.
 
 ## Round MA2 (Android)
+
+**Status (2026-12-02, branch `ma2-android`): implemented and on the Show; MA playback driven from
+MA/HA is still to be checked by the reviewer (MA's API needs a token this round did not have).**
+
+- Toolchain: AGP 8.13.1, Kotlin 2.2.21, Gradle 8.14.3, compileSdk 36. targetSdk stays 30.
+- Library: SendSpinDroid `:shared` + `:player` vendored under `android/third_party/sendspin/`. Its
+  README lists the local changes (build scripts, a quiet-DEBUG logging shim). No native code.
+- `music/SendspinPlayer.kt` is hosted in the kiosk process with no service, focus or MediaSession.
+  `RikoSendspinHost` keeps the identity, pairing PSK and trust records in the encrypted store.
+  `LocalDuck` ducks the player while her clips play (FocusGuard → 0.2 × gain) and restores on every
+  clip terminal and on a persona switch.
+- Registration: `music_player: {"kind":"sendspin","name":"Riko Show"}`. `music_default` is "tidal"
+  for Music Assistant (the hub's TIDAL catalogue played through MA) or "spotify". The hub's current
+  `music_default_prompt` only speaks the TIDAL line while a `tidal_play_local` tool is offered, so MA1
+  must relax that.
+- Removed: TidalHandoff and its tests, `tidal_play_local`, the `com.aspiro.tidal` query, the TIDAL
+  status row/strings/chip, and the reclaim hand-off grace.
+- Settings → Music shows stored values on every row: Music Assistant player (on/off plus a live
+  status line), player name, optional server URL, stream codec (FLAC default / Opus), default service
+  (Music Assistant / Spotify).
+- Device results: see docs/ANDROID.md "Music Assistant player (MA2)".
 
 Files: `android/**` only (plus `docs/ANDROID.md` "Music Assistant" status lines).
 

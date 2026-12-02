@@ -38,10 +38,19 @@ The photo-frame page is a port of the owner's PhotoFrame app
 - WebDAV (Nextcloud public shares) rides the existing OkHttp dependency
   (Apache-2.0).
 
+MA2 (docs/MUSIC_ASSISTANT.md) vendors the Sendspin player library:
+
+- `third_party/sendspin/` — SendSpinDroid `:shared` + `:player` (**MIT**,
+  github.com/chrisuthe/SendSpinDroid, commit and local changes in its
+  README, LICENSE alongside). Pulls Ktor 3.1.1 client+server (Apache-2.0),
+  kotlinx-serialization/coroutines (Apache-2.0) and
+  `org.bouncycastle:bcprov-jdk18on:1.80` (MIT-style). No native code.
+
 ## Build
 
 Requirements: JDK 17+ (the host JDK 21 works; the toolchain targets 17),
-Android SDK with platform 34 (`local.properties` must point at it, e.g.
+Android SDK with platform 36 (MA2 toolchain: AGP 8.13.1, Kotlin 2.2.21,
+Gradle 8.14.3; targetSdk stays 30) (`local.properties` must point at it, e.g.
 `sdk.dir=~/Android/Sdk` — that file is gitignored).
 
 ```sh
