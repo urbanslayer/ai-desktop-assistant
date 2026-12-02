@@ -25,7 +25,7 @@ except ImportError:                    # standalone mode (`python server.py` in 
 from .registry import ToolSpec
 from .tidal_tools import _device_words, _play_payload, _row_line
 
-# round MA1c (docs/MUSIC_ASSISTANT.md): the Show is not a Spotify Connect
+# round MA1c (docs/API.md "Wrong-tool redirect"): the Show is not a Spotify Connect
 # device — it plays TIDAL through Music Assistant. A spotify_* call that
 # names it (or comes FROM it while its default is TIDAL) is redirected
 # hub-side instead of failing on Spotify's device lookup.
@@ -205,6 +205,18 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
         except Exception:
             return False
 
+    def _named_ma(device: str, loose: bool = False):
+        """named_client, except the Spotify desktop player's own name
+        ('Riko' — Settings device_name) is never the Show, even though
+        the Show's MA player is called 'Riko Show'."""
+        try:
+            own = str(hub.settings().get("device_name") or "Riko")
+        except Exception:  # noqa: BLE001
+            own = "Riko"
+        if device_tokens(device) == device_tokens(own):
+            return None
+        return named_client(ma.remembered(), device, loose=loose)
+
     def _player_for(cid: str) -> str:
         return str((ma.remembered().get(cid) or {}).get("player") or "")
 
@@ -212,7 +224,7 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
         """Loose fallback after Spotify said no device has that name: a
         remembered client (any word, show<->echo), else ANY Music
         Assistant player whose name carries every word."""
-        cid = named_client(ma.remembered(), device, loose=True)
+        cid = _named_ma(device, loose=True)
         if cid:
             return _player_for(cid)
         try:
@@ -282,7 +294,7 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
         if _ma_ready():
             # MA1c: the named device is a Music Assistant client (the
             # Show) → TIDAL through MA, before any Spotify device lookup
-            cid = named_client(ma.remembered(), device) if device else (
+            cid = _named_ma(device) if device else (
                 None if _said_spotify(a, turn_ctx)
                 else _implicit_cid(turn_ctx))
             if cid:
@@ -347,9 +359,9 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
         if music_assistant is not None and ctx is not None:
             named = None
             if device and _ma_ready():
-                named = named_client(ma.remembered(), device)
+                named = _named_ma(device)
                 if named is None and not _is_spotify_device(device):
-                    named = named_client(ma.remembered(), device, loose=True)
+                    named = _named_ma(device, loose=True)
             if named or not device:
                 ma_line = music_assistant.control_for_source(
                     str(a.get("action") or ""), a.get("value"), ctx,
@@ -425,7 +437,7 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
     def transfer(args: dict, ctx: dict | None = None):
         device = str((args or {}).get("device") or "")
         if _ma_ready():
-            cid = named_client(ma.remembered(), device)
+            cid = _named_ma(device)
             if cid:
                 return _move_to_ma(_player_for(cid))
         try:
