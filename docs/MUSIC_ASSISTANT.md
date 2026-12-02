@@ -37,6 +37,17 @@ The new path moves TIDAL off the Show:
 
 Nothing new goes into eve's `.env`: the hub reuses `RIKO_HA_URL` / `RIKO_HA_TOKEN`.
 
+**Verified live 2026-12-02 (reviewer probe):**
+
+- The MA add-on is server 2.10.15 (schema 65), with the TIDAL provider configured by the owner.
+- MA advertises over mDNS on the LAN: `_mass._tcp` (API/web :8095, `homeassistant_addon=True`) and
+  `_sendspin-server._tcp` (port 8927, TXT `path=/sendspin`). So the Show can DIAL the server it
+  discovers, as well as being found through its own NSD advert.
+- The HA **integration** (step 3) was NOT added yet: `music_assistant` is absent from
+  `GET /api/config` components, `integration_entities('music_assistant')` is empty, and HA exposes no
+  `music_assistant` services. MA1's real-capture fixtures follow once it is added.
+- Real host addresses stay out of tracked files (public fork).
+
 ## Round MA1 (hub)
 
 Files: new `hub/music_assistant.py`, `hub/tools/tidal_tools.py` (routing hook), `hub/server.py`
@@ -119,12 +130,15 @@ Files: `android/**` only (plus `docs/ANDROID.md` "Music Assistant" status lines)
    - `prefs.music_default` options become Music Assistant / Spotify.
 5. **Dashboard:** no new tile. The owner can pin the MA player entity as an HA media tile (existing
    dashboard pinning). Note this in the docs.
-6. **Device acceptance (Show on USB):**
-   - Bring up a real MA server for the test on the PC: the official MA docker image, host network,
-     with a local-files provider pointing at a scratch dir of a few CC0/self-generated audio files.
-     That is a heavy job, held only while testing; stop and remove it afterwards.
-   - The Show's player must be discovered, play a full file, pause/resume, survive Riko speaking
-     (ducked, then restored), and recover after MA restarts.
+6. **Device acceptance (Show on USB), against the owner's REAL Music Assistant** (discovered over mDNS):
+   - The "Riko Show" player must appear in MA (check through the MA web API/UI or, once the HA
+     integration exists, `GET /api/states` through the hub probe recipe).
+   - Playback checks: play a full track, pause/resume, stay ducked while Riko speaks and then restore,
+     and recover after the connection drops (toggle the player off/on in Riko's Settings; never restart
+     the owner's add-on).
+   - Audible tests play at MA player volume ≤ 15 %, a few short runs only (it sounds in the owner's
+     home). If driving playback needs an MA API token you don't have, stop at "player discovered and
+     connected" and report. The reviewer runs the audible check through HA.
    - Measure `dumpsys meminfo dev.riko.companion` TOTAL PSS idle vs playing for 5 min with the live
      avatar, and CPU% from `top`. No lmkd kills in `logcat -b events`.
    - Report the numbers.
