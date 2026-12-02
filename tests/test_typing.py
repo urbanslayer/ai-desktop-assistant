@@ -1204,14 +1204,24 @@ def test_hub_approval_injects_confirmed():
 
 
 # ── hub prompt line ───────────────────────────────────────────
-def test_prompt_line_only_with_typing_tools():
-    from hub.tools.registry import tools_prompt
-    with_line = tools_prompt(["pc__desktop_windows", "pc__type_text",
-                              "pc__press_keys", "pc__dictation_status"])
+def test_prompt_line_only_with_typing_tools(tmp_path):
+    # HA1-PREWARM: client-tool guidance rides client_tools_prompt() in the
+    # VOLATILE block (tests/client_prompt_probe.py); check the helper AND the
+    # prompt a real desktop turn sends.
+    from hub.tools.registry import client_tools_prompt
+    from client_prompt_probe import desktop_turn_prompt
+    with_line = client_tools_prompt(["pc__desktop_windows", "pc__type_text",
+                                     "pc__press_keys", "pc__dictation_status"])
     assert "type at the cursor" in with_line
     assert "NEVER pressed" in with_line
-    plain = tools_prompt(["pc__desktop_windows"])
+    plain = client_tools_prompt(["pc__desktop_windows"])
     assert "type at the cursor" not in plain
+    on = desktop_turn_prompt(tmp_path / "on", [
+        "desktop_windows", "type_text", "press_keys", "dictation_status"])
+    assert "type at the cursor" in on.volatile and "NEVER pressed" in on.volatile
+    assert "type at the cursor" not in on.stable
+    off = desktop_turn_prompt(tmp_path / "off", ["desktop_windows"])
+    assert "type at the cursor" not in off.system
 
 
 # ── the conftest guard itself ─────────────────────────────────

@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 import pytest
 
-from hub.tools.registry import tools_prompt
+from hub.tools.registry import client_tools_prompt
 from riko import appedit, client_tools as ct
 from riko.appedit import obsidian as ob
 
@@ -218,13 +218,23 @@ def test_install_rides_awareness_gate():
 
 
 # ── hub prompt line ────────────────────────────────────────────
-def test_prompt_line_only_with_appedit_tools():
-    with_line = tools_prompt(["pc__desktop_windows", "pc__obsidian_edit",
-                              "pc__kate_edit", "pc__find_file"])
+def test_prompt_line_only_with_appedit_tools(tmp_path):
+    # HA1-PREWARM: client-tool guidance rides client_tools_prompt() in the
+    # VOLATILE block (tests/client_prompt_probe.py); check the helper AND the
+    # prompt a real desktop turn sends.
+    from client_prompt_probe import desktop_turn_prompt
+    with_line = client_tools_prompt(["pc__desktop_windows", "pc__obsidian_edit",
+                                     "pc__kate_edit", "pc__find_file"])
     assert "Obsidian" in with_line and "diff" in with_line
     assert "find_file" in with_line
-    plain = tools_prompt(["pc__desktop_windows", "pc__type_text"])
+    plain = client_tools_prompt(["pc__desktop_windows", "pc__type_text"])
     assert "Obsidian" not in plain
+    on = desktop_turn_prompt(tmp_path / "on", [
+        "desktop_windows", "obsidian_edit", "kate_edit", "find_file"])
+    assert "Obsidian" in on.volatile and "diff" in on.volatile
+    assert "Obsidian" not in on.stable
+    off = desktop_turn_prompt(tmp_path / "off", ["desktop_windows", "type_text"])
+    assert "Obsidian" not in off.system
 
 
 # ── the extended conftest guard itself ─────────────────────────
