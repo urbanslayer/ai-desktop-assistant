@@ -805,6 +805,13 @@ def test_turn_stream_think_blocks_and_retries():
     s.round_start()                           # next tool-loop step
     s.on_delta("More")
     assert s.partial_text() == "Again\n\nMore"
+    got.clear()
+    t = C.TurnStream(lambda e, d: got.append((e, d)))
+    t.round_start()
+    for ch in ["[ne", "utral] ", "[wave]", " Hey", " you"]:
+        t.on_delta(ch)
+    assert "".join(d["text"] for e, d in got if e == "delta") == "Hey you"
+    assert C.visible_text("[happy] A [wave] B") == "A [wave] B"   # inline kept
     assert C.quick_title("  hello\n  world  ") == "hello world"
     assert C.recall_label(None, "main-x", "c_1") == "(main chat)"
     assert C.recall_label({"title": 'A "q"'}, "c_2", "c_1") == "(chat \"A 'q'\")"
@@ -822,3 +829,18 @@ def test_change_notifier_debounces_per_id():
     assert [x["id"] for x in sent] == ["c_a", "c_b", "c_a"]   # one trailing
     n.changed("c_a", "deleted")
     assert sent[-1] == {"id": "c_a", "op": "deleted"}
+
+
+def test_temporary_window_is_twice_the_normal_window(tmp_path):
+    from hub.recall import build_turn_memory
+    store = Store(tmp_path / "hub.db")
+    store.add_persona(pid="riko", name="Riko", keywords=[], system_prompt="s",
+                      greeting="g", tts_voice="v")
+    hist = [{"id": i, "role": "user", "content": f"m{i}"} for i in range(1, 41)]
+    cfg = {"enabled": True, "recent_messages": 6, "summaries": True}
+    kw = dict(persona_id="riko", text="", mem_cfg=cfg, max_history=40,
+              history=hist, auto_remember=True, tools_offered=False,
+              include_recall=False, conversation_id="c_xxxxxxxxxxxx")
+    assert build_turn_memory(store, None, **kw)["window_size"] == 6
+    assert build_turn_memory(store, None, temporary=True, **kw)["window_size"] == 12
+    store.close()

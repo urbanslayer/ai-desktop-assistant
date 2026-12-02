@@ -2749,7 +2749,7 @@ def create_app(data_dir, api_key: str | None = None,
             mem_cfg=mem_cfg, max_history=max_history, history=history,
             auto_remember=bool(mem_cfg.get("auto_remember", True)),
             tools_offered=any(s.name == "remember" for s in specs),
-            conversation_id=cid)
+            conversation_id=cid, temporary=conv_temporary)
         if turn_mem["recall_block"]:
             volatile.append(turn_mem["recall_block"])
         messages = ([{"role": "system", "content": "\n\n".join(stable)}]
@@ -3340,7 +3340,7 @@ def create_app(data_dir, api_key: str | None = None,
             mem_cfg=mem_cfg, max_history=max_history, history=history,
             auto_remember=bool(mem_cfg.get("auto_remember", True)),
             tools_offered=tools_on, include_recall=False,
-            conversation_id=cid)
+            conversation_id=cid, temporary=bool((conv or {}).get("temporary")))
         messages = ([{"role": "system", "content": "\n\n".join(stable)}]
                     + [{"role": m["role"], "content": m["content"]}
                        for m in turn_mem["window_messages"]]
@@ -6541,6 +6541,13 @@ def main():
         "url": os.getenv("RIKO_MOTION_URL", ""),
         "key": os.getenv("RIKO_MOTION_KEY", ""),
     }
+    # web chat listener (docs/WEBCHAT.md "The second port"): default 8005,
+    # '' or 0 = off. Same process, same app state; see hub/chat_listener.py.
+    try:
+        from .chat_listener import ChatListener, parse_chat_port
+    except ImportError:  # standalone: modules sit next to this file (Docker: /app)
+        from chat_listener import ChatListener, parse_chat_port  # type: ignore[no-redef]
+    chat_port = parse_chat_port(os.getenv("RIKO_CHAT_PORT"))
     app = create_app(data_dir, api_key=os.getenv("RIKO_HUB_KEY") or None,
                      motion_service=_motion.MotionService(
                          motion_defaults["url"], motion_defaults["key"]),
@@ -6559,13 +6566,6 @@ def main():
                      chat_port=chat_port or None)
     host = os.getenv("RIKO_HUB_HOST", "0.0.0.0")
     port = int(os.getenv("RIKO_HUB_PORT", "8002"))
-    # web chat listener (docs/WEBCHAT.md "The second port"): default 8005,
-    # '' or 0 = off. Same process, same app state; see hub/chat_listener.py.
-    try:
-        from .chat_listener import ChatListener, parse_chat_port
-    except ImportError:  # standalone: modules sit next to this file (Docker: /app)
-        from chat_listener import ChatListener, parse_chat_port  # type: ignore[no-redef]
-    chat_port = parse_chat_port(os.getenv("RIKO_CHAT_PORT"))
     print(f"[hub] data={data_dir} llm={llm_defaults['base_url'] or '(not configured)'} "
           f"tts={tts_defaults['base_url'] or '(off)'} "
           f"searxng={tools_defaults['searxng_url'] or '(off)'} "

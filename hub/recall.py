@@ -323,7 +323,7 @@ def build_turn_memory(store, holder, *, persona_id: str, text: str,
                       mem_cfg: dict, max_history: int, history: list[dict],
                       auto_remember: bool, tools_offered: bool,
                       include_recall: bool = True, now=None,
-                      conversation_id: str = "") -> dict:
+                      conversation_id: str = "", temporary: bool = False) -> dict:
     """The M2 request-builder integration.
 
     `history` is the store's recent_messages(persona, llm.max_history) list
@@ -350,6 +350,11 @@ def build_turn_memory(store, holder, *, persona_id: str, text: str,
         holder = None  # owner turned embeddings off: keyword + recency only
     window = max(1, min(int(mem_cfg.get("recent_messages") or 16),
                         int(max_history or 40)))
+    if temporary:
+        # docs/WEBCHAT.md: a temporary chat has no episodes/rolling summary
+        # (the worker skips it), so its window IS its context: twice the
+        # normal window, still capped by llm.max_history
+        window = max(1, min(2 * window, int(max_history or 40)))
     recent = history[-window:]
     out["window_size"] = len(recent)
     window_msgs = []

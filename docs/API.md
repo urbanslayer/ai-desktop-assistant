@@ -288,11 +288,13 @@ history (your cursor may then jump *backwards*; if
 
 ```bash
 curl -s $HUB/api/health
-# {"ok": true, "version": "1"}
+# {"ok": true, "version": "1", "chat_port": 8005}
 ```
 
 `version` is the API major version. No auth. Use it to detect "hub is up"
-before authenticating.
+before authenticating. `chat_port` is the web chat listener's port
+(docs/WEBCHAT.md, see *Conversations*), `null` when the hub runs without
+one; the config page links to `http://<same host>:<chat_port>/`.
 
 ### GET /api/state
 
@@ -485,6 +487,17 @@ embodied desktop client): `spotify_play` then queues its start instead of
 playing during the turn, and the ChatResult gains `music_after_speech`
 (see *Spotify — music after her speech*). Timer-fired turns defer too
 whenever a desktop client is online, without any request field.
+
+**`conversation_id`** (optional, docs/WEBCHAT.md, see *Conversations*):
+absent = the turn runs in the persona's **Main** chat `main-<persona>`
+exactly as before (desktop and Show need no change). Present = the turn
+runs in that conversation with ITS persona: a `persona` field naming a
+different persona answers `422` (switch a chat's persona with `PATCH
+/api/conversations/{id}`), an unknown id `404`. The persona-switch phrase
+("switch to X") only acts in Main chats / bodies without
+`conversation_id`; inside a web chat it is ordinary text. A turn in a
+non-Main chat gets hub tools only (no client tools, no body block). The
+ChatResult gains `conversation_id` on every turn.
 
 ```json
 {
@@ -1313,6 +1326,162 @@ curl -s -X DELETE -H "$AUTH" "$HUB/api/memory?scope=user&confirm=yes"
 curl -s -H "$AUTH" $HUB/api/memory/status | jq .episodes
 curl -s -H "$AUTH" -H 'content-type: application/json' \
      -d '{"text":"hi"}' $HUB/api/chat/debug-prompt | jq .sections
+```
+
+## Conversations (web chat sessions, docs/WEBCHAT.md round WC1)
+
+Every persona has exactly one **Main** conversation, id `main-<persona_id>`
+(`kind: "main"`): it is what `POST /api/chat` without `conversation_id`
+and every desktop/Show/timer/touch turn uses, and what `GET /api/history`
+shows. The web chat page adds **chats** (`kind: "chat"`, id `c_` + 12
+url-safe chars), each with its own verbatim window + rolling summary; facts
+and dated episode summaries stay shared (recall labels an episode from
+another chat `2026-11-28 evening (chat "TIDAL setup"): …`, from a Main chat
+`(main chat)`). A **temporary** chat reads shared memory but never writes
+it: no episodes, no reflect facts, no `remember`/`forget_fact` tools, and
+`POST /api/history/{id}/remember` on its messages answers `409`.
+
+All routes need the hub key. The same routes answer on the web chat's own
+port (`RIKO_CHAT_PORT`, default `8005`; `''`/`0` = off), which forwards
+`/api/*` in-process to the hub and serves the chat page at `/` and its
+files under `/webchat/…` (no listing, traversal rejected, everything else
+`404`).
+
+Conversation object:
+
+```json
+{"id": "c_3kF9x_aQ2LmZ", "persona": "riko", "kind": "chat",
+ "title": "TIDAL setup", "title_source": "", "temporary": false,
+ "archived": false, "pinned": false,
+ "created_at": "2026-12-02T10:00:00Z", "updated_at": "2026-12-02T10:05:00Z",
+ "last_message_at": "2026-12-02T10:05:00Z",
+ "message_count": 4, "preview": "first 120 chars of the newest message"}
+```
+
+`title_source`: `""` (untitled, or the quick title: the first user
+message's first 48 characters, set on the first turn), `"auto"` (LLM title,
+round WC3) or `"owner"` (set by `POST`/`PATCH`; never overwritten). A
+Main chat is titled after its persona. Message objects are the history
+objects (see *Message*) plus `conversation_id` and `attachments` (`[]`
+until round WC3).
+
+### GET /api/conversations?archived=0|1&limit=&before= → `{conversations}`
+
+Pinned first, then newest activity (`last_message_at`, else `created_at`)
+first. Main chats are always on the first page (no `before`), whatever
+their age. `before` = an activity timestamp to page older chats; `limit`
+1–500 (default 50); `archived=1` lists archived chats.
+
+### POST /api/conversations → `201` conversation
+
+Body `{persona?, title?, temporary?}`; `persona` defaults to the active
+persona (`404` unknown).
+
+### GET /api/conversations/{id} → conversation (`404` unknown)
+
+### PATCH /api/conversations/{id} → conversation
+
+Body `{title?, persona?, temporary?, archived?, pinned?}`. `title` sets
+`title_source: "owner"` (empty → `422`). `persona` switches the chat: the
+history stays, later replies come from the new persona (`422` unknown
+persona). On a Main chat `persona` (to another persona) and
+`temporary: true` answer `409`. Toggling `temporary` on deletes nothing
+already written; toggling it off lets the memory worker pick the chat up
+from then on.
+
+### DELETE /api/conversations/{id} → `204`
+
+Deletes the chat, its messages (and their cached audio), its episodes
+(with their embeddings/FTS rows) and cancels its open timers; facts already
+extracted stay (Memory tab). A Main chat answers `409` — clear it with
+`DELETE /api/history?persona=`.
+
+### GET /api/conversations/{id}/messages?after=&before=&limit= → `{messages, conversation}`
+
+Same paging as `GET /api/history` (oldest → newest; `after=0` = the newest
+`limit`; `before=` pages older).
+
+### DELETE /api/conversations/{id}/messages/{message_id} → `204`
+
+Per-message delete scoped to the chat (`404` when the message is not in
+it). Publishes `history_changed {persona, ids, op: "deleted",
+conversation_id}`.
+
+### POST /api/conversations/{id}/chat → SSE stream
+
+Body `{text, attachments?}` (`attachments` must be empty until round WC3,
+else `422`; empty text `422`; unknown chat `404`). The answer is
+`Content-Type: text/event-stream`: one JSON object per `data:` line, named
+by `event:`, frames separated by a blank line:
+
+```
+event: start
+data: {"user_message_id": 41, "conversation_id": "c_3kF9x_aQ2LmZ", "persona": "riko"}
+
+: ping
+
+event: tool
+data: {"name": "web_search", "label": "searching the web for “tidal api”", "status": "running"}
+
+event: tool
+data: {"name": "web_search", "label": "searching the web for “tidal api”", "status": "done"}
+
+event: delta
+data: {"text": "Here is "}
+
+event: delta
+data: {"text": "what I found."}
+
+event: done
+data: {"reply": "Here is what I found.", "speech": "Here is what I found.",
+       "emotion": null, "message_ids": [41, 42], "assistant_message_id": 42,
+       "tools_used": [{"tool": "web_search", "label": "…", "args": {…}}],
+       "conversation_id": "c_3kF9x_aQ2LmZ", "persona": "riko"}
+```
+
+(`done` is one line on the wire.)
+
+- `start` — the user message is stored; its id.
+- `delta {text}` — reply text as the model writes it, every model round
+  (`<think>` blocks hidden). Text of a round that ends in tool calls is
+  followed by `tool` events; keep it as "thinking aloud".
+- `tool {name, label, status}` — `running`, then `done` or `error`.
+- `replace {text}` — set the bubble to `text`: a model retry restarted the
+  round, or the hub's guard chain re-ran the reply (`text` may be `""`).
+- `done` — the STORED reply is authoritative (emotion/action tags
+  stripped); `stopped: true` when the turn was cancelled. `title` appears
+  when an auto title arrived (round WC3).
+- `error {error, code}` — then the stream ends (`502` LLM failure, `503`
+  LLM not configured, …); a failed turn leaves no user row behind.
+- `: ping` — SSE comment line every 15 s while nothing else was sent.
+
+Closing the request (Stop button / closed tab) cancels the turn between
+deltas: what was generated is stored with ` …(stopped)` appended, and no
+tool runs after the cancel. Web-chat turns are stored with `source:
+"webchat"`, get hub tools only, and their `turn_started`/`turn_finished`
+events carry `conversation_id` and `source: "webchat"`. A timer set inside a
+web chat fires into that chat; its `turn_finished` has `origin:
+"timer_webchat"` (the desktop and the Show only speak `origin: "timer"`).
+One turn at a time per conversation (a Main chat shares its persona's
+lock).
+
+### POST /api/chat/prewarm `{conversation_id?}`
+
+As *Chat prewarm*, but warms that chat's next turn (its persona, its
+window, hub tools only); `404` unknown chat. The answer adds
+`conversation_id`.
+
+### Event `conversation_changed {id, op}`
+
+`op`: `created` · `updated` · `message` · `deleted`. Debounced per chat id
+(≤ 1/s; a burst collapses into one trailing event; `deleted` is
+immediate). Open chat pages refresh their sidebar from it.
+
+```bash
+CID=$(curl -s -H "$AUTH" -H 'content-type: application/json' -d '{}' \
+      $HUB/api/conversations | jq -r .id)
+curl -N -s -H "$AUTH" -H 'content-type: application/json' \
+     -d '{"text":"hello"}' $HUB/api/conversations/$CID/chat
 ```
 
 ## Timers (one-shot scheduled turns, docs/TIMERS.md)
@@ -2807,6 +2976,13 @@ the proactive reply without another round-trip: `origin: "timer"`,
 `persona_id`, `timer: {id, label}`, `reply`, `speech`, `emotion`, `actions`,
 `audio_url` (and the usual `persona`, `message_id`, `emotion`). Desktop
 clients: play origin-timer turns like normal replies; queue them if busy.
+Web chat (docs/WEBCHAT.md, *Conversations*): `turn_started` and
+`turn_finished` carry `conversation_id` (`main-<persona>` for Main-chat
+turns); turns of a web chat also carry `source: "webchat"`, and a timer
+firing into a web chat says `origin: "timer_webchat"` — speak only
+`origin: "timer"`. `cancelled` timers may also carry the reason
+`conversation_deleted`. `conversation_changed {id, op}` refreshes chat
+lists.
 `animations_changed` (`{persona_id, model_sha256}`) fires whenever a custom
 animation is created, kept, renamed or deleted (docs/SELF_ANIMATION.md) —
 refresh your animations view on it. `now_playing` (music phase 1, docs/SPOTIFY_NOTES.md) fires ONLY on a real

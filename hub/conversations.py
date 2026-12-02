@@ -86,6 +86,10 @@ def sse_event(event: str, data: dict) -> str:
 # ── streaming hook ──────────────────────────────────────────────────────────
 
 _THINK_DONE = re.compile(r"<think>.*?</think>", re.DOTALL)
+# a reply's leading emotion/action tags ('[happy] [wave] Hi!'): the stored
+# reply drops them (hub/emotion.py, hub/body.py), so the live bubble does too
+_LEAD_TAGS = re.compile(r"^(?:\s*\[[A-Za-z][\w:\- ]{0,30}\])+\s*")
+_OPEN_TAG = re.compile(r"^\s*\[[\w:\- ]{0,31}$")
 
 
 def visible_text(raw: str) -> str:
@@ -99,7 +103,9 @@ def visible_text(raw: str) -> str:
         text = text.split("</think>", 1)[1]
     if "<think>" in text:
         text = text.split("<think>", 1)[0]
-    return text.lstrip()
+    if _OPEN_TAG.match(text):
+        return ""          # '[hap' — wait for the tag to close
+    return _LEAD_TAGS.sub("", text).lstrip()
 
 
 class TurnStream:
