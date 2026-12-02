@@ -647,3 +647,23 @@ def test_code_block_indentation_survives_storage(hub):
     assert "\n  - nested item" in stored
     assert stored.endswith("Done!") and not stored.startswith("[happy]")
     assert evs[-1][1]["reply"] == stored
+
+
+def test_failed_regenerate_keeps_the_user_message(hub):
+    """A regenerate whose LLM call fails must not delete the REUSED user
+    row (the failed-turn cleanup is only for rows the turn itself wrote);
+    the next regenerate then simply reruns on it."""
+    app, c, llm = hub
+    a = new_chat(c)
+    llm.steps = [{"content": "First answer."}]
+    turn(c, a["id"], "keep me")
+    user_id = messages(c, a["id"])[0]["id"]
+    llm.steps = [{"http_error": 400}] * 10   # 400: the SDK does not retry it
+    st, evs = post_sse(c, f"/api/conversations/{a['id']}/regenerate")
+    assert evs[-1][0] == "error"
+    rows = messages(c, a["id"])
+    assert [(m["id"], m["role"]) for m in rows] == [(user_id, "user")]
+    llm.steps = [{"content": "Second answer."}]   # leftover error steps dropped
+    post_sse(c, f"/api/conversations/{a['id']}/regenerate")
+    rows = messages(c, a["id"])
+    assert [m["id"] for m in rows][0] == user_id and rows[-1]["content"] == "Second answer."

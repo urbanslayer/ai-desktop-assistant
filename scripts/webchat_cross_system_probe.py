@@ -148,6 +148,9 @@ class FakeLLM:
                 if not self.path.rstrip("/").endswith("/chat/completions"):
                     return self._json({"error": "not found"}, 404)
                 step = outer._answer(body)
+                if step.get("http_error"):
+                    return self._json({"error": {"message": "fake failure"}},
+                                      int(step["http_error"]))
                 if not body.get("stream"):
                     return self._plain(body, step)
                 return self._stream(step)

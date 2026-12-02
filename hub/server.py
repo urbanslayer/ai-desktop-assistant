@@ -3000,8 +3000,9 @@ def create_app(data_dir, api_key: str | None = None,
                    "tools_used": list(ctx.get("tools_used") or []),
                    "steps": 0, "tools_rejected": False}
         except Exception as e:
-            if early_user_id is not None:
-                # a failed streamed turn leaves no dangling user row
+            if early_user_id is not None and reuse_user is None:
+                # a failed streamed turn leaves no dangling user row (a
+                # regenerate's REUSED row is the owner's message: it stays)
                 store.delete_messages([early_user_id])
             return ("err", 502, f"{type(e).__name__}: {e}")
 
