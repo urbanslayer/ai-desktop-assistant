@@ -1,0 +1,26 @@
+{
+  "_comment": "Routes the web chat page may call: docs/WEBCHAT.md (WC1 + WC3) plus existing docs/API.md routes. {p} = one path parameter. tests/test_webchat_routes.py asserts page calls are a subset of this list.",
+  "routes": [
+    ["GET", "/api/conversations", "WC1"],
+    ["POST", "/api/conversations", "WC1"],
+    ["GET", "/api/conversations/{p}", "WC1"],
+    ["PATCH", "/api/conversations/{p}", "WC1"],
+    ["DELETE", "/api/conversations/{p}", "WC1"],
+    ["GET", "/api/conversations/{p}/messages", "WC1"],
+    ["DELETE", "/api/conversations/{p}/messages/{p}", "WC1"],
+    ["POST", "/api/conversations/{p}/chat", "WC1"],
+    ["POST", "/api/chat/prewarm", "WC1 (existing route, gains conversation_id)"],
+    ["POST", "/api/conversations/{p}/regenerate", "WC3"],
+    ["POST", "/api/conversations/{p}/edit", "WC3"],
+    ["POST", "/api/conversations/{p}/attachments", "WC3"],
+    ["GET", "/api/conversations/{p}/attachments/{p}", "WC3"],
+    ["GET", "/api/conversations/capabilities", "WC3"],
+    ["GET", "/api/conversations/search", "WC3"],
+    ["GET", "/api/conversations/{p}/export.md", "WC3"],
+    ["GET", "/api/personas", "existing"],
+    ["GET", "/api/state", "existing"],
+    ["GET", "/api/events", "existing"],
+    ["POST", "/api/tts", "existing"],
+    ["GET", "/api/health", "existing"]
+  ]
+}

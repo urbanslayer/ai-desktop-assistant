@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Riko chat</title>
+<link rel="icon" href="/webchat/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" id="hl-light" href="/webchat/vendor/highlight/styles/github.min.css" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" id="hl-dark" href="/webchat/vendor/highlight/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="/webchat/css/chat.css">
+<script type="module" src="/webchat/js/app.js"></script>
+</head>
+<body>
+<div id="app" class="app">
+  <aside id="sidebar" class="sidebar" aria-label="Chats">
+    <div class="side-top">
+      <div class="new-row">
+        <button id="new-chat" class="new-chat" type="button" title="New chat (Ctrl+Shift+O)">
+          <span class="ico" aria-hidden="true">✎</span><span>New chat</span>
+        </button>
+        <select id="new-persona" class="persona-select" aria-label="Persona for a new chat" title="Persona for a new chat"></select>
+        <button id="side-close" class="icon-btn only-narrow" type="button" aria-label="Close sidebar">✕</button>
+      </div>
+      <div class="search-box">
+        <span class="ico" aria-hidden="true">⌕</span>
+        <input id="search" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
+      </div>
+    </div>
+    <div id="search-results" class="search-results" hidden></div>
+    <nav id="chat-list" class="chat-list"></nav>
+    <div class="side-foot">
+      <label class="switch-row" title="Show archived chats">
+        <input type="checkbox" id="show-archived"> <span>Archived</span>
+      </label>
+      <span class="spacer"></span>
+      <button id="theme-toggle" class="icon-btn" type="button" title="Theme: follow system" aria-label="Toggle theme">◐</button>
+      <button id="key-btn" class="icon-btn" type="button" title="Change hub key" aria-label="Change hub key">🔑</button>
+    </div>
+  </aside>
+  <div id="scrim" class="scrim" hidden></div>
+
+  <main class="main">
+    <header class="chat-head">
+      <button id="menu-btn" class="icon-btn only-narrow" type="button" aria-label="Open sidebar">☰</button>
+      <input id="title" class="title-input" type="text" aria-label="Chat title" placeholder="New chat" maxlength="200">
+      <span id="main-badge" class="badge" hidden>Main</span>
+      <select id="persona-pick" class="persona-select" aria-label="Persona"></select>
+      <label id="temp-label" class="temp-toggle" title="Temporary: reads shared memory but never writes it">
+        <input type="checkbox" id="temp-toggle"><span class="ico" aria-hidden="true">🕒</span><span class="lbl">Temporary</span>
+      </label>
+      <button id="export-btn" class="icon-btn" type="button" title="Export as Markdown" aria-label="Export as Markdown">⤓</button>
+      <button id="delete-btn" class="icon-btn danger" type="button" title="Delete chat" aria-label="Delete chat">🗑</button>
+    </header>
+
+    <section id="messages" class="messages" aria-live="polite">
+      <div id="msg-inner" class="msg-inner"></div>
+    </section>
+
+    <footer class="composer-wrap">
+      <div id="temp-hint" class="temp-hint" hidden>Temporary chat: it reads shared memory but never writes it.</div>
+      <div id="composer" class="composer">
+        <div id="pending" class="pending"></div>
+        <textarea id="input" rows="1" placeholder="Send a message" aria-label="Message"></textarea>
+        <div class="composer-bar">
+          <button id="attach" class="icon-btn" type="button" title="Attach files" aria-label="Attach files">📎</button>
+          <input type="file" id="file" multiple hidden>
+          <span class="spacer"></span>
+          <button id="stop" class="send-btn stop" type="button" title="Stop (Esc)" aria-label="Stop" hidden>■</button>
+          <button id="send" class="send-btn" type="button" title="Send (Enter)" aria-label="Send" disabled>↑</button>
+        </div>
+      </div>
+      <div id="status" class="foot-note">Enter to send · Shift+Enter for a new line</div>
+    </footer>
+  </main>
+</div>
+
+<div id="login" class="login" hidden>
+  <form id="login-form" class="login-card">
+    <h1>Riko chat</h1>
+    <p>Enter the hub key (the same key as the config page).</p>
+    <input type="password" id="login-key" autocomplete="current-password" aria-label="Hub key" placeholder="Hub key">
+    <button type="submit" class="primary">Continue</button>
+    <p id="login-err" class="err" role="alert"></p>
+  </form>
+</div>
+<div id="menu" class="popover" role="menu" hidden></div>
+<div id="toast" class="toast" role="status"></div>
+</body>
+</html>
