@@ -40,6 +40,24 @@ class SecureStore(private val store: KeyValueStore) {
         get() = store.getInt(KEY_PASS_EPOCH, 0)
         internal set(v) = store.putInt(KEY_PASS_EPOCH, v)
 
+    /**
+     * MA2 Sendspin secrets (music.RikoSendspinHost): the Curve25519 private
+     * key whose public half is the player's `client_id` in Music Assistant
+     * (must survive restarts, or MA sees a new player), the per-device
+     * Pairing PSK, and the encoded long-term PSK records of paired servers.
+     */
+    var sendspinIdentity: String
+        get() = store.getString(KEY_SENDSPIN_IDENTITY, "")
+        set(v) = store.putString(KEY_SENDSPIN_IDENTITY, v)
+
+    var sendspinPairingPsk: String
+        get() = store.getString(KEY_SENDSPIN_PAIRING_PSK, "")
+        set(v) = store.putString(KEY_SENDSPIN_PAIRING_PSK, v)
+
+    var sendspinTrust: String
+        get() = store.getString(KEY_SENDSPIN_TRUST, "")
+        set(v) = store.putString(KEY_SENDSPIN_TRUST, v)
+
     fun hubKeySet(): Boolean = hubKey.isNotEmpty()
     fun asrKeySet(): Boolean = asrKey.isNotEmpty()
     fun ncSharePasswordSet(): Boolean = ncSharePassword.isNotEmpty()
@@ -51,6 +69,9 @@ class SecureStore(private val store: KeyValueStore) {
         const val KEY_FRAME_NC_PASS = "frame_nc_password"
         const val KEY_FRAME_SMB_PASS = "frame_smb_password"
         const val KEY_PASS_EPOCH = "pass_epoch"
+        const val KEY_SENDSPIN_IDENTITY = "sendspin_identity"
+        const val KEY_SENDSPIN_PAIRING_PSK = "sendspin_pairing_psk"
+        const val KEY_SENDSPIN_TRUST = "sendspin_trust"
         const val PREFS_NAME = "riko_secure"
     }
 }

@@ -15,7 +15,7 @@ class KioskReclaimPolicyTest {
     private var now = 0L
     private val clock: () -> Long = { now }
     private fun policy() = KioskReclaimPolicy(
-        idleMs = 30_000L, handoffGraceMs = 45_000L, attemptCooldownMs = 60_000L, nowMs = clock,
+        idleMs = 30_000L, attemptCooldownMs = 60_000L, nowMs = clock,
     )
 
     @Test
@@ -28,7 +28,7 @@ class KioskReclaimPolicyTest {
     fun `player stranded with the screen and never played - reclaim after 30s`() {
         val p = policy()
         now = 1_000L
-        p.onSessions(mapOf("com.aspiro.tidal" to false))
+        p.onSessions(mapOf("com.example.player" to false))
         now += 29_000
         assertFalse(p.decide(kioskFront = true)) // Riko is in front: nothing to do
         now += 1_000
@@ -39,8 +39,8 @@ class KioskReclaimPolicyTest {
     fun `playing player waits 30s of silence`() {
         val p = policy()
         now += 10_000
-        p.onSessions(mapOf("com.aspiro.tidal" to true)) // last PLAYING sighting
-        p.onSessions(mapOf("com.aspiro.tidal" to false)) // stopped right after
+        p.onSessions(mapOf("com.example.player" to true)) // last PLAYING sighting
+        p.onSessions(mapOf("com.example.player" to false)) // stopped right after
         now += 29_000
         assertFalse(p.decide(kioskFront = false))
         now += 1_500
@@ -48,20 +48,9 @@ class KioskReclaimPolicyTest {
     }
 
     @Test
-    fun `recent hand-off grace - TIDAL's UI coming up is not a stranding`() {
-        val p = policy()
-        p.noteHandoff()
-        p.onSessions(mapOf("com.aspiro.tidal" to false))
-        now += 40_000
-        assertFalse("inside the 45 s hand-off grace", p.decide(kioskFront = false))
-        now += 10_000
-        assertTrue(p.decide(kioskFront = false))
-    }
-
-    @Test
     fun `attempts are rate limited to once per cooldown`() {
         val p = policy()
-        p.onSessions(mapOf("com.aspiro.tidal" to false))
+        p.onSessions(mapOf("com.example.player" to false))
         now += 31_000
         assertTrue(p.decide(kioskFront = false))
         assertFalse(p.decide(kioskFront = false))
@@ -72,7 +61,7 @@ class KioskReclaimPolicyTest {
     @Test
     fun `while anything plays no reclaim`() {
         val p = policy()
-        p.onSessions(mapOf("com.aspiro.tidal" to false))
+        p.onSessions(mapOf("com.example.player" to false))
         for (i in (0..10)) {
             now += 5_000
             p.onSessions(mapOf("com.spotify.music" to (i % 2 == 0)))

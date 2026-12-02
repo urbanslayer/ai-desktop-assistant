@@ -47,18 +47,32 @@ class MediaFocus(context: Context) : Focus {
  * (new clip while the old plays) keeps ONE request alive: the first start
  * requests, the last end releases — never an abandon in the middle of speech.
  */
-class FocusGuard(private val focus: Focus?) {
+class FocusGuard(
+    private val focus: Focus?,
+    /** MA2: the in-app Sendspin player's local duck (the system won't duck
+     *  our own app's output for our own focus request). */
+    private val localDuck: dev.riko.companion.music.LocalDuck? =
+        dev.riko.companion.music.LocalDuck.shared,
+) {
     private var held = 0
 
+    @Synchronized
     fun onClipStart() {
-        if (held == 0) runCatching { focus?.requestDuck() }
+        if (held == 0) {
+            runCatching { focus?.requestDuck() }
+            localDuck?.acquire()
+        }
         held++
     }
 
+    @Synchronized
     fun onClipEnd() {
         if (held <= 0) return
         held--
-        if (held == 0) runCatching { focus?.abandonDuck() }
+        if (held == 0) {
+            runCatching { focus?.abandonDuck() }
+            localDuck?.release()
+        }
     }
 
     val holding: Boolean get() = held > 0

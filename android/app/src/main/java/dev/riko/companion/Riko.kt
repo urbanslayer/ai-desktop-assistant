@@ -35,6 +35,46 @@ object Riko {
         VoicePlayer(appContext, MediaFocus(appContext))
     }
 
+    /**
+     * MA2: the in-process Music Assistant (Sendspin) player. Process-wide so
+     * an activity re-create or Settings on top doesn't cut the music.
+     */
+    val sendspin: dev.riko.companion.music.SendspinPlayer by lazy {
+        dev.riko.companion.music.SendspinPlayer(appContext, {
+            dev.riko.companion.music.RikoSendspinHost(
+                settings, secure, BuildConfig.VERSION_NAME,
+                delayStore = plainStore,
+            )
+        })
+    }
+
+    /**
+     * Test seam: Robolectric launches the real KioskActivity many times per
+     * run; there the player (a Ktor listener socket + NSD) must not start.
+     * Player behaviour has its own tests that build a SendspinPlayer directly.
+     */
+    @Volatile
+    var musicPlayerAllowed: Boolean = android.os.Build.FINGERPRINT != "robolectric"
+
+    /** Start/stop/restart the MA player from Settings > Music. Main thread. */
+    fun applyMusicPlayer() {
+        if (!isReady || !musicPlayerAllowed) return
+        val s = settings
+        runCatching {
+            sendspin.apply(
+                s.maPlayerOn,
+                dev.riko.companion.music.SendspinPlayer.Config(s.maPlayerName, s.maServerUrl, s.maCodec),
+            )
+        }.onFailure {
+            android.util.Log.e("Riko.music", "player start failed: ${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
+    fun stopMusicPlayer() {
+        if (!isReady || !musicPlayerAllowed) return
+        runCatching { sendspin.stop() }
+    }
+
     private lateinit var appContext: Context
     private lateinit var plainStore: dev.riko.companion.core.KeyValueStore
 

@@ -18,6 +18,25 @@ class VoicePlayer(private val context: Context, focus: Focus? = null) {
     private var player: MediaPlayer? = null
     private val guard = FocusGuard(focus)
 
+    /** MA2: one open focus/duck hold per started clip, closed on ANY
+     *  terminal — including a stop of a clip that was not (yet) playing, so
+     *  the Music Assistant player can never stay ducked. */
+    private var clipOpen = false
+
+    private fun openClip() {
+        if (!clipOpen) {
+            clipOpen = true
+            guard.onClipStart()
+        }
+    }
+
+    private fun closeClip() {
+        if (clipOpen) {
+            clipOpen = false
+            guard.onClipEnd()
+        }
+    }
+
     /**
      * Fires once a clip reaches a terminal state — completion, error, or a
      * manual stop while it was actually playing (the bubble's hide timer
@@ -47,7 +66,7 @@ class VoicePlayer(private val context: Context, focus: Focus? = null) {
     /** Stop anything playing, then speak this file. Off the UI thread it all is anyway. */
     fun play(file: File) {
         stop(notify = false) // a replace is not the old line "finishing"
-        guard.onClipStart() // A6: duck the playing media app while she talks
+        openClip() // A6: duck the playing media app while she talks
         try {
             player = MediaPlayer().apply {
                 setAudioStreamType(android.media.AudioManager.STREAM_MUSIC)
@@ -59,7 +78,7 @@ class VoicePlayer(private val context: Context, focus: Focus? = null) {
             }
         } catch (e: Exception) {
             releaseQuiet()
-            guard.onClipEnd()
+            closeClip()
             onFinished?.invoke() // a clip that cannot play is still a finished line
         }
     }
@@ -67,7 +86,7 @@ class VoicePlayer(private val context: Context, focus: Focus? = null) {
     /** One terminal for one started clip: release + give the focus back. */
     private fun endClip() {
         releaseQuiet()
-        guard.onClipEnd()
+        closeClip()
         onFinished?.invoke()
     }
 
@@ -83,7 +102,7 @@ class VoicePlayer(private val context: Context, focus: Focus? = null) {
             it.release()
         }
         player = null
-        if (wasPlaying) guard.onClipEnd() // A6: focus back at the media app
+        closeClip() // A6: focus back at the media app (MA2: also when not playing)
         if (wasPlaying && notify) onFinished?.invoke() // 'stopped' counts as line end
     }
 

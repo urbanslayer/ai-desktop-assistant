@@ -216,16 +216,23 @@
     <string name="cat_music">Music</string>
     <string name="pref_music_default_title">Default music service</string>
     <string name="pref_music_default_summary">used when she is asked for music without naming a service on this device</string>
-    <string name="music_default_auto">Auto (TIDAL when installed)</string>
-    <string name="music_default_tidal">TIDAL</string>
+    <!-- MA2 Music Assistant player (docs/MUSIC_ASSISTANT.md) -->
+    <string name="pref_ma_player_title">Music Assistant player</string>
+    <string name="pref_ma_player_off">off — Music Assistant cannot play on this Show</string>
+    <string name="pref_ma_player_on_fmt">on as \u201c%1$s\u201d</string>
+    <string name="pref_ma_player_name_title">Player name in Music Assistant</string>
+    <string name="pref_ma_server_title">Music Assistant server (optional)</string>
+    <string name="pref_ma_server_blank">not set — Music Assistant finds this Show over the network (mDNS)</string>
+    <string name="pref_ma_server_dialog">Only if Music Assistant cannot find the Show by itself. Example: ws://192.0.2.10:8927/sendspin — blank = automatic.</string>
+    <string name="pref_ma_codec_title">Stream codec</string>
+    <string name="ma_codec_flac">FLAC (lossless)</string>
+    <string name="ma_codec_opus">Opus (smaller)</string>
+    <string name="music_default_ma">Music Assistant (TIDAL)</string>
     <string name="music_default_spotify">Spotify</string>
-    <string name="tidal_installed">installed — she can play TIDAL on this device</string>
-    <string name="tidal_not_installed">not installed — the TIDAL player tool is not offered</string>
     <string name="pref_music_now_playing_summary">pause / next / volume work from the now-playing tile; play/pause/next also work through Android media keys without any grant</string>
-    <string name="chip_tidal_opening">opening TIDAL…</string>
     <!-- MEM1: idle music app eviction -->
     <string name="pref_music_close_idle_title">Close idle music apps</string>
-    <string name="pref_music_close_idle_summary">A music app Riko saw (TIDAL, Spotify…) that sat not playing for 10 minutes gets closed while Riko is on screen, and immediately when memory runs low. Never while it is playing.</string>
+    <string name="pref_music_close_idle_summary">A music app Riko saw (Spotify…) that sat not playing for 10 minutes gets closed while Riko is on screen, and immediately when memory runs low. Never while it is playing.</string>
     <string name="dash_clock">Clock</string>
     <string name="dash_now_playing">Now playing</string>
     <string name="dash_timers">Timers</string>

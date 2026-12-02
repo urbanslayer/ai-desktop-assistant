@@ -26,20 +26,13 @@ object MemWatch {
     val reaper = IdlePlayerReaper()
     val reclaim = dev.riko.companion.kiosk.KioskReclaimPolicy()
 
-    private var lastHandoffSeen = 0L
-
     /** Feed the observed media-session table (pkg → playing). */
     fun observe(states: Map<String, Boolean>) {
         reaper.observe(states)
     }
 
-    /** Feed the same table to the reclaim policy; picks up fresh hand-offs. */
+    /** Feed the same table to the reclaim policy. */
     fun noteSessions(states: Map<String, Boolean>) {
-        val h = TidalHandoff.lastHandoffAtMs
-        if (h > lastHandoffSeen) {
-            lastHandoffSeen = h
-            reclaim.noteHandoff()
-        }
         reclaim.onSessions(states)
     }
 

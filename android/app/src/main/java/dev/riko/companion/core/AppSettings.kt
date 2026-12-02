@@ -161,10 +161,11 @@ class AppSettings(private val store: KeyValueStore) {
 
     // ── Music (T2) ──────────────────────────────────────────
     /**
-     * Settings > Music default service: "" = automatic (TIDAL while the TIDAL
-     * app is installed — the owner's 2026-12-01 ask — else Spotify),
-     * "tidal" or "spotify" = explicit. The app sends the resolved value to
-     * the hub as registration prefs `music_default` (docs/API.md).
+     * Settings > Music default service: "" = automatic (Music Assistant
+     * while the MA player is on — the owner's "TIDAL on the Show" — else
+     * Spotify), "tidal" (= Music Assistant, which plays the hub's TIDAL
+     * catalogue here) or "spotify" = explicit. The app sends the resolved
+     * value to the hub as registration prefs `music_default` (docs/API.md).
      */
     var musicDefault: String
         get() = store.getString(KEY_MUSIC_DEFAULT, "")
@@ -192,6 +193,41 @@ class AppSettings(private val store: KeyValueStore) {
     var kioskRecoveryOn: Boolean
         get() = store.getBoolean(KEY_KIOSK_RECOVERY, true)
         set(v) = store.putBoolean(KEY_KIOSK_RECOVERY, v)
+
+    // ── Music Assistant player (MA2, docs/MUSIC_ASSISTANT.md) ──
+    /**
+     * Settings > Music "Music Assistant player" (default ON): the in-app
+     * Sendspin player ([dev.riko.companion.music.SendspinPlayer]) that
+     * Music Assistant streams to.
+     */
+    var maPlayerOn: Boolean
+        get() = store.getBoolean(KEY_MA_PLAYER_ON, true)
+        set(v) = store.putBoolean(KEY_MA_PLAYER_ON, v)
+
+    /**
+     * The player's name in Music Assistant (and in the hub registration's
+     * `music_player`). Fixed default "Riko Show" — never the persona name,
+     * so switching personas never renames the MA player. Blank = default.
+     */
+    var maPlayerName: String
+        get() = store.getString(KEY_MA_PLAYER_NAME, "").trim().ifEmpty { DEFAULT_MA_PLAYER_NAME }
+        set(v) = store.putString(KEY_MA_PLAYER_NAME, v.trim().take(MAX_MA_PLAYER_NAME))
+
+    /**
+     * Optional fallback for networks where mDNS fails: dial this Music
+     * Assistant Sendspin server (e.g. `ws://192.0.2.10:8927/sendspin`)
+     * instead of advertising and waiting. Blank = advertise (no config).
+     */
+    var maServerUrl: String
+        get() = store.getString(KEY_MA_SERVER_URL, "").trim()
+        set(v) = store.putString(KEY_MA_SERVER_URL, v.trim())
+
+    /** Codec listed first in client/hello: "flac" (default) or "opus". */
+    var maCodec: String
+        get() = store.getString(KEY_MA_CODEC, MA_CODEC_FLAC).let {
+            if (it == MA_CODEC_OPUS) MA_CODEC_OPUS else MA_CODEC_FLAC
+        }
+        set(v) = store.putString(KEY_MA_CODEC, if (v == MA_CODEC_OPUS) MA_CODEC_OPUS else MA_CODEC_FLAC)
 
     // ── Identity ────────────────────────────────────────────
     /** Stable registration id, `android-<8 hex>`, minted on first start. */
@@ -239,6 +275,14 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_MUSIC_DEFAULT = "music_default"
         const val KEY_MUSIC_CLOSE_IDLE = "music_close_idle"
         const val KEY_KIOSK_RECOVERY = "kiosk_recovery_on"
+        const val KEY_MA_PLAYER_ON = "ma_player_on"
+        const val KEY_MA_PLAYER_NAME = "ma_player_name"
+        const val KEY_MA_SERVER_URL = "ma_server_url"
+        const val KEY_MA_CODEC = "ma_codec"
+        const val DEFAULT_MA_PLAYER_NAME = "Riko Show"
+        const val MAX_MA_PLAYER_NAME = 40
+        const val MA_CODEC_FLAC = "flac"
+        const val MA_CODEC_OPUS = "opus"
         const val KEY_DASHBOARD_PAGES = "dashboard_pages"
         const val KEY_DASHBOARD_TILES = "dashboard_tile_pages"
         const val KEY_DASHBOARD_REFRESH = "dashboard_refresh_seconds"

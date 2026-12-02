@@ -171,6 +171,23 @@ class HubClientTest {
     }
 
     @Test
+    fun `register carries music_player and prefs when given (MA2)`() {
+        server.enqueue(json("""{"ok":true,"model_tools":[],"heartbeat_seconds":30}"""))
+        client.register(
+            "android-deadbeef", "Echo Show",
+            prefs = org.json.JSONObject().put("music_default", "tidal"),
+            musicPlayer = org.json.JSONObject().put("kind", "sendspin").put("name", "Riko Show"),
+        )
+        val body = org.json.JSONObject(server.takeRequest().body.readUtf8())
+        assertEquals("sendspin", body.getJSONObject("music_player").getString("kind"))
+        assertEquals("Riko Show", body.getJSONObject("music_player").getString("name"))
+        assertEquals("tidal", body.getJSONObject("prefs").getString("music_default"))
+        server.enqueue(json("""{"ok":true,"model_tools":[],"heartbeat_seconds":30}"""))
+        client.register("android-deadbeef", "Echo Show")
+        assertFalse(org.json.JSONObject(server.takeRequest().body.readUtf8()).has("music_player"))
+    }
+
+    @Test
     fun `heartbeat and delete hit the client channel routes`() {
         server.enqueue(json("""{"ok":true}"""))
         client.heartbeat("android-deadbeef")

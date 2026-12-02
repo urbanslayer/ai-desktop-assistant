@@ -224,21 +224,24 @@ class HubClient(
      *  (the desktop registers the same `body` shape, docs/API.md), so the
      *  prompt offers reply actions she can actually perform.
      *  T2: `tools` carries the client tools this device can run right now
-     *  (docs/API.md "Client tool channel" — e.g. tidal_play_local while the
-     *  TIDAL app is installed) and `prefs` the per-device preferences the
-     *  hub turns into one volatile prompt line (music_default). */
+     *  (docs/API.md "Client tool channel") and `prefs` the per-device
+     *  preferences the hub turns into one volatile prompt line
+     *  (music_default). MA2: `musicPlayer` = the in-app Music Assistant
+     *  player, `{"kind":"sendspin","name":…}` (docs/MUSIC_ASSISTANT.md). */
     fun register(
         clientId: String,
         name: String,
         body: Pair<List<String>, List<String>>? = null,
         tools: List<JSONObject> = emptyList(),
         prefs: JSONObject? = null,
+        musicPlayer: JSONObject? = null,
     ): Int {
         val reg = JSONObject()
             .put("name", name)
             .put("kind", "android")
             .put("tools", JSONArray(tools))
         if (prefs != null && prefs.length() > 0) reg.put("prefs", prefs)
+        if (musicPlayer != null) reg.put("music_player", musicPlayer)
         if (body != null && body.first.isNotEmpty()) {
             reg.put(
                 "body",
