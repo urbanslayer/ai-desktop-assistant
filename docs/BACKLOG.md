@@ -170,6 +170,7 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
      developer access approval; otherwise control via Tidal Connect. **Owner created TIDAL API
      credentials 2026-11-28; plan = docs/ANDROID.md "Tidal" (hub round T1, Android round T2), credentials in
      eve's hub `.env` as `RIKO_TIDAL_CLIENT_ID` / `RIKO_TIDAL_CLIENT_SECRET`.**
+     **Show playback moved to Music Assistant + in-app Sendspin player (docs/MUSIC_ASSISTANT.md, DONE 2026-12-02).**
    - Shape: hub tools (`music_play(query, service?)`, `music_control(pause|resume|next|prev|volume)`,
      `now_playing()`) with OAuth tokens stored server-side (write-only, refresh handled by the hub);
      the desktop shows the popup from a `now_playing` event; she ducks or pauses music while she speaks.

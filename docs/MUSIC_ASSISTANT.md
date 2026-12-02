@@ -1,9 +1,10 @@
 # Music Assistant: full TIDAL playback on the Show without the TIDAL app
 
-Status: MA1 (hub) and MA2 (Android) dispatched 2026-12-02; MA2b (Android, same day) after the live
-session showed the owner's MA stops re-dialing a player it lost. MA2+MA2b are on the Show: it dials the
-owner's MA itself and reaches READY (see "Round MA2b"). Playback through MA/HA is pending the reviewer's
-check.
+Status: DONE 2026-12-02 (MA1, MA1b, MA1c hub, deployed; MA2, MA2b Android on the Show). Reviewer live
+check: a full TIDAL track played on "Riko Show" through HA `music_assistant.play_media` (state playing,
+title matched, pause OK), and the chat "play … on the Show" played through MA. MA1c redirects
+spotify_play/control/transfer that name the Show (or come from it) to MA. Pending: the owner hears
+ducking on real music, then uninstalls the TIDAL app from the Show.
 
 ## Why
 
