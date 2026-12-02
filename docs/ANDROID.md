@@ -688,7 +688,7 @@ Two layers, each with the least code that does its job:
     entitlements.read playback search.read. Redirect URI must be registered EXACTLY — the hub uses
     `http://127.0.0.1:8912/callback` (paste-back fallback, like Spotify's 8911 flow).
 
-#### Music Assistant player (MA2, docs/MUSIC_ASSISTANT.md)
+#### Music Assistant player (MA2 + MA2b, docs/MUSIC_ASSISTANT.md)
 
 **The TIDAL-app hand-off (T2) was removed from the Android app in MA2.** TIDAL now plays on the Show
 through Music Assistant into an in-app Sendspin player. The generic MediaWatch/IdlePlayerReaper layer
@@ -697,7 +697,11 @@ stays, for Spotify and other apps.
 - `music/SendspinPlayer.kt` runs the vendored SendSpinDroid engine (`android/third_party/sendspin/`)
   in the kiosk process. Settings → Music → "Music Assistant player" (default on) starts it from
   KioskSession. It listens on :8928 and advertises `_sendspin._tcp` as "Riko Show" (editable; never
-  the persona name). The optional "Music Assistant server" URL switches it to dialling MA instead.
+  the persona name). The optional "Music Assistant server" URL switches it to dialling that URL only.
+  MA2b: with the URL blank the Show also browses `_sendspin-server._tcp` (`music/ServerBrowser.kt`) and, when
+  nothing has dialled in by ~10 s (or after any drop, backoff 5→60 s), withdraws the advert and dials the found
+  server itself — policy in `music/ServerLink.kt` (pure Kotlin, unit-tested; advert/inbound and dialled are
+  mutually exclusive, first connection up wins).
 - It requests no audio focus, so her clips never pause it. `LocalDuck` drops its gain to 0.2 while
   any clip plays and restores it on ended/error/stopped and on a persona switch. Device volume is
   never touched: MA's player volume maps to the AudioTrack gain (squared).
@@ -721,6 +725,15 @@ stays, for Spotify and other apps.
   - **System:** MemAvailable 130–156 MB, no lmkd kills in `logcat -b events`.
   - **Not measured:** audible MA playback (MA's API needs a token), FLAC-vs-Opus CPU on real music, and
     the 5-minute playing soak. The reviewer drives these through HA.
+
+**MA2b device check 2026-12-02** (same device/APK line): force-stop + start 21:43 UTC, owner's MA live, no
+`sendspin serve` anywhere. Log: `21:43:06 browsing _sendspin-server._tcp.` → `21:43:07 found server 'Music
+Assistant (…)' at :8927/sendspin` → `21:43:09 Advertising Riko Show (_sendspin._tcp.) on port 8928` →
+`21:43:16 dialling Music Assistant (…)` → Noise handshake → `server/hello: name=Music Assistant (…)` →
+`server/activate accepted … roles=[player@v1, controller@v1, metadata@v1]` → `Admission state: READY`.
+An mDNS browse from the LAN then finds no `_sendspin._tcp` Riko advert (withdrawn while dialling, per spec);
+same connection 3 min later, no retries; `logcat -b crash` empty; TOTAL PSS 338 MB idle. "Riko Show"
+available in HA + audible playback: the reviewer's checks.
 
 ### MEM1: the 12:55Z low-memory kill (owner incident 2026-12-01)
 
@@ -806,6 +819,7 @@ playing audio.
 | A7e | Wake-window diag: per-window max head score vs threshold for EVERY gated window + opt-in local-only wake-clip WAV store (`files/diag/wake/`, ring 20, default OFF) | done 2026-11-30 on branch `android/a7e` (see *Voice input* A7e bullets incl. the device check) |
 | A7f | Wake fixes: post-"yes?" listen window survives the echo tail; single-frame patience default; `fire suppressed:` diag lines (patience/refractory/warm-up/hold/busy) | done 2026-11-30 on branch `android/a7f` (see *Voice input* A7f bullets incl. the device check) |
 | MA2 | Music Assistant (Sendspin) player in the app, local duck, `music_player` registration; TIDAL-app hand-off removed; toolchain AGP 8.13.1 / Kotlin 2.2.21 / compileSdk 36 (docs/MUSIC_ASSISTANT.md) | on the Show 2026-12-02, branch `ma2-android`: MA discovers + connects "Riko Show"; MA-driven playback pending the reviewer (see *Music Assistant player (MA2)*) |
+| MA2b | Show self-heals its server link: browse `_sendspin-server._tcp`, grace 10 s then client-initiated dial, backoff 5→60 s, `another_server` recovery, one connection at a time (`music/ServerLink.kt`) | on the Show 2026-12-02, branch `ma2b-android`: dialled the owner's MA 11 s after launch, advert withdrawn, crash-free (see *Music Assistant player (MA2 + MA2b)*) |
 
 ### Round A1 scope (basic functionality)
 

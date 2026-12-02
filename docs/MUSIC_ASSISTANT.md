@@ -1,7 +1,9 @@
 # Music Assistant: full TIDAL playback on the Show without the TIDAL app
 
-Status: MA1 (hub) and MA2 (Android) dispatched 2026-12-02. MA2 is on the Show: "Riko Show" is
-discovered and connected by the owner's MA. Playback through MA/HA is pending the reviewer's check.
+Status: MA1 (hub) and MA2 (Android) dispatched 2026-12-02; MA2b (Android, same day) after the live
+session showed the owner's MA stops re-dialing a player it lost. MA2+MA2b are on the Show: it dials the
+owner's MA itself and reaches READY (see "Round MA2b"). Playback through MA/HA is pending the reviewer's
+check.
 
 ## Why
 
@@ -46,9 +48,10 @@ the app's encrypted store, so MA sees the same player after restarts and reinsta
 - If mDNS doesn't cross the network, set the Show's Settings → Music → "Music Assistant server" to
   `ws://<MA host>:8927/sendspin`. The Show then dials MA instead of advertising (verified live too).
 - If a SECOND Sendspin server takes the Show over (e.g. a `sendspin serve` test party), MA is told
-  `another_server`. MA then does not reconnect on mDNS. It dials the Show again the next time playback is
-  started on "Riko Show" (aiosendspin's playback reclaim). Until then the Show's status row says
-  "waiting for Music Assistant". This is expected behaviour, not a fault.
+  `another_server`. MA then does not reconnect on mDNS, and per the Sendspin spec a client that said
+  `another_server` should not be waited for either way. Since round MA2b the Show fixes this itself: when
+  the displacing server goes away, the Show dials MA back (see "Round MA2b" below). Before MA2b it sat at
+  "searching for Music Assistant" until the owner restarted MA.
 
 Nothing new goes into eve's `.env`: the hub reuses `RIKO_HA_URL` / `RIKO_HA_TOKEN`.
 
@@ -179,6 +182,45 @@ Files: `android/**` only (plus `docs/ANDROID.md` "Music Assistant" status lines)
      avatar, and CPU% from `top`. No lmkd kills in `logcat -b events`.
    - Report the numbers.
    - Never uninstall apps, clear app data, or change device settings.
+
+## Round MA2b (Android)
+
+Follow-up round, 2026-12-02, after the reviewer's live session: MA (2.10.15, HA add-on) stopped dialing the
+Show's `_sendspin._tcp` advert for good after a test `sendspin serve` server had taken the player over —
+the Show advertised, MA saw it, and nothing connected. So the Show cannot depend on a server finding it;
+it now finds the server itself.
+
+**Policy** — `app/src/main/java/dev/riko/companion/music/ServerLink.kt` (pure policy, no Android, unit-tested
+with a fake clock and fake I/O) driven by `SendspinPlayer`; `ServerBrowser.kt` is its mDNS half:
+
+- Browse `_sendspin-server._tcp` (Sendspin `connection.md` "Client Initiated Connections"). The owner's MA
+  advertises it itself — no owner config. Several servers: prefer a name/TXT saying "Music Assistant",
+  then the lowest instance name, so the choice is stable.
+- First 10 s: advertise `_sendspin._tcp` and let MA dial (the MA2 behavior, unchanged). Nothing came by
+  ~10 s: withdraw the advert and dial the found server (`ServerBrowser` → `SendSpin.connect(host, port,
+  path)`, same client-initiated path as the manual URL).
+- Reconnect: a dial refused/failed/dropped retries with 5 s doubling to a 60 s cap; a server appearing on
+  mDNS cuts the wait short. After ~3 min with nothing found (or after a server went away with nothing left
+  to dial) the advert goes back up so a server can still find us.
+- `another_server`: when a server we hold goes away and MA is known, the policy returns to dialing — the
+  client comes back to MA itself instead of waiting for MA to notice it (spec: after
+  `client/goodbye another_server` the server SHOULD NOT auto-reconnect).
+- One connection at a time (spec: "Clients MUST use exactly one of the two methods at a time"): the
+  inbound acceptor is closed whenever we dial, and the advert is down while a client-initiated connection
+  is in use; if both a dial and an inbound connection come up at once, the first is kept and the other is
+  told `client/goodbye another_server`.
+- Settings → Music → "Music Assistant server" set → that URL only (MA2 behavior unchanged, no browse/
+  advert); empty → everything above. Status row: `searching for Music Assistant`,
+  `dialling <server>`, `connected to <server>` / `disconnected — dialling <server> in Ns`, truthful.
+
+**Verified live 2026-12-02 (device, owner's MA 2.10.15, no `sendspin serve` running):** after
+`am force-stop` + start at 21:43 UTC the log shows — 21:43:06 `browsing _sendspin-server._tcp.`, 21:43:07
+`found server 'Music Assistant (...)' at :8927/sendspin`, 21:43:09 advert up, 21:43:16 (grace over)
+`dialling Music Assistant (...)` → Noise handshake → `server/hello: name=Music Assistant (...)` →
+`server/activate accepted ... roles=[player@v1, controller@v1, metadata@v1]` → `Admission state: READY`;
+`_sendspin._tcp` browse then shows no Riko advert (withdrawn, as spec'd); still the same connection with
+no retries 3 min later; crash buffer empty; TOTAL PSS 338 MB idle (GL avatar unchanged, same as MA2).
+"Riko Show" availability in Home Assistant + audible playback are the reviewer's checks.
 
 ## Shared rules for both rounds
 
