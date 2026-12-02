@@ -2351,8 +2351,14 @@ def create_app(data_dir, api_key: str | None = None,
         # round T2 (docs/ANDROID.md): the asking device's default music
         # service — device-scoped text, so it rides the VOLATILE block, never
         # the cached stable prefix (docs/API.md "Prompt cache layout").
+        # MA1: a client whose TIDAL plays through its Music Assistant
+        # player (no tidal_play_local) counts as a TIDAL player here too
+        _md_names = list(offered_names or [])
+        if music_assistant.source_has_player(str(source or "")) \
+                and music_assistant.available_cached():
+            _md_names.append("music_assistant__tidal_play_local")
         _md = music_default_prompt(clients_hub.client_prefs(str(source or "")),
-                                   offered_names)
+                                   _md_names)
         if _md:
             volatile.append(_md)
         # docs/BODY.md: the body block only when an embodied client is online

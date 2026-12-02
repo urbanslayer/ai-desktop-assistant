@@ -368,6 +368,15 @@ class MusicAssistant:
         with self._lock:
             return self._load()
 
+    def source_has_player(self, source: str) -> bool:
+        """Did the client a turn's `source` names (client_id or kind)
+        register a Music Assistant player? (MA1 music_default hint.)"""
+        src = str(source or "").strip().lower()
+        if not src or not self.configured:
+            return False
+        return any(cid.lower() == src or str(m.get("kind") or "") == src
+                   for cid, m in self.remembered().items())
+
     def has_clients(self) -> bool:
         return bool(self.configured and self.remembered())
 

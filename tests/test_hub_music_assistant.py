@@ -513,3 +513,15 @@ def test_web_tidal_card_has_the_status_line():
     assert 'api("/api/music-assistant/status")' in page
     assert "Music Assistant: not installed" in page
     assert "Music Assistant: ready — players: " in page
+
+
+def test_music_default_hint_counts_the_ma_player(ha):
+    from hub.tools.registry import music_default_prompt
+    ma = make_ma(ha)
+    register_show(ma)
+    assert ma.source_has_player("show-1") and ma.source_has_player("android")
+    assert not ma.source_has_player("desktop")
+    assert not ma.source_has_player("")
+    # the server appends this pseudo name for such a source (hub/server.py)
+    names = ["tidal_play", "music_assistant__tidal_play_local"]
+    assert "TIDAL" in music_default_prompt({"music_default": "tidal"}, names)
