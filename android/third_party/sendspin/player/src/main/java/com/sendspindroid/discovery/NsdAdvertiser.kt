@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 
 /**
  * Announces this client on mDNS so servers can connect to it

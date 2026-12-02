@@ -17,8 +17,14 @@ Not taken: upstream `:app` (UI, MediaSession, PlaybackService), `:conformance-cl
 
 ## Local changes
 
-Source files are byte-identical to the pinned commit. Only the build scripts differ:
+Source files are byte-identical to the pinned commit except the logging shim below. The build
+scripts differ too:
 
+- **Quiet debug logging** (kiosk rule: no per-message logging on hot loops; the Show's logcat
+  rotates within minutes): new `player/.../logging/QuietLog.kt`, and the ten player files that
+  imported `android.util.Log` now import `com.sendspindroid.logging.QuietLog as Log` (an import line
+  only). `shared/src/androidMain/.../shared/log/Log.android.kt` drops DEBUG/VERBOSE the same way.
+  INFO and above are unchanged; set `QuietLog.debug` / `Log.debug` to `true` to get the full trace.
 - `shared/build.gradle.kts`: Kotlin Multiplatform with `androidTarget()` on the classic
   `com.android.library` plugin, because Riko builds on AGP 8.13 and upstream uses the AGP 9
   `com.android.kotlin.multiplatform.library` plugin. The `jvm()` target and the test/device-test

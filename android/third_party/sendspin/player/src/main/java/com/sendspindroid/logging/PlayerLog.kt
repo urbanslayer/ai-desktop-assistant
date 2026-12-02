@@ -1,6 +1,6 @@
 package com.sendspindroid.logging
 
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 
 /**
  * The level gate and the category loggers, without the file capture.

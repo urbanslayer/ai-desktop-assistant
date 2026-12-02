@@ -1,6 +1,6 @@
 package com.sendspindroid.sendspin.protocol
 
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 import com.sendspindroid.sendspin.MinBufferEstimator
 import com.sendspindroid.sendspin.SendspinTimeFilter
 import com.sendspindroid.sendspin.crypto.NoiseCipherSuite

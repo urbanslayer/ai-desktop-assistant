@@ -5,7 +5,7 @@ import android.media.AudioTrack
 import android.os.Build
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 import com.sendspindroid.sendspin.protocol.SendSpinProtocol
 
 /**

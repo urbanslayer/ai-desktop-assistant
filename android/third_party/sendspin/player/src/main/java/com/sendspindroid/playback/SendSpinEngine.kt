@@ -1,6 +1,6 @@
 package com.sendspindroid.playback
 
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 import com.sendspindroid.model.PlaybackStateType
 import com.sendspindroid.sendspin.PlaybackState as SyncPlaybackState
 import com.sendspindroid.sendspin.SendSpin

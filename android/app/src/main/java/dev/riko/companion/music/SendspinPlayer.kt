@@ -111,7 +111,12 @@ class SendspinPlayer(
             playerMuted = { muted },
             mainDispatcher = mainDispatcher,
         )
-        duck.listener = { main.post { applyGain() } }
+        duck.listener = { d ->
+            main.post {
+                if (current?.isConnected == true) Log.i(TAG, if (d) "duck on (her clip)" else "duck off")
+                applyGain()
+            }
+        }
         val dial = parseServerUrl(cfg.serverUrl)
         if (dial != null) {
             setStatus("connecting to ${dial.first}")
@@ -235,6 +240,9 @@ class SendspinPlayer(
             scheduleRedial()
         } else {
             setStatus(waitingLine(cfg.name, null))
+            // A server that let us go comes back by itself on "restart";
+            // after "another_server" MA dials us again when playback is
+            // started on this player (aiosendspin reclaim), not on mDNS.
         }
     }
 

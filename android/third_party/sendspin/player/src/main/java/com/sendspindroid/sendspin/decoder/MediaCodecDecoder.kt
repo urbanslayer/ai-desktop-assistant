@@ -2,7 +2,7 @@ package com.sendspindroid.sendspin.decoder
 
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 import java.nio.ByteBuffer
 
 /**

@@ -1,7 +1,7 @@
 package com.sendspindroid.sendspin
 
 import android.os.Build
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 import com.sendspindroid.logging.PlayerLog
 import com.sendspindroid.sendspin.pairing.PairAbortReason
 import com.sendspindroid.sendspin.pairing.PairingOutcome

@@ -1,6 +1,6 @@
 package com.sendspindroid.coordinator
 
-import android.util.Log
+import com.sendspindroid.logging.QuietLog as Log
 import com.sendspindroid.sendspin.SendSpin
 import com.sendspindroid.sendspin.protocol.Activity
 import com.sendspindroid.sendspin.protocol.ConnectionAdmission
