@@ -97,6 +97,10 @@ dependencies {
     // pulls slf4j-api and bouncycastle transitively (both licence-clean for us).
     implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
 
+    // MA2 (docs/MUSIC_ASSISTANT.md): vendored Sendspin player (MIT,
+    // third_party/sendspin/README.md) so Music Assistant can stream here.
+    implementation(project(":sendspin-player"))
+
     testImplementation("junit:junit:4.13.2")
     // Real org.json on the JVM test classpath (Android's copy is stubbed there).
     testImplementation("org.json:json:20240303")
