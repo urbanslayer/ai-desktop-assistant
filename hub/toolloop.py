@@ -31,16 +31,46 @@ FORCE_FINAL_NOTE = ("(system) You are out of tool steps or time. Answer the "
                     "tools. Say what you found so far.")
 
 
-def _tool_content(name: str, source: str, payload, error: str | None,
-                  caps: tuple[int, int]) -> str:
-    """UNTRUSTED_PREFIX + shaped body + hard cap (hub/tool_output.py CB2).
-    fetch_page rides its own (larger) cap; the truncate note tells the
-    model to refine the query."""
-    base_cap, fetch_cap = caps
-    cap = fetch_cap if name == "fetch_page" else base_cap
-    return (UNTRUSTED_PREFIX.format(name=name, source=source)
-            + tool_output.truncate(
-                tool_output.body(name, source, payload, error), cap))
+def _turn_chars(msgs: list) -> int:
+    """Rough byte weight of the in-turn message list: message content plus
+    the JSON of any tool_calls blocks."""
+    total = 0
+    for m in msgs:
+        c = m.get("content")
+        if isinstance(c, str):
+            total += len(c)
+        if m.get("tool_calls"):
+            total += len(json.dumps(m["tool_calls"], ensure_ascii=False,
+                                    default=str))
+    return total
+
+
+def _insert_results(msgs: list, results: list, tools_cfg: dict) -> None:
+    """CB2 (docs/CONTEXT_BUDGET.md): the ONE place tool results become
+    conversation messages — compaction happens ONCE, here, at insert time.
+    A message already in `msgs` is NEVER re-edited inside the turn: radiance
+    reuses the previous step's byte prefix within the tool loop, so every
+    step's list is a strict extension of the last. While the in-turn list
+    exceeds `tools.turn_budget_chars`, the NEXT inserted result is cut
+    harder (quarter cap) instead of shortening earlier ones. execute_call
+    hands over the wrapped parts as `_prefix`/`_body`; the message that
+    leaves here is plain and final. (CB1's find_tools `_offer_tools` hook
+    reads the results BEFORE this call.)"""
+    base_cap, fetch_cap = tool_output.caps(tools_cfg)
+    try:
+        budget = int(tools_cfg.get("turn_budget_chars")
+                     or tool_output.DEFAULT_TURN_BUDGET_CHARS)
+    except (TypeError, ValueError):
+        budget = tool_output.DEFAULT_TURN_BUDGET_CHARS
+    for m in results:
+        prefix = m.pop("_prefix", "")
+        body = m.pop("_body", "")
+        name = str(m.get("name") or "")
+        cap = fetch_cap if name == "fetch_page" else base_cap
+        if _turn_chars(msgs) > budget:
+            cap = max(500, cap // 4)
+        m["content"] = prefix + tool_output.truncate(body, cap)
+        msgs.append(m)
 
 
 def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
@@ -59,7 +89,6 @@ def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
              "steps": int, "tools_rejected": bool}. Raises whatever brain.chat
     raises for transport/model failures (the caller maps those to 502s)."""
     events, log = ctx["events"], ctx["log"]
-    caps = tool_output.caps(tools_cfg)  # (max_result_chars, fetch_page_max_chars)
     permissions = tools_cfg.get("permissions") or {}
     max_steps = max(1, int(tools_cfg.get("max_steps") or 8))
     by_name = {s.name: s for s in specs}
@@ -125,21 +154,23 @@ def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
                                     for c in calls]})
         # independent calls in one batch run in parallel
         if len(calls) == 1:
-            results = [execute_call(calls[0], by_name, permissions, caps, ctx)]
+            results = [execute_call(calls[0], by_name, permissions, ctx)]
         else:
             with ThreadPoolExecutor(max_workers=min(8, len(calls))) as pool:
                 results = list(pool.map(
-                    lambda c: execute_call(c, by_name, permissions, caps, ctx), calls))
-        msgs.extend(results)
+                    lambda c: execute_call(c, by_name, permissions, ctx), calls))
+        _insert_results(msgs, results, tools_cfg)
 
     return {"text": text or _brain.EMPTY_REPLY, "tools_used": tools_used,
             "steps": steps, "tools_rejected": rejected_reported}
 
 
 def execute_call(call: dict, by_name: dict, permissions: dict,
-                 caps: tuple[int, int], ctx: dict) -> dict:
+                 ctx: dict) -> dict:
     """Run one tool call: events in and out, tool log, wrapped result.
-    `caps` = (max_result_chars, fetch_page_max_chars) from tool_output.caps."""
+    The returned message carries `_prefix`/`_body`; hub/toolloop.py's
+    `_insert_results` (or the research sub-loop's insert) turns it into
+    the final tool message exactly once."""
     events, log = ctx["events"], ctx["log"]
     name = str(call.get("name") or "")
     call_id = str(call.get("id") or "")
@@ -211,7 +242,12 @@ def execute_call(call: dict, by_name: dict, permissions: dict,
                               # failed calls in the STORED tools_used trace
                               **({"error": str(error)} if error else {})})
     return {"role": "tool", "tool_call_id": call_id, "name": name,
-            "content": _tool_content(name, source, payload, error, caps)}
+            # CB2: the content is assembled ONCE at insert time
+            # (_insert_results) — the shaper ran here (tool_output.body),
+            # the cap + turn budget are applied there. The wrapped parts
+            # ride as private keys and never survive into `msgs`.
+            "_prefix": UNTRUSTED_PREFIX.format(name=name, source=source),
+            "_body": tool_output.body(name, source, payload, error)}
 
 
 def _label_for(spec, args) -> str:

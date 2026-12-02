@@ -168,6 +168,65 @@ def test_max_result_chars_setting_still_overrides():
     assert "[Output truncated at 6000 chars." in content
 
 
+# ── insert-time-only compaction + per-turn budget (CB2.3) ──────────────────
+
+def test_turn_budget_cuts_the_NEXT_insert_not_earlier_ones():
+    brain = ScriptedBrain([
+        {"calls": [call("mystery", {}, "c1")]},
+        {"calls": [call("mystery", {}, "c2")]},
+        {"calls": [call("mystery", {}, "c3")]},
+    ])
+    ctx, rows = make_ctx()
+    cfg = {"max_steps": 8, "max_result_chars": 2000, "turn_budget_chars": 2000}
+    toolloop.run_turn(brain, {}, cfg, [big_spec("mystery", {"data": "A" * 6000})],
+                      [{"role": "user", "content": "hi"}], ctx)
+    lists = [msgs for msgs, _tools in brain.calls]
+    # every step's list is a STRICT EXTENSION of the previous one: the
+    # already-sent prefix stays byte-identical (radiance reuses it)
+    for prev, nxt in zip(lists, lists[1:]):
+        assert len(nxt) > len(prev)
+        assert nxt[:len(prev)] == prev
+    step2_tools = tool_msgs(lists[1])
+    step3_tools = tool_msgs(lists[2])
+    body1 = step2_tools[0]["content"][len(prefix_of("mystery")):]
+    body2 = step3_tools[1]["content"][len(prefix_of("mystery")):]
+    assert "\n[Output truncated at 2000 chars." in body1    # under budget: full cap
+    assert "\n[Output truncated at 500 chars." in body2     # over: NEXT insert cut harder
+    # the earlier result, seen again in the later step, is byte-identical
+    assert lists[2][lists[1].index(step2_tools[0])]["content"] == step2_tools[0]["content"]
+
+
+def test_no_budget_pressure_keeps_full_caps_and_no_private_keys():
+    brain, ctx, rows, out = run_scripted(
+        [big_spec("mystery", {"data": "A" * 6000}),
+         big_spec("mystery2", {"data": "B" * 6000})],
+        [{"calls": [call("mystery", {}, "c1"),
+                    call("mystery2", {}, "c2")]}],
+        tools_cfg={"max_steps": 8})   # default 24000 budget, two 2k results
+    finals = tool_msgs(brain.calls[1][0])
+    assert len(finals) == 2
+    for m in finals:
+        assert "_body" not in m and "_prefix" not in m
+        assert "[Output truncated at 2000 chars." in m["content"]
+
+
+def test_forced_final_path_still_extends_prefix():
+    # budget spent on steps: the FORCE_FINAL_NOTE user message is appended,
+    # never inserted in place of anything
+    brain = ScriptedBrain([
+        {"calls": [call("mystery", {}, "c1")]},
+        {"calls": [call("mystery", {}, "c2")]},
+    ], final_text="enough")
+    ctx, rows = make_ctx()
+    out = toolloop.run_turn(brain, {}, {"max_steps": 2, "max_result_chars": 2000},
+                            [big_spec("mystery", {"data": "A" * 3000})],
+                            [{"role": "user", "content": "hi"}], ctx)
+    assert out["text"] == "enough"
+    lists = [msgs for msgs, _tools in brain.calls]
+    for prev, nxt in zip(lists, lists[1:]):
+        assert nxt[:len(prev)] == prev
+
+
 def test_new_tool_settings_defaults_and_bounds(tmp_path):
     client, _ = llm_client(tmp_path, [{"content": "ok"}])
     st = client.get("/api/settings").json()["tools"]
