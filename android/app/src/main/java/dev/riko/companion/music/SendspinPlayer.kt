@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -29,12 +30,16 @@ import kotlinx.coroutines.withContext
  * MediaSession, no notification, no audio focus: her clips must never pause
  * it, and the generic MediaWatch/IdlePlayerReaper layer never sees it).
  *
- * Two connection modes, never both at once (Sendspin `connection.md`:
- * "Clients MUST NOT manually connect to servers while advertising"):
- *  - default: listen on 8928 and advertise `_sendspin._tcp` over NSD; MA's
- *    Sendspin provider discovers the Show and connects (no config at all);
- *  - fallback: Settings > Music "Music Assistant server" set → dial that
- *    `ws://host:port/path` and redial with backoff after any drop.
+ * Connections (MA2b, [ServerLink] holds the policy; Sendspin
+ * `connection.md`: one method at a time, never advertise while dialling):
+ *  - first: listen on 8928 and advertise `_sendspin._tcp` over NSD, so MA's
+ *    Sendspin provider can discover the Show and connect (no config);
+ *  - if no server connected within ~10 s (or after any disconnect, with
+ *    backoff 5 s → 60 s), withdraw the advert and DIAL the Music Assistant
+ *    found on `_sendspin-server._tcp` ([ServerBrowser]); MA does not
+ *    reliably re-dial a player that once left it (`another_server`);
+ *  - Settings > Music "Music Assistant server" set → dial only that URL.
+ * At most one server connection at a time.
  *
  * Volume: the server's player volume (0–100) becomes a gain on our own
  * AudioTrack ([gainFor]); device/system volume is never touched. While any
@@ -72,13 +77,17 @@ class SendspinPlayer(
     private var engine: SendSpinEngine? = null
     private var current: SendSpin? = null
     private var dialClient: SendSpin? = null
+    private var inboundClient: SendSpin? = null
     private var inbound: InboundConnections? = null
     private var listener: SendspinWebSocketServer? = null
     private var advertiser: NsdAdvertiser? = null
-    private var stateJob: Job? = null
+    private var browser: ServerBrowser? = null
+    private var link: ServerLink? = null
+    private var listenPort = -1
+    private var wantAdvert = false
+    private var dialJob: Job? = null
+    private var inboundJob: Job? = null
     private var generation = 0
-    private var redialAttempt = 0
-    private val redial = Runnable { dialAgain() }
 
     private var volume = 100
     private var muted = false
@@ -117,14 +126,18 @@ class SendspinPlayer(
                 applyGain()
             }
         }
-        val dial = parseServerUrl(cfg.serverUrl)
-        if (dial != null) {
-            setStatus("connecting to ${dial.first}")
-            val c = newClient(cfg, h)
-            dialClient = c
-            useClient(c)
-            c.connect(dial.first, dial.second)
-        } else {
+        val l = ServerLink(
+            io = LinkIo(gen, cfg, h),
+            scheduler = { delayMs, block ->
+                val r = Runnable { if (gen == generation) block() }
+                main.postDelayed(r, delayMs)
+                ServerLink.Cancellable { main.removeCallbacks(r) }
+            },
+        )
+        link = l
+        if (parseServerUrl(cfg.serverUrl) == null) {
+            // Server-initiated half: a listener that only accepts while the
+            // link advertises (InboundConnections stays closed otherwise).
             val server = SendspinWebSocketServer(
                 onConnection = { t -> inbound?.onConnection(t, t.remoteAddress) },
             )
@@ -132,36 +145,34 @@ class SendspinPlayer(
             inbound = InboundConnections(
                 scope = sc,
                 newClient = { newClient(cfg, h) },
-                onAdmitted = { client -> main.post { if (gen == generation) useClient(client) } },
+                onAdmitted = { client -> main.post { if (gen == generation) onInboundAdmitted(client) } },
                 lastPlaybackServerId = { null },
                 storeLastPlaybackServerId = {},
-            ).also { it.open() }
-            setStatus(STATUS_STARTING)
+            )
+            advertiser = NsdAdvertiser(context) { ok ->
+                if (!ok) main.post { if (gen == generation) Log.e(TAG, "NSD advertisement failed") }
+            }
             sc.launch {
                 val port = withContext(Dispatchers.IO) { runCatching { server.start() } }
                     .getOrElse {
                         Log.e(TAG, "cannot listen for Music Assistant: ${it.javaClass.simpleName}: ${it.message}")
-                        if (gen == generation) setStatus("error: cannot listen (${it.javaClass.simpleName})")
                         return@launch
                     }
                 if (gen != generation) {
                     withContext(Dispatchers.IO) { runCatching { server.stop() } }
                     return@launch
                 }
-                advertiser = NsdAdvertiser(context) { ok ->
-                    main.post {
-                        if (gen != generation) return@post
-                        if (ok) {
-                            if (current?.isConnected != true) setStatus(waitingLine(cfg.name, port))
-                        } else {
-                            Log.e(TAG, "NSD advertisement failed")
-                            setStatus("error: mDNS advertisement failed — set the server URL")
-                        }
-                    }
-                }.also { it.start(cfg.name, port, SendspinWebSocketServer.DEFAULT_PATH) }
-                setStatus(waitingLine(cfg.name, port))
+                listenPort = port
+                if (wantAdvert) advertiser?.start(cfg.name, port, SendspinWebSocketServer.DEFAULT_PATH)
             }
+            // Client-initiated half: find the owner's Music Assistant.
+            browser = ServerBrowser(
+                context,
+                onFound = { s -> if (gen == generation) link?.serverFound(s) },
+                onLost = { k -> if (gen == generation) link?.serverLost(k) },
+            ).also { it.start() }
         }
+        l.start(cfg.name, cfg.serverUrl)
     }
 
     /** Tear everything down (Settings off, name change, kiosk destroyed). */
@@ -169,10 +180,13 @@ class SendspinPlayer(
         if (config == null) return
         generation++
         config = null
-        main.removeCallbacks(redial)
-        redialAttempt = 0
-        stateJob?.cancel(); stateJob = null
+        link?.stop(); link = null
+        browser?.stop(); browser = null
+        dialJob?.cancel(); dialJob = null
+        inboundJob?.cancel(); inboundJob = null
         advertiser?.stop(); advertiser = null
+        wantAdvert = false
+        listenPort = -1
         inbound?.close(); inbound = null
         val l = listener
         listener = null
@@ -180,6 +194,7 @@ class SendspinPlayer(
         dialClient = null
         val cur = current
         current = null
+        inboundClient = null
         engine?.client = null
         engine?.release(); engine = null
         duck.listener = null
@@ -195,6 +210,93 @@ class SendspinPlayer(
         setStatus(STATUS_OFF)
     }
 
+    /** What [ServerLink] asks of the real player. Main thread. */
+    private inner class LinkIo(
+        private val gen: Int,
+        private val cfg: Config,
+        private val h: RikoSendspinHost,
+    ) : ServerLink.Io {
+        override fun advertise(on: Boolean) {
+            if (gen != generation) return
+            wantAdvert = on
+            if (on) {
+                inbound?.open()
+                if (listenPort > 0) advertiser?.start(cfg.name, listenPort, SendspinWebSocketServer.DEFAULT_PATH)
+            } else {
+                // spec: never advertise while using a client-initiated connection
+                advertiser?.stop()
+                inbound?.close()
+            }
+        }
+
+        override fun dial(target: ServerLink.Target) {
+            if (gen != generation) return
+            val c = dialClient ?: newClient(cfg, h).also { dialClient = it }
+            useClient(c)
+            c.connect(target.hostPort, target.path)
+            dialJob?.cancel()
+            dialJob = watch(c, dialled = true)
+        }
+
+        override fun cancelDial() {
+            dialJob?.cancel(); dialJob = null
+            dialClient?.drop()
+        }
+
+        override fun status(line: String) {
+            if (gen == generation) setStatus(line)
+        }
+
+        override fun log(line: String) {
+            Log.i(TAG, line)
+        }
+    }
+
+    private fun onInboundAdmitted(client: SendSpin) {
+        inboundClient = client
+        useClient(client)
+        inboundJob?.cancel()
+        inboundJob = watch(client, dialled = false)
+    }
+
+    /**
+     * Follow one connection: up → [ServerLink] (which may refuse it: one
+     * connection at most), ended → [ServerLink]. A watcher is started after
+     * `connect()` has set `Connecting`, so the first terminal state it sees
+     * belongs to this attempt (a StateFlow may skip a brief `Ready`).
+     */
+    private fun watch(client: SendSpin, dialled: Boolean): Job? = scope?.launch {
+        val first = client.connectionState.first {
+            it is TransportState.Ready || it is TransportState.Idle || it is TransportState.Failed
+        }
+        if (first is TransportState.Ready) {
+            if (!onUp(client, dialled)) return@launch
+            client.connectionState.first { it is TransportState.Idle || it is TransportState.Failed }
+        } else if (first is TransportState.Failed) {
+            Log.w(TAG, "connection failed: ${first.reason.javaClass.simpleName}")
+        }
+        val l = link ?: return@launch
+        if (dialled) l.dialEnded() else l.inboundEnded()
+    }
+
+    private fun onUp(client: SendSpin, dialled: Boolean): Boolean {
+        val l = link ?: return false
+        val name = client.getServerName().orEmpty().ifEmpty { "Music Assistant" }
+        val ok = if (dialled) l.dialConnected(name) else l.inboundConnected(name)
+        if (!ok) {
+            // lost the race: the other connection is the one we keep
+            Log.i(TAG, "second connection to $name refused (one server at a time)")
+            client.leaveForAnotherServer()
+            val keep = if (dialled) inboundClient else dialClient
+            if (current === client) current = keep
+            engine?.client = current
+            return false
+        }
+        if (current !== client) useClient(client)
+        Log.i(TAG, "connected to $name as '${config?.name}' (${if (dialled) "dialled" else "server-initiated"})")
+        return true
+    }
+
     private fun newClient(cfg: Config, h: RikoSendspinHost): SendSpin {
         val cb = ClientCallback()
         return SendSpin(cfg.name, cb, h).also {
@@ -207,27 +309,6 @@ class SendspinPlayer(
         if (current === client) return
         current = client
         engine?.client = client
-        stateJob?.cancel()
-        stateJob = scope?.launch {
-            client.connectionState.collect { st -> onClientState(client, st) }
-        }
-    }
-
-    private fun onClientState(client: SendSpin, st: TransportState) {
-        if (client !== current) return
-        when (st) {
-            is TransportState.Ready -> {
-                redialAttempt = 0
-                val name = client.getServerName().orEmpty().ifEmpty { "Music Assistant" }
-                Log.i(TAG, "connected to $name as '${config?.name}'")
-                setStatus("connected to $name")
-            }
-            is TransportState.Failed -> {
-                Log.w(TAG, "connection failed: ${st.reason.javaClass.simpleName}")
-                setStatus("error: ${st.reason.javaClass.simpleName}")
-            }
-            else -> {}
-        }
     }
 
     private fun onEnded(client: SendSpin) {
@@ -235,31 +316,6 @@ class SendspinPlayer(
         engine?.endStream()
         engine?.releasePlayer()
         nowPlaying = ""
-        val cfg = config ?: return
-        if (dialClient === client) {
-            scheduleRedial()
-        } else {
-            setStatus(waitingLine(cfg.name, null))
-            // A server that let us go comes back by itself on "restart";
-            // after "another_server" MA dials us again when playback is
-            // started on this player (aiosendspin reclaim), not on mDNS.
-        }
-    }
-
-    private fun scheduleRedial() {
-        val delayMs = REDIAL_MS[redialAttempt.coerceAtMost(REDIAL_MS.size - 1)]
-        redialAttempt++
-        if (!status.startsWith("error")) setStatus("disconnected — retrying in ${delayMs / 1000} s")
-        main.removeCallbacks(redial)
-        main.postDelayed(redial, delayMs)
-    }
-
-    private fun dialAgain() {
-        val cfg = config ?: return
-        val c = dialClient ?: return
-        val target = parseServerUrl(cfg.serverUrl) ?: return
-        setStatus("connecting to ${target.first}")
-        c.connect(target.first, target.second)
     }
 
     private fun applyGain() {
@@ -364,12 +420,6 @@ class SendspinPlayer(
         const val TAG = "Riko.music"
         const val STATUS_OFF = "off"
         const val STATUS_STARTING = "starting"
-
-        /** Redial backoff for the server-URL fallback. */
-        val REDIAL_MS = longArrayOf(3_000, 5_000, 10_000, 20_000, 40_000, 60_000)
-
-        private fun waitingLine(name: String, port: Int?): String =
-            "waiting for Music Assistant (advertised as '$name'${port?.let { " on :$it" } ?: ""})"
 
         /**
          * Server volume (0–100) → our AudioTrack gain. Squared, so the
