@@ -479,11 +479,17 @@ def test_homelab_questions_still_come_in(tmp_path):
     # fake HA pack has generic tool names, so the trio is never built here.)
     admin = tool_gate._HA_ADMIN_TRIGGERS
     phrases = {p for p in admin if " " in p}
+    # CB-int review: everyday words off the old vocab ('history', 'error',
+    # 'when did', 'last time') must never open the trio in casual chat.
     for text in ("what time is it", "what's the weather like?",
-                 "turn on the lamp", "set a timer", "play some music"):
+                 "turn on the lamp", "set a timer", "play some music",
+                 "when did we last talk", "what's the history of tea",
+                 "I got an error in my game", "last time you said"):
         assert not tool_gate.match_pack([text], admin - phrases, phrases), text
-    assert tool_gate.match_pack(
-        ["check the home assistant error logs"], admin - phrases, phrases)
+    for text in ("check the home assistant error logs",
+                 "check the home assistant logs",
+                 "show the entity history for the lounge lamp"):
+        assert tool_gate.match_pack([text], admin - phrases, phrases), text
 
 
 # ── LAT2: hub built-in groups (music/reading/animation/web) ────────────────

@@ -380,20 +380,26 @@ class PackGate:
 # CB1 (docs/CONTEXT_BUDGET.md): the Home Assistant META pack splits. The
 # body's eyes/hands (ha_state, ha_control) stay always-on; the rarely-used
 # admin trio rides the same relevance gate as a homelab pack, as a virtual
-# pack appended at the END when a turn is about it (logs, history,
-# integrations, health, templates). Explicit admin nouns only — never words
+# pack appended at the END when a turn is about it (logs, integrations,
+# templates, add-ons, restarts). Explicit admin nouns only — never words
 # harvested off tool names ('status' stays generic). find_tools reaches it
 # and a match makes it sticky like any keyword hit.
 HA_ADMIN_PACK = "hub:ha_admin"
 HA_ADMIN_TOOLS = ("ha_history", "ha_logs", "ha_admin")
+# CB-int review: EXPLICIT admin vocabulary only. Everyday words the old
+# list carried ('history', 'error', 'config', 'health', 'log', 'when did',
+# 'last time', 'startup', 'backend', 'warning') match casual chat
+# ("what's the history of tea", "I got an error in my game") and pulled the
+# trio in with four turns of stickiness — dropped. Multi-word forms carry
+# the meaning instead ('entity history', 'error log(s)', 'system health',
+# 'ha logs'), so the admin turns stay open.
 _HA_ADMIN_TRIGGERS = frozenset({
-    "history", "logs", "log", "error", "errors", "warning", "warnings",
-    "integration", "integrations", "supervisor", "addon", "add-on",
-    "template", "jinja", "reboot", "rebooting", "startup", "health",
-    "config", "config_entries", "admin", "backend", "yaml",
+    "logs", "integration", "integrations", "supervisor", "addon", "add-on",
+    "template", "jinja", "reboot", "rebooting", "config_entries", "admin",
+    "yaml",
 }) | {  # multi-word
     "error log", "error logs", "system health", "home assistant logs",
-    "check the logs", "read the logs", "when did", "last time",
+    "check the logs", "read the logs",
     "restart home assistant", "ha logs", "entity history",
 }
 
