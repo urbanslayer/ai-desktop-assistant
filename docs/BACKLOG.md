@@ -5,6 +5,10 @@
 - **Web chat with sessions (docs/WEBCHAT.md, rounds WC1–WC3):** Open WebUI-style chat page on its own
   port (8005), per-chat context, per-persona Main chat for desktop + Show, shared memory, temporary
   chats, streaming, speak button, titles/search, edit/regenerate, attachments, Markdown export.
+  WC1+WC2+WC3 merged; **deploy pending** (see WEBCHAT.md status line).
+  Polish backlog (not blocking): search may list the same chat twice (title hit + message hits) —
+  dedupe per chat if the owner finds it noisy; the config page's Chat link needs
+  `RIKO_CHAT_PUBLIC_PORT` in eve's `riko-hub/.env` if the host chat port is ever moved off 8005.
 
 Agreed with the owner on 2026-11-04. The order is the suggested order; the owner decides what goes next.
 

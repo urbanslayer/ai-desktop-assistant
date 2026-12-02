@@ -5,7 +5,21 @@ WebUI-like chat page with separate chats ("sessions"), each keeping its own cont
 memory as today. It runs on its own port; the existing hub page (`:8002`) stays the configuration
 page.
 
-Status: WC1 ✅ merged (433c090) · WC2 ✅ merged (433c090) · WC3 🔄 in progress · not deployed yet (reviewer updates this line; children leave it alone)
+Status: WC1 ✅ · WC2 ✅ · WC3 ✅ (all merged; reviewer updates the deploy line; children leave it alone)
+
+Notes from building (reviewer accepted):
+- `messages_fts` landed in schema **v15**, not v14 (WC1 never created it); the v14→v15 migration is
+  tested against a store blob pinned by content.
+- Auto titles need `reasoning_effort: "none"` with `max_tokens: 24`: on a reasoning model every
+  title token otherwise goes to hidden thinking and the title comes back empty, and brain's
+  "looks cut off" retry must be skipped for titles (they end without punctuation).
+- `body._tidy` keeps fenced code verbatim and line-leading indentation (only in-line space runs
+  collapse); this changes stored text for EVERY reply path, desktop included.
+- A failed `regenerate`/`edit` keeps the reused user message (WC1's failed-turn cleanup deleted it).
+- Deliberate: search may return a title hit and message hits for the same chat (Open WebUI-like);
+  editing a message deletes it and everything after before rerunning, so a failed rerun leaves the
+  chat without that message and the page shows the error.
+- Temporary chats hide the toggle on Main chats (Main feeds the desktop/Show memory).
 
 ## Owner decisions (2026-12-02)
 
