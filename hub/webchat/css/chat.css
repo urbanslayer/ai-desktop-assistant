@@ -282,14 +282,16 @@ button { cursor: pointer; }
 .tools summary::-webkit-details-marker, .thinking summary::-webkit-details-marker { display: none; }
 .tools summary:hover, .thinking summary:hover { background: var(--bg-hover); }
 .thinking[open] > .prose { margin: 6px 0 2px 12px; padding-left: 10px; border-left: 2px solid var(--border); }
-.tool-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.tool-list { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 6px; }
 .tool-list.live { margin-top: 0; }
 .chip {
   font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border);
   background: var(--bg-side); color: var(--fg-muted);
 }
 .chip.running { border-color: var(--accent); color: var(--accent); }
-.chip.error { border-color: var(--danger); color: var(--danger); }
+.chip.error { border-color: var(--danger); color: var(--danger); border-radius: 10px; }
+.chip { display: block; white-space: pre-line; overflow-wrap: anywhere; max-width: 100%; }
+.chip-error { font-size: 11px; opacity: .85; padding-left: 8px; }
 .typing { display: flex; gap: 4px; padding: 8px 0; }
 .typing span { width: 7px; height: 7px; border-radius: 50%; background: var(--fg-faint); animation: blink 1.2s infinite ease-in-out; }
 .typing span:nth-child(2) { animation-delay: .15s; } .typing span:nth-child(3) { animation-delay: .3s; }

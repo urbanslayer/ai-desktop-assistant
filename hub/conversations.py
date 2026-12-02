@@ -196,8 +196,12 @@ class TurnStream:
             self._round_raw = ""
         self.emit("replace", {"text": text})
 
-    def tool(self, name: str, label: str, status: str) -> None:
-        self.emit("tool", {"name": name, "label": label, "status": status})
+    def tool(self, name: str, label: str, status: str,
+             error: str = "") -> None:
+        data = {"name": name, "label": label, "status": status}
+        if error:
+            data["error"] = str(error)[:500]   # why it failed (page details)
+        self.emit("tool", data)
 
     def partial_text(self) -> str:
         with self._lock:

@@ -49,13 +49,17 @@ export function reduceStream(state, ev) {
     }
     case "tool": {
       const t = { name: d.name || "tool", label: d.label || d.name || "tool", status: d.status || "running" };
+      if (d.error) t.error = String(d.error);
       const tools = [...s.tools];
       // update the newest running chip of the same tool, else add a chip
       let i = -1;
       for (let k = tools.length - 1; k >= 0; k--) {
         if (tools[k].name === t.name && tools[k].status === "running") { i = k; break; }
       }
-      if (i >= 0 && t.status !== "running") tools[i] = { ...tools[i], status: t.status, label: d.label || tools[i].label };
+      if (i >= 0 && t.status !== "running") {
+        tools[i] = { ...tools[i], status: t.status, label: d.label || tools[i].label };
+        if (t.error) tools[i].error = t.error;
+      }
       else tools.push(t);
       s.tools = tools;
       s._afterTool = true;
@@ -100,4 +104,37 @@ export function toolChipText(t) {
   const label = String(t.label || t.name || "tool");
   const tail = t.status === "running" ? "…" : t.status === "error" ? "… failed" : "… done";
   return `🔧 ${label}${tail}`;
+}
+
+/** The chip list as plain text, ONE chip per line, with each failure's
+ * reason on the next line ("↳ unknown tool 'x'") — exactly what the
+ * rendered chips copy as (each chip is a block ending in a newline). */
+export function toolChipLines(tools) {
+  const out = [];
+  for (const t of tools || []) {
+    out.push(toolChipText(t));
+    if (t.status === "error" && t.error) out.push(`↳ ${t.error}`);
+  }
+  return out;
+}
+
+/** One chip as a BLOCK element (built with the page's `el(tag, attrs,
+ * ...children)`): its text ends in a newline so a copied run of chips
+ * reads one chip per line, and a failed chip holds its reason (the tool's
+ * error text) in a nested `.chip-error` line — visible when the "N tools
+ * used" details are expanded, so a failure is diagnosable from the page. */
+export function toolChipNode(el, t) {
+  const kids = [toolChipText(t) + "\n"];
+  if (t.status === "error" && t.error) kids.push(el("div", { class: "chip-error" }, `↳ ${t.error}\n`));
+  return el("div", { class: "chip " + t.status, title: t.error || null }, ...kids);
+}
+
+/** Normalise a stored tools_used entry or a live stream chip. */
+export function toolChipModel(t) {
+  const m = {
+    label: t.label || t.tool || t.name, name: t.tool || t.name,
+    status: t.status || (t.error ? "error" : "done"),
+  };
+  if (t.error) m.error = String(t.error);
+  return m;
 }

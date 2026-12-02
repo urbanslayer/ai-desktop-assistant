@@ -1453,7 +1453,9 @@ data: {"reply": "Here is what I found.", "speech": "Here is what I found.",
 - `delta {text}` — reply text as the model writes it, every model round
   (`<think>` blocks hidden). Text of a round that ends in tool calls is
   followed by `tool` events; keep it as "thinking aloud".
-- `tool {name, label, status}` — `running`, then `done` or `error`.
+- `tool {name, label, status, error?}` — `running`, then `done` or `error`;
+  an `error` event carries the failure reason (`error`, ≤500 chars, e.g.
+  `unknown tool 'x'`), the same text the stored `tools_used` entry keeps.
 - `replace {text}` — set the bubble to `text`: a model retry restarted the
   round, or the hub's guard chain re-ran the reply (`text` may be `""`).
 - `done` — the STORED reply is authoritative (emotion/action tags

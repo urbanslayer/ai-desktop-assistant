@@ -142,7 +142,8 @@ WC1 (hub core):
   - `start` `{user_message_id, conversation_id, persona}`
   - `delta` `{text}` — reply text as the model writes it (every model round; text of a round that
     ends in tool calls is followed by a `tool` event and the page keeps it as "thinking aloud")
-  - `tool` `{name, label, status: "running"|"done"|"error"}`
+  - `tool` `{name, label, status: "running"|"done"|"error", error?}` (`error` = the
+    failure reason on an `error` event; the page shows it in the chip's details)
   - `replace` `{text}` — the hub's guard chain rewrote the reply (retry); page replaces the bubble
   - `done` `{reply, speech, emotion, message_ids, assistant_message_id, tools_used, title?}` —
     final stored text is authoritative; `title` is present when an auto title arrived (WC3)

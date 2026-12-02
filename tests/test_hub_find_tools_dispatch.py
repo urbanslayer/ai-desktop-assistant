@@ -337,6 +337,22 @@ def test_fired_timer_find_tools_then_web_search_executes(rig):
     _assert_web_search_dispatched(client, llm, searx)
 
 
+def test_sse_tool_error_event_carries_the_reason(rig):
+    """A failed call's SSE `tool` event carries `error` (the page shows it
+    in the chip details) — here a hallucinated tool name."""
+    client, llm, _searx = rig(query="zzqx nothing matches", call_only=())
+    llm._step = lambda body: (
+        {"tool_calls": [{"id": "b1", "name": "no_such_tool",
+                         "arguments": "{}"}]}
+        if not any(m.get("role") == "tool" for m in body["messages"])
+        else {"content": FINAL})
+    evs = _sse(client, "/api/conversations/main-riko/chat", {"text": "hi"})
+    errs = [d for e, d in evs if e == "tool" and d.get("status") == "error"]
+    assert errs and errs[0]["error"] == "unknown tool 'no_such_tool'"
+    running = [d for e, d in evs if e == "tool" and d.get("status") == "running"]
+    assert running and "error" not in running[0]
+
+
 @pytest.mark.parametrize("text", [
     "search the web for the latest news on gpus",   # opens the web group
     "set a timer for ten minutes and tell me the weather",

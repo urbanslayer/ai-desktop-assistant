@@ -302,7 +302,8 @@ def execute_call(call: dict, by_name: dict, permissions: dict,
     ok = error is None
     events.publish("tool_finished", call_id=call_id, tool=name, ok=ok, ms=ms)
     if stream is not None:
-        stream.tool(name, label, "done" if ok else "error")
+        stream.tool(name, label, "done" if ok else "error",
+                    "" if ok else str(error))
     log(persona=ctx["persona"], tool=name, source=source, arguments=raw_args,
         ok=ok, error=error or "", ms=ms, approval=approval)
     ctx["tools_used"].append({"tool": name, "label": label,

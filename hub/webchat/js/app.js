@@ -16,7 +16,7 @@ import {
   composerKey, canSend, createPrewarmLimiter, personaPickAction, eventTouchesChat,
   eventTouchesList, splitStopped, lastIndexOfRole, personaHue, attachmentKind, LIMITS, isMainId,
 } from "./policy.js";
-import { initialStream, reduceStream, toolChipText } from "./stream_state.js";
+import { initialStream, reduceStream, toolChipText, toolChipModel, toolChipNode } from "./stream_state.js";
 import { el, $, copyText, toast, downloadBlob, debounce } from "./dom.js";
 
 hljs.configure({ ignoreUnescapedHTML: true });
@@ -532,15 +532,14 @@ async function loadAttachment(convId, attId) {
   } catch { return null; }
 }
 
+const chipNode = (t) => toolChipNode(el, t);
+
 function toolChips(tools) {
   if (!tools || !tools.length) return null;
-  const list = tools.map((t) => ({
-    label: t.label || t.tool || t.name, name: t.tool || t.name,
-    status: t.status || (t.error ? "error" : "done"),
-  }));
+  const list = tools.map(toolChipModel);
   const det = el("details", { class: "tools" },
     el("summary", {}, list.length === 1 ? toolChipText(list[0]) : `🔧 ${list.length} tools used`),
-    el("div", { class: "tool-list" }, list.map((t) => el("span", { class: "chip " + t.status }, toolChipText(t)))));
+    el("div", { class: "tool-list" }, list.map(chipNode)));
   return det;
 }
 
@@ -636,7 +635,7 @@ function streamNode() {
   const node = el("div", { class: "msg assistant streaming" },
     el("div", { class: "who" }, avatarDot(pid, "sm"), el("span", { class: "name" }, personaName(pid))));
   if (st.tools.length) {
-    node.append(el("div", { class: "tool-list live" }, st.tools.map((t) => el("span", { class: "chip " + t.status }, toolChipText(t)))));
+    node.append(el("div", { class: "tool-list live" }, st.tools.map(chipNode)));
   }
   if (st.thinking.length) {
     node.append(el("details", { class: "thinking" }, el("summary", {}, "Thinking aloud"),
