@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from hub.tools.registry import tools_prompt
+from hub.tools.registry import client_tools_prompt, tools_prompt
 from riko import client_tools as ct
 from riko import commands as commands_pack
 
@@ -255,14 +255,24 @@ def test_install_denied_audit_line(tmp_path):
 
 
 # ── hub prompt line (registry) ─────────────────────────────────
-def test_prompt_line_only_when_offered():
-    off = tools_prompt(["web_search"])
-    assert "run_command" not in off
-    on = tools_prompt(["desktop__run_command", "web_search"])
+def test_prompt_line_only_when_offered(tmp_path):
+    # HA1-PREWARM: client-tool guidance rides client_tools_prompt() in the
+    # VOLATILE block (tests/client_prompt_probe.py); check the helper AND the
+    # prompt a real desktop turn sends.
+    from client_prompt_probe import desktop_turn_prompt
+    assert "run_command" not in tools_prompt(["web_search"])
+    assert client_tools_prompt([]) == ""
+    on = client_tools_prompt(["desktop__run_command"])
     assert "run_command" in on and "sudo" in on.lower()
     assert "command_recipes" in on  # recipe lookups in the same line
     # one line only, whatever the spelling of the name
-    assert tools_prompt(["desk__run_command"]).count("run_command and") == 1
+    assert client_tools_prompt(["desk__run_command"]).count("run_command and") == 1
+    real = desktop_turn_prompt(tmp_path / "on", ["run_command"])
+    assert real.volatile.count("run_command and") == 1
+    assert "sudo" in real.volatile.lower()
+    assert "run_command and" not in real.stable
+    off = desktop_turn_prompt(tmp_path / "off", ["desktop_windows"])
+    assert "run_command and" not in off.system
 
 
 # ── config block parses (YAML bools/strings, see merge note) ───

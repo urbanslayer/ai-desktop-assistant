@@ -883,27 +883,44 @@ def test_tray_checkbox_flips_persists_and_re_ticks(tmp_path, monkeypatch):
 
 
 # ── hub prompt line ───────────────────────────────────────────
-def test_prompt_line_appears_only_with_desktop_tools():
-    from hub.tools.registry import tools_prompt
-    with_line = tools_prompt(["pc__desktop_windows", "pc__open_app"])
+def test_prompt_line_appears_only_with_desktop_tools(tmp_path):
+    # HA1-PREWARM: client-tool guidance rides client_tools_prompt() in the
+    # VOLATILE block (tests/client_prompt_probe.py); check the helper AND the
+    # prompt a real desktop turn sends.
+    from hub.tools.registry import client_tools_prompt
+    from client_prompt_probe import desktop_turn_prompt
+    with_line = client_tools_prompt(["pc__desktop_windows", "pc__open_app"])
     assert "open windows" in with_line and "which screen" in with_line
-    plain = tools_prompt(["pc__browser_tabs"])
+    plain = client_tools_prompt(["pc__browser_tabs"])
     assert "open windows" not in plain
     assert "switched OFF" not in plain
+    on = desktop_turn_prompt(tmp_path / "on", ["desktop_windows", "open_app"])
+    assert "open windows" in on.volatile and "which screen" in on.volatile
+    off = desktop_turn_prompt(tmp_path / "off", ["browser_tabs"])
+    assert "open windows" not in off.system
+    assert "switched OFF" not in off.system
 
 
-def test_prompt_line_while_awareness_is_off():
+def test_prompt_line_while_awareness_is_off(tmp_path):
     """The gate tools alone mean awareness is OFF: the prompt must tell her
     the tools exist and how to enable them, not leave 'out of my reach'
     as the only story (the owner's 'switch to workspace 6' miss)."""
-    from hub.tools.registry import tools_prompt
-    off = tools_prompt(["pc__desktop_awareness_status",
-                        "pc__set_desktop_awareness", "pc__open_url"])
+    from hub.tools.registry import client_tools_prompt
+    from client_prompt_probe import desktop_turn_prompt
+    off = client_tools_prompt(["pc__desktop_awareness_status",
+                               "pc__set_desktop_awareness", "pc__open_url"])
     assert "switched OFF" in off
     assert "Let her see my desktop" in off
     assert "set_desktop_awareness" in off
-    on = tools_prompt(["pc__desktop_windows"])
+    on = client_tools_prompt(["pc__desktop_windows"])
     assert "switched OFF" not in on             # the on-line stays unchanged
+    # the real turn from a desktop whose awareness is off (gate tools only)
+    real_off = desktop_turn_prompt(tmp_path / "off", [
+        "desktop_awareness_status", "set_desktop_awareness", "open_url"])
+    assert "switched OFF" in real_off.volatile
+    assert "Let her see my desktop" in real_off.volatile
+    real_on = desktop_turn_prompt(tmp_path / "on", ["desktop_windows"])
+    assert "switched OFF" not in real_on.system
 
 
 # ── multi-window Firefox: compositor is the truth (owner 2026-11-05) ─
@@ -1726,9 +1743,15 @@ def test_kde_open_app_switches_first(tmp_path, monkeypatch, app_dir):
     assert "current workspace" in out.get("note", "")
 
 
-def test_prompt_line_covers_windows_workspaces_keystrokes():
-    from hub.tools.registry import tools_prompt
-    line = tools_prompt(["pc__desktop_windows", "pc__open_app"])
-    assert "most recently focused" in line
-    assert "switch workspaces/virtual desktops" in line
-    assert "you don't need keystrokes" in line
+def test_prompt_line_covers_windows_workspaces_keystrokes(tmp_path):
+    # HA1-PREWARM: client-tool guidance rides client_tools_prompt() in the
+    # VOLATILE block (tests/client_prompt_probe.py); check the helper AND the
+    # prompt a real desktop turn sends.
+    from hub.tools.registry import client_tools_prompt
+    from client_prompt_probe import desktop_turn_prompt
+    line = client_tools_prompt(["pc__desktop_windows", "pc__open_app"])
+    real = desktop_turn_prompt(tmp_path, ["desktop_windows", "open_app"])
+    for text in (line, real.volatile):
+        assert "most recently focused" in text
+        assert "switch workspaces/virtual desktops" in text
+        assert "you don't need keystrokes" in text
