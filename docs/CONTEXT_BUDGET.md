@@ -85,3 +85,42 @@ and after; one live web-search turn's step prompts from radiance's log. Report m
 
 ## CB1 notes / CB2 notes
 (children append their dropped-param list, caps and calibrated floors here)
+
+### CB1 notes (branch `hub/cb1`)
+
+**Char counts** (in-process `/api/prompt/breakdown` computation, e2e hub with
+the 21 raw HA tools in meta mode, spotify configured; `tests/test_hub_tool_budget.py`
+pins the <= 5100 budget):
+
+| block | before | after |
+|---|---|---|
+| always-set tool specs (13) | 8560 | **5011** (incl. new `find_tools` 404; the original 13's remaining always-set share = 3389, −60%) |
+| `tools_rules` stable text | 890 | 867 (after +95 find_tools nudge line; ~120 prose trimmed, test-pinned rule literals kept verbatim) |
+| `mcp_prompts` (HA meta+speech hints) | 537 | 487 |
+| stable prefix total (persona+emotes+rules+prompts) | 1936 | 1863 |
+
+The HA admin trio (`ha_history` 390 + `ha_logs` 313 + `ha_admin` 915 = 1618)
+left the always-set array: gated as virtual pack `hub:ha_admin` behind
+explicit admin vocab (never names-harvested tokens), reachable meanwhile via
+`find_tools`.
+
+**Dropped advertised params** (executors still accept them; default in parens):
+`web_search.max_results` (hub hardcodes 5), `recall.limit` (5),
+`remember.pinned` (false), `ha_state.area`/`ha_state.domain` (no filter — the
+compact full live state names everything), `ha_control.device_class`/
+`ha_control.floor` (unused target filters), `ha_history.end_time` (now) /
+`ha_history.period` (backend default window), `ha_logs.logger` (core log) /
+`ha_logs.contains` (none) / `ha_logs.limit` (backend default),
+`ha_admin.domain`/`ha_admin.status` (unfiltered integration search),
+`spotify_playlists.query` (full list).
+
+**Semantic gate** (`SEM_GATE_FLOOR = 0.60`, real `BAAI/bge-small-en-v1.5`,
+raw cosine vs per-pack anchor prose; a STRICT unique winner over the floor
+opens, this-turn-only, never for prewarm/breakdown):
+semantic-only relevant pairs 0.621–0.742 (jazz 0.639, spin 0.666, vpn→opnsense
+0.600, hypervisor→proxmox 0.696, plex→proxmox 0.652); regression phrases stay
+closed — max scores: time 0.553, weather 0.540, timer 0.501, lamp 0.495.
+Accepted over-offer: "what am i reading" cross-scores web 0.710 (> reading
+0.659) and also opens the small web group; over-offering one small group is
+cheap. The strict-winner rule also makes a flat/degenerate embedder (all
+cosines equal) open nothing — keeps the prewarm byte-identity invariant.

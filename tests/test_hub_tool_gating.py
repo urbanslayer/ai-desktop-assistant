@@ -440,6 +440,17 @@ def test_homelab_questions_still_come_in(tmp_path):
         client = make_hub(tmp_path / f"lab{i}")
         chat(client, text)
         assert pack_names(offered_names(client), pack), text
+    # CB1 extension: the HA admin trio's vocab (docs/CONTEXT_BUDGET.md) —
+    # explicit admin phrases open it, light phrases never touch it. (The
+    # real trio e2e lives in tests/test_hub_tool_budget.py; this harness's
+    # fake HA pack has generic tool names, so the trio is never built here.)
+    admin = tool_gate._HA_ADMIN_TRIGGERS
+    phrases = {p for p in admin if " " in p}
+    for text in ("what time is it", "what's the weather like?",
+                 "turn on the lamp", "set a timer", "play some music"):
+        assert not tool_gate.match_pack([text], admin - phrases, phrases), text
+    assert tool_gate.match_pack(
+        ["check the home assistant error logs"], admin - phrases, phrases)
 
 
 # ── LAT2: hub built-in groups (music/reading/animation/web) ────────────────
