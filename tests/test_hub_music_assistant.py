@@ -503,3 +503,13 @@ def test_unreachable_ha_is_a_plain_line():
     out = run_play(ma, StubTidal(), FakeChannel(records=[SHOW]),
                    source="show-1")
     assert out["line"].startswith(mam.LINE_NOT_INSTALLED)
+
+
+def test_web_tidal_card_has_the_status_line():
+    from pathlib import Path
+    page = (Path(__file__).resolve().parent.parent / "hub" / "static"
+            / "index.html").read_text(encoding="utf-8")
+    assert 'id="td-ma"' in page
+    assert 'api("/api/music-assistant/status")' in page
+    assert "Music Assistant: not installed" in page
+    assert "Music Assistant: ready — players: " in page
