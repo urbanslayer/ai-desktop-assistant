@@ -1,55 +1,117 @@
 """Fake Home Assistant with the Music Assistant integration, for
-tests/test_hub_music_assistant*.py (docs/MUSIC_ASSISTANT.md round MA1).
+tests/test_hub_music_assistant*.py (docs/MUSIC_ASSISTANT.md rounds MA1 +
+MA1b).
 
-CONTRACT-BUILT; REPLACE WITH A REAL CAPTURE once the owner adds the HA
-Music Assistant integration (the reviewer captures GET /api/config,
-/api/states, the template answer and a search service_response then).
-Built from Home Assistant's documented shapes:
+Rebuilt from a REAL capture of the owner's Home Assistant (2026-12-02,
+Music Assistant 2.10.15; entity names anonymised except "Riko Show"):
 
-  * REST API (developers.home-assistant.io/docs/api/rest):
-      GET  /api/config                 → {..., "components": [...]}
-      GET  /api/states                 → [state objects]
-      GET  /api/states/<entity_id>     → one state object, 404 unknown
-      POST /api/template {"template"}  → text/plain render
-      POST /api/services/<d>/<s>       → [changed states]
-      POST /api/services/<d>/<s>?return_response
-                                       → {"changed_states": [...],
-                                          "service_response": {...}}
-  * music_assistant actions (home-assistant.io/integrations/
-    music_assistant, /actions/music_assistant.play_media):
-      play_media {entity_id, media_id, media_type, artist, album, enqueue,
-                  radio_mode}; search {config_entry_id, name, media_type,
-                  limit, library_only} (response only) — the response keys
-      are PLURAL lists (artists/albums/tracks/playlists/radio) of items
-      {media_type, uri, name, version, image, favorite, explicit, artists,
-      album}.
-  * MA media players carry the extra attribute `mass_player_type`.
-  * media_player.media_pause / media_play / media_next_track /
-    media_previous_track / volume_set {entity_id, volume_level}.
+  * POST /api/template answers text/plain. The plain
+      {{ integration_entities('music_assistant') | list }}
+    renders a PYTHON repr (single quotes, json.loads fails) that includes
+    the integration's button.* entities; the hub's template
+      {{ integration_entities('music_assistant')
+         | select('match','media_player\\.') | list | tojson }}
+    renders a JSON list of the media_player entities only.
+  * An available MA player: state "idle" with group_members, volume_level,
+    is_volume_muted, media_content_type, app_id "music_assistant", source
+    "Music Assistant Queue", shuffle, repeat, entity_picture_local,
+    mass_player_type "player", active_queue, device_class, icon,
+    friendly_name (WITH a trailing space), supported_features.
+  * An UNAVAILABLE MA player: state "unavailable" and ONLY device_class,
+    icon, friendly_name, supported_features (no mass_player_type).
+  * POST /api/services/music_assistant/play_media on an unavailable
+    player answers 200 [] and plays nothing.
+  * POST /api/services/music_assistant/search?return_response
+    {config_entry_id, name, limit} → {"changed_states": [],
+    "service_response": {"artists", "albums", "tracks", "playlists",
+    "radio"}}; item URIs carry the provider INSTANCE id
+    ("tidal--UJYC8JRi://track/102094077").
+  * GET /api/config/config_entries/entry?domain=music_assistant →
+    [{entry_id, domain, title, source, state: "loaded", ...}].
+
+Also from HA's REST docs: GET /api/config components, GET /api/states,
+GET /api/states/<id> (404 unknown), POST /api/services/<d>/<s> →
+[changed states]; media_player.media_pause / media_play /
+media_next_track / media_previous_track / volume_set.
 
 Knobs: `installed` (music_assistant in components), `template_ok`
 (POST /api/template answers 400 when False — the attribute fallback),
-`plays` (play_media actually starts playback), `redirect_to` (every API
-call answers 302 to that URL — the hub must not follow), `catalog`
-(media_id → what the player then reports). `requests` records EVERY
-request with its Authorization header, so tests can prove where a token
-went.
+`entries_ok` (the config-entries route answers 404 when False — the
+config_entry_id() template fallback), `plays` (play_media actually starts
+playback), `redirect_to` (every API call answers 302 to that URL — the hub
+must not follow), `catalog` (media_id → what the player then reports),
+`set_unavailable(eid)` (the real unavailable shape). `requests` records
+EVERY request with its Authorization header, so tests can prove where a
+token went.
 """
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 FAKE_TOKEN = "fakehatoken" + "0123456789"   # never real
 ENTRY_ID = "01JFAKEMAENTRY0000000000"
+PROVIDER = "tidal--UJYC8JRi"                 # MA provider instance id
+
+# the real search hit (MA 2.10.15)
+TRACK_URI = f"{PROVIDER}://track/102094077"
+ARTIST_URI = f"{PROVIDER}://artist/9589733"
+ALBUM_URI = f"{PROVIDER}://album/194601863"
 
 
-def _player(eid, name, state="idle", **attrs):
+def _player(eid, name, state="idle", queue="up186e8443", **attrs):
+    """The real attribute set of an AVAILABLE MA player."""
     return {"entity_id": eid, "state": state,
-            "attributes": {"friendly_name": name, "mass_player_type": "player",
-                           "active_queue": eid.split(".", 1)[1], **attrs},
+            "attributes": {"group_members": [], "volume_level": 0.2,
+                           "is_volume_muted": False,
+                           "media_content_type": "music",
+                           "app_id": "music_assistant",
+                           "source": "Music Assistant Queue",
+                           "shuffle": False, "repeat": "off",
+                           "entity_picture_local": None,
+                           "mass_player_type": "player",
+                           "active_queue": queue,
+                           "device_class": "speaker", "icon": "mdi:speaker",
+                           "friendly_name": name,
+                           "supported_features": 8320575, **attrs},
             "last_changed": "2026-12-02T10:00:00+00:00",
             "last_updated": "2026-12-02T10:00:00+00:00"}
+
+
+def _unavailable_attrs(name):
+    """The real (and complete) attribute set of an UNAVAILABLE MA player."""
+    return {"device_class": "speaker", "icon": "mdi:speaker",
+            "friendly_name": name, "supported_features": 7795251}
+
+
+def _artist(name, uri=ARTIST_URI):
+    return {"media_type": "artist", "uri": uri, "name": name, "version": "",
+            "image": None, "favorite": False, "explicit": None,
+            "fanart_image": None}
+
+
+def _album(name, uri=ALBUM_URI, version=""):
+    return {"media_type": "album", "uri": uri, "name": name,
+            "version": version,
+            "image": "https://resources.tidal.com/images/fake/320x320.jpg"}
+
+
+def real_search_response():
+    return {
+        "artists": [_artist("DJ Cutman")],
+        "albums": [dict(_album("Chill Buster", version=""),
+                        favorite=False, explicit=False,
+                        discart_image=None)],
+        "tracks": [{
+            "media_type": "track", "uri": TRACK_URI,
+            "name": 'Chill Buster [From "Deltarune"]',
+            "version": "Lofi Hip Hop Mix",
+            "image": "https://resources.tidal.com/images/fake/320x320.jpg",
+            "favorite": False, "explicit": False,
+            "artists": [_artist("DJ Cutman")],
+            "album": _album("Chill Buster")}],
+        "playlists": [], "radio": []}
 
 
 class FakeHAMusicAssistant:
@@ -57,6 +119,7 @@ class FakeHAMusicAssistant:
         self.token = token
         self.installed = True
         self.template_ok = True
+        self.entries_ok = True
         self.plays = True
         self.redirect_to = ""
         self.catalog = {
@@ -66,29 +129,38 @@ class FakeHAMusicAssistant:
             "tidal://album/77777": {"media_title": "Track One",
                                     "media_artist": "Some Band",
                                     "media_album_name": "Some Album"},
-            "tidal://track/555": {"media_title": "Search Hit",
-                                  "media_artist": "MA Artist"},
+            TRACK_URI: {"media_title": 'Chill Buster [From "Deltarune"]',
+                        "media_artist": "DJ Cutman",
+                        "media_album_name": "Chill Buster"},
         }
-        self.search_results = {"tracks": [{
-            "media_type": "track", "uri": "tidal://track/555",
-            "name": "Search Hit", "version": "", "image": None,
-            "favorite": False, "explicit": False,
-            "artists": [{"media_type": "artist", "uri": "tidal://artist/9",
-                         "name": "MA Artist", "version": "", "image": None}],
-            "album": None}], "artists": [], "albums": [], "playlists": [],
-            "radio": [], "audiobooks": [], "podcasts": []}
+        self.search_results = real_search_response()
         self.states = [
-            _player("media_player.riko_show", "Riko Show"),
-            _player("media_player.kitchen_speaker", "Kitchen Speaker",
+            _player("media_player.riko_show", "Riko Show",
+                    queue="rikoshowqueue"),
+            _player("media_player.streaming_stick_2", "Streaming Stick ",
                     "playing", media_title="Old Song",
                     media_artist="Old Artist"),
             {"entity_id": "media_player.tv", "state": "off",
              "attributes": {"friendly_name": "TV"}},
-            {"entity_id": "button.riko_show_favorite", "state": "unknown",
-             "attributes": {"friendly_name": "Riko Show Favorite"}},
+            {"entity_id": "button.riko_show_favourite_current_song",
+             "state": "unknown",
+             "attributes": {"friendly_name": "Riko Show Favourite current "
+                                             "song"}},
+            {"entity_id": "button.streaming_stick_favourite_current_song",
+             "state": "unknown",
+             "attributes": {"friendly_name": "Streaming Stick Favourite "
+                                             "current song"}},
             {"entity_id": "light.kitchen", "state": "on",
              "attributes": {"friendly_name": "Kitchen"}},
         ]
+        # integration_entities('music_assistant') — every domain, in the
+        # order HA listed them; the attribute is NOT how HA knows (an
+        # unavailable player still belongs to the integration)
+        self.integration = [
+            "button.streaming_stick_favourite_current_song",
+            "media_player.streaming_stick_2",
+            "button.riko_show_favourite_current_song",
+            "media_player.riko_show"]
         self.requests: list[dict] = []
         self.services: list[dict] = []
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -108,13 +180,30 @@ class FakeHAMusicAssistant:
         return next((r for r in self.states if r["entity_id"] == eid), None)
 
     def ma_ids(self):
-        ids = [r["entity_id"] for r in self.states
-               if "mass_player_type" in r["attributes"]]
-        ids.append("button.riko_show_favorite")   # integration_entities
-        return ids if self.installed else []      # lists every domain
+        present = {r["entity_id"] for r in self.states}
+        return [e for e in self.integration if e in present] \
+            if self.installed else []
+
+    def set_unavailable(self, eid):
+        row = self.find(eid)
+        row["state"] = "unavailable"
+        row["attributes"] = _unavailable_attrs(
+            row["attributes"].get("friendly_name") or eid)
 
     def remove_player(self, eid):
         self.states = [r for r in self.states if r["entity_id"] != eid]
+
+
+def _render_template(fake, tpl: str) -> str:
+    """The two template shapes the capture pinned."""
+    ids = fake.ma_ids()
+    m = re.search(r"select\('match',\s*'([^']*)'\)", tpl)
+    if m:
+        pat = m.group(1).replace("\\\\", "\\")
+        ids = [i for i in ids if re.match(pat, i)]
+    if "tojson" in tpl:
+        return json.dumps(ids)
+    return repr(list(ids))           # what HA renders for a plain | list
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -171,6 +260,18 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(200, {"components": comps,
                                      "version": "2026.11.0",
                                      "location_name": "Home"})
+        if path == "/api/config/config_entries/entry":
+            if not f.entries_ok:
+                return self._reply(404, {"message": "not found"})
+            domain = (parse_qs(urlsplit(self.path).query).get("domain")
+                      or [""])[0]
+            rows = [{"entry_id": ENTRY_ID, "domain": "music_assistant",
+                     "title": "Music Assistant", "source": "hassio",
+                     "state": "loaded", "supports_options": True,
+                     "disabled_by": None, "reason": None}] \
+                if f.installed else []
+            return self._reply(200, [r for r in rows
+                                     if not domain or r["domain"] == domain])
         if path == "/api/states":
             return self._reply(200, f.states)
         if path.startswith("/api/states/"):
@@ -195,7 +296,8 @@ class _Handler(BaseHTTPRequestHandler):
                                                     "template"})
             tpl = str(body.get("template") or "")
             if "integration_entities('music_assistant')" in tpl:
-                return self._reply(200, json.dumps(f.ma_ids()), "text/plain")
+                return self._reply(200, _render_template(f, tpl),
+                                   "text/plain")
             if "config_entry_id(" in tpl:
                 return self._reply(200, ENTRY_ID if f.installed else "None",
                                    "text/plain")
@@ -227,6 +329,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(400, {"message": "entity not found"})
         attrs = row["attributes"]
         if domain == "music_assistant" and service == "play_media":
+            if row["state"] == "unavailable":
+                return self._reply(200, [])     # real: 200 [], plays nothing
             if f.plays:
                 row["state"] = "playing"
                 attrs.update(f.catalog.get(str(data.get("media_id")), {}))

@@ -7,11 +7,12 @@ on an online client, round T2: the Android Show opens the TIDAL app;
 round T3 the desktop adds TIDAL Hi-Fi as a second target).
 Playback is never the hub's job, so there is no player/device state here.
 
-Which client plays when SEVERAL registered tidal_play_local (round T3):
-the client the turn came from (ctx['source'] — the chat request's
-source/client, matched against client_id / kind / name), else one the
-owner NAMED in the request (device="my PC" / "the Show"), else the most
-recently active, else the first. The result names the device that played.
+Which client plays when SEVERAL registered tidal_play_local (round T3,
+reordered in round MA1b): a device the owner NAMED in the request
+(device="my PC" / "the Show") wins, else the client the turn came from
+(ctx['source'] — the chat request's source/client, matched against
+client_id / kind / name), else the most recently active, else the first.
+The result names the device that played.
 
 Spoken results never read a URL aloud: the human line names the track,
 the JSON result carries the `link` field separately (the system prompt's
@@ -70,9 +71,9 @@ DESCRIPTIONS = {
         "Resolves the best hit and hands it to the owner's online TIDAL "
         "player app (their PC runs TIDAL Hi-Fi, the Echo Show app plays "
         "TIDAL). When the owner names the device ('on my PC', 'on the "
-        "Show'), pass those exact words as device. Otherwise the player is "
-        "the device this request came from, else the most recently active "
-        "one. If no TIDAL player is online nothing starts — say that "
+        "Show'), pass those exact words as device — the named device wins. "
+        "Otherwise the player is the device this request came from, else "
+        "the most recently active one. If no TIDAL player is online nothing starts — say that "
         "plainly and offer the link; do not claim it is playing."),
 }
 
@@ -148,9 +149,9 @@ def _matches_device(cid: str, rec: dict, words) -> bool:
 
 def pick_client_play_spec(specs: list, records: dict, source: str = "",
                           device: str = "") -> tuple:
-    """Round T3 target selection over the ONLINE tidal_play_local specs:
-    the turn's own client/source → the device named in the request → the
-    most recently active → the first. Returns (spec, reason) or
+    """Target selection over the ONLINE tidal_play_local specs (round T3,
+    reordered in MA1b): the device named in the request → the turn's own
+    client/source → the most recently active → the first. Returns (spec, reason) or
     (None, 'none'). One spec per client (the first registration wins,
     matching online_tool_specs' own dedup)."""
     if not specs:
@@ -158,6 +159,11 @@ def pick_client_play_spec(specs: list, records: dict, source: str = "",
     by_client: dict[str, ToolSpec] = {}
     for s in specs:
         by_client.setdefault(str(getattr(s, "client_id", "") or ""), s)
+    words = _device_words(device)
+    if words:
+        for cid, s in by_client.items():
+            if _matches_device(cid, records.get(cid, {}), words):
+                return s, "named"
     source = str(source or "").strip().lower()
     if source:
         for cid, s in by_client.items():
@@ -167,11 +173,6 @@ def pick_client_play_spec(specs: list, records: dict, source: str = "",
         for cid, s in by_client.items():
             if words and _matches_device(cid, records.get(cid, {}), words):
                 return s, "turn"
-    words = _device_words(device)
-    if words:
-        for cid, s in by_client.items():
-            if _matches_device(cid, records.get(cid, {}), words):
-                return s, "named"
 
     def recency(s):
         rec = records.get(str(getattr(s, "client_id", "") or ""), {})
@@ -252,7 +253,7 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
         if ma_target is not None:
             spec = ma_target["spec"]
         else:
-            # round T3: the turn's own client first, then a named device,
+            # a named device first (MA1b), then the turn's own client,
             # then the most recently active, then the first
             spec, _reason = pick_client_play_spec(
                 specs, records, source=str(turn_ctx.get("source") or ""),

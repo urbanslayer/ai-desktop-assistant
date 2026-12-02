@@ -1,9 +1,11 @@
 """Round MA1, hub side (docs/MUSIC_ASSISTANT.md "Round MA1", docs/API.md
 "Music Assistant").
 
-Runs against tests/fake_ha_music_assistant.py — a CONTRACT-BUILT fake of
-Home Assistant + the Music Assistant integration (replace with a real
-capture once the owner adds the integration). Covers: the pinned TIDAL
+Runs against tests/fake_ha_music_assistant.py — a fake of Home Assistant +
+the Music Assistant integration rebuilt from a REAL capture (MA 2.10.15,
+round MA1b: Python-repr template answers, unavailable players without
+mass_player_type, instance-id search URIs, play_media answering 200 [] on
+an unavailable player). Covers: the pinned TIDAL
 media_id form, the exact play_media body, effect verification (playing +
 title match vs "not confirmed"), routing (MA clients vs tidal_play_local
 clients in the T3 order, the remembered player of an offline Show), the
@@ -17,8 +19,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from fake_ha_music_assistant import (ENTRY_ID, FAKE_TOKEN, FakeHAMusicAssistant,
-                                     ForeignHost)
+from fake_ha_music_assistant import (ENTRY_ID, FAKE_TOKEN, TRACK_URI,
+                                     FakeHAMusicAssistant, ForeignHost)
 from hub import music_assistant as mam
 from hub.server import create_app
 from hub.tools.spotify_tools import build_spotify_specs
@@ -246,9 +248,29 @@ def test_ma_search_fallback_when_tidal_search_is_unavailable(ha):
     assert search[0]["data"] == {"config_entry_id": ENTRY_ID,
                                  "name": "search hit",
                                  "media_type": ["track"], "limit": 3}
-    assert ma_services(ha, "play_media")[0]["data"]["media_id"] \
-        == "tidal://track/555"
-    assert out["playing"] is True and "Search Hit" in out["line"]
+    # the entry comes from the config-entries route (real shape)
+    assert any(r["path"] == "/api/config/config_entries/entry"
+                            "?domain=music_assistant" for r in ha.requests)
+    # MA's own URI (provider INSTANCE id) goes to play_media verbatim
+    body = ma_services(ha, "play_media")[0]["data"]
+    assert body["media_id"] == TRACK_URI
+    assert TRACK_URI.startswith("tidal--") and body["media_type"] == "track"
+    assert out["playing"] is True and "Chill Buster" in out["line"]
+    assert "DJ Cutman" in out["line"] and out["search"] == "ma_search"
+
+
+def test_search_entry_falls_back_to_the_template(ha):
+    ha.entries_ok = False
+    ma = make_ma(ha)
+    register_show(ma)
+    out = run_play(ma, StubTidal(error=TidalUpstream("TIDAL is down")),
+                   FakeChannel(records=[SHOW]), source="show-1")
+    assert ma_services(ha, "search")[0]["data"]["config_entry_id"] \
+        == ENTRY_ID
+    assert any("config_entry_id('media_player.riko_show')"
+               in str((r["body"] or {}).get("template"))
+               for r in ha.requests if r["path"] == "/api/template")
+    assert out["playing"] is True
 
 
 def test_tidal_found_nothing_is_not_a_fallback(ha):
@@ -323,6 +345,30 @@ def test_pick_target_order_unit():
     t = mam.pick_target(specs, {"pc-1": PC}, mem, device="show")
     assert t["client_id"] == "show-1" and t["online"] is False
     assert mam.pick_target([], {}, mem) is None
+    # MA1b: a NAMED device outranks the asking client, both ways
+    t = mam.pick_target(specs, records, mem, source="pc-1", device="show")
+    assert t["client_id"] == "show-1" and t["reason"] == "named"
+    t = mam.pick_target(specs, records, mem, source="show-1", device="pc")
+    assert t["client_id"] == "pc-1" and t["reason"] == "named"
+    # a name that matches nothing falls through to the asking client
+    t = mam.pick_target(specs, records, mem, source="pc-1", device="tv")
+    assert t["client_id"] == "pc-1" and t["reason"] == "turn"
+
+
+def test_named_show_wins_over_the_asking_pc(ha):
+    ma = make_ma(ha)
+    register_show(ma)
+    channel = FakeChannel(specs=[local_spec("pc-1")], records=[PC, SHOW])
+    out = run_play(ma, StubTidal(), channel, source="pc-1",
+                   args={"query_or_id": "halo", "device": "on the Show"})
+    assert out["via"] == "music_assistant" and out["playing"] is True
+    assert not channel.dispatched
+    # and "on my PC" asked at the Show hands off to the PC
+    channel2 = FakeChannel(specs=[local_spec("pc-1")], records=[PC, SHOW])
+    out2 = run_play(ma, StubTidal(), channel2, source="show-1",
+                    args={"query_or_id": "halo", "device": "my PC"})
+    assert channel2.dispatched[0]["spec"].client_id == "pc-1"
+    assert "Riko PC" in out2["line"]
 
 
 def test_tidal_play_offered_for_ma_alone(ha):
@@ -378,6 +424,71 @@ def test_pause_and_next_on_the_show_go_through_ha(ha):
     assert spot.controls == []
 
 
+def test_play_on_an_unavailable_player_sends_nothing(ha):
+    ha.set_unavailable("media_player.riko_show")
+    ma = make_ma(ha)
+    register_show(ma)
+    tidal = StubTidal()
+    out = run_play(ma, tidal, FakeChannel(records=[SHOW]), source="show-1")
+    assert out["playing"] is False
+    assert out["line"] == ("Riko Show is offline in Music Assistant right "
+                           "now (the Show app isn't connected).")
+    assert not ma_services(ha, "play_media")
+    assert tidal.calls == []
+    # named from the PC while the Show app is closed: the same line
+    channel = FakeChannel(specs=[local_spec("pc-1")], records=[PC])
+    out = run_play(ma, StubTidal(), channel, source="pc-1",
+                   args={"query_or_id": "halo", "device": "the Show"})
+    assert out["line"].startswith("Riko Show is offline in Music Assistant")
+    assert not channel.dispatched and not ma_services(ha, "play_media")
+
+
+def test_named_device_control_from_the_pc(ha):
+    ma = make_ma(ha)
+    register_show(ma)
+    spot = StubSpotify()
+    run_play(ma, StubTidal(), FakeChannel(records=[SHOW]), source="show-1")
+    spec = {s.name: s for s in build_spotify_specs(
+        spot, {}, music_assistant=ma)}["spotify_control"]
+    assert "device" in spec.parameters["properties"]
+    ctx = {"clients": FakeChannel(records=[SHOW, PC]), "source": "pc-1"}
+    assert spec.run({"action": "pause", "device": "the Show"}, ctx) == \
+        "Paused Riko Show."
+    assert ma_services(ha, "media_pause")[0]["data"] == {
+        "entity_id": "media_player.riko_show"}
+    # the Show app offline: a named device still routes (remembered)
+    ctx_pc_only = {"clients": FakeChannel(records=[PC]), "source": "pc-1"}
+    assert spec.run({"action": "resume", "device": "on the Show"},
+                    ctx_pc_only) == "Riko Show is playing again."
+    # without a device the PC's turn keeps going to Spotify
+    assert spec.run({"action": "pause"}, ctx) == "Spotify paused."
+    # a named non-MA device (the PC) asked at the Show → Spotify, never
+    # the Show's own MA player
+    ctx_show = {"clients": FakeChannel(records=[SHOW, PC]),
+                "source": "show-1"}
+    assert spec.run({"action": "next", "device": "my PC"}, ctx_show) == \
+        "Skipped to the next Spotify track."
+    assert not ma_services(ha, "media_next_track")
+    assert spot.controls == ["pause", "next"]
+
+
+def test_control_on_an_unavailable_player(ha):
+    ma = make_ma(ha)
+    register_show(ma)
+    ha.set_unavailable("media_player.riko_show")
+    spot = StubSpotify()
+    spec = {s.name: s for s in build_spotify_specs(
+        spot, {}, music_assistant=ma)}["spotify_control"]
+    ctx = {"clients": FakeChannel(records=[SHOW, PC]), "source": "pc-1"}
+    assert spec.run({"action": "pause", "device": "the Show"}, ctx) == (
+        "Riko Show is offline in Music Assistant right now (the Show app "
+        "isn't connected).")
+    assert spot.controls == []
+    # the Show's own turn: nothing plays through MA there → Spotify
+    assert control(ma, spot, "pause", "show-1") == "Spotify paused."
+    assert not [s for s in ha.services if s["domain"] == "media_player"]
+
+
 def test_control_falls_back_to_spotify(ha):
     ma = make_ma(ha)
     register_show(ma)
@@ -399,18 +510,60 @@ def test_control_falls_back_to_spotify(ha):
 # ── players / status ──────────────────────────────────────────────────────
 def test_players_from_integration_entities(ha):
     ma = make_ma(ha)
+    # names stripped (the real friendly_name has a trailing space)
     names = sorted(p["name"] for p in ma.players())
-    assert names == ["Kitchen Speaker", "Riko Show"]   # no TV, no button
+    assert names == ["Riko Show", "Streaming Stick"]   # no TV, no button
     tpl = [r for r in ha.requests if r["path"] == "/api/template"]
-    assert "integration_entities('music_assistant')" in \
-        tpl[0]["body"]["template"]
+    t = tpl[0]["body"]["template"]
+    assert "integration_entities('music_assistant')" in t
+    assert "select('match', 'media_player\\.')" in t and "tojson" in t
+
+
+def test_unavailable_player_is_seen_through_the_template(ha):
+    ha.set_unavailable("media_player.riko_show")
+    attrs = ha.find("media_player.riko_show")["attributes"]
+    assert "mass_player_type" not in attrs       # the real shape
+    ma = make_ma(ha)
+    rows = {p["entity_id"]: p for p in ma.players()}
+    assert rows["media_player.riko_show"]["state"] == "unavailable"
+    assert rows["media_player.riko_show"]["name"] == "Riko Show"
+    # the attribute fallback alone would miss it (why the template wins)
+    ha.template_ok = False
+    assert "media_player.riko_show" not in {
+        p["entity_id"] for p in ma.players()}
+
+
+def test_parse_entity_list_accepts_every_real_shape():
+    want = ["media_player.a", "media_player.riko_show"]
+    assert mam.parse_entity_list(want) == want                # JSON-typed
+    assert mam.parse_entity_list('["media_player.a", '
+                                 '"media_player.riko_show"]') == want
+    # the plain `| list` template renders a Python repr (real capture)
+    assert mam.parse_entity_list(
+        "['button.x_favourite_current_song', 'media_player.a', "
+        "'media_player.riko_show']") == [
+        "button.x_favourite_current_song", *want]
+    assert mam.parse_entity_list("not a list") is None
+    assert mam.parse_entity_list("__import__('os')") is None
+    assert mam.parse_entity_list({"a": 1}) is None
+
+
+def test_python_repr_template_answer_still_lists_players(ha, monkeypatch):
+    # an HA that renders the old Python-repr text: still parsed, button.*
+    # entities still dropped
+    monkeypatch.setattr(mam, "TEMPLATE_PLAYERS",
+                        "{{ integration_entities('music_assistant') "
+                        "| list }}")
+    ma = make_ma(ha)
+    assert sorted(p["entity_id"] for p in ma.players()) == [
+        "media_player.riko_show", "media_player.streaming_stick_2"]
 
 
 def test_players_attribute_fallback_when_template_fails(ha):
     ha.template_ok = False
     ma = make_ma(ha)
     assert sorted(p["entity_id"] for p in ma.players()) == [
-        "media_player.kitchen_speaker", "media_player.riko_show"]
+        "media_player.riko_show", "media_player.streaming_stick_2"]
 
 
 def test_status_route(tmp_path, ha):
