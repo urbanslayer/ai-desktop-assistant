@@ -292,9 +292,12 @@ curl -s $HUB/api/health
 ```
 
 `version` is the API major version. No auth. Use it to detect "hub is up"
-before authenticating. `chat_port` is the web chat listener's port
-(docs/WEBCHAT.md, see *Conversations*), `null` when the hub runs without
-one; the config page links to `http://<same host>:<chat_port>/`.
+before authenticating. `chat_port` is the web chat listener's HOST-facing
+port (docs/WEBCHAT.md, see *Conversations*): `RIKO_CHAT_PUBLIC_PORT` when
+set (compose sets it to the published `${RIKO_CHAT_PORT}` while the
+listener binds 8005 inside the container), else the bind port; `null` when
+the hub runs without a chat listener. The config page links to
+`http://<same host>:<chat_port>/`.
 
 ### GET /api/state
 
@@ -1328,7 +1331,7 @@ curl -s -H "$AUTH" -H 'content-type: application/json' \
      -d '{"text":"hi"}' $HUB/api/chat/debug-prompt | jq .sections
 ```
 
-## Conversations (web chat sessions, docs/WEBCHAT.md round WC1)
+## Conversations (web chat sessions, docs/WEBCHAT.md rounds WC1 + WC3)
 
 Every persona has exactly one **Main** conversation, id `main-<persona_id>`
 (`kind: "main"`): it is what `POST /api/chat` without `conversation_id`
@@ -1360,10 +1363,11 @@ Conversation object:
 
 `title_source`: `""` (untitled, or the quick title: the first user
 message's first 48 characters, set on the first turn), `"auto"` (LLM title,
-round WC3) or `"owner"` (set by `POST`/`PATCH`; never overwritten). A
-Main chat is titled after its persona. Message objects are the history
-objects (see *Message*) plus `conversation_id` and `attachments` (`[]`
-until round WC3).
+round WC3, see *Auto titles*) or `"owner"` (set by `POST`/`PATCH`; never
+overwritten). A Main chat is titled after its persona. Message objects are
+the history objects (see *Message*) plus `conversation_id` and
+`attachments`: `[]`, or on a user message the attachment objects it was
+sent with `[{id, name, kind, mime, size}]` (see *Attachments*).
 
 ### GET /api/conversations?archived=0|1&limit=&before= → `{conversations}`
 
@@ -1409,8 +1413,12 @@ conversation_id}`.
 
 ### POST /api/conversations/{id}/chat → SSE stream
 
-Body `{text, attachments?}` (`attachments` must be empty until round WC3,
-else `422`; empty text `422`; unknown chat `404`). The answer is
+Body `{text, attachments?}`: `attachments` = up to 10 ids uploaded to THIS
+chat (`POST …/attachments`; an unknown or another chat's id → `422`). Empty
+text is allowed only with attachments (else `422`); unknown chat `404`; an
+image attachment while the resolved model can't see images (`GET
+/api/conversations/capabilities` `images: false`) → `422` before any LLM
+call. The answer is
 `Content-Type: text/event-stream`: one JSON object per `data:` line, named
 by `event:`, frames separated by a blank line:
 
@@ -1449,8 +1457,10 @@ data: {"reply": "Here is what I found.", "speech": "Here is what I found.",
 - `replace {text}` — set the bubble to `text`: a model retry restarted the
   round, or the hub's guard chain re-ran the reply (`text` may be `""`).
 - `done` — the STORED reply is authoritative (emotion/action tags
-  stripped); `stopped: true` when the turn was cancelled. `title` appears
-  when an auto title arrived (round WC3).
+  stripped); `stopped: true` when the turn was cancelled. `title` is
+  present when the chat already has an auto title (`title_source:
+  "auto"`); a fresh chat's first auto title arrives a moment later as
+  `conversation_changed {id, op: "updated"}` (the memory worker writes it).
 - `error {error, code}` — then the stream ends (`502` LLM failure, `503`
   LLM not configured, …); a failed turn leaves no user row behind.
 - `: ping` — SSE comment line every 15 s while nothing else was sent.
@@ -1464,6 +1474,111 @@ web chat fires into that chat; its `turn_finished` has `origin:
 "timer_webchat"` (the desktop and the Show only speak `origin: "timer"`).
 One turn at a time per conversation (a Main chat shares its persona's
 lock).
+
+### POST /api/conversations/{id}/regenerate → SSE stream (WC3)
+
+No body. When the newest row of the chat is an assistant reply directly
+after a user message, that reply is deleted and the turn reruns on the same
+user message (same id, same attachments; `start.user_message_id` is that
+id, `done.message_ids` = `[user id, new reply id]`). When the newest row is
+the user message itself (a failed turn), it simply reruns. Otherwise `409`
+(empty chat, or the last row is not a reply to a user message). An image
+user message while images are off → `422`. Same events as `/chat`.
+
+### POST /api/conversations/{id}/edit → SSE stream (WC3)
+
+Body `{message_id, text, attachments?}`. Only the chat's LAST user message
+may be edited (any other row, or an assistant row → `409`; not in this
+chat → `404`; non-integer id → `422`). It and every row after it are
+deleted, then the turn reruns with the new text as a NEW user message
+(new id in `start`). Without `attachments` the message keeps its own;
+`attachments: []` drops them.
+
+### Attachments (WC3)
+
+`POST /api/conversations/{id}/attachments` — multipart field `file` →
+`201 {id, name, kind: "text"|"image", mime, size}`.
+
+- **Images** png / jpeg / webp / gif, ≤ 8 MiB, recognised by their MAGIC
+  BYTES (a picture named `.txt` is still an image; a `.png` that is text →
+  `422`). `mime` is the sniffed type.
+- **Text** ≤ 256 KiB, utf-8 without NUL bytes, extension one of
+  `txt md csv json log py js ts yaml yml toml html xml ini sh` (else `415`;
+  not utf-8 → `422`; too large → `413`).
+- `id` is server-generated (`^[A-Za-z0-9_-]{1,40}$`); the file is stored as
+  `<data>/attachments/<conversation_id>/<id>`. The client's file name is
+  only the display `name` (last path segment, control chars dropped).
+- Uploads not sent with a message within 24 h are swept (at start and on
+  later uploads). Deleting the chat deletes its files.
+
+`GET /api/conversations/{id}/attachments/{att_id}` → the bytes: images with
+their sniffed `Content-Type` and `Content-Disposition: inline`, text as
+`text/plain; charset=utf-8` with `Content-Disposition: attachment`; always
+`X-Content-Type-Options: nosniff`. Another chat's id or a malformed id →
+`404`.
+
+In the turn the message is sent with, text attachments are inlined into
+the user message for the LLM as `<attachment name="…">…</attachment>`
+(24,000 characters per message in total, cut with a `[… truncated …]`
+note) and images go as OpenAI `image_url` content parts with a
+`data:<mime>;base64,…` URL — on THAT turn only. Every later turn's history,
+prewarm and the memory worker see `[attached: <name>]` instead (a text
+attachment keeps its first 2,000 characters after the line).
+
+### GET /api/conversations/capabilities → `{images, model}` (WC3)
+
+`model` is the RESOLVED chat model (the hub's model setting, or what
+`auto` picks under docs/MODEL_AUTO.md's turn rules); `images` is that
+model's `/v1/models` entry `capabilities.image`. An entry without a
+`capabilities` object (a cold radiance model, a plain OpenAI server), an
+unlisted model or an unreachable server → `false`. Cached 60 s (failures
+10 s); saving LLM settings clears the cache.
+
+```json
+{"images": true, "model": "flashnext"}
+```
+
+### GET /api/conversations/search?q=&limit=20 → `{results}` (WC3)
+
+```json
+{"results": [
+  {"conversation_id": "c_3kF9x_aQ2LmZ", "title": "TIDAL setup",
+   "message_id": null, "role": null, "snippet": "", "created_at": "2026-12-02T10:05:00Z"},
+  {"conversation_id": "c_3kF9x_aQ2LmZ", "title": "TIDAL setup",
+   "message_id": 41, "role": "user", "snippet": "how do I link [TIDAL] to…",
+   "created_at": "2026-12-02T10:00:00Z"}]}
+```
+
+Title matches first (`message_id: null`), then message hits over the
+`messages_fts` index (FTS5 `snippet()`, the hit in `[…]`), best first.
+Every whitespace-separated term is quoted, so punctuation (`c++ "foo`,
+`AND`, `*`, `:`) is literal text and never an error; the last term matches
+as a prefix. Titles match as a case-insensitive substring. `limit` 1–100;
+empty `q` → `{"results": []}`. All chats (Main included, archived
+included) are searched.
+
+### GET /api/conversations/{id}/export.md (WC3)
+
+`text/markdown; charset=utf-8` with `Content-Disposition: attachment;
+filename="<slug>.md"`: `# <title>`, persona / created / last message /
+exported lines, then per message `### You · <timestamp>` or `### <persona
+name> · <timestamp>`, the text, and `Attachments: a.md, b.png` when it had
+any.
+
+### Auto titles (WC3)
+
+The memory worker picks untitled chats (`title_source: ""`, not temporary,
+at least one reply), asks the LLM for a ≤ 6-word title (`max_tokens` 24,
+`reasoning_effort: "none"` — with less there is no room for hidden
+thinking — and no cut-off retry), politely (never during a turn, ≥ 2 s
+between worker calls, deferred while no model is resident under `auto`).
+The title is stored with `title_source: "auto"` only if the owner has not
+renamed the chat meanwhile, then `conversation_changed {id, op:
+"updated"}` is published. Temporary chats keep the quick title. Titles run
+even when long-term memory is off.
+
+`/api/conversations/search` and `/api/conversations/capabilities` are
+registered before `/api/conversations/{id}`, so they never match as an id.
 
 ### POST /api/chat/prewarm `{conversation_id?}`
 
