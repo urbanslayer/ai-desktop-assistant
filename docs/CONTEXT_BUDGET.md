@@ -124,3 +124,35 @@ Accepted over-offer: "what am i reading" cross-scores web 0.710 (> reading
 0.659) and also opens the small web group; over-offering one small group is
 cheap. The strict-winner rule also makes a flat/degenerate embedder (all
 cosines equal) open nothing — keeps the prewarm byte-identity invariant.
+
+### CB2 notes (shipped on hub/cb2)
+
+- Caps (settings still override): `tools.max_result_chars` default
+  **2000** (was 12000), new `tools.fetch_page_max_chars` default **4000**
+  (bounds 500–100000) and `tools.turn_budget_chars` default **24000**
+  (bounds 2000–400000). Truncation note (exact):
+  `[Output truncated at N chars. Call again with a narrower query for specific parts.]`
+- Shapers live in `hub/tool_output.py` (`shape()`/`body()`); web.py needed no
+  change (its payloads were already clean — the shaper caps snippets ≤ 200,
+  keeps fetch_page readable text only, and drops ids/timestamps/schema
+  echoes for `source: "mcp"`; `entity_id` deliberately stays, it is the
+  handle the next HA call needs). Error results skip the shapers.
+- Insert-time-only compaction: `execute_call` hands `_prefix`/`_body` to
+  `_insert_results()`, the single insertion point (CB1's `_offer_tools` hook
+  runs on the results right before that call). While the in-turn list
+  exceeds the budget, the NEXT inserted result rides `max(500, cap // 4)`;
+  messages already in the list are never edited (test pins every step's
+  list as a strict byte-identical extension of the previous step's).
+- `research(task)` (`hub/subloop.py`, spec wired by ONE commented line in
+  the web group of `hub/tools/registry.py`): fresh message list (short
+  system line + task, no persona/history), the turn's llm_settings, own
+  budget 4 steps / 45 s capped by the parent deadline, returns
+  `{summary ≤ 1500 chars, sources}`. Sub-calls ride `execute_call` (same
+  permissions, tool log, events) but not the turn's `tools_used` chip.
+  `run_turn` now publishes `brain`/`llm_settings`/`tools_cfg`/`permissions`
+  on the turn ctx for it.
+- Follow-up for the gate owner: `research` is UNGROUPED in
+  `hub/tool_gate.py` (CB1's file), so it rides `core_rest` (after the
+  HUB_CORE_TOOLS prefix — cache order intact) and is offered every turn
+  while SearXNG is configured. Adding it to `HUB_TOOL_GROUPS["web"]` moves
+  it behind the web keywords; nothing else needs to change.
