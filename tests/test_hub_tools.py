@@ -321,6 +321,7 @@ def test_api_tools_lists_builtins(tmp_path):
     out = client.get("/api/tools").json()
     by = {t["name"]: t for t in out["tools"]}
     assert set(by) == {"web_search", "fetch_page", "get_time", "weather",
+                       "research",
                        "remember", "recall", "forget_fact",
                        "timer", "list_timers", "cancel_timer",
                        "spotify_play", "spotify_control", "spotify_now_playing",

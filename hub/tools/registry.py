@@ -168,6 +168,7 @@ def build_hub_specs(tools_cfg: dict, memory_ctx: dict | None = None,
             run=lambda args: web.fetch_page(args.get("url", ""), allow_private),
             label=lambda args: f"reading {str(args.get('url', ''))[:100]}",
         ),
+        __import__("hub.subloop" if (str(__package__ or "").startswith("hub")) else "subloop", fromlist=["research_spec"]).research_spec(searxng, allow_private),  # CB2: research(task) web sub-loop — spec exported from hub/subloop.py, one-line wiring (docs/CONTEXT_BUDGET.md)
         ToolSpec(
             name="get_time", display="get_time",
             description=HUB_TOOL_DESCRIPTIONS["get_time"],

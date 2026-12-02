@@ -6,7 +6,8 @@ import copy
 import json
 import time
 
-from hub import tool_output, toolloop
+from hub import brain as brain_mod
+from hub import subloop, tool_output, toolloop
 from hub.events import EventBus
 from hub.tools import registry
 from hub.tools import web as web_mod
@@ -241,3 +242,160 @@ def test_new_tool_settings_defaults_and_bounds(tmp_path):
         "tools": {"fetch_page_max_chars": 100}}).status_code == 422
     assert client.put("/api/settings", json={
         "tools": {"turn_budget_chars": 1999}}).status_code == 422
+
+
+# ── research(task): fresh-context sub-loop (hub/subloop.py, CB2.4) ──────────
+
+class RoutingBrain:
+    """Serves BOTH the main turn and the research sub-loop off one brain:
+    the sub-loop's FRESH context (messages[0] == RESEARCH_SYSTEM) is what
+    routes it — the same fake brain, two lives. Records every call."""
+
+    def __init__(self, main_steps, research_steps, main_final="main done",
+                 research_final="research forced done", research_reject=False):
+        self.main = list(main_steps)
+        self.research = list(research_steps)
+        self.main_final = main_final
+        self.research_final = research_final
+        self.research_reject = research_reject
+        self.calls = []   # (kind, messages-deepcopy, tools-or-None)
+
+    def _kind(self, messages):
+        first = messages[0].get("content") if messages else None
+        return "research" if first == subloop.RESEARCH_SYSTEM else "main"
+
+    def chat_tools(self, settings, messages, tools):
+        kind = self._kind(messages)
+        self.calls.append((kind, copy.deepcopy(messages), copy.deepcopy(tools)))
+        if kind == "research" and self.research_reject:
+            raise brain_mod.ToolsRejected("no function calling here")
+        steps = self.research if kind == "research" else self.main
+        step = steps.pop(0) if steps else {}
+        return {"text": step.get("text", ""), "tool_calls": step.get("calls", [])}
+
+    def chat(self, settings, messages):
+        kind = self._kind(messages)
+        self.calls.append((kind, copy.deepcopy(messages), None))
+        return self.research_final if kind == "research" else self.main_final
+
+    def of(self, kind):
+        return [c for c in self.calls if c[0] == kind]
+
+
+def fake_web(monkeypatch):
+    monkeypatch.setattr(web_mod, "web_search", lambda q, n=5, u="": [
+        {"title": "Src", "url": "https://src.example/1", "snippet": "s" * 300}])
+    monkeypatch.setattr(web_mod, "fetch_page", lambda u, allow_private=False: {
+        "title": "Page", "url": u, "text": "RAWPAGEBODY " * 400,
+        "links": [{"text": "x", "url": "https://link.example"}],
+        "truncated": False, "content_type": "text/html"})
+
+
+RESEARCH_ARGS = json.dumps({"task": "find out what X is"})
+
+
+def test_research_fresh_context_summary_only(monkeypatch):
+    fake_web(monkeypatch)
+    brain = RoutingBrain(
+        main_steps=[{"calls": [{"id": "r1", "name": "research",
+                                "arguments": RESEARCH_ARGS}], "text": ""},
+                  {"text": "main done"}],
+        research_steps=[
+            {"calls": [{"id": "s1", "name": "web_search",
+                        "arguments": json.dumps({"query": "X"})}], "text": ""},
+            {"calls": [{"id": "s2", "name": "fetch_page",
+                        "arguments": json.dumps(
+                            {"url": "https://src.example/1"})}], "text": ""},
+            {"text": "X is a thing (https://src.example/1)."}])
+    spec = subloop.research_spec("http://searxng.example", False)
+    ctx, rows = make_ctx()
+    settings = {"base_url": "http://llm.example/v1", "marker": "same-as-turn"}
+    out = toolloop.run_turn(
+        brain, settings, {"max_steps": 8, "permissions": {}}, [spec],
+        [{"role": "system", "content": "persona prompt persona persona"},
+         {"role": "user", "content": "research X for me"}], ctx)
+    assert out["text"] == "main done"
+    res_calls = brain.of("research")
+    assert res_calls, "the sub-loop never called the model"
+    # FRESH context: exactly system line + task — no persona, no history
+    first_msgs = res_calls[0][1]
+    assert [m["role"] for m in first_msgs] == ["system", "user"]
+    assert first_msgs[0]["content"] == subloop.RESEARCH_SYSTEM
+    assert first_msgs[1]["content"] == "find out what X is"
+    assert "persona prompt" not in json.dumps(first_msgs)
+    # only web_search + fetch_page are offered inside, on the TURN's settings
+    tools_names = {t["function"]["name"] for c in res_calls if c[2]
+                   for t in c[2]}
+    assert tools_names == {"web_search", "fetch_page"}
+    # sub-calls ran the real web tools through the loop (log pins it)
+    assert [r["tool"] for r in rows] == ["web_search", "fetch_page", "research"]
+    assert all(r["ok"] for r in rows)
+    # the main loop sees ONLY the summary + sources — never the raw page
+    main_second = brain.of("main")[-1][1]
+    rm = [m for m in main_second if m["role"] == "tool"][0]
+    assert rm["name"] == "research"
+    assert rm["content"].startswith(prefix_of("research"))
+    assert "X is a thing" in rm["content"] and "Sources:" in rm["content"]
+    assert "RAWPAGEBODY" not in rm["content"]
+    body = json.loads(rm["content"][len(prefix_of("research")):])
+    assert len(body["summary"]) <= 1500
+    assert "https://src.example/1" in body["sources"]
+    # the main turn's tool trace stays one honest chip (no sub-call spam)
+    assert [t["tool"] for t in out["tools_used"]] == ["research"]
+
+
+def test_research_step_budget_forces_final_answer(monkeypatch):
+    fake_web(monkeypatch)
+    search_call = {"id": "s1", "name": "web_search",
+                   "arguments": json.dumps({"query": "X"})}
+    brain = RoutingBrain(
+        main_steps=[{"calls": [{"id": "r1", "name": "research",
+                                "arguments": RESEARCH_ARGS}], "text": ""},
+                  {"text": "main done"}],
+        research_steps=[{"calls": [dict(search_call, id=f"s{i}")], "text": ""}
+                        for i in range(10)])
+    ctx, rows = make_ctx()
+    out = toolloop.run_turn(
+        brain, {"base_url": "http://llm.example/v1"},
+        {"max_steps": 8, "permissions": {}},
+        [subloop.research_spec("http://searxng.example", False)],
+        [{"role": "user", "content": "research X"}], ctx)
+    assert out["text"] == "main done"
+    # own step budget: exactly RESEARCH_MAX_STEPS model calls, then the
+    # forced plain final answer
+    assert len(brain.of("research")) == subloop.RESEARCH_MAX_STEPS + 1
+    assert brain.of("research")[-1][2] is None      # final call: no tools
+    rm = [m for m in brain.of("main")[-1][1] if m["role"] == "tool"][0]
+    assert "research forced done" in rm["content"]
+    assert len([r for r in rows if r["tool"] == "web_search"]) == subloop.RESEARCH_MAX_STEPS
+
+
+def test_research_survives_tools_rejected(monkeypatch):
+    fake_web(monkeypatch)
+    brain = RoutingBrain(
+        main_steps=[{"calls": [{"id": "r1", "name": "research",
+                                "arguments": RESEARCH_ARGS}], "text": ""},
+                  {"text": "main done"}],
+        research_steps=[], research_final="Answered without tools.",
+        research_reject=True)
+    ctx, rows = make_ctx()
+    out = toolloop.run_turn(
+        brain, {"base_url": "http://llm.example/v1"},
+        {"max_steps": 8, "permissions": {}},
+        [subloop.research_spec("http://searxng.example", False)],
+        [{"role": "user", "content": "research X"}], ctx)
+    assert out["text"] == "main done"
+    rm = [m for m in brain.of("main")[-1][1] if m["role"] == "tool"][0]
+    assert "Answered without tools." in rm["content"]
+
+
+def test_research_spec_registration_and_availability():
+    specs = registry.build_hub_specs({"searxng_url": "http://searxng.example"})
+    by = {s.name: s for s in specs}
+    assert "research" in by and by["research"].available is True
+    assert by["research"].needs_ctx is True
+    # research is UNGROUPED in hub/tool_gate.py (CB1's file), so it lands in
+    # core_rest — after the HUB_CORE_TOOLS prefix in the offered array (the
+    # cache-order rule pinned by tests/test_hub_tool_gating).
+    off = {s.name: s for s in registry.build_hub_specs({})}
+    assert off["research"].available is False   # no SearXNG -> not offered
