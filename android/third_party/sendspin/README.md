@@ -25,6 +25,9 @@ scripts differ too:
   imported `android.util.Log` now import `com.sendspindroid.logging.QuietLog as Log` (an import line
   only). `shared/src/androidMain/.../shared/log/Log.android.kt` drops DEBUG/VERBOSE the same way.
   INFO and above are unchanged; set `QuietLog.debug` / `Log.debug` to `true` to get the full trace.
+- Three KDoc examples (`WebSocketUrlBuilder.kt`, `BaseWebSocketTransport.kt`,
+  `WebSocketTransport.kt`) use `192.0.2.x` documentation addresses instead of private-LAN ones
+  (this repo is a public fork that tracks only example hosts). Comments only.
 - `shared/build.gradle.kts`: Kotlin Multiplatform with `androidTarget()` on the classic
   `com.android.library` plugin, because Riko builds on AGP 8.13 and upstream uses the AGP 9
   `com.android.kotlin.multiplatform.library` plugin. The `jvm()` target and the test/device-test
