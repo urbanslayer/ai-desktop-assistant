@@ -20,18 +20,17 @@ REMEMBER_SCHEMA = {
     "type": "object",
     "properties": {
         "text": {"type": "string",
-                 "description": f"The fact, one sentence, ≤{mem.MAX_FACT_CHARS} chars"},
+                 "description": f"one sentence, ≤{mem.MAX_FACT_CHARS} chars"},
         "scope": {"type": "string", "enum": ["user", "persona"]},
-        "pinned": {"type": "boolean",
-                   "description": "Pinned facts always enter the prompt"},
+        # CB1: `pinned` dropped (rarely set; executor still honors it)
     },
     "required": ["text"],
 }
 RECALL_SCHEMA = {
     "type": "object",
     "properties": {
+        # CB1: `limit` dropped from the schema; the executor hardcodes 5
         "query": {"type": "string", "description": "Keywords, not a full question"},
-        "limit": {"type": "integer"},
     },
     "required": ["query"],
 }
@@ -61,6 +60,7 @@ def build_memory_specs(store, events, persona_id: str, writes: list,
             pass
 
     def _remember(args) -> str:
+
         raw = str((args or {}).get("text") or "").strip()
         if not raw:
             raise RuntimeError("tool_error:remember needs a text")
@@ -145,21 +145,16 @@ def build_memory_specs(store, events, persona_id: str, writes: list,
         return json.dumps({"deleted": winner["id"], "text": winner["text"]},
                           ensure_ascii=False)
 
-    auto = ("\nCall this on your own when the user shares something lasting "
-            "about themselves (name, preferences, projects, people, dates). "
+    auto = ("\nCall it yourself when the user shares something lasting about "
+            "themselves (name, preferences, projects, people, dates). "
             if auto_remember else
-            "\nCall this only when the user explicitly asks you to remember "
-            "something. ")
+            "\nCall it only when the user explicitly asks. ")
     return [
         ToolSpec(
             name="remember", display="remember",
-            description=("Save one lasting fact to long-term memory so it "
-                         "survives across conversations." + auto +
-                         "Never store secrets, passwords or one-off trivia. "
-                         "scope 'user' = about the user, shared with every "
-                         "persona (default). scope 'persona' = a private note "
-                         "only this persona sees. Repeating a known fact "
-                         "updates it instead of duplicating it."),
+            description=("Save one lasting fact to long-term memory." + auto +
+                         "Never secrets or one-off trivia. scope 'user' = "
+                         "shared (default); 'persona' = this persona only."),
             parameters=REMEMBER_SCHEMA,
             source="hub", risk="act", run=_remember,
             label=lambda args: "remembering: " + str((args or {}).get("text") or "")[:40],
@@ -167,10 +162,9 @@ def build_memory_specs(store, events, persona_id: str, writes: list,
         ToolSpec(
             name="recall", display="recall",
             description=("Search long-term memory by keywords. Returns "
-                         "[{id, text, scope, pinned}] — facts about the user "
-                         "(shared) and this persona's private notes. Use it "
-                         "before claiming you don't know something, and to "
-                         "find a fact's id before forgetting it."),
+                         "[{id, text, scope, pinned}]. Use before claiming "
+                         "you don't know something, or to get an id for "
+                         "forget_fact."),
             parameters=RECALL_SCHEMA,
             source="hub", risk="read", run=_recall,
             label=lambda args: "searching memory for “" + str((args or {}).get("query") or "")[:40] + "”",

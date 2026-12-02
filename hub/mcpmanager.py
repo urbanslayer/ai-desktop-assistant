@@ -166,12 +166,11 @@ def effective_expose(cfg: dict) -> str:
 # one short stable-prefix line for meta mode (replaces the server's ~420-token
 # MCP 'Assist' prompt for homeassistant; see prompt_notes below)
 HA_META_HINT = (
-    "Home Assistant tools are the compact meta-tools ha_state (read device "
-    "states), ha_control (control devices), ha_history (past states), "
-    "ha_logs (errors) and ha_admin (date/time, health, integrations, "
-    "actions, templates). They run on the Home Assistant voice-exposed "
-    "allow-list — if a device is not exposed there, the tool says so; pass "
-    "the failure on instead of retrying with made-up names.")
+    "Home Assistant tools: ha_state (live device states — the one source "
+    "for device names) and ha_control (control); ha_history/ha_logs/"
+    "ha_admin join when the turn is about history, logs or admin. They run "
+    "on the voice-exposed allow-list — if a device is not exposed the tool "
+    "says so; pass the failure on instead of retrying with made-up names.")
 
 
 def validate_servers(raw_servers, previous: list | None) -> list[dict]:

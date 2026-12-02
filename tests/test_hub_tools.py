@@ -329,7 +329,8 @@ def test_api_tools_lists_builtins(tmp_path):
                        "tidal_search", "tidal_play",
                        "create_animation", "keep_animation",
                        "delete_animation", "list_animations",
-                       "adapt_animation", "reading_list"}  # memory round M, timers round H, weather round, music phase 1, reading round R1
+                       "adapt_animation", "reading_list",
+                       "find_tools"}  # memory round M, timers round H, weather round, music phase 1, reading round R1, budget round CB1
     assert by["web_search"]["available"] is False   # no SearXNG configured
     assert by["get_time"]["available"] is True
     assert by["weather"]["risk"] == "read"          # keyless Open-Meteo, always offered

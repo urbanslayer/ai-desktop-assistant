@@ -8,11 +8,10 @@ from datetime import datetime, timezone
 from .registry import ToolSpec
 
 DESCRIPTION = (
-    "List the owner's in-progress read-aloud documents (bookmarks the "
-    "desktop narrator keeps on the hub): title, chapter, progress and when "
-    "it was last read. Use for 'what am I reading', 'what were we reading', "
-    "'where did we stop'. Reading itself runs on the desktop "
-    "(read_aloud / reading_control client tools).")
+    "List the owner's in-progress read-aloud documents (title, chapter, "
+    "progress, last read) — the answer to 'what am I reading', 'where did "
+    "we stop'. Reading itself runs on the desktop (read_aloud client "
+    "tools).")
 
 PARAMETERS = {"type": "object", "properties": {}, "additionalProperties": False}
 

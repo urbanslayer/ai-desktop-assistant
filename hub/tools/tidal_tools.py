@@ -55,21 +55,20 @@ def _device_words(text) -> tuple[str, ...]:
 DESCRIPTIONS = {
     "tidal_search": (
         "Search the TIDAL catalogue: query is a song, artist, album or "
-        "playlist name; kind: track (default) | album | playlist | artist. "
-        "Returns compact rows {kind, id, title, artists, album, "
-        "duration_s, explicit, url} — name titles/artists in your reply, "
-        "NEVER read a url aloud (the link rides along for the screen)."),
+        "playlist name. Returns compact rows {kind, id, title, artists, "
+        "album, duration_s, explicit, url} — name titles/artists in your "
+        "reply, NEVER read a url aloud (the link rides along for the "
+        "screen)."),
     "tidal_play": (
         "Play on TIDAL: query_or_id is a song/artist/album/playlist name "
-        "or an exact TIDAL id (digits = track/album, UUID = playlist); "
-        "kind as above (omit to guess). Resolves the best hit and hands it "
-        "to the owner's online TIDAL player app (their PC runs TIDAL "
-        "Hi-Fi, the Echo Show app plays TIDAL). When the owner names the "
-        "device ('on my PC', 'on the Show'), pass those exact words as "
-        "device. Otherwise the player is the device this request came "
-        "from, else the most recently active one. If no TIDAL player is "
-        "online nothing starts — say that plainly and offer the link; do "
-        "not claim it is playing."),
+        "or an exact TIDAL id (digits = track/album, UUID = playlist). "
+        "Resolves the best hit and hands it to the owner's online TIDAL "
+        "player app (their PC runs TIDAL Hi-Fi, the Echo Show app plays "
+        "TIDAL). When the owner names the device ('on my PC', 'on the "
+        "Show'), pass those exact words as device. Otherwise the player is "
+        "the device this request came from, else the most recently active "
+        "one. If no TIDAL player is online nothing starts — say that "
+        "plainly and offer the link; do not claim it is playing."),
 }
 
 SPECS = (
