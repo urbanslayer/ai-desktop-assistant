@@ -5,8 +5,11 @@ flake came from boot threads outliving the app; tests therefore get the
 thread OFF by default and drive `tick()` directly, exactly like
 TimerScheduler). Per tick it:
 
-1. segments each persona's messages into episodes (gap rule) and closes an
-   episode once the gap has passed since its last message;
+1. segments each conversation's messages into episodes (gap rule) and
+   closes an episode once the gap has passed since its last message
+   (docs/WEBCHAT.md: episodes are per CONVERSATION — a persona's Main chat
+   and every non-temporary web chat; temporary chats are skipped entirely,
+   and an episode's persona_id is the persona of its last message);
 2. rolling summary: while an episode is open and longer than the prompt
    window, summarises the part that fell out of the window into the open
    episode's `summary` (debounced to at most one update per
@@ -145,8 +148,8 @@ class MemoryWorker:
         if not mem.get("enabled", True):
             return
         self._warm_embedder(mem)
-        for pid in self.store.personas_with_messages():
-            self._sync_episodes(pid, mem)
+        for conv in self.store.memory_conversations():
+            self._sync_episodes(conv["id"], mem)
         self._rolling_summaries(mem)
         self._summarise_pending(mem)
         self._backfill_embeddings(mem)
@@ -167,10 +170,10 @@ class MemoryWorker:
             not in ("none", "off")
 
     # 1. segmentation + closing ──────────────────────────────────────────
-    def _sync_episodes(self, pid: str, mem: dict):
+    def _sync_episodes(self, cid: str, mem: dict):
         gap_min = int(mem.get("episode_gap_minutes")
                       or _ep.EPISODE_GAP_MINUTES)
-        messages = self._all_messages(pid)
+        messages = self._all_messages(cid)
         if not messages:
             return
         runs = _ep.segment(messages, gap_min)
@@ -180,24 +183,30 @@ class MemoryWorker:
             stale = (now - last_dt).total_seconds() > gap_min * 60.0 \
                 if last_dt else True
             status = "closed" if stale else "open"
-            existing = self.store.episode_by_start(pid, run["start_msg_id"])
+            # the persona of the episode's LAST message (a web chat whose
+            # persona was switched holds rows of two personas)
+            pid = str(run["messages"][-1].get("persona") or "")
+            existing = self.store.episode_by_conv_start(cid, run["start_msg_id"])
             if existing is None:
                 self.store.insert_episode(
                     pid, run["start_msg_id"], run["end_msg_id"],
                     run["started_at"],
                     ended_at=run["ended_at"] if status == "closed" else None,
-                    status=status)
+                    status=status, conversation_id=cid)
             elif existing["status"] == "open" and (
                     status == "closed" or run["end_msg_id"] > existing["end_msg_id"]):
                 fields = {"end_msg_id": run["end_msg_id"]}
+                if pid and pid != existing.get("persona_id"):
+                    fields["persona_id"] = pid
                 if status == "closed":
                     fields.update(status="closed", ended_at=run["ended_at"])
                 self.store.update_episode(existing["id"], **fields)
 
-    def _all_messages(self, pid: str, cap: int = 100_000) -> list[dict]:
+    def _all_messages(self, cid: str, cap: int = 100_000) -> list[dict]:
+        """Every message of one conversation, oldest first."""
         out, after = [], 0
         while len(out) < cap:
-            page = self.store.messages_after(pid, after, 500)
+            page = self.store.conversation_messages_from(cid, after, 500)
             if not page:
                 break
             out += page
@@ -211,11 +220,12 @@ class MemoryWorker:
         if not mem.get("summaries", True):
             return
         window = self._window(mem)
-        for pid in self.store.personas_with_messages():
-            ep = self.store.open_episode(pid)
+        for conv in self.store.memory_conversations():
+            cid = conv["id"]
+            ep = self.store.open_episode("", conversation_id=cid)
             if not ep:
                 continue
-            messages = self._all_messages(pid)
+            messages = self._all_messages(cid)
             in_run = [m for m in messages if m["id"] >= ep["start_msg_id"]]
             if len(in_run) <= window:
                 continue  # the window still covers the open episode
@@ -235,7 +245,7 @@ class MemoryWorker:
                 if _is_no_resident(e):
                     # docs/MODEL_AUTO.md: parked fleet, not a failure — the
                     # uncovered messages stay uncovered until a later tick
-                    self._defer("rolling summary", pid)
+                    self._defer("rolling summary", cid)
                     return
                 raise
             if not summary:
@@ -261,7 +271,7 @@ class MemoryWorker:
         ep = self.store.oldest_pending_episode()
         if ep is None:
             return
-        messages = [m for m in self._all_messages(ep["persona_id"])
+        messages = [m for m in self._all_messages(self._ep_conv(ep))
                     if ep["start_msg_id"] <= m["id"] <= ep["end_msg_id"]]
         if not messages:
             # history was deleted under us: settle the row, no LLM call
@@ -300,6 +310,11 @@ class MemoryWorker:
         if mem.get("reflect", True):
             self._reflect(ep)
 
+    @staticmethod
+    def _ep_conv(ep: dict) -> str:
+        """The conversation an episode belongs to (pre-v14 rows: Main)."""
+        return str(ep.get("conversation_id") or "") or f"main-{ep['persona_id']}"
+
     def _summarise(self, messages: list[dict], prior: str = "") -> tuple[str, str]:
         """Summarise `messages` (chunk + merge when long); returns
         (title, summary). Every LLM call goes through the politeness gate;
@@ -325,7 +340,7 @@ class MemoryWorker:
     def _reflect(self, ep: dict):
         """Ask the LLM for <=5 lasting user facts from a closed episode and
         store them through the existing remember path (dedup applies)."""
-        messages = [m for m in self._all_messages(ep["persona_id"])
+        messages = [m for m in self._all_messages(self._ep_conv(ep))
                     if ep["start_msg_id"] <= m["id"] <= ep["end_msg_id"]]
         date = str(ep.get("started_at") or "")[:10]
         if not self._polite_wait():

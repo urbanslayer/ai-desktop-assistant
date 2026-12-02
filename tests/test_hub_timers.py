@@ -15,7 +15,7 @@ import pytest
 from hub.events import EventBus
 from hub.scheduler import TimerPermanent, TimerScheduler
 from hub.server import create_app
-from hub.store import Store
+from hub.store import SCHEMA_VERSION, Store
 from hub.tools import timers as T
 from test_hub_tools import ScriptedLLM, call_step  # shared fake LLM
 
@@ -166,7 +166,7 @@ def test_migration_v7_to_v8_adds_timers(tmp_path):
     s.db.commit()
     s.close()
     s2 = Store(path)
-    assert s2.db.execute("PRAGMA user_version").fetchone()[0] == 13  # keeps migrating to the current schema
+    assert s2.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION  # keeps migrating to the current schema
     assert s2.recent_messages("riko", 5)[0]["timer_id"] is None  # old rows survive
     t = s2.add_timer(persona_id="riko", label="tea", prompt="p",
                      due_at=iso(NOW), cancel_on=["chat.read"], captured={})

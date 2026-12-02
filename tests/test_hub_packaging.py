@@ -322,3 +322,18 @@ def test_compose_forwards_the_homelab_env():
     assert svc["environment"]["RIKO_OPS_KEY"] == "${RIKO_OPS_KEY:-}"
     env_example = (HUB / ".env.example").read_text(encoding="utf-8")
     assert "RIKO_OPS_URL=" in env_example and "RIKO_OPS_KEY=" in env_example
+
+
+def test_compose_publishes_the_web_chat_port():
+    """docs/WEBCHAT.md "The second port": the chat listener's container port
+    8005 is published (host side follows RIKO_CHAT_PORT), the in-container
+    RIKO_CHAT_PORT is pinned to 8005, and .env.example explains it."""
+    svc = COMPOSE["services"]["hub"]
+    assert "${RIKO_CHAT_PORT:-8005}:8005" in svc["ports"]
+    assert "${RIKO_HUB_PORT:-8002}:8002" in svc["ports"]
+    assert svc["environment"]["RIKO_CHAT_PORT"] == "8005"
+    env_example = (HUB / ".env.example").read_text(encoding="utf-8")
+    assert "RIKO_CHAT_PORT=8005" in env_example
+    # the listener module + the (WC2) page folder ride the COPY . ./ layer
+    assert "chat_listener" in _modules_server_needs()
+    assert not _excluded_by_dockerignore("webchat")

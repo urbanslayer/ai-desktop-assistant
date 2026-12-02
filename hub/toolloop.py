@@ -114,19 +114,35 @@ def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
     def remaining() -> float:
         return ctx["deadline"] - time.monotonic()
 
+    # web chat SSE hook (docs/WEBCHAT.md, round WC1): an optional
+    # hub.conversations.TurnStream on ctx["stream"]. Absent (every desktop/
+    # Show/timer turn) -> the brain is called exactly as before; present ->
+    # it rides into brain.chat/chat_tools as `stream=` (token deltas +
+    # cancel between chunks), each model step is a new round, tool calls
+    # surface as `tool` events, and a cancel stops the loop before any
+    # further model call or tool run (brain.TurnCancelled propagates).
+    stream = ctx.get("stream")
+    skw = {"stream": stream} if stream is not None else {}
+
     step = 0
     while step < max_steps:
         step += 1
         steps = step
+        if stream is not None:
+            if stream.cancelled:
+                raise _brain.TurnCancelled("cancelled between model steps")
+            stream.round_start()
         if use_tools and remaining() <= 0:  # ran out of time mid-loop
             msgs.append({"role": "user", "content": FORCE_FINAL_NOTE})
             use_tools = False
         try:
             if use_tools:
-                resp = brain.chat_tools(llm_settings, msgs, openai_tools(offered))
+                resp = brain.chat_tools(llm_settings, msgs, openai_tools(offered),
+                                        **skw)
                 ctx["status"].note_tools_worked()
             else:
-                resp = {"text": brain.chat(llm_settings, msgs), "tool_calls": []}
+                resp = {"text": brain.chat(llm_settings, msgs, **skw),
+                        "tool_calls": []}
         except _brain.ToolsRejected as e:
             if use_tools and not rejected_reported:
                 # the server cannot do function calling: carry on WITHOUT
@@ -152,6 +168,9 @@ def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
                                      "function": {"name": c["name"],
                                                   "arguments": c["arguments"]}}
                                     for c in calls]})
+        if stream is not None and stream.cancelled:
+            # no tools run after the cancel (docs/WEBCHAT.md)
+            raise _brain.TurnCancelled("cancelled before tool calls")
         # independent calls in one batch run in parallel
         if len(calls) == 1:
             results = [execute_call(calls[0], by_name, permissions, ctx)]
@@ -230,6 +249,9 @@ def execute_call(call: dict, by_name: dict, permissions: dict,
         label = _label_for(spec, args)
     # announce BEFORE running: long-poll watchers show in-flight tools
     events.publish("tool_started", call_id=call_id, tool=name, label=label)
+    stream = ctx.get("stream")   # web chat SSE `tool` events (WC1)
+    if stream is not None:
+        stream.tool(name, label, "running")
 
     if spec is not None and error is None:
         if perm == "never":
@@ -267,6 +289,8 @@ def execute_call(call: dict, by_name: dict, permissions: dict,
         payload = {k: v for k, v in payload.items() if k != "_offer_tools"}
     ok = error is None
     events.publish("tool_finished", call_id=call_id, tool=name, ok=ok, ms=ms)
+    if stream is not None:
+        stream.tool(name, label, "done" if ok else "error")
     log(persona=ctx["persona"], tool=name, source=source, arguments=raw_args,
         ok=ok, error=error or "", ms=ms, approval=approval)
     ctx["tools_used"].append({"tool": name, "label": label,

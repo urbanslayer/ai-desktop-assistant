@@ -564,7 +564,9 @@ def test_migrate_v12_database_in_place(tmp_path):
         sys.path.remove(str(tmp_path))
         sys.path.remove(str(repo / "hub"))
     s = Store(tmp_path / "hub.db")             # the NEW store opens the old DB
-    assert s.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+    # >= 13: later rounds (WC1 v14 conversations) migrate further in the
+    # same open; this test only pins the v12 -> v13 part
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION >= 13
     tables = {r[0] for r in s.db.execute("SELECT name FROM sqlite_master")}
     assert {"episodes", "episodes_fts"} <= tables
     facts = s.list_facts(scopes=["user"], limit=10)[0]

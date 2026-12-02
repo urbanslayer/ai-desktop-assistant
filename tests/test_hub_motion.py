@@ -16,6 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+
+from hub.store import SCHEMA_VERSION
 from fastapi.testclient import TestClient
 
 from hub import animations as A
@@ -185,7 +187,7 @@ def test_old_v11_database_migrates(tmp_path):
     con.commit()
     con.close()
     st2 = Store(path)                     # migrate 11 -> 12 in place
-    assert st2.db.execute("PRAGMA user_version").fetchone()[0] == 13
+    assert st2.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     rows = st2.list_animations(persona)
     assert [r["name"] for r in rows] == ["old_move"]
     assert rows[0]["kind"] == "keyframes" and rows[0]["source"] == ""

@@ -102,6 +102,8 @@
 <body>
 <header>
   <h1>Riko <span>hub</span></h1>
+  <!-- web chat (docs/WEBCHAT.md): its own port, link filled from /api/health -->
+  <a id="chatlink" class="btn" href="#" target="_blank" rel="noopener noreferrer" hidden>Chat</a>
   <span id="status">no key set</span>
   <div id="keybar">
     <input id="hubtoken" type="password" name="riko-hub-token" placeholder="hub API key" autocomplete="off">
@@ -2741,6 +2743,16 @@ startCreate();
 poll().then(() => { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); loadDash(); });
 setInterval(poll, 3000);
 eventsLoop();  // tool progress in the chat box; restarts on tab switch too
+</script>
+<script>
+// web chat link (docs/WEBCHAT.md "The second port"): same host, the chat
+// listener's port from GET /api/health `chat_port` (null = no chat listener)
+fetch('/api/health').then(r => r.json()).then(h => {
+  if (!h || !h.chat_port) return;
+  const a = document.getElementById('chatlink');
+  a.href = `${location.protocol}//${location.hostname}:${h.chat_port}/`;
+  a.hidden = false;
+}).catch(() => {});
 </script>
 </body>
 </html>

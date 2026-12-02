@@ -46,8 +46,13 @@ class TimerScheduler:
                  poll_s: float = MIN_POLL_S,
                  retry_delay_s: float = RETRY_DELAY_S,
                  batch: int = BATCH,
-                 on_change: Callable[[], None] | None = None):
+                 on_change: Callable[[], None] | None = None,
+                 lock_for_timer: Callable[[dict], threading.Lock] | None = None):
         self.store = store
+        # web chat (docs/WEBCHAT.md, round WC1): a timer set inside a web
+        # chat fires into THAT chat, so it waits for the CONVERSATION's turn
+        # lock. Optional: without it every timer waits on lock_for(persona).
+        self.lock_for_timer = lock_for_timer
         self.events = events
         self.fire = fire
         self.lock_for = lock_for
@@ -91,7 +96,9 @@ class TimerScheduler:
         return len(due)
 
     def _fire_one(self, timer: dict) -> None:
-        with self.lock_for(timer["persona_id"]):
+        lock = (self.lock_for_timer(timer) if self.lock_for_timer is not None
+                else self.lock_for(timer["persona_id"]))
+        with lock:
             row = self.store.get_timer(timer["id"])
             if row is None or row["status"] != "firing":
                 return  # cancelled (or deleted) while we waited for the lock

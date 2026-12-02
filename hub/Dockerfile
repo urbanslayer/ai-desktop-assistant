@@ -59,6 +59,7 @@ RUN useradd -m -u 1000 hub \
     && chmod -R a+w /data
 USER hub
 
-EXPOSE 8002
+# 8002 = hub API + config page, 8005 = web chat (docs/WEBCHAT.md)
+EXPOSE 8002 8005
 # `python server.py` with cwd=/app: sibling imports work via the script dir
 CMD ["/app/.venv/bin/python", "server.py"]

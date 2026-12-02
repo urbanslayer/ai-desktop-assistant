@@ -16,9 +16,11 @@ FTS5 keyword + small recency and use bonuses; pinned facts are NOT here
 from __future__ import annotations
 
 try:  # package import (repo root: `from hub.recall import ...`)
+    from . import conversations as _conv
     from . import episodes as _ep
     from . import memory as _mem
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path (Docker: /app)
+    import conversations as _conv  # type: ignore[no-redef]
     import episodes as _ep  # type: ignore[no-redef]
     import memory as _mem  # type: ignore[no-redef]
 
@@ -186,7 +188,23 @@ def _vec_of(row, model: str = "") -> list[float] | None:
     return vec or None
 
 
-def _ranked_episodes(store, holder, query, persona_id, now):
+def _conversation_meta(store) -> dict:
+    """{conversation_id: {kind,title,temporary}} — duck-typed: a store
+    without conversations (old fakes) answers {} and nothing is labelled."""
+    fn = getattr(store, "conversation_meta", None)
+    try:
+        return fn() if callable(fn) else {}
+    except Exception:
+        return {}
+
+
+def _ranked_episodes(store, holder, query, persona_id, now,
+                     conversation_id: str = ""):
+    """Episodes of `persona_id` across ALL non-temporary conversations
+    (docs/WEBCHAT.md "Memory"), minus the current conversation's OPEN
+    episode (its messages are already in the window); an episode from
+    another chat carries that chat's label in its line."""
+    convs = _conversation_meta(store)
     fts_ids: set[int] = set()
     if store.episodes_fts_enabled:
         fts_ids = {e["id"] for e in store.search_episodes_fts(
@@ -199,7 +217,17 @@ def _ranked_episodes(store, holder, query, persona_id, now):
     for e in eps:
         if not (e.get("title") or e.get("summary")):
             continue  # never summarised: nothing to recall
-        rows.append({"id": e["id"], "text": _ep.episode_line(e), "kind": "episode",
+        ecid = str(e.get("conversation_id") or "")
+        meta = convs.get(ecid)
+        if meta and meta.get("temporary"):
+            continue  # a temporary chat never feeds shared memory
+        if conversation_id and ecid == conversation_id \
+                and e.get("status") == "open":
+            continue  # already in this turn's window (+ rolling summary)
+        label = (_conv.recall_label(meta, ecid, conversation_id)
+                 if conversation_id and ecid else "")
+        rows.append({"id": e["id"], "text": _ep.episode_line(e, label=label),
+                     "kind": "episode",
                      "embedding": vectors.get(e["id"]),
                      "created_at": e["started_at"],
                      "updated_at": e["updated_at"], "use_count": 0})
@@ -222,7 +250,8 @@ def _passes_floor(r: dict, ctoks: set[str]) -> bool:
 
 def gather_recall(store, holder, *, persona_id: str, query: str,
                   budget_tokens: int, pinned_ids: set[int],
-                  now=None) -> tuple[str, list[int], list[int]]:
+                  now=None, conversation_id: str = ""
+                  ) -> tuple[str, list[int], list[int]]:
     """Returns (recall_block_text, used_fact_ids, used_episode_ids).
 
     No-content-word queries ("what time is it", "hi", "thanks") retrieve
@@ -236,7 +265,8 @@ def gather_recall(store, holder, *, persona_id: str, query: str,
     facts = [r for r in _ranked_facts(store, holder, query, scopes, now,
                                       pinned_ids)
              if _passes_floor(r, ctoks)][:FACT_CAP]
-    eps = [r for r in _ranked_episodes(store, holder, query, persona_id, now)
+    eps = [r for r in _ranked_episodes(store, holder, query, persona_id, now,
+                                       conversation_id=conversation_id)
            if _passes_floor(r, ctoks)][:EPISODE_CAP]
     # interleave: best fact, best episode, next fact, … (both kinds stay
     # competing for the budget on score, facts lead by one slot)
@@ -292,11 +322,13 @@ def pinned_prefix_block(store, persona_id: str, auto_remember: bool,
 def build_turn_memory(store, holder, *, persona_id: str, text: str,
                       mem_cfg: dict, max_history: int, history: list[dict],
                       auto_remember: bool, tools_offered: bool,
-                      include_recall: bool = True, now=None) -> dict:
+                      include_recall: bool = True, now=None,
+                      conversation_id: str = "") -> dict:
     """The M2 request-builder integration.
 
     `history` is the store's recent_messages(persona, llm.max_history) list
-    (id/role/content dicts, oldest -> newest). Returns:
+    (id/role/content dicts, oldest -> newest) of `conversation_id` (default
+    "" = the persona's Main chat, docs/WEBCHAT.md). Returns:
       prefix_extra    — text appended to the system prompt (pinned facts +
                         memory instruction); empty when memory is off
       window_messages — role/content messages to send as history: the open
@@ -326,7 +358,8 @@ def build_turn_memory(store, holder, *, persona_id: str, text: str,
     # independent of the user's query, so the cached prefix only moves when
     # messages actually arrive — never because recall picked other lines.
     if mem_cfg.get("summaries", True) and recent:
-        ep = store.open_episode(persona_id)
+        ep = (store.open_episode(persona_id, conversation_id=conversation_id)
+              if conversation_id else store.open_episode(persona_id))
         if ep:
             start = int(ep.get("start_msg_id") or 0)
             covered = int(ep.get("rolling_through_msg_id") or 0)
@@ -351,7 +384,8 @@ def build_turn_memory(store, holder, *, persona_id: str, text: str,
     block, fact_ids, ep_ids = gather_recall(
         store, holder, persona_id=persona_id, query=text,
         budget_tokens=int(mem_cfg.get("recall_budget_tokens") or 1500),
-        pinned_ids={f["id"] for f in pinned}, now=now)
+        pinned_ids={f["id"] for f in pinned}, now=now,
+        conversation_id=conversation_id or f"main-{persona_id}")
     out["recall_block"] = block
     out["used_fact_ids"] = fact_ids
     out["used_episode_ids"] = ep_ids

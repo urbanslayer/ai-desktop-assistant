@@ -17,7 +17,7 @@ try:  # package import (repo root) vs standalone (`python server.py` in hub/)
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path
     import memory as _memory  # type: ignore[no-redef]
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 # Voice migration for personas written before the voice round (docs/VOICE.md):
 # a bland design-mode voice with a random seed, so they keep talking after the
@@ -258,6 +258,43 @@ END;
 """
 
 
+# Web chat round WC1 (docs/WEBCHAT.md "Data model"): conversations. Every
+# persona has exactly one Main conversation 'main-<persona_id>' (what the
+# desktop/Show talk in — POST /api/chat without conversation_id); web chats
+# are 'c_' + 12 url-safe chars. messages/episodes carry the conversation id;
+# `messages.persona` stays the persona that wrote/received that row (a chat
+# whose persona was switched holds rows of two personas).
+_SCHEMA_V14 = """
+CREATE TABLE IF NOT EXISTS conversations(
+  id              TEXT PRIMARY KEY,
+  persona         TEXT NOT NULL,
+  kind            TEXT NOT NULL,
+  title           TEXT NOT NULL DEFAULT '',
+  title_source    TEXT NOT NULL DEFAULT '',
+  temporary       INTEGER NOT NULL DEFAULT 0,
+  archived        INTEGER NOT NULL DEFAULT 0,
+  pinned          INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  last_message_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_persona ON conversations(persona, kind);
+"""
+
+MAIN_PREFIX = "main-"
+
+
+def main_conversation_id(persona_id: str) -> str:
+    """The Main conversation id of a persona (docs/WEBCHAT.md decision 1)."""
+    return f"{MAIN_PREFIX}{persona_id}"
+
+
+def _neg_ts(ts: str) -> tuple:
+    """Sort key putting NEWER ISO timestamps first (string compare works
+    for now_iso values; invert per character)."""
+    return tuple(-ord(ch) for ch in str(ts or ""))
+
+
 def now_iso() -> str:
     """ISO-8601 UTC, second precision, e.g. 2026-11-03T18:00:00Z."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -427,8 +464,61 @@ class Store:
                                 "SELECT id, title || ' ' || summary FROM episodes")
         except sqlite3.OperationalError:
             self.episodes_fts_enabled = False
+        # ── v14: conversations (docs/WEBCHAT.md, round WC1) ──────────────
+        # In ONE transaction, idempotent: the conversations table, the
+        # conversation_id/attachments columns, every persona's Main chat and
+        # the backfill of existing rows into it. _ensure_main_conversations
+        # also runs on every open (cheap) so a DB touched by an older hub
+        # (rows with conversation_id '') heals itself.
+        self.db.commit()
+        self.db.execute("BEGIN")
+        try:
+            for stmt in [x.strip() for x in _SCHEMA_V14.split(";") if x.strip()]:
+                self.db.execute(stmt)
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(messages)")}
+            if "conversation_id" not in cols:
+                self.db.execute("ALTER TABLE messages ADD COLUMN "
+                                "conversation_id TEXT NOT NULL DEFAULT ''")
+            if "attachments" not in cols:
+                self.db.execute("ALTER TABLE messages ADD COLUMN "
+                                "attachments TEXT NOT NULL DEFAULT '[]'")
+            cols = {r["name"] for r in self.db.execute("PRAGMA table_info(episodes)")}
+            if "conversation_id" not in cols:
+                self.db.execute("ALTER TABLE episodes ADD COLUMN "
+                                "conversation_id TEXT NOT NULL DEFAULT ''")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv "
+                            "ON messages(conversation_id, id)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_episodes_conv "
+                            "ON episodes(conversation_id, id)")
+            self._ensure_main_conversations()
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
+
+    def _ensure_main_conversations(self):
+        """Every persona has its Main conversation (title = persona name);
+        rows stored without a conversation (older hub, or written before
+        v14) belong to their persona's Main. Caller holds the transaction
+        (migration) or the lock."""
+        ts = now_iso()
+        self.db.execute(
+            "INSERT OR IGNORE INTO conversations(id,persona,kind,title,"
+            "title_source,created_at,updated_at) "
+            f"SELECT '{MAIN_PREFIX}' || id, id, 'main', name, 'owner', "
+            "COALESCE(created_at, ?), ? FROM personas", (ts, ts))
+        self.db.execute(
+            f"UPDATE messages SET conversation_id='{MAIN_PREFIX}' || persona "
+            "WHERE conversation_id=''")
+        self.db.execute(
+            f"UPDATE episodes SET conversation_id='{MAIN_PREFIX}' || persona_id "
+            "WHERE conversation_id=''")
+        self.db.execute(
+            "UPDATE conversations SET last_message_at=(SELECT MAX(created_at) "
+            "FROM messages m WHERE m.conversation_id=conversations.id) "
+            "WHERE kind='main' AND last_message_at IS NULL")
 
     # ── state version & active persona ─────────────────────────────────
     def _meta(self, key, default=None):
@@ -522,6 +612,11 @@ class Store:
                 (pid, name, json.dumps(keywords), system_prompt, greeting, tts_voice,
                  ts, ts, json.dumps(voice), 1, 1 if emotes else 0,
                  str(appearance or "")[:1000], 1 if embodied else 0))
+            # docs/WEBCHAT.md: every persona gets its Main conversation
+            self.db.execute(
+                "INSERT OR IGNORE INTO conversations(id,persona,kind,title,"
+                "title_source,created_at,updated_at) VALUES(?,?,'main',?,'owner',?,?)",
+                (main_conversation_id(pid), pid, name, ts, ts))
             self.db.commit()
         persona = self.get_persona(pid)
         assert persona is not None
@@ -550,6 +645,9 @@ class Store:
                 sets.append("updated_at=?")
                 vals.append(now_iso())
                 self.db.execute(f"UPDATE personas SET {','.join(sets)} WHERE id=?", (*vals, pid))
+                if "name" in fields:  # a Main chat is titled after its persona
+                    self.db.execute("UPDATE conversations SET title=? WHERE id=?",
+                                    (fields["name"], main_conversation_id(pid)))
                 self.db.commit()
         return self.get_persona(pid)
 
@@ -563,15 +661,26 @@ class Store:
                 "SELECT id FROM facts WHERE scope=?", (scope,)).fetchall()]
             self.db.execute("DELETE FROM facts WHERE scope=?", (scope,))
             self.db.execute("DELETE FROM personas WHERE id=?", (pid,))
+            # docs/WEBCHAT.md: the persona's conversations (its Main + web
+            # chats currently on this persona) die with it, rows included
+            conv_ids = [r["id"] for r in self.db.execute(
+                "SELECT id FROM conversations WHERE persona=?", (pid,)).fetchall()]
+            for cid in conv_ids:
+                self.db.execute("DELETE FROM messages WHERE conversation_id=?", (cid,))
+            self.db.execute("DELETE FROM conversations WHERE persona=?", (pid,))
             self.db.execute("DELETE FROM messages WHERE persona=?", (pid,))
             self.db.execute("DELETE FROM timers WHERE persona_id=?", (pid,))
+            marks = ",".join("?" * len(conv_ids))
+            conv_sql = f" OR conversation_id IN ({marks})" if conv_ids else ""
             ep_ids = [r["id"] for r in self.db.execute(
-                "SELECT id FROM episodes WHERE persona_id=?", (pid,)).fetchall()]
+                f"SELECT id FROM episodes WHERE persona_id=?{conv_sql}",
+                (pid, *conv_ids)).fetchall()]
             if ep_ids and getattr(self, "episodes_fts_enabled", False):
                 for eid in ep_ids:
                     self.db.execute(
                         "DELETE FROM episodes_fts WHERE rowid=?", (eid,))
-            self.db.execute("DELETE FROM episodes WHERE persona_id=?", (pid,))
+            self.db.execute(f"DELETE FROM episodes WHERE persona_id=?{conv_sql}",
+                            (pid, *conv_ids))
             vrma_rows = self.db.execute(
                 "SELECT vrma_file FROM animations WHERE persona_id=? "
                 "AND vrma_file<>''", (pid,)).fetchall()
@@ -606,7 +715,9 @@ class Store:
                     emotion: str | None = None, tools: list | None = None,
                     actions: list | None = None, speech: str = "",
                     memory_writes: list | None = None, voice: bool = False,
-                    timer_id: int | None = None, meta: dict | None = None) -> int:
+                    timer_id: int | None = None, meta: dict | None = None,
+                    conversation_id: str | None = None,
+                    attachments: list | None = None) -> int:
         """`emotion` only makes sense on assistant messages (docs/ROUNDS.md:
         null for user messages). `tools` is the compact tools_used list
         [{tool, label}] stored on the assistant reply. `actions` is the
@@ -616,19 +727,28 @@ class Store:
         remember tool (docs/WALK_MEMORY.md M, the 🧠 chip). `voice` marks a
         user message that came from speech recognition (docs/API.md chat
         `voice` field; the 🎤 chip). `timer_id` marks both messages of a
-        fired timer's turn (docs/TIMERS.md H, the ⏰ chip)."""
+        fired timer's turn (docs/TIMERS.md H, the ⏰ chip).
+        `conversation_id` (docs/WEBCHAT.md) defaults to the persona's Main
+        conversation, so every caller that predates web chats keeps writing
+        where it always did."""
+        cid = conversation_id or main_conversation_id(persona)
+        ts = now_iso()
         with self._lock:
             cur = self.db.execute(
                 "INSERT INTO messages(persona,role,content,source,created_at,emotion,"
-                "tools,actions,speech,memory_writes,voice,timer_id,meta) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (persona, role, content, source, now_iso(), emotion,
+                "tools,actions,speech,memory_writes,voice,timer_id,meta,"
+                "conversation_id,attachments) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (persona, role, content, source, ts, emotion,
                  json.dumps(tools) if tools else "",
                  json.dumps(actions) if actions else "",
                  str(speech or ""),
                  json.dumps(memory_writes) if memory_writes else "",
                  1 if voice else 0, timer_id,
-                 json.dumps(meta, ensure_ascii=False) if meta else "{}"))
+                 json.dumps(meta, ensure_ascii=False) if meta else "{}",
+                 cid, json.dumps(attachments or [])))
+            self.db.execute("UPDATE conversations SET last_message_at=?, "
+                            "updated_at=? WHERE id=?", (ts, ts, cid))
             self.db.commit()
             assert cur.lastrowid is not None
             return cur.lastrowid
@@ -659,22 +779,42 @@ class Store:
             row = self.db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
         return self._message_dict(row) if row else None
 
-    def recent_messages(self, persona: str, limit: int) -> list[dict]:
-        """The LAST `limit` messages of a persona, oldest -> newest."""
+    # Every persona-keyed reader below reads the persona's MAIN conversation
+    # unless a `conversation_id` is given (docs/WEBCHAT.md "Turn threading":
+    # callers without a conversation resolve to main-<pid>). GET /api/history
+    # therefore shows exactly what the desktop/Show talked about, never a
+    # web chat that happens to use the same persona.
+    def recent_messages(self, persona: str, limit: int,
+                        conversation_id: str | None = None) -> list[dict]:
+        """The LAST `limit` messages of a conversation (default: the
+        persona's Main), oldest -> newest."""
+        cid = conversation_id or main_conversation_id(persona)
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM messages WHERE persona=? ORDER BY id DESC LIMIT ?",
-                (persona, limit)).fetchall()
+                "SELECT * FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?",
+                (cid, limit)).fetchall()
         return [self._message_dict(r) for r in reversed(rows)]
 
-    def messages_after(self, persona: str, after: int, limit: int) -> list[dict]:
+    def messages_after(self, persona: str, after: int, limit: int,
+                       conversation_id: str | None = None) -> list[dict]:
         """after=0 -> the last `limit` messages; otherwise ids > after. Oldest -> newest."""
         if after <= 0:
-            return self.recent_messages(persona, limit)
+            return self.recent_messages(persona, limit, conversation_id)
+        cid = conversation_id or main_conversation_id(persona)
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM messages WHERE persona=? AND id>? ORDER BY id LIMIT ?",
-                (persona, after, limit)).fetchall()
+                "SELECT * FROM messages WHERE conversation_id=? AND id>? ORDER BY id LIMIT ?",
+                (cid, after, limit)).fetchall()
+        return [self._message_dict(r) for r in rows]
+
+    def conversation_messages_from(self, conversation_id: str, after: int,
+                                   limit: int) -> list[dict]:
+        """ids > after (after=0: from the start), oldest -> newest — the
+        memory worker's full scan of one conversation."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM messages WHERE conversation_id=? AND id>? "
+                "ORDER BY id LIMIT ?", (conversation_id, after, limit)).fetchall()
         return [self._message_dict(r) for r in rows]
 
     @staticmethod
@@ -714,15 +854,29 @@ class Store:
                 "memory_writes": mem_writes, "meta": meta,
                 "voice": bool(row["voice"]) if "voice" in row.keys() else False,
                 "timer_id": (row["timer_id"] if "timer_id" in row.keys() else None),
+                "conversation_id": (row["conversation_id"]
+                                    if "conversation_id" in row.keys() else ""),
+                "attachments": Store._json_list(
+                    row["attachments"] if "attachments" in row.keys() else "[]"),
                 "created_at": row["created_at"]}
 
-    def messages_before(self, persona: str, before: int, limit: int) -> list[dict]:
+    @staticmethod
+    def _json_list(raw) -> list:
+        try:
+            val = json.loads(raw or "[]")
+        except ValueError:
+            return []
+        return val if isinstance(val, list) else []
+
+    def messages_before(self, persona: str, before: int, limit: int,
+                        conversation_id: str | None = None) -> list[dict]:
         """The LAST `limit` messages with id < `before`, oldest -> newest
         (the web page's 'load older' paging on top of GET /api/history)."""
+        cid = conversation_id or main_conversation_id(persona)
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM messages WHERE persona=? AND id<? ORDER BY id DESC LIMIT ?",
-                (persona, before, limit)).fetchall()
+                "SELECT * FROM messages WHERE conversation_id=? AND id<? "
+                "ORDER BY id DESC LIMIT ?", (cid, before, limit)).fetchall()
         return [self._message_dict(r) for r in reversed(rows)]
 
     def delete_messages(self, ids: list[int]) -> list[int]:
@@ -738,22 +892,186 @@ class Store:
         return deleted
 
     def clear_messages(self, persona: str) -> int:
+        """Clear the persona's MAIN chat (DELETE /api/history?persona=;
+        docs/WEBCHAT.md: Main chats are cleared, never deleted)."""
         with self._lock:
-            cur = self.db.execute("DELETE FROM messages WHERE persona=?", (persona,))
+            cur = self.db.execute("DELETE FROM messages WHERE conversation_id=?",
+                                  (main_conversation_id(persona),))
             self.db.commit()
             return cur.rowcount
 
-    def message_ids(self, persona: str) -> list[int]:
-        """Every stored message id of a persona (so its cached audio can be
-        removed before the rows go away)."""
+    def message_ids(self, persona: str, conversation_id: str | None = None) -> list[int]:
+        """Every stored message id of a conversation (default: the persona's
+        Main) — so its cached audio can be removed before the rows go."""
+        cid = conversation_id or main_conversation_id(persona)
         with self._lock:
-            rows = self.db.execute("SELECT id FROM messages WHERE persona=?", (persona,)).fetchall()
+            rows = self.db.execute("SELECT id FROM messages WHERE conversation_id=?",
+                                   (cid,)).fetchall()
+        return [r["id"] for r in rows]
+
+    def persona_message_ids(self, persona: str) -> list[int]:
+        """Every message row delete_persona() will remove: the persona's own
+        rows anywhere plus every row of a conversation currently on it."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id FROM messages WHERE persona=? OR conversation_id IN "
+                "(SELECT id FROM conversations WHERE persona=?)",
+                (persona, persona)).fetchall()
         return [r["id"] for r in rows]
 
     def last_message_id(self) -> int:
         with self._lock:
             row = self.db.execute("SELECT MAX(id) AS m FROM messages").fetchone()
         return row["m"] or 0
+
+    # ── conversations (docs/WEBCHAT.md, round WC1) ─────────────────────
+    _CONV_FIELDS = ("persona", "title", "title_source", "temporary",
+                    "archived", "pinned")
+
+    def _conversation_dict(self, row) -> dict:
+        """API conversation object: the row + message_count + preview (first
+        120 chars of the newest message). Caller holds the lock."""
+        n = self.db.execute("SELECT COUNT(*) AS n FROM messages WHERE "
+                            "conversation_id=?", (row["id"],)).fetchone()["n"]
+        last = self.db.execute(
+            "SELECT content FROM messages WHERE conversation_id=? "
+            "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+        return {"id": row["id"], "persona": row["persona"], "kind": row["kind"],
+                "title": row["title"], "title_source": row["title_source"],
+                "temporary": bool(row["temporary"]),
+                "archived": bool(row["archived"]), "pinned": bool(row["pinned"]),
+                "created_at": row["created_at"], "updated_at": row["updated_at"],
+                "last_message_at": row["last_message_at"],
+                "message_count": n,
+                "preview": (str(last["content"])[:120] if last else "")}
+
+    def create_conversation(self, cid: str, persona: str, kind: str = "chat",
+                            title: str = "", title_source: str = "",
+                            temporary: bool = False) -> dict:
+        ts = now_iso()
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO conversations(id,persona,kind,title,title_source,"
+                "temporary,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (cid, persona, kind, title, title_source, 1 if temporary else 0,
+                 ts, ts))
+            self.db.commit()
+        out = self.get_conversation(cid)
+        assert out is not None
+        return out
+
+    def ensure_main_conversation(self, persona_id: str) -> dict | None:
+        with self._lock:
+            row = self.db.execute("SELECT name, created_at FROM personas WHERE id=?",
+                                  (persona_id,)).fetchone()
+            if row is None:
+                return None
+            ts = now_iso()
+            self.db.execute(
+                "INSERT OR IGNORE INTO conversations(id,persona,kind,title,"
+                "title_source,created_at,updated_at) VALUES(?,?,'main',?,'owner',?,?)",
+                (main_conversation_id(persona_id), persona_id, row["name"],
+                 row["created_at"] or ts, ts))
+            self.db.commit()
+        return self.get_conversation(main_conversation_id(persona_id))
+
+    def get_conversation(self, cid: str) -> dict | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM conversations WHERE id=?",
+                                  (cid,)).fetchone()
+            return self._conversation_dict(row) if row else None
+
+    def conversation_meta(self) -> dict:
+        """{id: {kind, title, temporary, persona}} for every conversation —
+        the cheap lookup recall labels episodes with."""
+        with self._lock:
+            rows = self.db.execute("SELECT id, kind, title, temporary, persona "
+                                   "FROM conversations").fetchall()
+        return {r["id"]: {"kind": r["kind"], "title": r["title"],
+                          "temporary": bool(r["temporary"]),
+                          "persona": r["persona"]} for r in rows}
+
+    def list_conversations(self, archived: bool = False, limit: int = 50,
+                           before: str = "") -> list[dict]:
+        """Pinned first, then newest activity (last_message_at, else
+        created_at) first. Main chats are always included on the first page
+        (no `before`), whatever their age or archived flag; `before` pages
+        the rest by that activity timestamp."""
+        act = "COALESCE(last_message_at, created_at)"
+        where = ["kind<>'main'", "archived=?"]
+        params: list = [1 if archived else 0]
+        if before:
+            where.append(f"{act}<?")
+            params.append(before)
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT * FROM conversations WHERE {' AND '.join(where)} "
+                f"ORDER BY pinned DESC, {act} DESC, id DESC LIMIT ?",
+                params + [limit]).fetchall()
+            mains = [] if before else self.db.execute(
+                f"SELECT * FROM conversations WHERE kind='main' "
+                f"ORDER BY pinned DESC, {act} DESC, id").fetchall()
+            out = [self._conversation_dict(r) for r in list(mains) + list(rows)]
+        # one ordering over both: pinned first, then newest activity
+        out.sort(key=lambda c: (not c["pinned"],
+                                _neg_ts(c["last_message_at"] or c["created_at"])))
+        return out
+
+    def update_conversation(self, cid: str, **fields) -> dict | None:
+        cols = {k: v for k, v in fields.items() if k in self._CONV_FIELDS}
+        for k in ("temporary", "archived", "pinned"):
+            if k in cols:
+                cols[k] = 1 if cols[k] else 0
+        with self._lock:
+            if not self.db.execute("SELECT 1 FROM conversations WHERE id=?",
+                                   (cid,)).fetchone():
+                return None
+            if cols:
+                sets = ", ".join(f"{k}=?" for k in cols)
+                self.db.execute(f"UPDATE conversations SET {sets}, updated_at=? "
+                                "WHERE id=?", [*cols.values(), now_iso(), cid])
+                self.db.commit()
+        return self.get_conversation(cid)
+
+    def delete_conversation(self, cid: str) -> tuple[list[int], list[int]] | None:
+        """Delete a conversation with its messages and its episodes (FTS
+        rows too). Facts already extracted stay (docs/WEBCHAT.md). Returns
+        (message_ids, episode_ids) gone, None when unknown."""
+        with self._lock:
+            if not self.db.execute("SELECT 1 FROM conversations WHERE id=?",
+                                   (cid,)).fetchone():
+                return None
+            mids = [r["id"] for r in self.db.execute(
+                "SELECT id FROM messages WHERE conversation_id=?", (cid,)).fetchall()]
+            eids = [r["id"] for r in self.db.execute(
+                "SELECT id FROM episodes WHERE conversation_id=?", (cid,)).fetchall()]
+            if eids and getattr(self, "episodes_fts_enabled", False):
+                for eid in eids:  # the trigger does this too; belt and braces
+                    self.db.execute("DELETE FROM episodes_fts WHERE rowid=?", (eid,))
+            self.db.execute("DELETE FROM episodes WHERE conversation_id=?", (cid,))
+            self.db.execute("DELETE FROM messages WHERE conversation_id=?", (cid,))
+            self.db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+            self.db.commit()
+        return mids, eids
+
+    def memory_conversations(self) -> list[dict]:
+        """[{id, persona}] of every NON-temporary conversation that has
+        messages — what the memory worker segments (docs/WEBCHAT.md:
+        temporary chats are skipped entirely). Rows whose conversation row
+        is missing (legacy orphans) are segmented under their own id."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT DISTINCT m.conversation_id AS id FROM messages m "
+                "LEFT JOIN conversations c ON c.id = m.conversation_id "
+                "WHERE COALESCE(c.temporary, 0)=0 ORDER BY m.conversation_id"
+            ).fetchall()
+        return [{"id": r["id"]} for r in rows]
+
+    def conversation_ids_temporary(self) -> set[str]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id FROM conversations WHERE temporary=1").fetchall()
+        return {r["id"] for r in rows}
 
     # ── one-shot timers (docs/TIMERS.md H) ──────────────────────────────
     @staticmethod
@@ -1382,21 +1700,27 @@ class Store:
              "rolling_through_msg_id": row["rolling_through_msg_id"],
              "error": row["error"],
              "embed_model": row["embed_model"],
+             "conversation_id": (row["conversation_id"]
+                                 if "conversation_id" in row.keys() else ""),
              "created_at": row["created_at"], "updated_at": row["updated_at"]}
         d["summary"] = row["summary"] if with_text else ""
         return d
 
     _EPISODE_FIELDS = ("title", "summary", "model", "status", "ended_at",
                        "end_msg_id", "error", "rolling_through_msg_id",
-                       "embedding", "embed_model")
+                       "embedding", "embed_model", "persona_id")
 
-    def open_episode(self, persona_id: str) -> dict | None:
-        """The newest still-open episode of a persona (rolling-summary
-        carrier), None when the current run has no episode row yet."""
+    def open_episode(self, persona_id: str,
+                     conversation_id: str | None = None) -> dict | None:
+        """The newest still-open episode of a conversation (default: the
+        persona's Main) — the rolling-summary carrier; None when the current
+        run has no episode row yet. Episodes are segmented per conversation
+        (docs/WEBCHAT.md "Memory")."""
+        cid = conversation_id or main_conversation_id(persona_id)
         with self._lock:
             row = self.db.execute(
-                "SELECT * FROM episodes WHERE persona_id=? AND status='open' "
-                "ORDER BY id DESC LIMIT ?", (persona_id, 1)).fetchone()
+                "SELECT * FROM episodes WHERE conversation_id=? AND status='open' "
+                "ORDER BY id DESC LIMIT ?", (cid, 1)).fetchone()
         return self._episode_dict(row) if row else None
 
     def get_episode(self, episode_id: int) -> dict | None:
@@ -1407,15 +1731,17 @@ class Store:
 
     def insert_episode(self, persona_id: str, start_msg_id: int, end_msg_id: int,
                        started_at: str, ended_at: str | None = None,
-                       status: str = "closed") -> dict:
+                       status: str = "closed",
+                       conversation_id: str | None = None) -> dict:
         ts = now_iso()
+        cid = conversation_id or main_conversation_id(persona_id)
         with self._lock:
             cur = self.db.execute(
                 "INSERT INTO episodes(persona_id,start_msg_id,end_msg_id,"
-                "started_at,ended_at,status,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "started_at,ended_at,status,created_at,updated_at,conversation_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (persona_id, start_msg_id, end_msg_id, started_at, ended_at,
-                 status, ts, ts))
+                 status, ts, ts, cid))
             new_id = cur.lastrowid
             self.db.commit()
         return self.get_episode(new_id or 0) or {}
@@ -1485,13 +1811,23 @@ class Store:
                 (persona_id, start_msg_id)).fetchone()
         return self._episode_dict(row) if row else None
 
+    def episode_by_conv_start(self, conversation_id: str,
+                              start_msg_id: int) -> dict | None:
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM episodes WHERE conversation_id=? AND start_msg_id=?",
+                (conversation_id, start_msg_id)).fetchone()
+        return self._episode_dict(row) if row else None
+
     def oldest_pending_episode(self) -> dict | None:
         """Oldest closed episode with no summary (the summariser/backfill
-        queue head)."""
+        queue head). Episodes of TEMPORARY conversations are skipped
+        (docs/WEBCHAT.md: the worker leaves temporary chats alone)."""
         with self._lock:
             row = self.db.execute(
                 "SELECT * FROM episodes WHERE status='closed' AND title='' "
-                "AND summary='' ORDER BY id LIMIT 1").fetchone()
+                "AND summary='' AND conversation_id NOT IN (SELECT id FROM "
+                "conversations WHERE temporary=1) ORDER BY id LIMIT 1").fetchone()
         return self._episode_dict(row) if row else None
 
     def search_episodes_fts(self, query: str, persona_id: str | None = None,

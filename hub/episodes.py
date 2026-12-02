@@ -184,11 +184,15 @@ def parse_facts_reply(text: str) -> list[str]:
     return out
 
 
-def episode_line(ep: dict) -> str:
-    """One recall line: '2026-11-28 evening: <title> — <summary>'."""
+def episode_line(ep: dict, label: str = "") -> str:
+    """One recall line: '2026-11-28 evening: <title> — <summary>'. An
+    episode from ANOTHER chat carries its label after the time
+    (docs/WEBCHAT.md): '2026-11-28 evening (chat "TIDAL setup"): …'."""
     date = str(ep.get("started_at") or "")[:10]
     part = _day_part(str(ep.get("started_at") or ""))
     when = f"{date} {part}".strip() if date else "earlier"
+    if label:
+        when = f"{when} {label}"
     title = str(ep.get("title") or "").strip()
     summary = str(ep.get("summary") or "").strip()
     head = f"{when}: "

@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from hub import body as body_mod
 from hub import clients as clients_mod
 from hub.server import create_app
-from hub.store import Store
+from hub.store import SCHEMA_VERSION, Store
 from test_hub_brain import FakeHubLLM
 from conftest import system_text
 
@@ -176,7 +176,7 @@ def test_old_v3_db_migrates_with_body_columns(tmp_path):
     p = st2.get_persona("keep")
     assert p["appearance"] == "" and p["embodied"] is True  # defaults per contract
     assert st2.recent_messages("keep", 10)[0]["actions"] == []
-    assert st2.db.execute("PRAGMA user_version").fetchone()[0] == 13  # ... v12 animation kinds, v13 episodes/embeddings
+    assert st2.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION  # ... v12 animation kinds, v13 episodes/embeddings, v14 conversations
     st2.close()
 
 

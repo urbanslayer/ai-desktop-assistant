@@ -181,15 +181,32 @@ def _retry_kwargs(kwargs: dict) -> tuple[dict, bool]:
     return kw2, True
 
 
-def _attempt(client, model, messages, temperature, budget, kwargs, want_tools):
+class TurnCancelled(RuntimeError):
+    """The web chat's client went away (Stop button / closed tab) mid-turn
+    (docs/WEBCHAT.md SSE). Raised between stream chunks by the optional
+    `stream` hook; a RuntimeError so _attempt's plain-retry fallback never
+    swallows it. The partial text lives on the hook (TurnStream)."""
+
+
+def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
+             stream=None):
     """One completion attempt: streaming when the server supports it.
 
     Returns (text, finish_reason, thought, tool_calls). reasoning models keep
     the connection quiet while they think, and stream chunks do not expire
     the read timeout the way one long non-stream body does; tool_calls
-    arrive as per-index deltas and are stitched here."""
+    arrive as per-index deltas and are stitched here.
+
+    `stream` (web chat only, docs/WEBCHAT.md; None for every other caller):
+    a hub.conversations.TurnStream-like hook. attempt_start() runs before
+    the request, on_delta(text) per content chunk, and its `cancelled` flag
+    is checked between chunks -> TurnCancelled."""
+    if stream is not None:
+        if stream.cancelled:
+            raise TurnCancelled("cancelled before the model call")
+        stream.attempt_start()
     try:
-        stream = client.chat.completions.create(
+        stream_resp = client.chat.completions.create(
             model=model, messages=messages, temperature=temperature,
             max_tokens=budget, stream=True, **kwargs,
         )
@@ -197,11 +214,21 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools):
         calls: dict = {}
         finish = None
         thought = False
-        for chunk in stream:
+        for chunk in stream_resp:
+            if stream is not None and stream.cancelled:
+                close = getattr(stream_resp, "close", None)
+                if callable(close):
+                    try:
+                        close()   # stop the server generating for nobody
+                    except Exception:
+                        pass
+                raise TurnCancelled("client went away mid-reply")
             if chunk.choices and chunk.choices[0].delta:
                 delta = chunk.choices[0].delta
                 if delta.content:
                     parts.append(delta.content)
+                    if stream is not None:
+                        stream.on_delta(delta.content)
                 # vLLM/llama.cpp/Ollama put hidden thinking here, not in content
                 if getattr(delta, "reasoning_content", None):
                     thought = True
@@ -238,6 +265,8 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools):
         message = response.choices[0].message
         text = message.content or ""
         thought = bool(getattr(message, "reasoning_content", None))
+        if stream is not None and text:
+            stream.on_delta(text)   # non-streaming server: one big delta
         tool_calls = [{"id": tc.id or f"call_{i}", "name": tc.function.name or "",
                        "arguments": tc.function.arguments or ""}
                       for i, tc in enumerate(message.tool_calls or [])]
@@ -245,7 +274,7 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools):
 
 
 def _run(client, model, messages, temperature, max_tokens,
-         reasoning_effort=None, extra_body=None, tools=None):
+         reasoning_effort=None, extra_body=None, tools=None, stream=None):
     """A completion with the reasoning-model token retry: empty reply +
     finish_reason 'length' -> one retry at double the budget, capped; plus
     the cut-off reply guard: a final answer (no tool calls) that looks like
@@ -261,7 +290,8 @@ def _run(client, model, messages, temperature, max_tokens,
         kwargs["tool_choice"] = "auto"
 
     text, finish, thought, tool_calls = _attempt(
-        client, model, messages, temperature, max_tokens, kwargs, bool(tools))
+        client, model, messages, temperature, max_tokens, kwargs, bool(tools),
+        stream=stream)
     retried = False
     if not text.strip() and not tool_calls and finish == "length":
         retry = min(max_tokens * 2, _MAX_TOKENS_RETRY_CAP)
@@ -269,7 +299,8 @@ def _run(client, model, messages, temperature, max_tokens,
             retried = True
             print(f"[hub-brain] ran out of tokens while thinking; retrying with {retry}")
             text, finish, thought, tool_calls = _attempt(
-                client, model, messages, temperature, retry, kwargs, bool(tools))
+                client, model, messages, temperature, retry, kwargs, bool(tools),
+                stream=stream)
         if not text.strip():
             print(f"[hub-brain] the reply stayed empty after every token went to "
                   f"{'hidden thinking' if thought else 'generation'}: raise llm.max_tokens "
@@ -287,7 +318,7 @@ def _run(client, model, messages, temperature, max_tokens,
                       "this attempt may think")
             r_text, r_finish, r_thought, r_calls = _attempt(
                 client, model, messages, temperature, max_tokens,
-                retry_kwargs, bool(tools))
+                retry_kwargs, bool(tools), stream=stream)
             if r_calls:  # the retry found a tool to call: always the better turn
                 return r_text, r_calls
             r_probe = clean(r_text)
@@ -303,11 +334,12 @@ def _run(client, model, messages, temperature, max_tokens,
 
 
 def _complete(client, model, messages, temperature, max_tokens,
-              reasoning_effort=None, extra_body=None):
+              reasoning_effort=None, extra_body=None, stream=None):
     """Ask the model one plain question; returns the raw text (thinking
     blocks may still be inline — clean() strips them later)."""
     text, _calls = _run(client, model, messages, temperature, max_tokens,
-                        reasoning_effort=reasoning_effort, extra_body=extra_body)
+                        reasoning_effort=reasoning_effort, extra_body=extra_body,
+                        stream=stream)
     return text
 
 
@@ -507,10 +539,11 @@ class Brain:
         )
         return clean(raw)
 
-    def chat(self, settings: dict, messages: list[dict]) -> str:
+    def chat(self, settings: dict, messages: list[dict], stream=None) -> str:
         """One model turn. `settings` is the merged llm settings object; `messages`
         is the full list including the leading system prompt. Raises on any
-        transport/model failure; returns the cleaned reply (never empty)."""
+        transport/model failure; returns the cleaned reply (never empty).
+        `stream`: optional web-chat delta/cancel hook (see _attempt)."""
         base_url = settings.get("base_url") or ""
         if not base_url:
             raise RuntimeError("LLM not configured")
@@ -523,12 +556,13 @@ class Brain:
             int(settings.get("max_tokens", 4096) or 4096),
             reasoning_effort=settings.get("reasoning_effort") or None,
             extra_body=settings.get("extra_body") or None,
+            stream=stream,
         )
         answer = clean(raw)
         return answer or EMPTY_REPLY
 
     def chat_tools(self, settings: dict, messages: list[dict],
-                   tools: list[dict]) -> dict:
+                   tools: list[dict], stream=None) -> dict:
         """One model step WITH function calling. Returns
         {text: <cleaned, may be empty>, tool_calls: [{id,name,arguments}]}.
         Raises ToolsRejected when the server 400s the `tools` parameter
@@ -546,6 +580,7 @@ class Brain:
             reasoning_effort=settings.get("reasoning_effort") or None,
             extra_body=settings.get("extra_body") or None,
             tools=tools,
+            stream=stream,
         )
         return {"text": clean(raw), "tool_calls": tool_calls}
 

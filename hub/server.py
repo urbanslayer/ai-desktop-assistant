@@ -6,6 +6,7 @@ Two ways to run it, same code path:
 
 API contract: docs/DESIGN.md at the repo root; full reference in docs/API.md.
 """
+import asyncio
 import hmac
 import hashlib
 import json
@@ -27,13 +28,15 @@ import threading
 from fastapi import (BackgroundTasks, FastAPI, File, Form, Request,  # noqa: E402
                      UploadFile)
 from fastapi.concurrency import run_in_threadpool  # noqa: E402
-from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
+from fastapi.responses import (FileResponse, JSONResponse, Response,  # noqa: E402
+                               StreamingResponse)
 
 try:  # package import (repo root: `from hub.server import create_app`)
     from . import animations as _animations
     from . import body as _body
     from . import brain as _brain
     from . import clients as _clients
+    from . import conversations as _conv
     from . import dashboard as _dashboard
     from . import emotion as _emotion
     from . import ha_meta as _ha_meta
@@ -75,6 +78,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import body as _body  # type: ignore[no-redef]
     import brain as _brain  # type: ignore[no-redef]
     import clients as _clients  # type: ignore[no-redef]
+    import conversations as _conv  # type: ignore[no-redef]
     import dashboard as _dashboard  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
     import ha_meta as _ha_meta  # type: ignore[no-redef]
@@ -367,7 +371,8 @@ def create_app(data_dir, api_key: str | None = None,
                spotify_defaults: dict | None = None,
                tidal_defaults: dict | None = None,
                homelab_defaults: dict | None = None,
-               motion_service=None) -> FastAPI:
+               motion_service=None,
+               chat_port: int | None = None) -> FastAPI:
     """Build the hub app over `data_dir` (SQLite + avatars live there).
 
     api_key None/empty disables auth. llm_defaults fills any LLM settings
@@ -378,7 +383,10 @@ def create_app(data_dir, api_key: str | None = None,
     RIKO_HA_TOKEN / RIKO_OPS_URL / RIKO_OPS_KEY) offers the built-in
     Home Assistant MCP server while no server named 'homeassistant' is
     saved, and the riko-ops homelab servers (linux/proxmox/opnsense) for
-    its configured+enabled backends (see mcp_servers, hub/homelab.py)."""
+    its configured+enabled backends (see mcp_servers, hub/homelab.py).
+    `chat_port` is the web chat listener's port main() opened (docs/
+    WEBCHAT.md "The second port"), reported by GET /api/health; None = no
+    chat listener."""
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     avatars_dir = data_dir / "avatars"
@@ -431,6 +439,18 @@ def create_app(data_dir, api_key: str | None = None,
             if lock is None:
                 lock = chat_locks[pid] = threading.Lock()
             return lock
+
+    def conv_lock_for(cid: str, pid: str = "") -> threading.Lock:
+        """One turn at a time PER CONVERSATION (docs/WEBCHAT.md "Turn
+        threading"). A Main chat's lock IS its persona lock (main-<pid> is
+        per persona), so the desktop/Show/timer behaviour is unchanged; a
+        web chat gets its own lock and never blocks the Main chat."""
+        if not cid or _conv.is_main(cid):
+            return persona_lock_for(pid or cid[len(_conv.MAIN_PREFIX):])
+        return persona_lock_for("conv:" + cid)
+
+    # conversation_changed {id, op}, debounced per id (docs/WEBCHAT.md)
+    conv_notify = _conv.ChangeNotifier(events.publish, interval_s=1.0)
 
     def bump_state() -> None:
         """Single choke point for state changes: version bump + event."""
@@ -1321,7 +1341,10 @@ def create_app(data_dir, api_key: str | None = None,
     # ── routes ──────────────────────────────────────────────────────────
     @app.get("/api/health")
     def health():
-        return {"ok": True, "version": HUB_VERSION}
+        # chat_port: the web chat listener (docs/WEBCHAT.md "The second
+        # port"); the config page links to http://<its host>:<chat_port>/
+        return {"ok": True, "version": HUB_VERSION,
+                "chat_port": int(chat_port) if chat_port else None}
 
     @app.get("/api/state")
     def get_state():
@@ -1362,6 +1385,8 @@ def create_app(data_dir, api_key: str | None = None,
             appearance=appearance,
             embodied=body["embodied"] if "embodied" in body else True,
         )
+        # docs/WEBCHAT.md: add_persona made its Main conversation
+        conv_notify.changed(_conv.main_id(pid), "created")
         bump_state()
         return JSONResponse(public_persona(persona), status_code=201)
 
@@ -1426,7 +1451,12 @@ def create_app(data_dir, api_key: str | None = None,
         if not remaining:
             return err(409, "cannot delete the last persona")
         was_active = store.active() == persona_id
-        message_ids = store.message_ids(persona_id)
+        # every row the store drops: Main + the web chats on this persona
+        message_ids = store.persona_message_ids(persona_id)
+        doomed_convs = [c["id"] for c in store.list_conversations(limit=100000)
+                        if c["persona"] == persona_id] + [
+            c["id"] for c in store.list_conversations(archived=True, limit=100000)
+            if c["persona"] == persona_id]
         # timers round: open timers die with the persona (docs/TIMERS.md)
         doomed_timers = store.find_open_timers(persona_id)
         fact_ids = store.delete_persona(persona_id)
@@ -1442,6 +1472,8 @@ def create_app(data_dir, api_key: str | None = None,
         # timers round: their open timers died with it too
         for t in doomed_timers:
             _publish_cancelled(t, "persona_deleted")
+        for cid in doomed_convs:
+            conv_notify.changed(cid, "deleted")
         if was_active:
             store.set_active(remaining[0])
         bump_state()
@@ -1684,6 +1716,11 @@ def create_app(data_dir, api_key: str | None = None,
         msg = store.get_message(message_id)
         if not msg:
             return err(404, f"no message {message_id}")
+        # docs/WEBCHAT.md decision 3: a temporary chat never writes memory
+        msg_conv = store.get_conversation(msg.get("conversation_id") or "")
+        if msg_conv and msg_conv.get("temporary"):
+            return err(409, "this message is in a temporary chat, which never "
+                            "writes memory")
         try:
             body = await request.json()
         except Exception:
@@ -1768,12 +1805,17 @@ def create_app(data_dir, api_key: str | None = None,
         events.publish("timer_cancelled", id=row["id"], label=row["label"],
                        persona_id=row["persona_id"], reason=reason)
 
-    def cancel_timers_on_event(persona_id: str, event: str, reason: str) -> list:
+    def cancel_timers_on_event(persona_id: str, event: str, reason: str,
+                               conversation_id: str | None = None) -> list:
         """cancel_on hook: cancel this persona's open timers listening for
         `event` (claimed-but-unfired rows count — the scheduler skips them
-        after it wins the persona lock)."""
+        after it wins the persona lock). Only timers of the conversation
+        the event happened in (default: the persona's Main chat,
+        docs/WEBCHAT.md) — a web chat message never cancels a Main timer."""
+        cid = conversation_id or _conv.main_id(persona_id)
         rows = store.cancel_timer_rows(
-            [t["id"] for t in store.find_open_timers(persona_id, event)])
+            [t["id"] for t in store.find_open_timers(persona_id, event)
+             if timer_conversation(t) == cid])
         for row in rows:
             _publish_cancelled(row, reason)
         if rows:
@@ -1820,7 +1862,9 @@ def create_app(data_dir, api_key: str | None = None,
                          timer: dict | None = None, client_source: str = "",
                          captures: dict | None = None,
                          gate_texts: list[str] | None = None,
-                         gate_record: bool = True) -> tuple[list, list, dict]:
+                         gate_record: bool = True,
+                         hub_only: bool = False,
+                         memory_writes_ok: bool = True) -> tuple[list, list, dict]:
         """The tools ONE turn offers: hub built-ins + memory/animation/timer/
         music/reading packs + online client tools + MCP tools, minus anything
         the permission table says `never` (docs/ROUNDS.md) and minus any MCP
@@ -1835,8 +1879,10 @@ def create_app(data_dir, api_key: str | None = None,
         `gate_texts` is the newest user message + the last user messages the
         pack-relevance match reads (empty = ungated base set, what the
         prewarm sends); `gate_record=False` reads the sticky window without
-        consuming it (prewarm/breakdown). Returns (specs, offered_names,
-        captures)."""
+        consuming it (prewarm/breakdown). Web chat (docs/WEBCHAT.md):
+        `hub_only` drops every client tool (the requester is a browser);
+        `memory_writes_ok=False` (temporary chat) drops remember/forget_fact.
+        Returns (specs, offered_names, captures)."""
         caps = dict(captures or {})
         caps.setdefault("memory_writes", [])
         caps.setdefault("anim_capture", {})
@@ -1895,9 +1941,13 @@ def create_app(data_dir, api_key: str | None = None,
             hub_local = [s for s in hub_specs
                          if permission_for(s.name, "hub", s.risk,
                                            permissions) != "never"]
-            client_local = [s for s in clients_hub.online_tool_specs(client_source)
-                            if permission_for(s.name, "client", s.risk,
-                                              permissions) != "never"]
+            if not memory_writes_ok:
+                hub_local = [s for s in hub_local
+                             if s.name not in _conv.MEMORY_WRITE_TOOLS]
+            client_local = [] if hub_only else [
+                s for s in clients_hub.online_tool_specs(client_source)
+                if permission_for(s.name, "client", s.risk,
+                                  permissions) != "never"]
             # MCP tools (R2-M): mcp_<server>__<tool>, the manager's
             # per-server tool_permissions override beats the map, the
             # per-server default_permission beats the risk fallback.
@@ -2055,12 +2105,33 @@ def create_app(data_dir, api_key: str | None = None,
             parts.append(("location", _weather.location_prompt(turn_loc)))
         return parts
 
+    def timer_conversation(timer: dict) -> str:
+        """The conversation a timer fires into: the web chat it was set in
+        (captured.conversation_id, docs/WEBCHAT.md), else its persona's
+        Main chat."""
+        cid = str(((timer.get("captured") or {}).get("conversation_id")) or "")
+        return cid or _conv.main_id(timer["persona_id"])
+
+    def timer_lock_for(timer: dict) -> threading.Lock:
+        return conv_lock_for(timer_conversation(timer), timer["persona_id"])
+
     def fire_timer_turn(timer: dict) -> dict:
         """Scheduler callback: run the timer prompt as a normal chat turn
         (emotion, actions, speech, audio, memory and tools all apply), under
-        the persona lock the scheduler already holds."""
-        kind, *rest = run_chat_turn(timer["persona_id"], timer["prompt"],
-                                    "timer", True, False, timer=timer)
+        the conversation lock the scheduler already holds (timer_lock_for:
+        the persona lock for Main-chat timers). A timer set inside a web
+        chat fires into THAT chat, with the chat's current persona."""
+        cid = timer_conversation(timer)
+        conv = None
+        pid = timer["persona_id"]
+        if not _conv.is_main(cid):
+            conv = store.get_conversation(cid)
+            if conv is None:   # the chat was deleted: nowhere to fire into
+                raise TimerPermanent(f"conversation '{cid}' is gone")
+            pid = conv["persona"]
+        kind, *rest = run_chat_turn(pid, timer["prompt"],
+                                    "timer", True, False, timer=timer,
+                                    conv=conv)
         if kind == "err":
             code, detail = rest
             if code == 404:  # persona vanished — retrying cannot help
@@ -2073,7 +2144,8 @@ def create_app(data_dir, api_key: str | None = None,
 
     def run_chat_turn(pid: str, text: str, source: str, speak: bool,
                       voice_flag: bool, timer: dict | None = None,
-                      speak_client: bool = False):
+                      speak_client: bool = False, conv: dict | None = None,
+                      stream=None):
         """One normal chat turn for persona `pid` — the shared body of
         POST /api/chat and of fired timers (docs/TIMERS.md: same path, so a
         timer turn gets emotion, actions, speech, audio_url, memory and
@@ -2085,10 +2157,25 @@ def create_app(data_dir, api_key: str | None = None,
         then DEFERS its start to after her speech
         (docs/SOLOIST.md 'Music starts after her announcement').
         Returns ("ok", data) | ("err", code, detail).
+
+        Web chat (docs/WEBCHAT.md, round WC1): `conv` is the conversation
+        the turn runs in (None = the persona's Main chat — every pre-WC1
+        caller). Its history, episode window, stored rows and turn events
+        are scoped to it; a non-Main chat or a `webchat` source gets hub
+        tools only (no client tools, no body block); a temporary chat gets
+        no memory write tools. `stream` is the SSE hook
+        (hub.conversations.TurnStream): token deltas, tool events, and the
+        client-disconnect cancel that stores the partial reply + marker.
         """
         persona = store.get_persona(pid)
         if not persona:
             return ("err", 404, f"no persona '{pid}'")
+        cid = (conv or {}).get("id") or _conv.main_id(pid)
+        conv_main = _conv.is_main(cid)
+        conv_temporary = bool((conv or {}).get("temporary"))
+        # the requester is a browser (or a timer firing into a web chat):
+        # hub tools only, never a desktop/Show client tool or body block
+        hub_only = (str(source or "") == _conv.SOURCE_WEBCHAT) or not conv_main
         captured = (timer or {}).get("captured") or {}
         settings = captured.get("settings") or llm_settings()
         if not settings.get("base_url"):
@@ -2098,7 +2185,7 @@ def create_app(data_dir, api_key: str | None = None,
         # 2026-11-30: warm finished 15:51:08, the turn that started
         # 15:51:01 paid cached_tokens=0, ttft 26.8s). Wait it out (bounded)
         # so the turn leads with the prefix the warm just built.
-        await_prewarm(pid)
+        await_prewarm(pid if conv_main else "conv:" + cid)
 
         # docs/TIMERS.md "Reviewer additions": per-turn creation trace (the
         # asked-for fallback must tell "the model set one" from "she only
@@ -2135,6 +2222,9 @@ def create_app(data_dir, api_key: str | None = None,
         turn_tool_ids: list = []
         timer_capture: dict = {"settings": settings, "memory": mem_cfg,
                                "tool_ids": []}
+        if not conv_main:
+            # a timer set in a web chat fires back into it (docs/WEBCHAT.md)
+            timer_capture["conversation_id"] = cid
         # create_animation drops its preview play action here (server adds
         # it to the reply's actions — docs/SELF_ANIMATION.md)
         anim_capture: dict = {}
@@ -2143,7 +2233,7 @@ def create_app(data_dir, api_key: str | None = None,
         # user messages (hub/tool_gate.py), and the pre-select below needs
         # the previous user message anyway.
         max_history = int(settings.get("max_history") or 40)
-        history = store.recent_messages(pid, max_history)
+        history = store.recent_messages(pid, max_history, conversation_id=cid)
         gate_texts: list[str] = []
         if timer is None:
             gate_texts.append(str(text or ""))
@@ -2159,7 +2249,8 @@ def create_app(data_dir, api_key: str | None = None,
                       "anim_capture": anim_capture,
                       "timer_capture": timer_capture,
                       "turn_timers_api": turn_timers_api},
-            gate_texts=gate_texts, gate_record=timer is None)
+            gate_texts=gate_texts, gate_record=timer is None,
+            hub_only=hub_only, memory_writes_ok=not conv_temporary)
         turn_tool_ids.extend(offered_names)
         # HA1-PREWARM: the device-scoped client tool names — excluded from
         # the stable tools_rules block, enumerated in the volatile block
@@ -2190,7 +2281,8 @@ def create_app(data_dir, api_key: str | None = None,
         # docs/BODY.md: the body block only when an embodied client is online
         # AND the persona is embodied; the appearance line always (text-only
         # chats can describe her too) — that one is stable, see above.
-        body_actions = clients_hub.body_actions()
+        # web chat: the browser has no body (docs/WEBCHAT.md "Client tools")
+        body_actions = [] if hub_only else clients_hub.body_actions()
         # Custom animations on the model the clients are wearing
         # (docs/SELF_ANIMATION.md): [act:<name>] tags resolve against every
         # playable name (kept + draft — a draft only plays when asked), in
@@ -2656,7 +2748,8 @@ def create_app(data_dir, api_key: str | None = None,
             store, embed_holder, persona_id=pid, text=text,
             mem_cfg=mem_cfg, max_history=max_history, history=history,
             auto_remember=bool(mem_cfg.get("auto_remember", True)),
-            tools_offered=any(s.name == "remember" for s in specs))
+            tools_offered=any(s.name == "remember" for s in specs),
+            conversation_id=cid)
         if turn_mem["recall_block"]:
             volatile.append(turn_mem["recall_block"])
         messages = ([{"role": "system", "content": "\n\n".join(stable)}]
@@ -2686,7 +2779,20 @@ def create_app(data_dir, api_key: str | None = None,
                      if (prev_failed is not None and timer is None
                          and ws_ask is None) else None)
 
-        events.publish("turn_started", persona=pid, source=source)
+        events.publish("turn_started", persona=pid, source=source,
+                       conversation_id=cid)
+        # streamed web-chat turn: the user row is stored NOW so `start` can
+        # carry its id (docs/WEBCHAT.md SSE); history was read above, so
+        # the prompt never sees it twice. Non-stream turns keep storing it
+        # with the reply, exactly as before.
+        timer_id = timer["id"] if timer else None
+        early_user_id = None
+        if stream is not None:
+            early_user_id = store.add_message(
+                pid, "user", text, source, voice=voice_flag, timer_id=timer_id,
+                conversation_id=cid)
+            stream.start(user_message_id=early_user_id, conversation_id=cid,
+                         persona=pid)
         # docs/SOLOIST.md "Music starts after her announcement": a reply
         # the requester says it will speak itself (`speak_client`) — or a
         # FIRED timer's reply with an embodied desktop client online (it
@@ -2694,7 +2800,7 @@ def create_app(data_dir, api_key: str | None = None,
         # DEFER its start to after her speech. A persona whose voice mode
         # is off is never spoken: music starts immediately, as before.
         defer_speech = bool(speak_client) or (
-            timer is not None and _spotify_desktop_online())
+            timer is not None and conv_main and _spotify_desktop_online())
         if defer_speech and (persona.get("voice") or {}).get("mode") == "off":
             defer_speech = False
         ctx = {"persona": pid, "events": events, "log": store.log_tool,
@@ -2712,6 +2818,8 @@ def create_app(data_dir, api_key: str | None = None,
                "gated_out": set(turn_caps.get("gated_out") or ()),
                "deadline": time.monotonic()
                            + float(tools_cfg.get("max_seconds") or 120)}
+        if stream is not None:
+            ctx["stream"] = stream   # SSE deltas/tool events/cancel (WC1)
         # retry-after-failure replay (docs/API.md "Retry-after-failure
         # replay"): re-run the previous turn's failed call with its stored
         # args (logged like the workspace repeat: auto / hub pre-act) and
@@ -2821,12 +2929,24 @@ def create_app(data_dir, api_key: str | None = None,
                                             error=r_error)}]
                 log.info("[turn] retry-after-failure persona=%s tool=%s "
                          "ok=%s ms=%d", pid, r_spec.name, not r_error, ms)
+        stopped = False
         try:
             # round M2: the memory worker pauses while this turn's LLM
             # calls run (docs/CONVERSATION_MEMORY.md politeness rule)
             with llm_busy():
                 out = run_turn(brain, settings, tools_cfg, specs, messages, ctx)
+        except _brain.TurnCancelled:
+            # the web chat's client went away (docs/WEBCHAT.md SSE): keep
+            # what was generated, marked, and run nothing further
+            stopped = True
+            out = {"text": (stream.partial_text().rstrip() if stream is not None
+                            else "") + _conv.STOPPED_MARKER,
+                   "tools_used": list(ctx.get("tools_used") or []),
+                   "steps": 0, "tools_rejected": False}
         except Exception as e:
+            if early_user_id is not None:
+                # a failed streamed turn leaves no dangling user row
+                store.delete_messages([early_user_id])
             return ("err", 502, f"{type(e).__name__}: {e}")
 
         # promised-action guard (docs/API.md "Promised-action guard"): the
@@ -2842,7 +2962,9 @@ def create_app(data_dir, api_key: str | None = None,
         # prompt, and the deterministic timer fallback already covers it).
         guard_nudge = ""
         guard_why = ""
-        if (not out["tools_used"] and not ws_used and not state_used
+        if stopped:
+            pass   # a stopped reply is stored as-is: no guard retries
+        elif (not out["tools_used"] and not ws_used and not state_used
                 and not reading_used and not retry_used and offered_names
                 and not out.get("tools_rejected")):
             if _intents.promises_action(out["text"]):
@@ -2918,7 +3040,7 @@ def create_app(data_dir, api_key: str | None = None,
         # generated VRMA clip (or its preview/playback) really turns. Runs
         # even when tools were used this turn — the live bug WAS a
         # create_animation call plus a twirl narration.
-        if (not guard_nudge and timer is None and offered_names
+        if (not guard_nudge and not stopped and timer is None and offered_names
                 and persona.get("embodied", True) and body_actions
                 and (custom_playable or "create_animation" in offered_names
                      or "generate_animation" in offered_names)
@@ -2943,7 +3065,8 @@ def create_app(data_dir, api_key: str | None = None,
         # (desktop tool, or the hub's fresh bookmark) says otherwise — the
         # live "It's reading right now." over a finished bookmark. Same
         # retry machinery, runs even though the status read rode the turn.
-        if (not guard_nudge and timer is None and rd_status_ask is not None
+        if (not guard_nudge and not stopped and timer is None
+                and rd_status_ask is not None
                 and reading_truth not in (None, "reading")
                 and not any(
                     str(t.get("tool") or "").lower().endswith(
@@ -2959,15 +3082,25 @@ def create_app(data_dir, api_key: str | None = None,
             retry_msgs = messages + [
                 {"role": "assistant", "content": out["text"]},
                 {"role": "system", "content": guard_nudge}]
+            if stream is not None:
+                stream.reset("")   # the page drops the bubble (`replace`)
             try:
                 with llm_busy():
                     retry_out = run_turn(brain, settings, tools_cfg, specs,
                                          retry_msgs, ctx)
+            except _brain.TurnCancelled:
+                stopped = True
+                retry_out = {"text": (stream.partial_text().rstrip()
+                                      if stream is not None else "")
+                             + _conv.STOPPED_MARKER,
+                             "tools_used": out["tools_used"]}
             except Exception as e:
                 log.info("[turn] nudge retry failed persona=%s: %s", pid, e)
                 retry_out = None
             if retry_out and str(retry_out.get("text") or "").strip():
                 out = retry_out
+            elif stream is not None:
+                stream.reset(out["text"])   # retry gave nothing: original back
 
         # the emotion tag never reaches the stored reply or the TTS
         emotion, answer = _emotion.parse_emotion(out["text"])
@@ -3034,7 +3167,7 @@ def create_app(data_dir, api_key: str | None = None,
         # `timer` tool was not offered this turn (tools off / permission
         # never — the hub never schedules behind her back). The reply text
         # may already state the time; no text rewrite.
-        if (asked_timer and timer is None and not turn_created
+        if (asked_timer and timer is None and not turn_created and not stopped
                 and "timer" in offered_names
                 and not _timers.reply_refuses(answer)):
             try:
@@ -3051,9 +3184,12 @@ def create_app(data_dir, api_key: str | None = None,
                        "asked": bool((r.get("captured") or {}).get("asked"))}
                       for r in turn_created]
 
-        timer_id = timer["id"] if timer else None
-        user_id = store.add_message(pid, "user", text, source, voice=voice_flag,
-                                    timer_id=timer_id)
+        if early_user_id is not None:
+            user_id = early_user_id
+        else:
+            user_id = store.add_message(pid, "user", text, source,
+                                        voice=voice_flag, timer_id=timer_id,
+                                        conversation_id=cid)
         # the spoken text is the cleaned reply (hub/speech.py): audio and any
         # client-side TTS use it, the bubble keeps all of it.
         spoken = _speech.speech_text(answer)
@@ -3068,7 +3204,15 @@ def create_app(data_dir, api_key: str | None = None,
                                          emotion=emotion, tools=tools_used,
                                          actions=actions, speech=spoken,
                                          memory_writes=memory_writes,
-                                         timer_id=timer_id)
+                                         timer_id=timer_id,
+                                         conversation_id=cid)
+        # quick title (docs/WEBCHAT.md "Auto titles"): an untitled web chat
+        # takes its first user message's first 48 chars; title_source stays
+        # '' so the WC3 LLM title may still replace it
+        if conv is not None and not conv_main and not conv.get("title") \
+                and not conv.get("title_source"):
+            store.update_conversation(cid, title=_conv.quick_title(text))
+        conv_notify.changed(cid, "message")
         bump_state()
         # The chat never waits for audio: audio_url points at the audio route,
         # which synthesises lazily (and caches on disk).
@@ -3086,13 +3230,21 @@ def create_app(data_dir, api_key: str | None = None,
             music_after_speech = spotify_hub.finalize_deferred_play(
                 ctx["deferred"])
         finish = {"persona": pid, "message_id": assistant_id,
-                  "emotion": emotion, "actions": actions}
+                  "emotion": emotion, "actions": actions,
+                  "conversation_id": cid}
+        if hub_only:
+            finish["source"] = (_conv.SOURCE_WEBCHAT if not timer
+                                else str(source or ""))
         if music_after_speech:
             finish["music_after_speech"] = music_after_speech
         if timer:
             # docs/TIMERS.md: a fired timer's turn_finished carries the FULL
-            # speak payload so clients can play it without another round-trip
-            finish.update(origin="timer", persona_id=pid,
+            # speak payload so clients can play it without another round-trip.
+            # docs/WEBCHAT.md: a timer firing into a WEB chat says
+            # origin 'timer_webchat' — the desktop and the Show only speak
+            # origin == 'timer', so it never talks out loud there.
+            finish.update(origin="timer" if conv_main else "timer_webchat",
+                          persona_id=pid,
                           timer={"id": timer["id"], "label": timer["label"]},
                           reply=answer, speech=spoken, audio_url=audio_url)
         events.publish("turn_finished", **finish)
@@ -3103,7 +3255,10 @@ def create_app(data_dir, api_key: str | None = None,
                 "timers_set": timers_set,
                 "message_ids": [user_id, assistant_id],
                 "state_version": store.version(),
-                "audio_url": audio_url}
+                "audio_url": audio_url,
+                "conversation_id": cid}
+        if stopped:
+            data["stopped"] = True
         if music_after_speech:
             data["music_after_speech"] = music_after_speech
         if timer:
@@ -3123,7 +3278,8 @@ def create_app(data_dir, api_key: str | None = None,
     # persona id -> monotonic ts of its last accepted warm (the debounce),
     # plus the set of personas with a warm request currently in flight.
 
-    def build_prefix_payload(pid: str, client_source: str = ""):
+    def build_prefix_payload(pid: str, client_source: str = "",
+                             conv: dict | None = None):
         """(messages, tools, offered_names, gate_report) — the EXACT stable
         prefix a real turn from `client_source` will lead with (same
         build_turn_specs + build_stable_system code path, same history
@@ -3134,7 +3290,13 @@ def create_app(data_dir, api_key: str | None = None,
         gating"). POST /api/chat/prewarm sends this with max_tokens=1 so
         the LLM server caches the prefix before the owner's next real
         message (docs/API.md "Chat prewarm"). None when chat is
-        disabled — a warm-up never errors a persona that cannot talk."""
+        disabled — a warm-up never errors a persona that cannot talk.
+        `conv` (docs/WEBCHAT.md prewarm): warm a web chat's NEXT turn — its
+        own window, hub tools only, no memory write tools when temporary —
+        exactly what run_chat_turn will send there."""
+        cid = (conv or {}).get("id") or _conv.main_id(pid)
+        hub_only = (str(client_source or "") == _conv.SOURCE_WEBCHAT
+                    or not _conv.is_main(cid))
         persona = store.get_persona(pid)
         if persona is None:
             return None
@@ -3147,7 +3309,8 @@ def create_app(data_dir, api_key: str | None = None,
         _specs, offered_names, _caps = build_turn_specs(
             pid, tools_settings(), memory_settings(),
             client_source=client_source,
-            gate_texts=[], gate_record=False)
+            gate_texts=[], gate_record=False, hub_only=hub_only,
+            memory_writes_ok=not (conv or {}).get("temporary"))
         # gating on a warm-up (docs/API.md "Tool-pack gating"): no user
         # text and no sticky bookkeeping, so the payload is the UNGATED
         # BASE set on a cold conversation; after a turn that matched a
@@ -3167,7 +3330,7 @@ def create_app(data_dir, api_key: str | None = None,
             if pblock:
                 stable.append(pblock)
         max_history = int(llm_settings().get("max_history") or 40)
-        history = store.recent_messages(pid, max_history)
+        history = store.recent_messages(pid, max_history, conversation_id=cid)
         # round M2: the real turn leads with the MEMORY WINDOW (rolling
         # summary + min(memory.recent_messages, llm.max_history) messages),
         # not the raw max_history slice — prewarm must send the same bytes
@@ -3176,7 +3339,8 @@ def create_app(data_dir, api_key: str | None = None,
             store, embed_holder, persona_id=pid, text="",
             mem_cfg=mem_cfg, max_history=max_history, history=history,
             auto_remember=bool(mem_cfg.get("auto_remember", True)),
-            tools_offered=tools_on, include_recall=False)
+            tools_offered=tools_on, include_recall=False,
+            conversation_id=cid)
         messages = ([{"role": "system", "content": "\n\n".join(stable)}]
                     + [{"role": m["role"], "content": m["content"]}
                        for m in turn_mem["window_messages"]]
@@ -3187,28 +3351,33 @@ def create_app(data_dir, api_key: str | None = None,
         return messages, tools, offered_names, gate_report
 
     def prewarm_persona(pid: str, source: str = "",
-                        reason: str = "manual") -> dict:
+                        reason: str = "manual", conv: dict | None = None) -> dict:
         """One cache-warm request for `pid`: debounced per persona, skipped
         while a real turn holds the persona lock (a warm-up must never
         delay an answer), never stored in history, never spoken. Logged
-        with its token/cache numbers so the effect is measurable."""
+        with its token/cache numbers so the effect is measurable. A web
+        chat (`conv`, docs/WEBCHAT.md) is debounced/locked per
+        conversation instead."""
         now = time.monotonic()
+        cid = (conv or {}).get("id") or _conv.main_id(pid)
+        # Main chats keep the historical per-persona key
+        key = pid if _conv.is_main(cid) else "conv:" + cid
         with prewarm_lock:
-            last = prewarm_state["last_started"].get(pid, 0.0)
-            if (pid in prewarm_state["inflight"]
+            last = prewarm_state["last_started"].get(key, 0.0)
+            if (key in prewarm_state["inflight"]
                     or (now - last) < PREWARM_DEBOUNCE_S):
                 print(f"[prewarm] persona={pid} reason={reason} skipped: "
                       f"debounced ({round(now - last, 1)}s ago)", flush=True)
                 return {"status": "skipped", "reason": "debounced",
                         "seconds_since_last": round(now - last, 1)}
-            if persona_lock_for(pid).locked():
+            if conv_lock_for(cid, pid).locked():
                 print(f"[prewarm] persona={pid} reason={reason} skipped: "
                       f"chat-in-flight", flush=True)
                 return {"status": "skipped", "reason": "chat-in-flight"}
-            prewarm_state["inflight"].add(pid)
-            prewarm_state["last_started"][pid] = now
+            prewarm_state["inflight"].add(key)
+            prewarm_state["last_started"][key] = now
         try:
-            built = build_prefix_payload(pid, source)
+            built = build_prefix_payload(pid, source, conv=conv)
             if built is None:
                 print(f"[prewarm] persona={pid} reason={reason} skipped: "
                       f"chat disabled or persona gone", flush=True)
@@ -3241,7 +3410,7 @@ def create_app(data_dir, api_key: str | None = None,
                     "cached_tokens": res.get("cached_tokens")}
         finally:
             with prewarm_lock:
-                prewarm_state["inflight"].discard(pid)
+                prewarm_state["inflight"].discard(key)
 
     def await_prewarm(pid: str) -> float:
         """Block while persona `pid` has a prewarm in flight, up to
@@ -3289,19 +3458,33 @@ def create_app(data_dir, api_key: str | None = None,
             return err(400, "invalid JSON body")
         if not isinstance(body, dict):
             return err(400, "body must be a JSON object")
-        persona_id = str(body.get("persona") or "").strip()
-        if not persona_id:
-            persona_id = str(store.active() or "").strip()
+        # docs/WEBCHAT.md: optional conversation_id — warm THAT chat (its
+        # persona, its window); the web chat fires it on composer focus
+        conv = None
+        conv_id = str(body.get("conversation_id") or "").strip()
+        if conv_id:
+            conv = store.get_conversation(conv_id)
+            if conv is None:
+                return err(404, "conversation not found")
+            persona_id = conv["persona"]
+        else:
+            persona_id = str(body.get("persona") or "").strip()
+            if not persona_id:
+                persona_id = str(store.active() or "").strip()
         if not persona_id or store.get_persona(persona_id) is None:
             return err(404, "persona not found")
         source = str(body.get("source") or "")[:64]
+        if conv is not None and not source:
+            source = _conv.SOURCE_WEBCHAT
         reason = str(body.get("reason") or "manual")[:32]
         threading.Thread(target=prewarm_persona,
                          args=(persona_id, source, reason),
+                         kwargs={"conv": conv},
                          daemon=True).start()
-        return JSONResponse(status_code=202,
-                            content={"status": "accepted",
-                                     "persona": persona_id})
+        content = {"status": "accepted", "persona": persona_id}
+        if conv is not None:
+            content["conversation_id"] = conv["id"]
+        return JSONResponse(status_code=202, content=content)
 
     @app.get("/api/prompt/breakdown")
     def get_prompt_breakdown(persona: str = "", source: str = "",
@@ -3473,9 +3656,25 @@ def create_app(data_dir, api_key: str | None = None,
         # carries music_after_speech for the client to claim after speech.
         speak_client = body.get("speak_client") is True
         norm = normalize_switch_text(text)
+        # docs/WEBCHAT.md: optional conversation_id. Absent -> the active
+        # (or `persona`) persona's Main chat, exactly as before. A web chat
+        # runs with ITS persona (a `persona` override is a 422 — switch with
+        # PATCH); the persona-switch phrase only acts in Main chats.
+        conv_id = str(body.get("conversation_id") or "").strip()
+        conv = None
+        if conv_id:
+            conv = store.get_conversation(conv_id)
+            if conv is None:
+                return err(404, f"no conversation '{conv_id}'")
+            if override and override != conv["persona"]:
+                return err(422, "persona cannot be overridden for a "
+                                "conversation; switch its persona with PATCH "
+                                "/api/conversations/{id}")
+            override = conv["persona"]
 
         def turn():  # blocking section: store + LLM, one turn per persona at a time
-            target = match_switch(norm)
+            target = match_switch(norm) if (conv is None or _conv.is_main(conv)) \
+                else None
             if target:  # switch: activate, greet, store nothing
                 # the switch line is an owner message in the chat it was
                 # typed into — cancel_on chat.user_message timers honour it
@@ -3517,13 +3716,285 @@ def create_app(data_dir, api_key: str | None = None,
             # chat cancels their timers that asked to die on chat.user_message
             # (inside the lock, so it also catches timers claimed but not yet
             # run; a FIRED timer's own turn never runs this hook)
-            with persona_lock_for(pid):
-                cancel_timers_on_event(pid, "chat.user_message", "user_message")
+            cid = conv["id"] if conv else _conv.main_id(pid)
+            with conv_lock_for(cid, pid):
+                cancel_timers_on_event(pid, "chat.user_message", "user_message",
+                                       conversation_id=cid)
                 return run_chat_turn(pid, text, source, speak, voice,
-                                     speak_client=speak_client)
+                                     speak_client=speak_client,
+                                     conv=conv if conv and not _conv.is_main(conv)
+                                     else None)
 
         kind, *rest = await run_in_threadpool(turn)
         return rest[0] if kind == "ok" else err(rest[0], rest[1])
+
+
+    # ── conversations (docs/WEBCHAT.md WC1, docs/API.md "Conversations") ──
+    # Main chats ('main-<pid>', one per persona) are what the desktop/Show
+    # talk in; web chats ('c_…') are the chat page's sessions. The SSE turn
+    # route streams through the SAME run_chat_turn as /api/chat.
+    app.state.conversation_streams = {}   # cid -> live TurnStream (tests/ops)
+    app.state.conv_notify = conv_notify
+    app.state.sse_ping_s = _conv.HEARTBEAT_S
+
+    def _bool_param(raw, default=False):
+        if raw is None or str(raw).strip() == "":
+            return default
+        return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+    @app.get("/api/conversations")
+    def get_conversations(request: Request):
+        q = request.query_params
+        try:
+            limit = min(500, max(1, int(q.get("limit") or 50)))
+        except ValueError:
+            return err(400, "limit must be an integer")
+        archived = _bool_param(q.get("archived"))
+        before = str(q.get("before") or "").strip()
+        return {"conversations": store.list_conversations(
+            archived=archived, limit=limit, before=before)}
+
+    @app.post("/api/conversations", status_code=201)
+    async def post_conversation(request: Request):
+        try:
+            raw = await request.body()
+            body = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object")
+        pid = str(body.get("persona") or "").strip() or store.active()
+        if not store.persona_exists(pid):
+            return err(404, f"no persona '{pid}'")
+        title = " ".join(str(body.get("title") or "").split())[:200]
+        cid = _conv.new_chat_id()
+        while store.get_conversation(cid) is not None:   # astronomically rare
+            cid = _conv.new_chat_id()
+        conv = store.create_conversation(
+            cid, pid, "chat", title=title,
+            title_source="owner" if title else "",
+            temporary=bool(body.get("temporary")))
+        conv_notify.changed(cid, "created")
+        return JSONResponse(conv, status_code=201)
+
+    @app.get("/api/conversations/{conversation_id}")
+    def get_conversation(conversation_id: str):
+        conv = store.get_conversation(conversation_id)
+        return conv if conv else err(404, f"no conversation '{conversation_id}'")
+
+    @app.patch("/api/conversations/{conversation_id}")
+    async def patch_conversation(conversation_id: str, request: Request):
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            return err(404, f"no conversation '{conversation_id}'")
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object")
+        fields: dict = {}
+        if "title" in body:
+            title = " ".join(str(body.get("title") or "").split())[:200]
+            if not title:
+                return err(422, "title must not be empty")
+            fields.update(title=title, title_source="owner")
+        if "persona" in body:
+            pid = str(body.get("persona") or "").strip()
+            if conv["kind"] == "main" and pid != conv["persona"]:
+                # a Main chat IS its persona's (docs/WEBCHAT.md decision 2)
+                return err(409, "a Main chat cannot switch persona; open "
+                                "the other persona's Main chat instead")
+            if not store.persona_exists(pid):
+                return err(422, f"no persona '{pid}'")
+            fields["persona"] = pid
+        if "temporary" in body:
+            if conv["kind"] == "main" and body.get("temporary"):
+                return err(409, "a Main chat cannot be temporary")
+            fields["temporary"] = bool(body.get("temporary"))
+        for key in ("archived", "pinned"):
+            if key in body:
+                fields[key] = bool(body.get(key))
+        updated = store.update_conversation(conversation_id, **fields)
+        if fields:
+            conv_notify.changed(conversation_id, "updated")
+        return updated
+
+    @app.delete("/api/conversations/{conversation_id}", status_code=204)
+    def delete_conversation(conversation_id: str):
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            return err(404, f"no conversation '{conversation_id}'")
+        if conv["kind"] == "main":
+            return err(409, "a Main chat cannot be deleted; clear it with "
+                            "DELETE /api/history?persona=")
+        # its open timers can never fire into it again
+        doomed = [t["id"] for t in store.find_open_timers(conv["persona"])
+                  if timer_conversation(t) == conversation_id]
+        for row in store.cancel_timer_rows(doomed):
+            _publish_cancelled(row, "conversation_deleted")
+        gone = store.delete_conversation(conversation_id)
+        if gone:
+            mids, eids = gone
+            delete_message_audio(mids)
+            for eid in eids:
+                events.publish("episode_changed", id=eid, op="deleted")
+        conv_notify.changed(conversation_id, "deleted")
+        bump_state()
+        return Response(status_code=204)
+
+    @app.get("/api/conversations/{conversation_id}/messages")
+    def get_conversation_messages(conversation_id: str, request: Request):
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            return err(404, f"no conversation '{conversation_id}'")
+        try:
+            after = max(0, int(request.query_params.get("after") or 0))
+            before = int(request.query_params.get("before") or 0)
+            limit = min(500, max(1, int(request.query_params.get("limit") or 50)))
+        except ValueError:
+            return err(400, "after, before and limit must be integers")
+        if before > 0:
+            messages = store.messages_before(conv["persona"], before, limit,
+                                             conversation_id=conversation_id)
+        else:
+            messages = store.messages_after(conv["persona"], after, limit,
+                                            conversation_id=conversation_id)
+        for m in messages:   # same speech fill as GET /api/history
+            if m["role"] == "assistant" and not m["speech"]:
+                m["speech"] = _speech.speech_text(m["content"])
+        return {"messages": messages, "conversation": conv}
+
+    @app.delete("/api/conversations/{conversation_id}/messages/{message_id}",
+                status_code=204)
+    def delete_conversation_message(conversation_id: str, message_id: int):
+        msg = store.get_message(message_id)
+        if not msg or msg.get("conversation_id") != conversation_id:
+            return err(404, f"no message {message_id} in '{conversation_id}'")
+        delete_message_audio([message_id])
+        store.delete_messages([message_id])
+        events.publish("history_changed", persona=msg["persona"],
+                       ids=[message_id], op="deleted",
+                       conversation_id=conversation_id)
+        conv_notify.changed(conversation_id, "message")
+        bump_state()
+        return Response(status_code=204)
+
+    @app.post("/api/conversations/{conversation_id}/chat")
+    async def post_conversation_chat(conversation_id: str, request: Request):
+        """One web-chat turn as an SSE stream (docs/WEBCHAT.md, docs/API.md
+        "Conversations"): start / delta / tool / replace / done | error,
+        `: ping` while quiet. A client disconnect cancels the turn between
+        deltas; the partial reply is stored with ' …(stopped)'."""
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(400, "body must be a JSON object")
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return err(422, "text is required")
+        if body.get("attachments"):
+            return err(422, "attachments are not supported by this hub yet")
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            return err(404, f"no conversation '{conversation_id}'")
+        if not store.persona_exists(conv["persona"]):
+            return err(404, f"no persona '{conv['persona']}'")
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def emit(event, data):
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, (event, data))
+            except RuntimeError:   # loop gone (hub shutting down)
+                pass
+
+        stream = _conv.TurnStream(emit)
+        streams = app.state.conversation_streams
+
+        def work():
+            res = ("err", 500, "turn did not run")
+            try:
+                pid = conv["persona"]
+                with conv_lock_for(conversation_id, pid):
+                    if stream.cancelled:   # the page left while we queued
+                        res = ("err", 499, "client went away before the turn")
+                        return
+                    cur = store.get_conversation(conversation_id)
+                    if cur is None:
+                        res = ("err", 404, "conversation was deleted")
+                        return
+                    pid = cur["persona"]
+                    streams[conversation_id] = stream
+                    try:
+                        cancel_timers_on_event(pid, "chat.user_message",
+                                               "user_message",
+                                               conversation_id=conversation_id)
+                        res = run_chat_turn(
+                            pid, text, _conv.SOURCE_WEBCHAT, False, False,
+                            conv=cur, stream=stream)
+                    finally:
+                        if streams.get(conversation_id) is stream:
+                            streams.pop(conversation_id, None)
+            except Exception as e:   # never leave the page hanging
+                log.exception("[webchat] turn failed conversation=%s",
+                              conversation_id)
+                res = ("err", 500, f"{type(e).__name__}: {e}")
+            finally:
+                if res[0] == "ok":
+                    data = res[1]
+                    mids = data.get("message_ids") or []
+                    emit("done", {
+                        "reply": data["reply"], "speech": data["speech"],
+                        "emotion": data["emotion"], "message_ids": mids,
+                        "assistant_message_id": mids[-1] if mids else None,
+                        "tools_used": data["tools_used"],
+                        "conversation_id": conversation_id,
+                        "persona": data["persona"],
+                        **({"stopped": True} if data.get("stopped") else {})})
+                else:
+                    emit("error", {"error": str(res[2]), "code": int(res[1])})
+                emit(None, None)
+
+        threading.Thread(target=work, name=f"webchat-{conversation_id}",
+                         daemon=True).start()
+
+        async def watch_disconnect():
+            # the request body is already read, so the next ASGI message is
+            # http.disconnect — the Stop button / a closed tab
+            try:
+                while True:
+                    msg = await request.receive()
+                    if msg.get("type") == "http.disconnect":
+                        stream.cancel()
+                        return
+            except Exception:
+                stream.cancel()
+
+        async def frames():
+            watcher = asyncio.create_task(watch_disconnect())
+            ping = float(app.state.sse_ping_s or _conv.HEARTBEAT_S)
+            try:
+                while True:
+                    try:
+                        event, data = await asyncio.wait_for(queue.get(), ping)
+                    except asyncio.TimeoutError:
+                        yield _conv.SSE_PING
+                        continue
+                    if event is None:
+                        return
+                    yield _conv.sse_event(event, data)
+            finally:
+                watcher.cancel()
+                # a generator closed before the turn ended = client gone
+                stream.cancel()
+
+        return StreamingResponse(
+            frames(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     # ── touch (docs/TOUCH.md) ───────────────────────────────────────────
     @app.post("/api/touch")
@@ -5279,18 +5750,26 @@ def create_app(data_dir, api_key: str | None = None,
         if not text:
             return err(422, "text is required")
         pid = str(body.get("persona") or "") or store.active()
+        # docs/WEBCHAT.md: optional conversation_id (its persona + window)
+        dbg_cid = str(body.get("conversation_id") or "").strip()
+        if dbg_cid:
+            dbg_conv = store.get_conversation(dbg_cid)
+            if dbg_conv is None:
+                return err(404, f"no conversation '{dbg_cid}'")
+            pid = dbg_conv["persona"]
         persona = store.get_persona(pid)
         if persona is None:
             return err(404, f"no persona '{pid}'")
+        dbg_cid = dbg_cid or _conv.main_id(pid)
         settings = llm_settings()
         mem_cfg = memory_settings()
         max_history = int(settings.get("max_history") or 40)
-        history = store.recent_messages(pid, max_history)
+        history = store.recent_messages(pid, max_history, conversation_id=dbg_cid)
         turn_mem = _recall.build_turn_memory(
             store, embed_holder, persona_id=pid, text=text,
             mem_cfg=mem_cfg, max_history=max_history, history=history,
             auto_remember=bool(mem_cfg.get("auto_remember", True)),
-            tools_offered=False)
+            tools_offered=False, conversation_id=dbg_cid)
         prefix = str(persona.get("system_prompt") or "")
         pinned_block, _kept = _recall.pinned_prefix_block(
             store, pid, bool(mem_cfg.get("auto_remember", True)), False,
@@ -5936,7 +6415,9 @@ def create_app(data_dir, api_key: str | None = None,
     timer_scheduler = TimerScheduler(store, events, fire_timer_turn,
                                      persona_lock_for,
                                      poll_s=timer_poll_s,
-                                     retry_delay_s=timer_retry_s)
+                                     retry_delay_s=timer_retry_s,
+                                     # web chat timers wait for their chat
+                                     lock_for_timer=timer_lock_for)
     app.state.timer_scheduler = timer_scheduler
     # The thread only runs for a real hub (main() passes poll_s explicitly) —
     # test apps built via create_app() drive scheduler.tick() directly, so
@@ -6074,9 +6555,17 @@ def main():
                                           "RIKO_TIMER_ALLOW_CHAINING", "")
                                       .strip().lower() in ("1", "true", "yes", "on")},
                      spotify_defaults=spotify_defaults,
-                     tidal_defaults=tidal_defaults)
+                     tidal_defaults=tidal_defaults,
+                     chat_port=chat_port or None)
     host = os.getenv("RIKO_HUB_HOST", "0.0.0.0")
     port = int(os.getenv("RIKO_HUB_PORT", "8002"))
+    # web chat listener (docs/WEBCHAT.md "The second port"): default 8005,
+    # '' or 0 = off. Same process, same app state; see hub/chat_listener.py.
+    try:
+        from .chat_listener import ChatListener, parse_chat_port
+    except ImportError:  # standalone: modules sit next to this file (Docker: /app)
+        from chat_listener import ChatListener, parse_chat_port  # type: ignore[no-redef]
+    chat_port = parse_chat_port(os.getenv("RIKO_CHAT_PORT"))
     print(f"[hub] data={data_dir} llm={llm_defaults['base_url'] or '(not configured)'} "
           f"tts={tts_defaults['base_url'] or '(off)'} "
           f"searxng={tools_defaults['searxng_url'] or '(off)'} "
@@ -6084,8 +6573,23 @@ def main():
           f"homelab={'on' if mcp_defaults['ops_url'] and mcp_defaults['ops_key'] else '(off)'} "
           f"motion={motion_defaults['url'] or '(not configured)'} "
           f"tidal={'on' if tidal_defaults['client_id'] and tidal_defaults['client_secret'] else '(off)'} "
-          f"mcp={'on' if mcp_available() else 'unavailable: mcp package not installed'}")
-    uvicorn.run(app, host=host, port=port)
+          f"mcp={'on' if mcp_available() else 'unavailable: mcp package not installed'} "
+          f"chat_port={chat_port or '(off)'}")
+    if not chat_port:
+        uvicorn.run(app, host=host, port=port)
+        return
+    # two uvicorn.Servers in ONE asyncio loop: the main hub (lifespan on —
+    # startup work runs once) and the chat listener (lifespan off; its /api
+    # is forwarded in-process to the same app)
+    import asyncio as _asyncio
+    main_server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
+    chat_server = uvicorn.Server(uvicorn.Config(
+        ChatListener(app), host=host, port=chat_port, lifespan="off"))
+
+    async def _serve_both():
+        await _asyncio.gather(main_server.serve(), chat_server.serve())
+
+    _asyncio.run(_serve_both())
 
 
 if __name__ == "__main__":

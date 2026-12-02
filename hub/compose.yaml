@@ -5,6 +5,9 @@ services:
     image: riko-hub
     ports:
       - "${RIKO_HUB_PORT:-8002}:8002"
+      # web chat page + API (docs/WEBCHAT.md "The second port"); the host
+      # port follows RIKO_CHAT_PORT in .env, the container listens on 8005
+      - "${RIKO_CHAT_PORT:-8005}:8005"
     environment:
       # server.py reads these; keep them in sync with .env.example and
       # tests/test_hub_packaging.py (it fails the build on a missing one).
@@ -17,6 +20,9 @@ services:
       RIKO_HUB_DATA: "${RIKO_HUB_DATA:-/data}"
       RIKO_HUB_HOST: "${RIKO_HUB_HOST:-0.0.0.0}"
       RIKO_HUB_PORT: "8002"
+      # in-container web chat listener port (docs/WEBCHAT.md); "" or 0 = off.
+      # The host side is the `ports:` mapping above.
+      RIKO_CHAT_PORT: "8005"
       RIKO_LLM_BASE_URL: "${RIKO_LLM_BASE_URL:-}"
       RIKO_LLM_API_KEY: "${RIKO_LLM_API_KEY:-}"
       RIKO_LLM_MODEL: "${RIKO_LLM_MODEL:-auto}"
