@@ -1978,6 +1978,97 @@ the JSON only (same convention as the spotify_* tools).
   while configured** (availability = the .env credentials, like the
   spotify_* tools).
 
+### Music Assistant (docs/MUSIC_ASSISTANT.md round MA1)
+
+The Show plays TIDAL through **Music Assistant** (the Home Assistant add-on
+with its TIDAL provider) instead of the TIDAL app. The hub drives it
+through Home Assistant's `music_assistant.*` actions with the HA pair it
+already holds (`RIKO_HA_URL` / `RIKO_HA_TOKEN`; nothing new in `.env`).
+
+**Registration field.** A client that hosts an MA player adds to its
+`POST /api/clients/{client_id}/register` body:
+
+```json
+"music_player": {"kind": "sendspin", "name": "Riko Show"}
+```
+
+`kind` must be `sendspin`, `name` 1–64 chars (the player's name as Music
+Assistant shows it). The hub remembers the name per client id (persisted,
+kept when the client goes offline or deletes itself, so "play X on the
+Show" still works while the Show app is closed); a registration without a
+valid `music_player` forgets it.
+
+**`tidal_play` routing.** Target choice keeps round T3's order — the
+asking client, then the named `device`, then the most recently active —
+over the clients with `tidal_play_local` AND the clients with a
+`music_player` (for a NAMED device also remembered offline ones). When
+the chosen client has a `music_player`:
+
+- MA available (HA configured and `music_assistant` in HA's
+  `GET /api/config` components, cached 60 s) → the MA player whose
+  `friendly_name` equals the registered name (case/space-insensitive) gets
+  `POST /api/services/music_assistant/play_media` with exactly
+  `{"entity_id", "media_id": "tidal://<kind>/<id>", "media_type": <kind>,
+  "enqueue": "replace"}`. The `tidal://` URI form is pinned from the MA
+  server source (tag 2.10.15, `music_assistant/helpers/uri.py`
+  `parse_uri`); the hub's own `https://tidal.com/tracks/<id>` link would
+  parse as a plain stream URL there. Artists play as the artist's tracks
+  (no `radio_mode`, deprecated in 2.10.15).
+- The result VERIFIES the effect: the player's state is read ~2 s later.
+  `playing:true` + "Playing “<title>” … on <player>." only when the state
+  is `playing` and the title (album name / artist for those kinds)
+  matches; otherwise `playing:false` + "Sent to Music Assistant, not
+  confirmed playing yet (…)". Extra result fields: `via:
+  "music_assistant"`, `media_id`, `player` (entity id), `device` (player
+  name), `search` (`tidal` or `ma_search`).
+- TIDAL catalogue unavailable (not configured / upstream / quota) → the
+  fallback is `music_assistant.search` (`?return_response`, the MA config
+  entry from the `config_entry_id()` template) and its first hit's `uri`.
+  "TIDAL found nothing" stays a plain error, no fallback.
+- No MA player with that name → "Music Assistant doesn't see the Show's
+  player yet — check Settings → Players in Music Assistant."
+- MA not available → "Music Assistant isn't set up in Home Assistant yet,
+  so the Show can't play TIDAL." + the item and its `link` (a client that
+  ALSO registered `tidal_play_local` falls back to that hand-off instead).
+
+Clients with only `tidal_play_local` (the desktop's TIDAL Hi-Fi) are
+unchanged, and with no `music_player` client registered at all the hub
+makes no Home Assistant call. `tidal_play` is also offered when TIDAL has
+no credentials but an MA player client exists and MA was last seen
+available.
+
+**Pause / resume / next / previous / volume.** `spotify_control` checks
+first: if the turn came from a client with a `music_player` whose MA
+player is `playing`/`paused`, the action goes to that entity through HA
+`media_player.media_pause` / `media_play` / `media_next_track` /
+`media_previous_track` / `volume_set` (`volume_level` = value/100) and
+the line is verified from the re-read state (e.g. "Paused Riko Show.");
+otherwise Spotify handles it exactly as before.
+
+**Token safety.** Only relative `/api/...` paths on `RIKO_HA_URL`'s own
+origin are requested, redirects are never followed (a 3xx is an error),
+URIs or artwork in HA answers are never fetched, and the token never
+appears in a result, log line or error.
+
+#### GET /api/music-assistant/status
+
+Read-only, behind the hub key. `200`:
+
+```json
+{"configured": true, "available": true,
+ "players": [{"entity_id": "media_player.riko_show", "name": "Riko Show",
+              "state": "idle"}]}
+```
+
+`configured` = HA URL + token set; `available` = the `music_assistant`
+integration is loaded in HA (re-checked on every status call); `players`
+= the integration's `media_player` entities (`integration_entities(
+'music_assistant')` through `POST /api/template`; fallback: media players
+carrying MA's `mass_player_type` attribute), `[]` when unavailable. Never
+an error status: an unreachable HA reads `available: false`. The web
+TIDAL card shows it as one line ("Music Assistant: not installed" /
+"Music Assistant: ready — players: …").
+
 ### `tidal_play_local` — client tool contract (round T2, the Android Show; round T3, the desktop's TIDAL Hi-Fi)
 
 An app that CAN play TIDAL registers, over the *Client tool channel*

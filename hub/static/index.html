@@ -702,6 +702,9 @@
         <button class="btn primary small" id="tdfinish">Finish connect</button>
       </div>
       <p class="hint" id="td-connected-as"></p>
+      <!-- docs/MUSIC_ASSISTANT.md MA1: the Show plays TIDAL through Music
+           Assistant (HA add-on + integration); one read-only status line -->
+      <p class="hint" id="td-ma">Music Assistant: …</p>
       <div class="err" id="td-err"></div>
       <div class="hint" id="td-ok"></div>
     </div>
@@ -2327,6 +2330,17 @@ function renderTidalStatus(st) {
 }
 async function refreshTidalStatus() {
   try { renderTidalStatus(await api("/api/tidal/status")); } catch (e) { /* hub down */ }
+  refreshMusicAssistantStatus();
+}
+function maStatusLine(st) {
+  if (!st.configured) return "Music Assistant: not installed (Home Assistant is not configured on the hub)";
+  if (!st.available) return "Music Assistant: not installed";
+  const ps = (st.players || []).map(p => p.name + " (" + p.state + ")");
+  return "Music Assistant: ready — players: " + (ps.length ? ps.join(", ") : "none yet");
+}
+async function refreshMusicAssistantStatus() {
+  try { $("td-ma").textContent = maStatusLine(await api("/api/music-assistant/status")); }
+  catch (e) { $("td-ma").textContent = "Music Assistant: status unavailable"; }
 }
 async function loadTidal() {
   try {

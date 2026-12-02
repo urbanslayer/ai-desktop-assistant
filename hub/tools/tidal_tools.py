@@ -24,6 +24,11 @@ import time
 
 from .registry import ToolSpec, permission_for
 
+try:                                   # package mode (uv run python -m hub.server)
+    from ..music_assistant import pick_target as _ma_pick
+except ImportError:                    # standalone mode (`python server.py` in hub/)
+    from music_assistant import pick_target as _ma_pick  # type: ignore[no-redef]
+
 CLIENT_PLAY_TOOL = "tidal_play_local"
 
 # Owner phrasing -> strings that identify such a client (client_id, name
@@ -180,16 +185,28 @@ def pick_client_play_spec(specs: list, records: dict, source: str = "",
 
 
 def build_tidal_specs(hub, tools_cfg: dict | None = None,
-                      clients=None) -> list[ToolSpec]:
+                      clients=None, music_assistant=None) -> list[ToolSpec]:
     """tidal_* specs bound to a TidalHub (hub/tidal.py) + the client
     channel. LISTED while tools are on, OFFERED only when TIDAL is
-    configured (ToolSpec.available), like the spotify_* tools."""
+    configured (ToolSpec.available), like the spotify_* tools.
+    `music_assistant` (hub/music_assistant.py, round MA1) routes tidal_play
+    for clients that registered a Music Assistant player; tidal_play is
+    then also offered when only Music Assistant can play."""
     cfg = dict(tools_cfg or {})
     permissions = cfg.get("permissions") or {}
+    ma = music_assistant
 
     def _available() -> bool:
         try:
             return bool(hub.configured())
+        except Exception:
+            return False
+
+    def _play_available() -> bool:
+        if _available():
+            return True
+        try:
+            return bool(ma is not None and ma.offerable())
         except Exception:
             return False
 
@@ -208,20 +225,38 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
 
     def play(args: dict, ctx: dict | None = None):
         a = args or {}
-        row = hub.resolve_play(str(a.get("query_or_id") or ""),
-                               str(a.get("kind") or ""))
-        payload = _play_payload(row)
         turn_ctx = ctx if isinstance(ctx, dict) else {}
         channel = turn_ctx.get("clients") if turn_ctx else None
         specs = [s for s in (channel.online_tool_specs() if channel
                              is not None else [])
                  if getattr(s, "display", "") == CLIENT_PLAY_TOOL]
         records = _client_records(channel) if channel is not None else {}
-        # round T3: the turn's own client first, then a named device, then
-        # the most recently active, then the first (docs/ANDROID.md)
-        spec, _reason = pick_client_play_spec(
-            specs, records, source=str(turn_ctx.get("source") or ""),
-            device=str(a.get("device") or ""))
+        # ── round MA1 hook (docs/MUSIC_ASSISTANT.md): when any client has
+        # registered a Music Assistant player, the T3 order runs over the
+        # hand-off clients AND the MA clients; an MA pick plays through
+        # Home Assistant. Without MA clients this block is skipped and the
+        # T3 path below runs exactly as before.
+        ma_target = None
+        if ma is not None and ma.has_clients():
+            ma_target = _ma_pick(specs, records, ma.remembered(),
+                                 source=str(turn_ctx.get("source") or ""),
+                                 device=str(a.get("device") or ""),
+                                 device_words=_device_words)
+            if ma_target is not None and ma_target["player"] and (
+                    ma_target["spec"] is None or ma.available()):
+                return ma.play_tidal(hub, a, ma_target, _row_line,
+                                     _play_payload)
+        row = hub.resolve_play(str(a.get("query_or_id") or ""),
+                               str(a.get("kind") or ""))
+        payload = _play_payload(row)
+        if ma_target is not None:
+            spec = ma_target["spec"]
+        else:
+            # round T3: the turn's own client first, then a named device,
+            # then the most recently active, then the first
+            spec, _reason = pick_client_play_spec(
+                specs, records, source=str(turn_ctx.get("source") or ""),
+                device=str(a.get("device") or ""))
         player_name = ""
         if spec is not None:
             cid = str(getattr(spec, "client_id", "") or "")
@@ -265,7 +300,8 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
         specs.append(ToolSpec(
             name=name, display=name, description=DESCRIPTIONS[name],
             parameters=params, source="hub", risk=risk,
-            available=_available(),
+            available=(_play_available() if name == "tidal_play"
+                       else _available()),
             needs_ctx=(name == "tidal_play"),
             run=runs[name], label=label))
     del cfg
