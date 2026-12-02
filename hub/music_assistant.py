@@ -459,10 +459,12 @@ class MusicAssistant:
 
     # ── tool flows ──────────────────────────────────────────────────────
     def play_tidal(self, tidal_hub, args: dict, target: dict,
-                   row_line, payload_for) -> dict:
+                   row_line, payload_for, note: str = "") -> dict:
         """tidal_play for a client that registered an MA player.
         `row_line`/`payload_for` are tidal_tools' own formatters, so the
-        lines match the hand-off path."""
+        lines match the hand-off path. `note` (round MA1c) rides after the
+        player name in the result line — a redirected spotify_* call says
+        " (TIDAL via Music Assistant)" there."""
         player_name = target["player"]
         query = str(args.get("query_or_id") or "")
         kind = str(args.get("kind") or "").strip().lower().rstrip("s")
@@ -535,10 +537,11 @@ class MusicAssistant:
                     + " — say which one you meant if it wasn't this."
                     if alts else "")
         if confirmed:
-            out["line"] = f"Playing {line} on {player['name']}." + alt_note
+            out["line"] = (f"Playing {line} on {player['name']}{note}."
+                           + alt_note)
         else:
             out["line"] = (f"{LINE_UNCONFIRMED} ({line} on "
-                           f"{player['name']}).") + alt_note
+                           f"{player['name']}{note}).") + alt_note
         return out
 
     def _fail_line(self, tidal_hub, query, kind, why, row_line,
@@ -567,23 +570,30 @@ class MusicAssistant:
         return None
 
     def control_for_source(self, action: str, value, ctx,
-                           device: str = "", device_words=None) -> str | None:
+                           device: str = "", device_words=None,
+                           named_cid: str | None = None) -> str | None:
         """spotify_control hook. Target: the device the owner NAMED
         (`device`, round MA1b — 'pause the music on the Show' from the PC),
         else the turn's own client. When that client registered an MA
         player that is playing/paused, act on THAT player through HA's
         media_player transport and return a verified line; a NAMED player
         that is unavailable gets the plain offline line (nothing sent).
-        Otherwise None (Spotify handles it exactly as before)."""
+        Otherwise None (Spotify handles it exactly as before).
+        `named_cid` (round MA1c): the caller already resolved the named
+        device to this remembered client — skip the word match; a NAMED
+        player with nothing to act on gets a plain line, never Spotify
+        (Spotify would act on whatever it plays elsewhere)."""
         turn = ctx if isinstance(ctx, dict) else {}
         if not self.configured:
             return None
         mem = self.remembered()
         if not mem:
             return None
-        named = bool(str(device or "").strip())
+        named = bool(str(device or "").strip()) or bool(named_cid)
         cid = None
-        if named:
+        if named_cid:
+            cid = named_cid if named_cid in mem else None
+        elif named:
             cid = self._resolve_named(device, device_words)
             if cid is None:
                 # a named non-MA device (the PC, a Spotify speaker):
@@ -630,13 +640,20 @@ class MusicAssistant:
             svc = "media_next_track"
         elif action == "prev" and state in ("playing", "paused"):
             svc = "media_previous_track"
-        elif action == "volume" and state in ("playing", "paused"):
+        elif action == "volume" and (named_cid
+                                     or state in ("playing", "paused")):
             try:
                 pct = max(0.0, min(100.0, float(value)))
             except (TypeError, ValueError):
                 return None
             svc, data = "volume_set", {"volume_level": round(pct / 100.0, 3)}
         if svc is None:
+            if named_cid:
+                if action in ("seek", "shuffle"):
+                    return (f"{action.capitalize()} isn't available for "
+                            f"{player['name']} (Music Assistant).")
+                return (f"Nothing to {action} on {player['name']} right now "
+                        f"(Music Assistant player is {state}).")
             return None
         name = player["name"]
         try:
@@ -706,6 +723,52 @@ def confirms(row: dict, after: dict, before: dict | None = None) -> bool:
     before = before or {}
     return (before.get("state") != "playing"
             or before.get("media_title") != after.get("media_title"))
+
+
+# ── named-device matching for the spotify_* redirect (round MA1c) ───────
+# Only literal words count here (no 'phone'/'speaker' -> android expansion
+# like tidal_tools._device_words): a real Spotify device such as "Living
+# Room Echo" or "my phone" must never be mistaken for the Show.
+_NAME_STOP = frozenset({"my", "the", "own", "on", "device", "player", "use",
+                        "play", "put", "it", "to", "in", "a", "an", "her",
+                        "his", "our", "this", "that", "there", "please"})
+_NAME_ALIAS = {"show": ("show", "echo"), "echo": ("echo", "show")}
+
+
+def device_tokens(text) -> list:
+    """The significant words of a named device ('the Show' -> ['show'])."""
+    return [t for t in re.findall(r"[a-z0-9]+", str(text or "").lower())
+            if t not in _NAME_STOP]
+
+
+def _client_hay(cid: str, mem: dict) -> str:
+    return " ".join([cid, str(mem.get("name") or ""),
+                     str(mem.get("player") or "")]).lower()
+
+
+def named_client(remembered: dict, device, loose: bool = False):
+    """client_id of the remembered Music Assistant client a device phrase
+    names, or None. Strict (default): EVERY significant word appears in
+    the client's id / name / MA player name ('the Show', 'Echo Show',
+    'Riko Show'). Loose (only after Spotify said no device has that name):
+    ANY word, with show<->echo aliasing ('the kitchen show')."""
+    toks = device_tokens(device)
+    if not toks:
+        return None
+    for cid, mem in (remembered or {}).items():
+        mem = mem or {}
+        if not mem.get("player"):
+            continue
+        hay = _client_hay(cid, mem)
+        if strict_words_match(hay, toks) if not loose else any(
+                a in hay for t in toks for a in _NAME_ALIAS.get(t, (t,))):
+            return cid
+    return None
+
+
+def strict_words_match(hay: str, toks) -> bool:
+    hay = str(hay or "").lower()
+    return bool(toks) and all(t in hay for t in toks)
 
 
 # ── target choice (round T3 order over local + MA clients) ──────────────

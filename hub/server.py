@@ -1967,7 +1967,8 @@ def create_app(data_dir, api_key: str | None = None,
             # tools are on but only OFFERED once Spotify is configured
             # (ToolSpec.available -> toolloop/tool_prompt filtering).
             hub_specs += build_spotify_specs(spotify_hub, tools_cfg,
-                                             music_assistant=music_assistant)
+                                             music_assistant=music_assistant,
+                                             tidal=tidal_hub)
             # TIDAL (docs/ANDROID.md T1): listed while tools are on, only
             # OFFERED once the app credentials are in the hub's .env;
             # tidal_play hands off to the client tool tidal_play_local
@@ -2904,6 +2905,9 @@ def create_app(data_dir, api_key: str | None = None,
                # from FIRST (docs/ANDROID.md T3).
                "source": str(source or ""),
                "speak_client": defer_speech,
+               # the owner's own words this turn (round MA1c: spotify_play
+               # stays on Spotify only when the owner NAMED Spotify)
+               "user_text": str(text or ""),
                "deferred": [],       # spotify_play tokens deferred this turn
                # model-facing tool names the pack gate hid this turn
                # (hub/tool_gate.py): a hallucinated call to one of them
