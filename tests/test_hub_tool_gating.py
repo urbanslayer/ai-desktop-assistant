@@ -468,6 +468,24 @@ def test_light_turn_gets_core_hub_tools_only(tmp_path):
             assert name not in names, (name, "gated group leaked")
 
 
+def test_research_rides_the_web_group(tmp_path):
+    # CB-int: research(task) is NOT always-on — it sits in the gated web
+    # group (docs/CONTEXT_BUDGET.md CB2 follow-up) and stays findable via
+    # find_tools meanwhile.
+    assert "research" in tool_gate.HUB_TOOL_GROUPS["web"]
+    assert tool_gate.hub_group_for("research") == "web"
+    client = make_hub(tmp_path, tools_defaults=WEB_TOOLS)
+    chat(client, "what time is it")
+    assert "research" not in offered_names(client)
+    # discoverable while gated out: the find_tools index carries the spec
+    assert "research" in tool_gate.search_index()
+    client._llm.chat_requests.clear()
+    chat(client, "research the best NAS drives")
+    names = offered_names(client)
+    assert "research" in names
+    assert {"web_search", "fetch_page"} <= names   # the whole web group opens
+
+
 def test_hub_groups_come_in_when_the_message_is_about_them(tmp_path):
     cases = {"what am i reading right now?": "reading_list",
              "invent a dance for me please": "create_animation",

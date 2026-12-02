@@ -467,7 +467,7 @@ HUB_TOOL_GROUPS: dict[str, tuple[str, ...]] = {
     "reading": ("reading_list",),
     "animation": ("create_animation", "generate_animation", "keep_animation",
                   "delete_animation", "list_animations", "adapt_animation"),
-    "web": ("web_search", "fetch_page"),
+    "web": ("web_search", "fetch_page", "research"),
 }
 HUB_GROUP_ORDER = tuple(HUB_TOOL_GROUPS)
 
@@ -602,7 +602,8 @@ HUB_GROUP_ANCHORS = {
                  "3D avatar: spin, twirl, wave, bow, curtsy, pose; preview "
                  "it, keep or delete it.",
     "web": "Search the web and read web pages: look up news, prices, "
-           "facts, open a link and read its text.",
+           "facts, open a link and read its text; research an open "
+           "question over several searches and report a summary.",
 }
 
 # discovery index for find_tools (docs/CONTEXT_BUDGET.md CB1): gated-out hub
@@ -662,11 +663,20 @@ def _group_tool_meta() -> dict[str, tuple[str, dict]]:
     except (ImportError, SystemError):  # standalone: hub/ is on sys.path
         from tools import (animation_tools, reading_tools, spotify_tools,
                            tidal_tools, web, registry)  # type: ignore
+    try:
+        from . import subloop
+    except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+        import subloop  # type: ignore[no-redef]
+    _rs = subloop.research_spec("", False)
     meta: dict[str, tuple[str, dict]] = {
         "web_search": (registry.HUB_TOOL_DESCRIPTIONS["web_search"],
                        registry.WEB_SEARCH_BUDGET_SCHEMA),
         "fetch_page": (registry.HUB_TOOL_DESCRIPTIONS["fetch_page"],
                        web.FETCH_PAGE_SCHEMA),
+        # CB2 research(task): read the strings off the spec factory itself,
+        # so the find_tools shim is byte-identical to a normally-offered
+        # spec (availability depends on searxng there; meta does not).
+        "research": (_rs.description, _rs.parameters),
         "reading_list": (reading_tools.DESCRIPTION,
                          reading_tools.PARAMETERS),
     }

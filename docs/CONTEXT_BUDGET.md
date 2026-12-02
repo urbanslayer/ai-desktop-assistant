@@ -151,8 +151,8 @@ cosines equal) open nothing — keeps the prewarm byte-identity invariant.
   permissions, tool log, events) but not the turn's `tools_used` chip.
   `run_turn` now publishes `brain`/`llm_settings`/`tools_cfg`/`permissions`
   on the turn ctx for it.
-- Follow-up for the gate owner: `research` is UNGROUPED in
-  `hub/tool_gate.py` (CB1's file), so it rides `core_rest` (after the
-  HUB_CORE_TOOLS prefix — cache order intact) and is offered every turn
-  while SearXNG is configured. Adding it to `HUB_TOOL_GROUPS["web"]` moves
-  it behind the web keywords; nothing else needs to change.
+- Gate follow-up (resolved at CB-integration): `research` rides the gated
+  web group — added to `HUB_TOOL_GROUPS["web"]` in `hub/tool_gate.py` —
+  so it is offered only on web-keyword turns, not every turn, and stays
+  findable via `find_tools` meanwhile (the discovery meta reads the same
+  spec strings). It no longer rides `core_rest`.
