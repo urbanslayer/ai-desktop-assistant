@@ -148,5 +148,5 @@ Files: `android/**` only (plus `docs/ANDROID.md` "Music Assistant" status lines)
 
 - Public fork: only example hosts (`192.0.2.x`, `example.com`) in tracked files.
 - One heavy job at a time (Gradle, MA docker, full pytest): wrap in `flock
-  /home/lain/.hermes/cache/scratch/riko-heavy.lock`.
+  $TMPDIR/riko-heavy.lock`.
 - Commit after each green milestone.
