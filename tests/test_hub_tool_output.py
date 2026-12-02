@@ -6,12 +6,22 @@ import copy
 import json
 import time
 
+import pytest
+
 from hub import brain as brain_mod
 from hub import subloop, tool_output, toolloop
 from hub.events import EventBus
 from hub.tools import registry
 from hub.tools import web as web_mod
-from test_hub_tools import llm_client
+from test_hub_tools import (FakeSearxng, call_step, llm_client,
+                            wx_offline)  # fixtures: fake SearXNG + weather off
+
+
+@pytest.fixture
+def searxng():
+    s = FakeSearxng()
+    yield s
+    s.stop()
 
 # ── harness: drive toolloop.run_turn with a scripted fake brain ─────────────
 
@@ -399,3 +409,42 @@ def test_research_spec_registration_and_availability():
     # cache-order rule pinned by tests/test_hub_tool_gating).
     off = {s.name: s for s in registry.build_hub_specs({})}
     assert off["research"].available is False   # no SearXNG -> not offered
+
+
+# ── pin: stored history contains NO tool messages (CB2.5) ───────────────────
+
+def test_history_stores_no_tool_messages(tmp_path, searxng, wx_offline):
+    client, llm = llm_client(tmp_path, [
+        call_step("web_search", {"query": "tokyo weather"}),
+        {"content": "It is 21 C and sunny in Tokyo today!"},
+        {"content": "Nothing more to add."},
+    ], searxng=searxng)
+    res = client.post("/api/chat",
+                      json={"text": "search the web for the weather in tokyo"}
+                      ).json()
+    assert res["reply"] == "It is 21 C and sunny in Tokyo today!"
+    h = client.get("/api/history").json()["messages"]
+    # user + final assistant text ONLY — no tool_call/tool messages
+    assert [m["role"] for m in h] == ["user", "assistant"]
+    blob = json.dumps(h)
+    assert '"role": "tool"' not in blob          # no tool messages stored
+    assert "tool_calls" not in blob              # no assistant tool_calls blocks
+    # no raw tool results either: FakeSearXng's second hit exists ONLY in the
+    # tool result, never in her reply
+    assert "wiki.example" not in blob
+    assert "Humid subtropical" not in blob
+    # the compact audit trace DOES ride the assistant row (that is the
+    # culling's trade: history stays small, /api/tools/log keeps the full one)
+    assert [t["tool"] for t in h[1]["tools_used"]] == ["web_search"]
+    # NEXT turn's prompt: the window replays user+assistant only — a tool
+    # message from a finished turn must never resurface
+    mark = len(llm.chat_requests)
+    client.post("/api/chat", json={"text": "and the weather tomorrow?"})
+    turn2 = [r for r in llm.chat_requests[mark:]
+             if any(m["role"] == "user" and "and the weather tomorrow?"
+                    in (m.get("content") or "") for m in r["messages"])]
+    assert turn2, "turn 2 never reached the LLM"
+    for req in turn2:
+        assert all(m["role"] != "tool" for m in req["messages"])
+        assert all("tool_calls" not in m for m in req["messages"])
+        assert "wiki.example" not in json.dumps(req["messages"])
