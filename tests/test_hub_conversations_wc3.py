@@ -537,7 +537,8 @@ def test_auto_title_worker_rules(hub):
     store = app.state.memory_worker.store
     w = app.state.memory_worker
     w.min_llm_gap_s = 0.0
-    llm.title = 'Title: "Grouping Rows By Day In Python Quickly Please."'
+    # no final punctuation: must NOT trigger brain's cut-off retry (1 call)
+    llm.title = 'Title: "Grouping Rows By Day In Python Quickly Please"'
     a = new_chat(c)
     owner = new_chat(c)
     tmp = new_chat(c, temporary=True)

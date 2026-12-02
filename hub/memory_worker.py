@@ -423,7 +423,10 @@ class MemoryWorker:
                 # model at effort 'low' spent all of them thinking and
                 # answered '' (live radiance check, WC3). 'none' answers in
                 # ~4 tokens; a server that rejects it gets the plain retry.
-                effort="none")
+                effort="none",
+                # a title has no final punctuation by design: brain's
+                # 'reply looked cut off' retry would double every call
+                retry_cut_off=False)
         except Exception as e:
             if _is_no_resident(e):
                 self._defer("auto title", cid)
@@ -496,7 +499,7 @@ class MemoryWorker:
         return False
 
     def _llm_chat(self, messages: list[dict], max_tokens: int = 400,
-                  effort: str = "low") -> str:
+                  effort: str = "low", retry_cut_off: bool = True) -> str:
         settings = dict(self.get_llm() or {})
         if not settings.get("base_url"):
             raise RuntimeError("LLM not configured")
@@ -510,6 +513,8 @@ class MemoryWorker:
         except (TypeError, ValueError):
             settings["temperature"] = 0.2
         settings["max_tokens"] = int(max_tokens)
+        if not retry_cut_off:
+            settings["cut_off_retry"] = False   # hub/brain.py plain()
         self._last_llm = time.monotonic()
         try:
             return self.brain.plain(settings, messages)

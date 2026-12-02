@@ -274,7 +274,8 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
 
 
 def _run(client, model, messages, temperature, max_tokens,
-         reasoning_effort=None, extra_body=None, tools=None, stream=None):
+         reasoning_effort=None, extra_body=None, tools=None, stream=None,
+         cut_off_retry=True):
     """A completion with the reasoning-model token retry: empty reply +
     finish_reason 'length' -> one retry at double the budget, capped; plus
     the cut-off reply guard: a final answer (no tool calls) that looks like
@@ -307,7 +308,7 @@ def _run(client, model, messages, temperature, max_tokens,
                   "in the hub settings, set llm.reasoning_effort, or disable thinking, "
                   "e.g. llm.extra_body: {chat_template_kwargs: {enable_thinking: false}} "
                   "for Qwen on vLLM/llama.cpp")
-    if not tool_calls and not retried:
+    if not tool_calls and not retried and cut_off_retry:
         probe = clean(text)
         if _looks_cut_off(probe, finish):
             print(f"[hub-brain] reply looked cut off ({len(probe)} chars, "
@@ -334,12 +335,13 @@ def _run(client, model, messages, temperature, max_tokens,
 
 
 def _complete(client, model, messages, temperature, max_tokens,
-              reasoning_effort=None, extra_body=None, stream=None):
+              reasoning_effort=None, extra_body=None, stream=None,
+              cut_off_retry=True):
     """Ask the model one plain question; returns the raw text (thinking
     blocks may still be inline — clean() strips them later)."""
     text, _calls = _run(client, model, messages, temperature, max_tokens,
                         reasoning_effort=reasoning_effort, extra_body=extra_body,
-                        stream=stream)
+                        stream=stream, cut_off_retry=cut_off_retry)
     return text
 
 
@@ -536,6 +538,9 @@ class Brain:
             int(settings.get("max_tokens", 4096) or 4096),
             reasoning_effort=settings.get("reasoning_effort") or None,
             extra_body=settings.get("extra_body") or None,
+            # a short answer without final punctuation (a chat title, WC3)
+            # is not a cut-off stream: callers opt out of that retry
+            cut_off_retry=settings.get("cut_off_retry", True) is not False,
         )
         return clean(raw)
 
