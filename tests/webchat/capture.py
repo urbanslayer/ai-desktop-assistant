@@ -313,6 +313,30 @@ def main() -> int:
         check(cdp.eval("!!document.querySelector('.msg.user .att-chip')"), "text attachment chip rendered")
         cdp.eval("document.getElementById('messages').scrollTop = 0")
         shot("g_attach.png")
+        # regenerate + edit-last on this chat
+        n_before = cdp.eval("document.querySelectorAll('.msg').length")
+        cdp.eval("document.querySelector('.msg.assistant:last-child .act[title=Regenerate]').click()")
+        cdp.wait_for("!!document.querySelector('.msg.streaming')", 5, "regenerate stream")
+        stream_done()
+        check(cdp.eval("document.querySelectorAll('.msg').length") == n_before, "regenerate replaced the last reply")
+        cdp.eval("document.querySelector('.msg.user .act[title=Edit]').click()")
+        cdp.wait_for("!!document.querySelector('.msg.user.editing textarea')", 5, "edit box")
+        cdp.eval("{ const t = document.querySelector('.msg.user.editing textarea'); t.value = 'Edited question';"
+                 "document.querySelector('.msg.user.editing .primary').click() }")
+        stream_done()
+        users = cdp.eval("[...document.querySelectorAll('.msg.user .bubble')].map(n => n.textContent.trim())")
+        check(users == ["Edited question"], f"edit reran from the last user message: {users}")
+        # search -> jump to the message
+        cdp.eval("{ const s = document.getElementById('search'); s.value = 'ISO dates'; s.dispatchEvent(new Event('input')) }")
+        cdp.wait_for("!!document.querySelector('.search-hit')", 5, "search results")
+        cdp.eval("[...document.querySelectorAll('.search-hit')].find(n => n.textContent.includes('ISO')).click()")
+        cdp.wait_for("window.__webchat.state.current && window.__webchat.state.current.id === 'c_regex0000001'", 5, "search jump")
+        check(cdp.eval("!!document.querySelector('.msg.flash')"), "search hit opened the chat and flashed the message")
+        cdp.eval("{ const s = document.getElementById('search'); s.value = ''; s.dispatchEvent(new Event('input')) }")
+        # archived toggle
+        cdp.eval("{ const a = document.getElementById('show-archived'); a.checked = true; a.dispatchEvent(new Event('change')) }")
+        cdp.wait_for("[...document.querySelectorAll('.chat-title')].some(n => n.textContent === 'Old notes')", 5, "archived list")
+        check(True, "archived toggle lists archived chats")
         fake_hub.HUB.images = False
         load(theme="dark")
         cdp.wait_for("document.getElementById('attach').title.includes(\"can't see images\")", 5, "image gating")
@@ -356,7 +380,7 @@ def main() -> int:
         except TimeoutError:
             check(False, "desktop turn appeared live in the open Main chat")
         # persona picker in a Main chat opens the other Main
-        cdp.eval("const s = document.getElementById('persona-pick'); s.value = 'asuka'; s.dispatchEvent(new Event('change'))")
+        cdp.eval("{ const s = document.getElementById('persona-pick'); s.value = 'asuka'; s.dispatchEvent(new Event('change')) }")
         cdp.wait_for("window.__webchat.state.current && window.__webchat.state.current.id === 'main-asuka'", 5, "main-asuka")
         check(True, "Main chat persona picker opened main-asuka")
 
