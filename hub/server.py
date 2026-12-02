@@ -145,7 +145,13 @@ TOOLS_DEFAULTS = {
     "enabled": True,
     "max_steps": 8,           # model calls per turn (planning + final answer included)
     "max_seconds": 120,       # whole-turn wall budget for the tool loop
-    "max_result_chars": 12000,  # per tool result before truncation
+    # CB2 (docs/CONTEXT_BUDGET.md): 12000 -> 2000. Big results now ride
+    # shaped + capped back (hub/tool_output.py); the truncate note tells the
+    # model to re-call with a narrower query.
+    "max_result_chars": 2000,
+    "fetch_page_max_chars": 4000,   # fetch_page's own cap: reading pages is its job
+    "turn_budget_chars": 24000,     # in-turn message list; over it the NEXT
+                                    # inserted result is cut harder (CB2.3)
     "searxng_url": "",        # SearXNG base URL; empty = web_search unavailable
     "allow_private_fetch": False,  # let fetch_page hit loopback/private IPs (dev)
     # Weather unit preset (docs/API.md "Weather"): auto (follows the saved
@@ -3986,7 +3992,9 @@ def create_app(data_dir, api_key: str | None = None,
                         return err(422, f"tools.{key} must be a boolean")
                     saved_tools[key] = tools[key]
             for key, lo, hi in (("max_steps", 1, 32), ("max_seconds", 5, 600),
-                                ("max_result_chars", 500, 100000)):
+                                ("max_result_chars", 500, 100000),
+                                ("fetch_page_max_chars", 500, 100000),
+                                ("turn_budget_chars", 2000, 400000)):
                 if key in tools:
                     try:
                         num = int(tools[key])
