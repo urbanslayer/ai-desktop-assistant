@@ -988,7 +988,9 @@ is what the page PUTs as `settings.location`.
   "tts": {"enabled": true, "base_url": "http://breeze-tts:8137",
           "timeout": 120, "parallel_note": ""},
   "tools": {"enabled": true, "max_steps": 8, "max_seconds": 120,
-            "max_result_chars": 12000, "searxng_url": "http://192.0.2.101:8989",
+            "max_result_chars": 2000, "fetch_page_max_chars": 4000,
+            "turn_budget_chars": 24000,
+            "searxng_url": "http://192.0.2.101:8989",
             "allow_private_fetch": false, "units": "auto",
             "units_temperature": "", "units_wind": "mph", "units_precipitation": "",
             "permissions": {"desktop__do_thing": "never"}},
@@ -1021,7 +1023,8 @@ is what the page PUTs as `settings.location`.
                "tts": {"enabled": true, "base_url": "http://breeze-tts:8137",
                        "timeout": 120, "parallel_note": ""},
                "tools": {"enabled": true, "max_steps": 8, "max_seconds": 120,
-                         "max_result_chars": 12000, "searxng_url": "",
+                         "max_result_chars": 2000, "fetch_page_max_chars": 4000,
+                         "turn_budget_chars": 24000, "searxng_url": "",
                          "allow_private_fetch": false, "units": "auto",
                          "units_temperature": "", "units_wind": "",
                          "units_precipitation": "",
@@ -1083,7 +1086,8 @@ Semantics (made so a careless form save cannot break the hub):
 - **The `tools` block** (see *Tools*): blank `searxng_url` deletes the saved
   override so `RIKO_SEARXNG_URL` applies again. `enabled` /
   `allow_private_fetch` are booleans; `max_steps` 1–32, `max_seconds` 5–600,
-  `max_result_chars` 500–100000 (out of range → `422`). `permissions` **is
+  `max_result_chars` 500–100000, `fetch_page_max_chars` 500–100000 and
+  `turn_budget_chars` 2000–400000 (out of range → `422`). `permissions` **is
   replaced wholesale** when sent: `{tool_name: "always" | "ask" | "never"}`,
   and a `null` value for one name removes that explicit override (back to
   the risk-based default). `units` is the **Weather unit preset**: `"auto"`
@@ -2318,7 +2322,20 @@ model may call tools, the hub executes them and feeds the results back, and
 only the final text answer is stored/spoken. Stored history keeps only your
 message + the final reply + a compact `tools_used` list; the full trace goes
 to the tool log. Tool/web results are wrapped as **untrusted data** (the
-model is told they are not instructions) and capped at `max_result_chars`.
+model is told they are not instructions), **shaped per tool** before it
+enters the conversation (`hub/tool_output.py`: `web_search` keeps
+title/url/snippet ≤ 200 chars; `fetch_page` keeps readable text only; MCP/HA
+results additionally drop ids, timestamps and schema echoes; unknown tools
+get the generic compactor — null/empty fields dropped, whitespace collapsed,
+compact JSON separators), then capped at `max_result_chars` (default
+**2000**; `fetch_page` rides its own `fetch_page_max_chars`, default 4000)
+with the note `[Output truncated at N chars. Call again with a narrower
+query for specific parts.]`. Compaction happens **once, at insert time**:
+messages already sent inside the turn are never re-edited (prompt-cache
+rule), and while the in-turn message list exceeds `turn_budget_chars`
+(default 24000) each NEXT inserted result rides a quarter cap instead of
+earlier results being shortened. Stored history keeps no tool messages at
+all (pinned by `tests/test_hub_tool_output.py`).
 
 Built-in hub tools:
 
@@ -2327,6 +2344,7 @@ Built-in hub tools:
 | `web_search` | SearXNG JSON search → `{results: [{title, url, content}]}`. Needs a `searxng_url` setting/env (`RIKO_SEARXNG_URL`); **not offered** when unset |
 | `fetch_page` | GET a URL, extract readable text (title + paragraphs/heads/lists, ≤ 20 000 chars, ≤ 10 MB, ≤ 20 s). Refuses loopback/private IPs unless `allow_private_fetch` |
 | `get_time` | hub clock as ISO-8601 with UTC offset |
+| `research` | multi-step web research (docs/CONTEXT_BUDGET.md CB2): runs `web_search` + `fetch_page` in a FRESH message list (no persona, no history, same settings as the turn) on its own step/time budget, returns only a ≤ 1500-char summary + source URLs; raw pages never enter the conversation. Needs a `searxng_url`; **not offered** when unset |
 | `create_animation` / `keep_animation` / `delete_animation` / `list_animations` / `adapt_animation` | custom animation craft (see *Custom animations* below); `delete_animation` defaults to `ask` |
 | `generate_animation` | text-to-motion generation (Round M2, docs/SELF_ANIMATION.md): saves a model-independent VRMA draft via the motion service and carries its preview. Offered ONLY while `RIKO_MOTION_URL`+`RIKO_MOTION_KEY` are set and the service's cached `/health` is ok (re-checked at most every 60 s); PREFERRED over `create_animation` for "make up / invent / generate a move" asks AND for whole-body turn/travel moves (spin, twirl, turn around, dance, walk — Round M3; a turn-shaped `create_animation` doc is redirected here) |
 | `spotify_play` / `spotify_control` / `spotify_now_playing` / `spotify_devices` / `spotify_transfer` / `spotify_like_current` / `spotify_playlists` | music over the Spotify Web API (see *Spotify* above); **not offered** until Spotify is configured, always listed for permissions |
