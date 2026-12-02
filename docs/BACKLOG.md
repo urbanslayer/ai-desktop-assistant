@@ -1,5 +1,11 @@
 # Backlog
 
+## In progress (2026-12-02)
+
+- **Web chat with sessions (docs/WEBCHAT.md, rounds WC1–WC3):** Open WebUI-style chat page on its own
+  port (8005), per-chat context, per-persona Main chat for desktop + Show, shared memory, temporary
+  chats, streaming, speak button, titles/search, edit/regenerate, attachments, Markdown export.
+
 Agreed with the owner on 2026-11-04. The order is the suggested order; the owner decides what goes next.
 
 ## Done (2026-11-04)
