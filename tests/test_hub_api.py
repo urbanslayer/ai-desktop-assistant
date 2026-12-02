@@ -49,7 +49,9 @@ def add_persona(client, name="Asuka", **over):
 
 def test_health_open_without_key(tmp_path):
     client = make_client(tmp_path, api_key="secret")
-    assert client.get("/api/health").json() == {"ok": True, "version": "1"}
+    # chat_port (docs/WEBCHAT.md): None when no chat listener is wired
+    assert client.get("/api/health").json() == {"ok": True, "version": "1",
+                                                "chat_port": None}
 
 
 def test_401_without_or_wrong_key(tmp_path):
@@ -210,7 +212,9 @@ def test_chat_stores_both_messages(client, fake_llm):
                    "memory_writes": [],  # memory round M: facts this turn saved
                    "timers_set": [],     # timers round: timers this turn created
                    "message_ids": [1, 2], "state_version": st0["version"] + 1,
-                   "audio_url": None}  # no TTS configured on this hub
+                   "audio_url": None,  # no TTS configured on this hub
+                   # docs/WEBCHAT.md: no conversation_id -> the Main chat
+                   "conversation_id": "main-riko"}
 
     req = fake_llm.chat_requests[-1]
     assert req["messages"][0]["role"] == "system"
