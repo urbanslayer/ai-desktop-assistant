@@ -518,11 +518,21 @@ ROUTES = [
 ]
 
 
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return  # a closed tab / aborted long-poll is normal
+        super().handle_error(request, client_address)
+
+
 def serve(port: int = 0, key: str = "test", host: str = "127.0.0.1") -> ThreadingHTTPServer:
     """Start the fake hub in a daemon thread; returns the server (server_address has the port)."""
     global KEY
     KEY = key
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = QuietServer((host, port), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv

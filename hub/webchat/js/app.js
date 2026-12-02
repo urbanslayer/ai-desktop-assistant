@@ -219,7 +219,7 @@ function renderList() {
 function chatRow(c) {
   const active = S.current && S.current.id === c.id;
   const row = el("div", {
-    class: "chat-row" + (active ? " active" : "") + (c.kind === "main" ? " main" : ""),
+    class: "chat-row" + (active ? " active" : "") + (c.kind === "main" ? " is-main" : ""),
     dataset: { id: c.id },
   },
   el("button", {
