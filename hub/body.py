@@ -535,11 +535,27 @@ def parse_actions(text: str, body_actions: list[str],
     return clean, actions[:MAX_ACTIONS], ignored
 
 
+_FENCE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
+
+
 def _tidy(text: str) -> str:
     """Clean text left behind by removed tags: no doubled spaces, no space
-    before punctuation, no blank-line runs, trimmed."""
-    text = re.sub(r"[ \t]{2,}", " ", text)
+    before punctuation, no blank-line runs, trimmed. Fenced code blocks
+    stay verbatim and line-leading indentation (nested markdown lists) is
+    kept — only runs of spaces INSIDE a line collapse (docs/WEBCHAT.md:
+    the web chat renders replies as markdown with code blocks)."""
+    out, pos = [], 0
+    for m in _FENCE.finditer(text):
+        out.append(_tidy_prose(text[pos:m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(_tidy_prose(text[pos:]))
+    return "".join(out).strip()
+
+
+def _tidy_prose(text: str) -> str:
+    text = re.sub(r"(?<=\S)[ \t]{2,}", " ", text)
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r" +([,.;:!?])", r"\1", text)
-    return text.strip()
+    text = re.sub(r"(?<=\S) +([,.;:!?])", r"\1", text)
+    return text

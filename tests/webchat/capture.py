@@ -21,6 +21,17 @@ appeared live (events long-poll + messages?after=), no uncaught page errors.
 
 Heavy job (owner rule): run ONE at a time and silent:
     flock "$TMPDIR/riko-heavy.lock" uv run python tests/webchat/capture.py
+
+Real-hub mode (WC3): point the page at a REAL hub's chat port instead of
+the fake (e.g. the scratch hub of `scripts/webchat_cross_system_probe.py
+--serve`, whose fake LLM replies with a fenced code block):
+
+    uv run python tests/webchat/capture.py OUTDIR --hub-url http://127.0.0.1:PORT --key KEY
+
+It seeds three chats through the API, then checks + shoots (r_*.png): the
+sidebar (Main + 3 chats), a streamed markdown reply with a code block (dark
+and light), search -> jump, export download, regenerate, edit-last, an
+image attachment thumbnail. Never targets ports 8002/8005/8766.
 """
 from __future__ import annotations
 
@@ -174,8 +185,209 @@ class CDP:
                 pass
 
 
+def _api(base: str, key: str, method: str, path: str, body=None):
+    import urllib.request
+    req = urllib.request.Request(base.rstrip("/") + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": "Bearer " + key,
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read()
+    if r.headers.get("Content-Type", "").startswith("text/event-stream"):
+        return data.decode()
+    return json.loads(data) if data else None
+
+
+def main_real(outdir: Path, hub_url: str, key: str) -> int:
+    """--hub-url mode: the page against a REAL hub API (see module doc)."""
+    from urllib.parse import urlparse
+    port = urlparse(hub_url).port
+    if port in FORBIDDEN_PORTS:
+        sys.exit(f"refusing to drive the owner's live port {port}")
+    base = hub_url.rstrip("/") + "/"
+    outdir.mkdir(parents=True, exist_ok=True)
+    scratch = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    profile = tempfile.mkdtemp(prefix="wc3-chrome-", dir=scratch)
+    dl_dir = tempfile.mkdtemp(prefix="wc3-dl-", dir=scratch)
+    failures: list[str] = []
+
+    def check(cond, msg):
+        print(("  ok   " if cond else "  FAIL ") + msg, flush=True)
+        if not cond:
+            failures.append(msg)
+
+    # seed: three chats with one turn each (titles via the owner rename so
+    # the sidebar is readable; one pinned, one temporary)
+    seeded = []
+    for title, text, extra in [("Tidal setup", "How do I link TIDAL to the hub?", {"pinned": True}),
+                               ("Regex help", "A regex for ISO dates please", {}),
+                               ("", "Temporary scratch question", {"temporary": True})]:
+        conv = _api(base, key, "POST", "/api/conversations",
+                    {"temporary": True} if extra.get("temporary") else {})
+        _api(base, key, "POST", f"/api/conversations/{conv['id']}/chat", {"text": text})
+        patch = {k: v for k, v in extra.items() if k == "pinned"}
+        if title:
+            patch["title"] = title
+        if patch:
+            _api(base, key, "PATCH", f"/api/conversations/{conv['id']}", patch)
+        seeded.append(conv["id"])
+    print(f"[capture] real hub {base} seeded {seeded}  out {outdir}", flush=True)
+
+    cdp = CDP(find_chromium(), profile)
+    try:
+        cdp.attach()
+        cdp.send("Page.enable")
+        cdp.send("Runtime.enable")
+        cdp.send("Log.enable")
+        cdp.send("Browser.setDownloadBehavior", browser=True, behavior="allow", downloadPath=dl_dir)
+        cdp.send("Emulation.setDeviceMetricsOverride", width=1280, height=800, deviceScaleFactor=1, mobile=False)
+
+        def shot(name):
+            time.sleep(0.4)
+            data = cdp.send("Page.captureScreenshot", format="png")["data"]
+            p = outdir / name
+            p.write_bytes(base64.b64decode(data))
+            print(f"[capture] {p}", flush=True)
+
+        def load(theme="dark", chat=""):
+            cdp.send("Page.navigate", url=base + (f"#c={chat}" if chat else ""))
+            cdp.wait_for("document.readyState === 'complete'", what="page load")
+            cdp.eval(f"localStorage.setItem('riko_webchat_theme', {json.dumps(theme)});"
+                     f"localStorage.setItem('riko_webchat_key', {json.dumps(key)})")
+            cdp.send("Page.reload", ignoreCache=True)
+            cdp.wait_for("document.readyState === 'complete' && !!window.__webchat", what="app boot")
+
+        def send_text(text):
+            cdp.eval("document.getElementById('input').focus()")
+            cdp.send("Input.insertText", text=text)
+            for t in ("keyDown", "keyUp"):
+                cdp.send("Input.dispatchKeyEvent", type=t, key="Enter", code="Enter",
+                         windowsVirtualKeyCode=13, nativeVirtualKeyCode=13, **({"text": "\r"} if t == "keyDown" else {}))  # type: ignore[arg-type]
+
+        def stream_done(timeout=60):
+            cdp.wait_for("window.__webchat.state.stream === null && !document.querySelector('.msg.streaming')",
+                         timeout, "stream to finish")
+
+        load("dark")
+        cdp.wait_for("document.querySelectorAll('.chat-row').length >= 4", what="sidebar")
+        cdp.events.clear()   # the keyless first navigation's 401 is expected
+        labels = cdp.eval("[...document.querySelectorAll('.group-label')].map(n => n.textContent)")
+        check(labels[:1] == ["Main chats"] and "Pinned" in labels, f"sidebar groups {labels}")
+        n_main = cdp.eval("document.querySelectorAll('.chat-row.is-main').length")
+        n_rows = cdp.eval("document.querySelectorAll('.chat-row').length")
+        check(n_main >= 1 and n_rows - n_main >= 3, f"sidebar: {n_main} Main + {n_rows - n_main} chats")
+        check(cdp.eval("!!document.querySelector('.chat-row .clock')"), "temporary chat clock badge")
+        # streamed reply in the Regex chat
+        cdp.eval(f"location.hash = '#c={seeded[1]}'")
+        cdp.wait_for(f"window.__webchat.state.current && window.__webchat.state.current.id === '{seeded[1]}'", what="open chat")
+        cdp.send("Network.enable")
+        send_text("Show me a Python helper for grouping rows by day")
+        cdp.wait_for("!!document.querySelector('.msg.streaming')", 10, "streaming bubble")
+        stream_done()
+        chunks = sum(1 for e in cdp.events if e.get("method") == "Network.dataReceived")
+        check(chunks >= 3, f"stream arrived in {chunks} network chunks (>= 3)")
+        check(cdp.eval("!!document.querySelector('.msg.assistant:last-child .code-block .hljs')"),
+              "streamed reply renders a highlighted code block")
+        stored = _api(base, key, "GET", f"/api/conversations/{seeded[1]}/messages")["messages"]
+        shown = cdp.eval("document.querySelector('.msg.assistant:last-child .prose').textContent")
+        check("group_by_day" in shown and stored[-1]["role"] == "assistant", "page shows the stored reply")
+        cdp.eval("document.getElementById('messages').scrollTop = 1e6")
+        shot("r_dark_stream.png")
+        # regenerate
+        before_ids = [m["id"] for m in stored]
+        cdp.eval("document.querySelector('.msg.assistant:last-child .act[title=Regenerate]').click()")
+        cdp.wait_for("!!document.querySelector('.msg.streaming')", 10, "regenerate stream")
+        stream_done()
+        after = _api(base, key, "GET", f"/api/conversations/{seeded[1]}/messages")["messages"]
+        check(len(after) == len(before_ids) and after[-1]["id"] != before_ids[-1]
+              and after[-2]["id"] == before_ids[-2], "regenerate replaced the last reply (real API)")
+        # edit last
+        cdp.eval("[...document.querySelectorAll('.msg.user .act[title=Edit]')].pop().click()")
+        cdp.wait_for("!!document.querySelector('.msg.user.editing textarea')", 5, "edit box")
+        cdp.eval("{ const t = document.querySelector('.msg.user.editing textarea'); t.value = 'Edited: grouping by week instead';"
+                 "document.querySelector('.msg.user.editing .primary').click() }")
+        cdp.wait_for("!!document.querySelector('.msg.streaming')", 10, "edit stream")
+        stream_done()
+        after2 = _api(base, key, "GET", f"/api/conversations/{seeded[1]}/messages")["messages"]
+        check(after2[-2]["content"] == "Edited: grouping by week instead", "edit reran from the last user message (real API)")
+        # light theme of the same chat
+        load("light", chat=seeded[1])
+        cdp.wait_for("!!document.querySelector('.msg.assistant .code-block')", 10, "history reload")
+        cdp.eval("document.getElementById('messages').scrollTop = 1e6")
+        shot("r_light.png")
+        load("dark", chat=seeded[1])
+        cdp.wait_for("!!document.querySelector('.msg.assistant .code-block')", 10, "history reload")
+        # search -> jump to the Tidal chat
+        cdp.eval("{ const s = document.getElementById('search'); s.value = 'TIDAL'; s.dispatchEvent(new Event('input')) }")
+        cdp.wait_for("!!document.querySelector('.search-hit')", 8, "search results")
+        hits = cdp.eval("[...document.querySelectorAll('.search-hit')].map(n => n.textContent)")
+        check(any("Tidal setup" in h for h in hits), f"search hits {hits[:3]}")
+        shot("r_search.png")
+        cdp.eval("([...document.querySelectorAll('.search-hit')].find(n => n.textContent.includes('Tidal setup'))"
+                 " || document.querySelector('.search-hit')).click()")
+        cdp.wait_for(f"window.__webchat.state.current && window.__webchat.state.current.id === '{seeded[0]}'", 8, "search jump")
+        check(True, "search hit opened the chat")
+        cdp.eval("{ const s = document.getElementById('search'); s.value = ''; s.dispatchEvent(new Event('input')) }")
+        # export
+        cdp.eval("document.getElementById('export-btn').click()")
+        end = time.time() + 8
+        while time.time() < end and not any(f.endswith(".md") for f in os.listdir(dl_dir)):
+            time.sleep(0.1)
+        mds = [f for f in os.listdir(dl_dir) if f.endswith(".md")]
+        check(bool(mds), f"export downloaded {mds}")
+        if mds:
+            body = Path(dl_dir, mds[0]).read_text()
+            check(body.startswith("# Tidal setup") and "### You" in body, "exported markdown content")
+        # image attachment (capabilities say images: true on the probe fake)
+        import struct
+        import zlib
+        raw = b"".join(b"\x00" + bytes((220, 30, 30)) * 32 for _ in range(32))
+
+        def chunk(t, d):
+            return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        img_path = os.path.join(dl_dir, "red.png")
+        Path(img_path).write_bytes(png)
+        cdp.eval("document.getElementById('new-chat').click()")
+        doc = cdp.send("DOM.getDocument")
+        node = cdp.send("DOM.querySelector", nodeId=doc["root"]["nodeId"], selector="#file")
+        cdp.send("DOM.setFileInputFiles", files=[img_path], nodeId=node["nodeId"])
+        cdp.wait_for("document.querySelectorAll('#pending .pend').length === 1", 10, "pending image")
+        send_text("What colour is this square?")
+        stream_done()
+        cdp.wait_for("!!document.querySelector('.msg.user .att-thumb[src^=\"blob:\"]')", 8, "image thumbnail via blob URL")
+        check(True, "image attachment thumbnail loaded through the real attachment GET")
+        shot("r_attach.png")
+        load("dark")
+        cdp.wait_for("document.querySelectorAll('.chat-row').length >= 5", what="sidebar")
+        shot("r_sidebar.png")
+        errors = [e for e in cdp.events if e.get("method") == "Runtime.exceptionThrown"]
+        log_errs = [e["params"]["entry"] for e in cdp.events
+                    if e.get("method") == "Log.entryAdded" and e["params"]["entry"].get("level") == "error"]
+        check(not errors, f"no uncaught page errors {[e['params']['exceptionDetails'].get('text') for e in errors]}")
+        check(not log_errs, f"no console/network errors {[(x.get('text'), x.get('url')) for x in log_errs]}")
+    except Exception as e:  # noqa: BLE001
+        failures.append(f"exception: {e!r}")
+        print(f"[capture] ERROR {e!r}", flush=True)
+    finally:
+        cdp.close()
+        shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(dl_dir, ignore_errors=True)
+    print(f"[capture] {'FAILED: ' + '; '.join(failures) if failures else 'all checks passed'}", flush=True)
+    return 1 if failures else 0
+
+
 def main() -> int:
-    outdir = Path(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get("TMPDIR", "/tmp"), "wc2_shots"))
+    import argparse
+    ap = argparse.ArgumentParser(description="headless capture of the web chat page")
+    ap.add_argument("outdir", nargs="?", default=os.path.join(os.environ.get("TMPDIR", "/tmp"), "wc2_shots"))
+    ap.add_argument("--hub-url", default="", help="a REAL hub chat-port URL instead of the fake hub")
+    ap.add_argument("--key", default="", help="hub key for --hub-url")
+    args = ap.parse_args()
+    if args.hub_url:
+        return main_real(Path(args.outdir), args.hub_url, args.key)
+    outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     scratch = os.environ.get("TMPDIR") or tempfile.gettempdir()
     profile = tempfile.mkdtemp(prefix="wc2-chrome-", dir=scratch)

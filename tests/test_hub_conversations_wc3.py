@@ -627,3 +627,20 @@ def test_health_reports_public_chat_port(tmp_path):
     assert parse_public_port(None) == 0 and parse_public_port("") == 0
     assert parse_public_port("x") == 0 and parse_public_port("70000") == 0
     assert parse_public_port("18005") == 18005
+
+
+def test_code_block_indentation_survives_storage(hub):
+    """The reply cleaner (hub/body.py _tidy) used to collapse every run of
+    spaces, so a fenced code block lost its indentation before it was
+    stored — visible in the web chat's markdown (found by the WC3 capture)."""
+    app, c, llm = hub
+    reply = ("[happy] Here:\n\n```python\ndef f(x):\n    if x:\n        return  1\n```\n\n"
+             "- item\n  - nested  item\n\nDone [wave] !")
+    llm.steps = [{"content": reply}]
+    a = new_chat(c)
+    evs = turn(c, a["id"], "code please")
+    stored = messages(c, a["id"])[-1]["content"]
+    assert "```python\ndef f(x):\n    if x:\n        return  1\n```" in stored
+    assert "\n  - nested item" in stored
+    assert stored.endswith("Done!") and not stored.startswith("[happy]")
+    assert evs[-1][1]["reply"] == stored
