@@ -36,7 +36,9 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import body as _body
     from . import brain as _brain
     from . import clients as _clients
+    from . import attachments as _att
     from . import conversations as _conv
+    from . import model_caps as _model_caps
     from . import dashboard as _dashboard
     from . import emotion as _emotion
     from . import ha_meta as _ha_meta
@@ -78,7 +80,9 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import body as _body  # type: ignore[no-redef]
     import brain as _brain  # type: ignore[no-redef]
     import clients as _clients  # type: ignore[no-redef]
+    import attachments as _att  # type: ignore[no-redef]
     import conversations as _conv  # type: ignore[no-redef]
+    import model_caps as _model_caps  # type: ignore[no-redef]
     import dashboard as _dashboard  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
     import ha_meta as _ha_meta  # type: ignore[no-redef]
@@ -372,7 +376,8 @@ def create_app(data_dir, api_key: str | None = None,
                tidal_defaults: dict | None = None,
                homelab_defaults: dict | None = None,
                motion_service=None,
-               chat_port: int | None = None) -> FastAPI:
+               chat_port: int | None = None,
+               chat_public_port: int | None = None) -> FastAPI:
     """Build the hub app over `data_dir` (SQLite + avatars live there).
 
     api_key None/empty disables auth. llm_defaults fills any LLM settings
@@ -385,8 +390,11 @@ def create_app(data_dir, api_key: str | None = None,
     saved, and the riko-ops homelab servers (linux/proxmox/opnsense) for
     its configured+enabled backends (see mcp_servers, hub/homelab.py).
     `chat_port` is the web chat listener's port main() opened (docs/
-    WEBCHAT.md "The second port"), reported by GET /api/health; None = no
-    chat listener."""
+    WEBCHAT.md "The second port"); None = no chat listener.
+    `chat_public_port` is the HOST-facing port of that listener
+    (RIKO_CHAT_PUBLIC_PORT: inside docker the listener binds 8005 while the
+    host publishes ${RIKO_CHAT_PORT}); GET /api/health reports it as
+    `chat_port`, falling back to the bind port."""
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     avatars_dir = data_dir / "avatars"
@@ -410,6 +418,21 @@ def create_app(data_dir, api_key: str | None = None,
         store.set_version(1)
 
     brain = _brain.Brain()
+    # web chat attachments (docs/WEBCHAT.md WC3): <data>/attachments/<conv>/<id>
+    att_files = _att.AttachmentFiles(data_dir / "attachments")
+
+    def _caps_pick(entries: list, settings: dict) -> str:
+        """'auto' -> the id a TURN would use (docs/MODEL_AUTO.md rules,
+        sticky to brain's last-used id) over raw /v1/models entries."""
+        views = [_brain._entry_view(e) for e in entries]
+        chat_views = [v for v in views if v["chat"] and v["id"]]
+        if not chat_views:
+            return ""
+        last = brain.cached_model(dict(settings, model="auto"))
+        return _brain._pick_chat_model(chat_views, last, "turn",
+                                       str(settings.get("base_url") or ""))
+
+    model_caps = _model_caps.ModelCaps(pick=_caps_pick)
     # text-to-motion client (docs/SELF_ANIMATION.md Round M2): __main__
     # builds it from RIKO_MOTION_URL / RIKO_MOTION_KEY; tests inject their
     # own instance. Default (no injection): not configured → the
@@ -649,7 +672,9 @@ def create_app(data_dir, api_key: str | None = None,
         get_llm=llm_settings, get_mem=memory_settings,
         embedder=embed_holder,
         is_turn_active=lambda: llm_busy_count[0] > 0,
-        tick_s=float(memory_defaults.get("tick_s") or 2.0))
+        tick_s=float(memory_defaults.get("tick_s") or 2.0),
+        # docs/WEBCHAT.md WC3: transcripts see '[attached: name]' only
+        view_message=lambda m: _att.view_message(m, att_files))
     app.state.memory_worker = memory_worker
     app.state.embed_holder = embed_holder
 
@@ -1343,8 +1368,10 @@ def create_app(data_dir, api_key: str | None = None,
     def health():
         # chat_port: the web chat listener (docs/WEBCHAT.md "The second
         # port"); the config page links to http://<its host>:<chat_port>/
+        # — the HOST-facing port (RIKO_CHAT_PUBLIC_PORT), else the bind port
+        shown = (chat_public_port or chat_port) if chat_port else None
         return {"ok": True, "version": HUB_VERSION,
-                "chat_port": int(chat_port) if chat_port else None}
+                "chat_port": int(shown) if shown else None}
 
     @app.get("/api/state")
     def get_state():
@@ -1473,6 +1500,7 @@ def create_app(data_dir, api_key: str | None = None,
         for t in doomed_timers:
             _publish_cancelled(t, "persona_deleted")
         for cid in doomed_convs:
+            att_files.remove_conversation(cid)   # WC3 uploads die too
             conv_notify.changed(cid, "deleted")
         if was_active:
             store.set_active(remaining[0])
@@ -2145,7 +2173,8 @@ def create_app(data_dir, api_key: str | None = None,
     def run_chat_turn(pid: str, text: str, source: str, speak: bool,
                       voice_flag: bool, timer: dict | None = None,
                       speak_client: bool = False, conv: dict | None = None,
-                      stream=None):
+                      stream=None, attachments: list | None = None,
+                      reuse_user: dict | None = None):
         """One normal chat turn for persona `pid` — the shared body of
         POST /api/chat and of fired timers (docs/TIMERS.md: same path, so a
         timer turn gets emotion, actions, speech, audio_url, memory and
@@ -2166,6 +2195,13 @@ def create_app(data_dir, api_key: str | None = None,
         no memory write tools. `stream` is the SSE hook
         (hub.conversations.TurnStream): token deltas, tool events, and the
         client-disconnect cancel that stores the partial reply + marker.
+
+        WC3: `attachments` are this message's uploads ({id,name,kind,mime,
+        size}, already validated): text inlined and images as image_url
+        parts on THIS turn only; later history sees placeholders
+        (hub/attachments.py). `reuse_user` is an already-stored user row
+        (regenerate): the turn reruns on it — no new user row, and history
+        stops before it.
         """
         persona = store.get_persona(pid)
         if not persona:
@@ -2233,7 +2269,17 @@ def create_app(data_dir, api_key: str | None = None,
         # user messages (hub/tool_gate.py), and the pre-select below needs
         # the previous user message anyway.
         max_history = int(settings.get("max_history") or 40)
-        history = store.recent_messages(pid, max_history, conversation_id=cid)
+        if reuse_user is not None:
+            # regenerate: history = everything BEFORE the reused user row
+            history = [m for m in store.messages_before(
+                pid, int(reuse_user["id"]), max_history, conversation_id=cid)]
+        else:
+            history = store.recent_messages(pid, max_history,
+                                            conversation_id=cid)
+        # WC3: earlier uploads are '[attached: name]' placeholders (text
+        # keeps 2,000 chars) — never the bytes again (docs/WEBCHAT.md)
+        history = [_att.view_message(m, att_files) for m in history]
+        turn_atts = [_att.meta(a) for a in (attachments or [])]
         gate_texts: list[str] = []
         if timer is None:
             gate_texts.append(str(text or ""))
@@ -2757,7 +2803,9 @@ def create_app(data_dir, api_key: str | None = None,
                        for m in turn_mem["window_messages"]]
                     + ([{"role": "system",
                          "content": "\n\n".join(volatile)}] if volatile else [])
-                    + [{"role": "user", "content": text}])
+                    + [{"role": "user", "content": (
+                        _att.turn_user_content(text, turn_atts, att_files, cid)
+                        if turn_atts else text)}])
         if turn_mem["used_fact_ids"]:
             store.touch_facts(turn_mem["used_fact_ids"])
 
@@ -2787,10 +2835,18 @@ def create_app(data_dir, api_key: str | None = None,
         # with the reply, exactly as before.
         timer_id = timer["id"] if timer else None
         early_user_id = None
-        if stream is not None:
+        if reuse_user is not None:
+            early_user_id = int(reuse_user["id"])
+            if stream is not None:
+                stream.start(user_message_id=early_user_id,
+                             conversation_id=cid, persona=pid)
+        elif stream is not None:
             early_user_id = store.add_message(
                 pid, "user", text, source, voice=voice_flag, timer_id=timer_id,
-                conversation_id=cid)
+                conversation_id=cid, attachments=turn_atts)
+            if turn_atts:
+                store.claim_attachments([a["id"] for a in turn_atts],
+                                        early_user_id)
             stream.start(user_message_id=early_user_id, conversation_id=cid,
                          persona=pid)
         # docs/SOLOIST.md "Music starts after her announcement": a reply
@@ -3189,7 +3245,10 @@ def create_app(data_dir, api_key: str | None = None,
         else:
             user_id = store.add_message(pid, "user", text, source,
                                         voice=voice_flag, timer_id=timer_id,
-                                        conversation_id=cid)
+                                        conversation_id=cid,
+                                        attachments=turn_atts)
+            if turn_atts:
+                store.claim_attachments([a["id"] for a in turn_atts], user_id)
         # the spoken text is the cleaned reply (hub/speech.py): audio and any
         # client-side TTS use it, the bubble keeps all of it.
         spoken = _speech.speech_text(answer)
@@ -3211,7 +3270,8 @@ def create_app(data_dir, api_key: str | None = None,
         # '' so the WC3 LLM title may still replace it
         if conv is not None and not conv_main and not conv.get("title") \
                 and not conv.get("title_source"):
-            store.update_conversation(cid, title=_conv.quick_title(text))
+            store.update_conversation(cid, title=_conv.quick_title(
+                text or ", ".join(a["name"] for a in turn_atts)))
         conv_notify.changed(cid, "message")
         bump_state()
         # The chat never waits for audio: audio_url points at the audio route,
@@ -3331,6 +3391,8 @@ def create_app(data_dir, api_key: str | None = None,
                 stable.append(pblock)
         max_history = int(llm_settings().get("max_history") or 40)
         history = store.recent_messages(pid, max_history, conversation_id=cid)
+        # WC3: the same attachment placeholders the real turn's history has
+        history = [_att.view_message(m, att_files) for m in history]
         # round M2: the real turn leads with the MEMORY WINDOW (rolling
         # summary + min(memory.recent_messages, llm.max_history) messages),
         # not the raw max_history slice — prewarm must send the same bytes
@@ -3777,6 +3839,26 @@ def create_app(data_dir, api_key: str | None = None,
         conv_notify.changed(cid, "created")
         return JSONResponse(conv, status_code=201)
 
+    # WC3: these two are registered BEFORE /api/conversations/{id} so the
+    # literal paths never match as a conversation id
+    @app.get("/api/conversations/capabilities")
+    def get_conversation_capabilities():
+        """{images, model}: the RESOLVED model's /v1/models capabilities
+        (docs/WEBCHAT.md; 60 s cache, unknown -> images false)."""
+        return model_caps.get(llm_settings())
+
+    @app.get("/api/conversations/search")
+    def get_conversation_search(request: Request):
+        q = str(request.query_params.get("q") or "").strip()[:200]
+        try:
+            limit = min(100, max(1, int(request.query_params.get("limit") or 20)))
+        except ValueError:
+            return err(400, "limit must be an integer")
+        if not q:
+            return {"results": []}
+        return {"results": store.search_conversations(
+            q, _conv.fts_query(q), _conv.like_escape(q), limit)}
+
     @app.get("/api/conversations/{conversation_id}")
     def get_conversation(conversation_id: str):
         conv = store.get_conversation(conversation_id)
@@ -3834,6 +3916,7 @@ def create_app(data_dir, api_key: str | None = None,
         for row in store.cancel_timer_rows(doomed):
             _publish_cancelled(row, "conversation_deleted")
         gone = store.delete_conversation(conversation_id)
+        att_files.remove_conversation(conversation_id)   # WC3 uploads
         if gone:
             mids, eids = gone
             delete_message_audio(mids)
@@ -3880,29 +3963,66 @@ def create_app(data_dir, api_key: str | None = None,
         bump_state()
         return Response(status_code=204)
 
-    @app.post("/api/conversations/{conversation_id}/chat")
-    async def post_conversation_chat(conversation_id: str, request: Request):
-        """One web-chat turn as an SSE stream (docs/WEBCHAT.md, docs/API.md
-        "Conversations"): start / delta / tool / replace / done | error,
-        `: ping` while quiet. A client disconnect cancels the turn between
-        deltas; the partial reply is stored with ' …(stopped)'."""
-        try:
-            body = await request.json()
-        except Exception:
-            return err(400, "invalid JSON body")
-        if not isinstance(body, dict):
-            return err(400, "body must be a JSON object")
-        text = str(body.get("text") or "").strip()
-        if not text:
-            return err(422, "text is required")
-        if body.get("attachments"):
-            return err(422, "attachments are not supported by this hub yet")
-        conv = store.get_conversation(conversation_id)
-        if conv is None:
-            return err(404, f"no conversation '{conversation_id}'")
-        if not store.persona_exists(conv["persona"]):
-            return err(404, f"no persona '{conv['persona']}'")
+    # ── WC3 helpers (docs/WEBCHAT.md "WC3 hub extras") ─────────────────
+    ATT_SWEEP_EVERY_S = 600.0
+    att_sweep_state = {"last": -1e18}
 
+    def sweep_attachments(force: bool = False) -> int:
+        """Delete uploads never sent (or whose message is gone) older than
+        24 h, rows and files. Runs at startup and at most every 10 min on
+        upload; tests call app.state.sweep_attachments(force=True)."""
+        now = time.monotonic()
+        if not force and now - att_sweep_state["last"] < ATT_SWEEP_EVERY_S:
+            return 0
+        att_sweep_state["last"] = now
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(seconds=_att.SWEEP_AGE_S)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale = store.stale_attachments(cutoff)
+        for a in stale:
+            att_files.remove(a["conversation_id"], a["id"])
+        store.delete_attachment_rows([a["id"] for a in stale])
+        if stale:
+            log.info("[webchat] swept %d unclaimed attachment(s)", len(stale))
+        return len(stale)
+
+    app.state.sweep_attachments = sweep_attachments
+    app.state.att_files = att_files
+    app.state.model_caps = model_caps
+
+    def resolve_turn_attachments(cid: str, raw) -> tuple[list | None, str]:
+        """The body's `attachments` (ids, or objects with an id) -> stored
+        attachment metas of THIS chat, or (None, error)."""
+        if raw in (None, ""):
+            return [], ""
+        if not isinstance(raw, list) or len(raw) > 10:
+            return None, "attachments must be a list of at most 10 ids"
+        out = []
+        for item in raw:
+            aid = item.get("id") if isinstance(item, dict) else item
+            if not _att.valid_id(aid):
+                return None, "invalid attachment id"
+            row = store.get_attachment(cid, str(aid))
+            if row is None:
+                return None, f"unknown attachment '{aid}' in this chat"
+            out.append(_att.meta(row))
+        return out, ""
+
+    def image_gate(atts: list) -> str:
+        """'' or the 422 detail when an image rides a turn the resolved
+        model can't see (checked BEFORE any LLM call)."""
+        if not any(a["kind"] == "image" for a in atts):
+            return ""
+        caps = model_caps.get(llm_settings())
+        if caps.get("images"):
+            return ""
+        return (f"the current model ({caps.get('model') or 'unknown'}) "
+                "cannot see images")
+
+    def stream_turn_response(conversation_id: str, conv: dict, request: Request,
+                             run):
+        """The SSE plumbing every web-chat turn shares (chat / regenerate /
+        edit): `run(stream, cur_conv)` runs INSIDE the conversation lock on
+        a worker thread and returns run_chat_turn's result tuple."""
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
 
@@ -3933,9 +4053,7 @@ def create_app(data_dir, api_key: str | None = None,
                         cancel_timers_on_event(pid, "chat.user_message",
                                                "user_message",
                                                conversation_id=conversation_id)
-                        res = run_chat_turn(
-                            pid, text, _conv.SOURCE_WEBCHAT, False, False,
-                            conv=cur, stream=stream)
+                        res = run(stream, cur)
                     finally:
                         if streams.get(conversation_id) is stream:
                             streams.pop(conversation_id, None)
@@ -3947,14 +4065,21 @@ def create_app(data_dir, api_key: str | None = None,
                 if res[0] == "ok":
                     data = res[1]
                     mids = data.get("message_ids") or []
-                    emit("done", {
+                    done = {
                         "reply": data["reply"], "speech": data["speech"],
                         "emotion": data["emotion"], "message_ids": mids,
                         "assistant_message_id": mids[-1] if mids else None,
                         "tools_used": data["tools_used"],
                         "conversation_id": conversation_id,
                         "persona": data["persona"],
-                        **({"stopped": True} if data.get("stopped") else {})})
+                        **({"stopped": True} if data.get("stopped") else {})}
+                    # WC3: the auto title rides `done` when it is already
+                    # known; a fresh chat's arrives later as
+                    # conversation_changed (the memory worker writes it)
+                    now_conv = store.get_conversation(conversation_id) or {}
+                    if now_conv.get("title_source") == "auto" and now_conv.get("title"):
+                        done["title"] = now_conv["title"]
+                    emit("done", done)
                 else:
                     emit("error", {"error": str(res[2]), "code": int(res[1])})
                 emit(None, None)
@@ -3995,6 +4120,237 @@ def create_app(data_dir, api_key: str | None = None,
         return StreamingResponse(
             frames(), media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    async def _json_body(request: Request):
+        try:
+            raw = await request.body()
+            body = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            return None, err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return None, err(400, "body must be a JSON object")
+        return body, None
+
+    def _turn_conv(conversation_id: str):
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            return None, err(404, f"no conversation '{conversation_id}'")
+        if not store.persona_exists(conv["persona"]):
+            return None, err(404, f"no persona '{conv['persona']}'")
+        return conv, None
+
+    @app.post("/api/conversations/{conversation_id}/chat")
+    async def post_conversation_chat(conversation_id: str, request: Request):
+        """One web-chat turn as an SSE stream (docs/WEBCHAT.md, docs/API.md
+        "Conversations"): start / delta / tool / replace / done | error,
+        `: ping` while quiet. A client disconnect cancels the turn between
+        deltas; the partial reply is stored with ' …(stopped)'. WC3:
+        `attachments` = ids uploaded to THIS chat."""
+        body, bad = await _json_body(request)
+        if bad is not None:
+            return bad
+        text = str(body.get("text") or "").strip()
+        conv, bad = _turn_conv(conversation_id)
+        if bad is not None:
+            return bad
+        atts, why = resolve_turn_attachments(conversation_id,
+                                             body.get("attachments"))
+        if atts is None:
+            return err(422, why)
+        if not text and not atts:
+            return err(422, "text is required")
+        why = image_gate(atts)
+        if why:
+            return err(422, why)
+        return stream_turn_response(
+            conversation_id, conv, request,
+            lambda stream, cur: run_chat_turn(
+                cur["persona"], text, _conv.SOURCE_WEBCHAT, False, False,
+                conv=cur, stream=stream, attachments=atts))
+
+    def _tail(conversation_id: str, pid: str, n: int = 2) -> list:
+        return store.recent_messages(pid, n, conversation_id=conversation_id)
+
+    def _drop_rows(conversation_id: str, persona: str, ids: list) -> None:
+        if not ids:
+            return
+        delete_message_audio(ids)
+        store.delete_messages(ids)
+        events.publish("history_changed", persona=persona, ids=ids,
+                       op="deleted", conversation_id=conversation_id)
+
+    def _regen_plan(conversation_id: str, pid: str):
+        """(user_row, [assistant ids to delete]) or (None, why): the newest
+        row must be the last assistant reply (deleted) or the last user
+        message itself (a failed turn — rerun without deleting)."""
+        rows = _tail(conversation_id, pid, 2)
+        if not rows:
+            return None, "nothing to regenerate"
+        last = rows[-1]
+        if last["role"] == "user":
+            return (last, []), ""
+        if last["role"] == "assistant" and len(rows) == 2 \
+                and rows[0]["role"] == "user":
+            return (rows[0], [last["id"]]), ""
+        return None, "the last message is not a reply to a user message"
+
+    @app.post("/api/conversations/{conversation_id}/regenerate")
+    async def post_conversation_regenerate(conversation_id: str, request: Request):
+        """WC3: delete the last assistant reply (only when it is the newest
+        row) and rerun the turn on the last user message — SSE like /chat.
+        409 when there is nothing to regenerate."""
+        await request.body()
+        conv, bad = _turn_conv(conversation_id)
+        if bad is not None:
+            return bad
+        plan, why = _regen_plan(conversation_id, conv["persona"])
+        if plan is None:
+            return err(409, why)
+        atts = [_att.meta(a) for a in (plan[0].get("attachments") or [])]
+        why = image_gate(atts)
+        if why:
+            return err(422, why)
+
+        def run(stream, cur):
+            # re-check under the lock: a turn may have landed meanwhile
+            p2, why2 = _regen_plan(conversation_id, cur["persona"])
+            if p2 is None or p2[0]["id"] != plan[0]["id"]:
+                return ("err", 409, why2 or "the chat changed; reload it")
+            user_row, doomed = p2
+            _drop_rows(conversation_id, cur["persona"], doomed)
+            return run_chat_turn(
+                cur["persona"], str(user_row.get("content") or ""),
+                _conv.SOURCE_WEBCHAT, False, False, conv=cur, stream=stream,
+                attachments=[_att.meta(a) for a in
+                             (user_row.get("attachments") or [])],
+                reuse_user=user_row)
+
+        return stream_turn_response(conversation_id, conv, request, run)
+
+    def _last_user(conversation_id: str, pid: str) -> dict | None:
+        for m in reversed(store.recent_messages(pid, 50,
+                                                conversation_id=conversation_id)):
+            if m["role"] == "user":
+                return m
+        return None
+
+    @app.post("/api/conversations/{conversation_id}/edit")
+    async def post_conversation_edit(conversation_id: str, request: Request):
+        """WC3: `{message_id, text, attachments?}` — only the LAST user
+        message may be edited (else 409). It and everything after it are
+        deleted, then the turn reruns with the new text (SSE). Without
+        `attachments` the message keeps its own."""
+        body, bad = await _json_body(request)
+        if bad is not None:
+            return bad
+        conv, bad = _turn_conv(conversation_id)
+        if bad is not None:
+            return bad
+        try:
+            mid = int(body.get("message_id"))
+        except (TypeError, ValueError):
+            return err(422, "message_id must be an integer")
+        text = str(body.get("text") or "").strip()
+        msg = store.get_message(mid)
+        if not msg or msg.get("conversation_id") != conversation_id:
+            return err(404, f"no message {mid} in '{conversation_id}'")
+        last = _last_user(conversation_id, conv["persona"])
+        if msg["role"] != "user" or last is None or last["id"] != mid:
+            return err(409, "only the last user message can be edited")
+        if "attachments" in body:
+            atts, why = resolve_turn_attachments(conversation_id,
+                                                 body.get("attachments"))
+            if atts is None:
+                return err(422, why)
+        else:
+            atts = [_att.meta(a) for a in (msg.get("attachments") or [])]
+        if not text and not atts:
+            return err(422, "text is required")
+        why = image_gate(atts)
+        if why:
+            return err(422, why)
+
+        def run(stream, cur):
+            last2 = _last_user(conversation_id, cur["persona"])
+            if last2 is None or last2["id"] != mid:
+                return ("err", 409, "only the last user message can be edited")
+            doomed = [m["id"] for m in store.messages_after(
+                cur["persona"], mid - 1, 500, conversation_id=conversation_id)
+                if m["id"] >= mid]
+            _drop_rows(conversation_id, cur["persona"], doomed)
+            return run_chat_turn(
+                cur["persona"], text, _conv.SOURCE_WEBCHAT, False, False,
+                conv=cur, stream=stream, attachments=atts)
+
+        return stream_turn_response(conversation_id, conv, request, run)
+
+    @app.post("/api/conversations/{conversation_id}/attachments", status_code=201)
+    async def post_conversation_attachment(conversation_id: str,
+                                           file: UploadFile = File(...)):
+        """WC3 upload: multipart `file` -> 201 {id, name, kind, mime, size}.
+        Kind by magic bytes (images) / extension + utf-8 (text); the id is
+        ours, the client's file name is display-only."""
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            return err(404, f"no conversation '{conversation_id}'")
+        data = await file.read(_att.IMAGE_MAX + 1)
+        await file.close()
+        name = _att.display_name(file.filename)
+        if not data:
+            return err(422, "empty file")
+        if len(data) > _att.IMAGE_MAX:
+            return err(413, "attachments are limited to 8 MiB (images) / "
+                            "256 KiB (text)")
+        try:
+            info = _att.classify(data, name)
+        except _att.AttachmentError as e:
+            return err(e.status, e.detail)
+        att_id = _att.new_id()
+        att_files.write(conversation_id, att_id, data)
+        row = store.add_attachment(att_id, conversation_id, name,
+                                   info["kind"], info["mime"], len(data))
+        try:
+            sweep_attachments()
+        except Exception:   # housekeeping must never fail an upload
+            log.exception("[webchat] attachment sweep failed")
+        return JSONResponse(_att.meta(row), status_code=201)
+
+    @app.get("/api/conversations/{conversation_id}/attachments/{att_id}")
+    def get_conversation_attachment(conversation_id: str, att_id: str):
+        if not _att.valid_id(att_id):
+            return err(404, "unknown attachment")
+        row = store.get_attachment(conversation_id, att_id)
+        data = att_files.read(conversation_id, att_id) if row else None
+        if row is None or data is None:
+            return err(404, "unknown attachment")
+        if row["kind"] == "image":
+            ctype = _att.sniff_image(data) or "application/octet-stream"
+        else:
+            ctype = "text/plain; charset=utf-8"
+        return Response(content=data, media_type=ctype, headers={
+            "Content-Disposition": _att.content_disposition(row["kind"], row["name"]),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/conversations/{conversation_id}/export.md")
+    def get_conversation_export(conversation_id: str):
+        conv = store.get_conversation(conversation_id)
+        if conv is None:
+            return err(404, f"no conversation '{conversation_id}'")
+        msgs, after = [], 0
+        while True:
+            page = store.conversation_messages_from(conversation_id, after, 500)
+            msgs += page
+            if len(page) < 500:
+                break
+            after = page[-1]["id"]
+        names = {p["id"]: p["name"] for p in store.list_personas()}
+        md = _conv.export_markdown(conv, msgs, names, now_iso())
+        slug = _conv.slugify(conv.get("title") or "", fallback=conversation_id)
+        return Response(content=md.encode("utf-8"),
+                        media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="{slug}.md"'})
 
     # ── touch (docs/TOUCH.md) ───────────────────────────────────────────
     @app.post("/api/touch")
@@ -4411,6 +4767,7 @@ def create_app(data_dir, api_key: str | None = None,
                 saved_llm["extra_body"] = llm["extra_body"]
             store.set_json("llm", saved_llm)
             brain.invalidate()  # settings changed: re-resolve model 'auto'
+            model_caps.invalidate()
         if "switch_phrases" in body:
             phrases = body["switch_phrases"]
             if not isinstance(phrases, list) or not all(isinstance(p, str) for p in phrases):
@@ -4781,6 +5138,7 @@ def create_app(data_dir, api_key: str | None = None,
         if body.get("llm"):
             changed |= store.del_json("llm")
             brain.invalidate()
+            model_caps.invalidate()
         if body.get("tts"):
             changed |= store.del_json("tts")
         if body.get("tools"):
@@ -6434,6 +6792,11 @@ def create_app(data_dir, api_key: str | None = None,
     if memory_defaults.get("worker_start") \
             or memory_defaults.get("tick_s") is not None:
         memory_worker.start()
+    # WC3: unclaimed uploads older than 24 h go at startup (and on upload)
+    try:
+        sweep_attachments(force=True)
+    except Exception:
+        log.exception("[webchat] startup attachment sweep failed")
 
     # ── spotify now_playing poller (music phase 1) ──────────────────────
     # Daemon thread like the timer scheduler: FAST polls GET /me/player
@@ -6544,10 +6907,14 @@ def main():
     # web chat listener (docs/WEBCHAT.md "The second port"): default 8005,
     # '' or 0 = off. Same process, same app state; see hub/chat_listener.py.
     try:
-        from .chat_listener import ChatListener, parse_chat_port
+        from .chat_listener import ChatListener, parse_chat_port, parse_public_port
     except ImportError:  # standalone: modules sit next to this file (Docker: /app)
-        from chat_listener import ChatListener, parse_chat_port  # type: ignore[no-redef]
+        from chat_listener import (ChatListener, parse_chat_port,  # type: ignore[no-redef]
+                                   parse_public_port)
     chat_port = parse_chat_port(os.getenv("RIKO_CHAT_PORT"))
+    # the HOST-facing chat port GET /api/health reports (compose publishes
+    # ${RIKO_CHAT_PORT}:8005, so inside docker the bind port is always 8005)
+    chat_public_port = parse_public_port(os.getenv("RIKO_CHAT_PUBLIC_PORT"))
     app = create_app(data_dir, api_key=os.getenv("RIKO_HUB_KEY") or None,
                      motion_service=_motion.MotionService(
                          motion_defaults["url"], motion_defaults["key"]),
@@ -6563,7 +6930,8 @@ def main():
                                       .strip().lower() in ("1", "true", "yes", "on")},
                      spotify_defaults=spotify_defaults,
                      tidal_defaults=tidal_defaults,
-                     chat_port=chat_port or None)
+                     chat_port=chat_port or None,
+                     chat_public_port=chat_public_port or None)
     host = os.getenv("RIKO_HUB_HOST", "0.0.0.0")
     port = int(os.getenv("RIKO_HUB_PORT", "8002"))
     print(f"[hub] data={data_dir} llm={llm_defaults['base_url'] or '(not configured)'} "
@@ -6574,7 +6942,9 @@ def main():
           f"motion={motion_defaults['url'] or '(not configured)'} "
           f"tidal={'on' if tidal_defaults['client_id'] and tidal_defaults['client_secret'] else '(off)'} "
           f"mcp={'on' if mcp_available() else 'unavailable: mcp package not installed'} "
-          f"chat_port={chat_port or '(off)'}")
+          f"chat_port={chat_port or '(off)'}"
+          + (f" (public {chat_public_port})" if chat_port and chat_public_port
+             and chat_public_port != chat_port else ""))
     if not chat_port:
         uvicorn.run(app, host=host, port=port)
         return

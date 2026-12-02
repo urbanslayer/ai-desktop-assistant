@@ -23,6 +23,9 @@ services:
       # in-container web chat listener port (docs/WEBCHAT.md); "" or 0 = off.
       # The host side is the `ports:` mapping above.
       RIKO_CHAT_PORT: "8005"
+      # the HOST port above, reported by GET /api/health `chat_port` so the
+      # config page's "Chat" link points at the published port
+      RIKO_CHAT_PUBLIC_PORT: "${RIKO_CHAT_PORT:-8005}"
       RIKO_LLM_BASE_URL: "${RIKO_LLM_BASE_URL:-}"
       RIKO_LLM_API_KEY: "${RIKO_LLM_API_KEY:-}"
       RIKO_LLM_MODEL: "${RIKO_LLM_MODEL:-auto}"

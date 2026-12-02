@@ -137,7 +137,11 @@ def test_compose_forwards_every_env_the_hub_reads():
 def test_compose_env_interpolation_matches_key():
     for key, value in COMPOSE["services"]["hub"]["environment"].items():
         if "${" in str(value):
-            assert f"${{{key}" in str(value) or key == "RIKO_HUB_PORT", \
+            # RIKO_CHAT_PUBLIC_PORT deliberately mirrors the HOST chat port
+            # (RIKO_CHAT_PORT) — docs/WEBCHAT.md WC3, GET /api/health chat_port
+            assert f"${{{key}" in str(value) or key == "RIKO_HUB_PORT" or (
+                key == "RIKO_CHAT_PUBLIC_PORT"
+                and value == "${RIKO_CHAT_PORT:-8005}"), \
                 f"{key}: interpolates a different var ({value!r})"
 
 
@@ -332,8 +336,11 @@ def test_compose_publishes_the_web_chat_port():
     assert "${RIKO_CHAT_PORT:-8005}:8005" in svc["ports"]
     assert "${RIKO_HUB_PORT:-8002}:8002" in svc["ports"]
     assert svc["environment"]["RIKO_CHAT_PORT"] == "8005"
+    # WC3: health reports the HOST-facing port, which follows RIKO_CHAT_PORT
+    assert svc["environment"]["RIKO_CHAT_PUBLIC_PORT"] == "${RIKO_CHAT_PORT:-8005}"
     env_example = (HUB / ".env.example").read_text(encoding="utf-8")
     assert "RIKO_CHAT_PORT=8005" in env_example
+    assert "RIKO_CHAT_PUBLIC_PORT" in env_example
     # the listener module + the (WC2) page folder ride the COPY . ./ layer
     assert "chat_listener" in _modules_server_needs()
     assert not _excluded_by_dockerignore("webchat")

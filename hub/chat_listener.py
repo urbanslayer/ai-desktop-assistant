@@ -140,3 +140,14 @@ def parse_chat_port(raw: str | None, default: int = 8005) -> int:
     if not 0 < port < 65536:
         raise ValueError(f"RIKO_CHAT_PORT out of range: {raw}")
     return port
+
+
+def parse_public_port(raw: str | None) -> int:
+    """RIKO_CHAT_PUBLIC_PORT: the host-facing chat port GET /api/health
+    reports (docker publishes ${RIKO_CHAT_PORT}:8005). Unset / '' / '0' /
+    junk -> 0 = report the bind port."""
+    try:
+        port = int(str(raw or "").strip() or 0)
+    except ValueError:
+        return 0
+    return port if 0 < port < 65536 else 0

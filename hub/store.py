@@ -17,7 +17,7 @@ try:  # package import (repo root) vs standalone (`python server.py` in hub/)
 except (ImportError, SystemError):  # standalone: hub/ is on sys.path
     import memory as _memory  # type: ignore[no-redef]
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 # Voice migration for personas written before the voice round (docs/VOICE.md):
 # a bland design-mode voice with a random seed, so they keep talking after the
@@ -281,6 +281,39 @@ CREATE TABLE IF NOT EXISTS conversations(
 CREATE INDEX IF NOT EXISTS idx_conversations_persona ON conversations(persona, kind);
 """
 
+# Web chat round WC3 (docs/WEBCHAT.md "WC3 hub extras"): uploaded
+# attachments (metadata; the bytes live under <data>/attachments/<conv>/<id>)
+# and full-text search over messages. `message_id` NULL = uploaded but not
+# yet sent (swept after 24 h). messages_fts follows the facts_fts pattern
+# (rowid = messages.id, triggers keep it in sync, best-effort when SQLite
+# has no FTS5).
+_SCHEMA_V15 = """
+CREATE TABLE IF NOT EXISTS attachments(
+  id              TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  kind            TEXT NOT NULL,
+  mime            TEXT NOT NULL DEFAULT '',
+  size            INTEGER NOT NULL DEFAULT 0,
+  message_id      INTEGER,
+  created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_conv ON attachments(conversation_id);
+"""
+
+_SCHEMA_V15_FTS = """
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content);
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+  UPDATE messages_fts SET content = new.content WHERE rowid = new.id;
+END;
+"""
+
 MAIN_PREFIX = "main-"
 
 
@@ -495,6 +528,22 @@ class Store:
         except Exception:
             self.db.execute("ROLLBACK")
             raise
+        # ── v15: attachments + messages_fts (docs/WEBCHAT.md, round WC3) ──
+        # create-if-missing; the FTS index is backfilled from the table the
+        # first time it appears (v14 DBs, or a SQLite that grew FTS5).
+        self.db.executescript(_SCHEMA_V15)
+        had_msg_fts = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='messages_fts'").fetchone() is not None
+        self.messages_fts_enabled = False
+        try:
+            self.db.executescript(_SCHEMA_V15_FTS)
+            self.messages_fts_enabled = True
+            if not had_msg_fts:
+                self.db.execute("DELETE FROM messages_fts")
+                self.db.execute("INSERT INTO messages_fts(rowid, content) "
+                                "SELECT id, content FROM messages")
+        except sqlite3.OperationalError:
+            self.messages_fts_enabled = False
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
 
@@ -667,6 +716,7 @@ class Store:
                 "SELECT id FROM conversations WHERE persona=?", (pid,)).fetchall()]
             for cid in conv_ids:
                 self.db.execute("DELETE FROM messages WHERE conversation_id=?", (cid,))
+                self.db.execute("DELETE FROM attachments WHERE conversation_id=?", (cid,))
             self.db.execute("DELETE FROM conversations WHERE persona=?", (pid,))
             self.db.execute("DELETE FROM messages WHERE persona=?", (pid,))
             self.db.execute("DELETE FROM timers WHERE persona_id=?", (pid,))
@@ -1050,9 +1100,131 @@ class Store:
                     self.db.execute("DELETE FROM episodes_fts WHERE rowid=?", (eid,))
             self.db.execute("DELETE FROM episodes WHERE conversation_id=?", (cid,))
             self.db.execute("DELETE FROM messages WHERE conversation_id=?", (cid,))
+            self.db.execute("DELETE FROM attachments WHERE conversation_id=?", (cid,))
             self.db.execute("DELETE FROM conversations WHERE id=?", (cid,))
             self.db.commit()
         return mids, eids
+
+    # ── attachments + search + titles (docs/WEBCHAT.md, round WC3) ──────
+    @staticmethod
+    def _attachment_dict(row) -> dict:
+        return {"id": row["id"], "conversation_id": row["conversation_id"],
+                "name": row["name"], "kind": row["kind"], "mime": row["mime"],
+                "size": row["size"], "message_id": row["message_id"],
+                "created_at": row["created_at"]}
+
+    def add_attachment(self, att_id: str, conversation_id: str, name: str,
+                       kind: str, mime: str, size: int) -> dict:
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO attachments(id,conversation_id,name,kind,mime,size,"
+                "message_id,created_at) VALUES(?,?,?,?,?,?,NULL,?)",
+                (att_id, conversation_id, name, kind, mime, int(size), now_iso()))
+            self.db.commit()
+        out = self.get_attachment(conversation_id, att_id)
+        assert out is not None
+        return out
+
+    def get_attachment(self, conversation_id: str, att_id: str) -> dict | None:
+        """The attachment `att_id` OF `conversation_id` (another chat's id
+        is unknown here)."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM attachments WHERE id=? AND conversation_id=?",
+                (att_id, conversation_id)).fetchone()
+        return self._attachment_dict(row) if row else None
+
+    def claim_attachments(self, ids: list[str], message_id: int) -> None:
+        with self._lock:
+            for aid in ids:
+                self.db.execute("UPDATE attachments SET message_id=? WHERE id=?",
+                                (message_id, aid))
+            self.db.commit()
+
+    def stale_attachments(self, older_than_iso: str) -> list[dict]:
+        """Uploads never sent (message_id NULL) or whose message is gone,
+        created before `older_than_iso` — the 24 h sweep's work list."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM attachments a WHERE a.created_at < ? AND ("
+                "a.message_id IS NULL OR NOT EXISTS (SELECT 1 FROM messages m "
+                "WHERE m.id = a.message_id))", (older_than_iso,)).fetchall()
+        return [self._attachment_dict(r) for r in rows]
+
+    def delete_attachment_rows(self, ids: list[str]) -> None:
+        with self._lock:
+            for aid in ids:
+                self.db.execute("DELETE FROM attachments WHERE id=?", (aid,))
+            self.db.commit()
+
+    def search_conversations(self, q: str, fts_expr: str, like_pat: str,
+                             limit: int = 20) -> list[dict]:
+        """docs/WEBCHAT.md "Search": title matches first (message_id None),
+        then message hits over messages_fts with an FTS5 snippet ([…]
+        marks the hit). `fts_expr` is hub.conversations.fts_query(q) and
+        `like_pat` its LIKE-escaped form; a SQLite without FTS5 (or an
+        expression it still refuses) falls back to LIKE."""
+        out: list[dict] = []
+        with self._lock:
+            for r in self.db.execute(
+                    "SELECT id, title, created_at, last_message_at FROM conversations "
+                    "WHERE title LIKE ? ESCAPE '\\' ORDER BY "
+                    "COALESCE(last_message_at, created_at) DESC LIMIT ?",
+                    (f"%{like_pat}%", limit)).fetchall():
+                out.append({"conversation_id": r["id"], "title": r["title"],
+                            "message_id": None, "role": None, "snippet": "",
+                            "created_at": r["last_message_at"] or r["created_at"]})
+            left = max(0, limit - len(out))
+            rows = []
+            if left and fts_expr and getattr(self, "messages_fts_enabled", False):
+                try:
+                    rows = self.db.execute(
+                        "SELECT m.id, m.conversation_id, m.role, m.created_at, "
+                        "c.title AS title, snippet(messages_fts, 0, '[', ']', '…', 12) "
+                        "AS snip FROM messages_fts JOIN messages m ON m.id = "
+                        "messages_fts.rowid JOIN conversations c ON c.id = "
+                        "m.conversation_id WHERE messages_fts MATCH ? "
+                        "ORDER BY bm25(messages_fts), m.id DESC LIMIT ?",
+                        (fts_expr, left)).fetchall()
+                except sqlite3.OperationalError:
+                    rows = None
+            if left and (rows is None or (not rows and not getattr(
+                    self, "messages_fts_enabled", False))):
+                rows = [dict(r, snip=str(r["content"])[:160]) for r in self.db.execute(
+                    "SELECT m.id, m.conversation_id, m.role, m.created_at, m.content, "
+                    "c.title AS title FROM messages m JOIN conversations c ON "
+                    "c.id = m.conversation_id WHERE m.content LIKE ? ESCAPE '\\' "
+                    "ORDER BY m.id DESC LIMIT ?", (f"%{like_pat}%", left)).fetchall()]
+            for r in rows or []:
+                out.append({"conversation_id": r["conversation_id"],
+                            "title": r["title"], "message_id": r["id"],
+                            "role": r["role"], "snippet": r["snip"],
+                            "created_at": r["created_at"]})
+        return out
+
+    def conversations_needing_title(self, limit: int = 5) -> list[dict]:
+        """Non-temporary web chats whose title the owner never set and no
+        auto title replaced yet, that have at least one assistant reply —
+        the memory worker's auto-title queue (oldest first)."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT c.id, c.persona FROM conversations c WHERE c.kind='chat' "
+                "AND c.title_source='' AND c.temporary=0 AND EXISTS (SELECT 1 "
+                "FROM messages m WHERE m.conversation_id=c.id AND "
+                "m.role='assistant') ORDER BY c.created_at, c.id LIMIT ?",
+                (limit,)).fetchall()
+        return [{"id": r["id"], "persona": r["persona"]} for r in rows]
+
+    def set_auto_title(self, cid: str, title: str) -> bool:
+        """Set an auto title ONLY while title_source is still '' — an owner
+        rename that landed meanwhile always wins. True when written."""
+        with self._lock:
+            cur = self.db.execute(
+                "UPDATE conversations SET title=?, title_source='auto', "
+                "updated_at=? WHERE id=? AND title_source='' AND temporary=0",
+                (title, now_iso(), cid))
+            self.db.commit()
+            return cur.rowcount > 0
 
     def memory_conversations(self) -> list[dict]:
         """[{id, persona}] of every NON-temporary conversation that has

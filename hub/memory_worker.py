@@ -75,7 +75,8 @@ class MemoryWorker:
                  tick_s: float = TICK_S,
                  min_llm_gap_s: float = MIN_LLM_GAP_S,
                  now: Callable[[], datetime] = _utc_now,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 view_message: Callable[[dict], dict] | None = None):
         self.store = store
         self.events = events
         self.get_llm = get_llm
@@ -93,6 +94,12 @@ class MemoryWorker:
         self.min_llm_gap_s = max(0.0, float(min_llm_gap_s))
         self.now = now
         self.sleep = sleep
+        # docs/WEBCHAT.md WC3: how a stored row reads in a transcript —
+        # attachments become '[attached: name]' (+ a text excerpt), never
+        # the uploaded bytes. server.py injects hub.attachments.view_message.
+        self.view_message = view_message or (lambda m: m)
+        # auto-title failures per conversation (give up after a few)
+        self._title_fail: dict[str, int] = {}
         self.last_error = ""
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -145,6 +152,9 @@ class MemoryWorker:
     # ── per-tick work (tests drive this directly) ──────────────────────
     def tick(self):
         mem = self.get_mem() or {}
+        # auto titles are chat bookkeeping, not memory: they run even with
+        # long-term memory switched off (docs/WEBCHAT.md "Auto titles")
+        self._auto_titles()
         if not mem.get("enabled", True):
             return
         self._warm_embedder(mem)
@@ -209,7 +219,7 @@ class MemoryWorker:
             page = self.store.conversation_messages_from(cid, after, 500)
             if not page:
                 break
-            out += page
+            out += [self.view_message(m) for m in page]
             after = page[-1]["id"]
             if len(page) < 500:
                 break
@@ -377,6 +387,58 @@ class MemoryWorker:
         if stored:
             log.info("[memory] reflect episode=%s stored %d facts", ep["id"], stored)
 
+    # 0. auto titles (docs/WEBCHAT.md "Auto titles", round WC3) ──────────
+    TITLE_MAX_FAILS = 3
+
+    def _auto_titles(self):
+        """One untitled web chat per tick (title_source '' with a reply):
+        ask the LLM for a <= 6 word title (max_tokens 24, low effort, same
+        polite wait), store it as title_source 'auto' ONLY if the owner has
+        not renamed it meanwhile, publish conversation_changed. Temporary
+        chats never get here (they keep the quick title). NoResidentModel
+        defers; other failures retry up to TITLE_MAX_FAILS times."""
+        try:
+            from . import conversations as _conv
+        except (ImportError, SystemError):  # standalone: hub/ on sys.path
+            import conversations as _conv  # type: ignore[no-redef]
+        queue = [c for c in self.store.conversations_needing_title(limit=10)
+                 if self._title_fail.get(c["id"], 0) < self.TITLE_MAX_FAILS]
+        if not queue:
+            return
+        conv = queue[0]
+        cid = conv["id"]
+        msgs = [m for m in self.store.conversation_messages_from(cid, 0, 6)
+                if m.get("role") in ("user", "assistant")]
+        msgs = [self.view_message(m) for m in msgs]
+        if not any(m["role"] == "assistant" for m in msgs):
+            return
+        if not self._polite_wait():
+            return
+        try:
+            raw = self._llm_chat(
+                [{"role": "system", "content": _conv.AUTO_TITLE_SYSTEM},
+                 {"role": "user", "content": _conv.auto_title_prompt(msgs)}],
+                max_tokens=_conv.AUTO_TITLE_MAX_TOKENS)
+        except Exception as e:
+            if _is_no_resident(e):
+                self._defer("auto title", cid)
+                return
+            self._title_fail[cid] = self._title_fail.get(cid, 0) + 1
+            err = f"title {cid}: {type(e).__name__}: {e}"[:300]
+            self.last_error = err
+            log.warning("[memory] %s", err)
+            return
+        title = _conv.clean_auto_title(raw)
+        if not title:
+            self._title_fail[cid] = self._title_fail.get(cid, 0) + 1
+            return
+        if self.store.set_auto_title(cid, title):
+            log.info("[memory] auto title conversation=%s title=%r", cid, title)
+            try:
+                self.events.publish("conversation_changed", id=cid, op="updated")
+            except Exception:
+                pass
+
     # 4. embedding freshness (no LLM, cheap) ─────────────────────────────
     def _backfill_embeddings(self, mem: dict):
         h = self.embedder
@@ -428,7 +490,7 @@ class MemoryWorker:
             self.sleep(min(0.2, max(0.01, self.min_llm_gap_s)))
         return False
 
-    def _llm_chat(self, messages: list[dict]) -> str:
+    def _llm_chat(self, messages: list[dict], max_tokens: int = 400) -> str:
         settings = dict(self.get_llm() or {})
         if not settings.get("base_url"):
             raise RuntimeError("LLM not configured")
@@ -441,7 +503,7 @@ class MemoryWorker:
             settings["temperature"] = min(0.4, float(settings.get("temperature") or 0.2))
         except (TypeError, ValueError):
             settings["temperature"] = 0.2
-        settings["max_tokens"] = 400
+        settings["max_tokens"] = int(max_tokens)
         self._last_llm = time.monotonic()
         try:
             return self.brain.plain(settings, messages)

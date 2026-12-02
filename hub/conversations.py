@@ -259,3 +259,100 @@ class ChangeNotifier:
             self.publish("conversation_changed", id=cid, op=op)
         except Exception:
             pass
+
+
+# ── WC3: search, auto titles, export (docs/WEBCHAT.md "WC3 hub extras") ────
+
+def fts_query(q: str) -> str:
+    """An FTS5 MATCH expression for free text the owner typed: every
+    whitespace-separated term becomes a double-quoted string (embedded
+    quotes doubled), so punctuation (`c++`, `"foo`, `AND`, `*`, `:`) is
+    never FTS syntax and never raises; the LAST term is a prefix match so
+    search-as-you-type finds 'kiwi' from 'kiw'. '' when nothing is left."""
+    terms = [t.replace('"', '""') for t in str(q or "").split()]
+    terms = [t for t in terms if t.strip('"')]
+    if not terms:
+        return ""
+    parts = [f'"{t}"' for t in terms]
+    parts[-1] += "*"
+    return " ".join(parts)
+
+
+def like_escape(q: str) -> str:
+    """`q` for a LIKE pattern with ESCAPE '\\' (% and _ are literal)."""
+    return (str(q or "").replace("\\", "\\\\").replace("%", "\\%")
+            .replace("_", "\\_"))
+
+
+AUTO_TITLE_SYSTEM = ("You write short titles for chat conversations. Reply "
+                     "with ONLY the title: at most 6 words, no quotes, no "
+                     "trailing punctuation.")
+AUTO_TITLE_MAX_WORDS = 6
+AUTO_TITLE_MAX_TOKENS = 24
+_TITLE_LEAD = re.compile(r"^\s*(?:title\s*[:\-–—]\s*)", re.IGNORECASE)
+
+
+def auto_title_prompt(messages: list[dict]) -> str:
+    """The user line of the title request: the chat's first exchange (each
+    side capped), attachments already rendered as placeholders."""
+    lines = []
+    for m in messages[:4]:
+        who = "User" if m.get("role") == "user" else "Assistant"
+        text = " ".join(str(m.get("content") or "").split())[:800]
+        lines.append(f"{who}: {text}")
+    return ("Write a title of at most 6 words for this conversation.\n\n"
+            + "\n".join(lines))
+
+
+def clean_auto_title(raw: str) -> str:
+    """The model's answer -> a title: <think> dropped, first non-empty line,
+    'Title:' prefix / quotes / markdown / trailing punctuation stripped, at
+    most 6 words and 80 chars. '' when nothing usable is left."""
+    text = _THINK_DONE.sub("", str(raw or ""))
+    if "</think>" in text:
+        text = text.split("</think>", 1)[1]
+    line = next((ln for ln in text.splitlines() if ln.strip()), "")
+    line = _TITLE_LEAD.sub("", line.strip())
+    line = line.strip().strip("*#_`").strip().strip("\"'“”‘’«»").strip()
+    line = line.rstrip(".!?;:,").strip()
+    words = line.split()[:AUTO_TITLE_MAX_WORDS]
+    return " ".join(words)[:80].strip()
+
+
+def slugify(title: str, fallback: str = "chat") -> str:
+    """ASCII file-name slug for the export download."""
+    s = re.sub(r"[^a-z0-9]+", "-", str(title or "").lower()).strip("-")
+    return (s[:60].strip("-") or fallback)
+
+
+def export_markdown(conv: dict, messages: list[dict], persona_names: dict,
+                    exported_at: str) -> str:
+    """docs/WEBCHAT.md "Export": title, persona, dates, then `### You` /
+    `### <persona name>` blocks with timestamps; attachments by name."""
+    title = conv.get("title") or "Untitled chat"
+    pname = persona_names.get(conv.get("persona"), conv.get("persona") or "")
+    out = [f"# {title}", "",
+           f"- Persona: {pname}",
+           f"- Created: {conv.get('created_at') or ''}",
+           f"- Last message: {conv.get('last_message_at') or '—'}",
+           f"- Exported: {exported_at}"]
+    if conv.get("temporary"):
+        out.append("- Temporary chat (not written to memory)")
+    out.append("")
+    for m in messages:
+        role = m.get("role")
+        if role == "user":
+            who = "You"
+        elif role == "assistant":
+            who = persona_names.get(m.get("persona"), m.get("persona") or "Assistant")
+        else:
+            who = str(role or "note").capitalize()
+        out += [f"### {who} · {m.get('created_at') or ''}", ""]
+        body = str(m.get("content") or "").rstrip()
+        if body:
+            out += [body, ""]
+        atts = m.get("attachments") or []
+        if atts:
+            names = [str(a.get("name") if isinstance(a, dict) else a) for a in atts]
+            out += ["Attachments: " + ", ".join(names), ""]
+    return "\n".join(out).rstrip() + "\n"

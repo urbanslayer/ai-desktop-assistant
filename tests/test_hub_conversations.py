@@ -80,11 +80,13 @@ class StreamLLM:
                 body = json.loads(self.rfile.read(n) or b"{}")
                 sys0 = str((body.get("messages") or [{}])[0].get("content") or "")
                 worker = (sys0.startswith("You write episodic memories")
-                          or sys0.startswith("You extract memories"))
+                          or sys0.startswith("You extract memories")
+                          or sys0.startswith("You write short titles"))
                 with outer._lock:
                     if worker:
                         outer.worker_requests.append(body)
                         step = {"content": ("[]" if "extract" in sys0
+                                            else "Chat title" if "titles" in sys0
                                             else outer.summary)}
                     else:
                         i = len(outer.chat_requests)
@@ -264,7 +266,7 @@ def test_migrate_real_v13_database_to_v14(tmp_path):
         sys.path.remove(str(REPO / "hub"))
 
     st = Store(tmp_path / "hub.db")
-    assert st.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 14
+    assert st.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION >= 14
     convs = {c["id"]: c for c in st.list_conversations()}
     assert set(convs) == {"main-riko", "main-kai"}
     assert convs["main-riko"]["kind"] == "main" and convs["main-riko"]["title"] == "Riko"
