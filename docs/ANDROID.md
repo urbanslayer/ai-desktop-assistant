@@ -664,9 +664,9 @@ Two layers, each with the least code that does its job:
     voice ducks it like any local active player (check that the desktop's MPRIS duck includes it, and
     use the API's `PUT /player/volume` if its MPRIS Volume is read-only), restoring the exact volume.
   - **Which device plays (hub change):** when several clients registered `tidal_play_local`, `tidal_play`
-    targets the client the turn came from (the chat request's client/source), else an explicitly named
-    device ("on my PC" / "on the Show"), else the most recently active client, else the first. The result
-    names the device that played.
+    targets an explicitly named device ("on my PC" / "on the Show"), else the client the turn came from
+    (the chat request's client/source), else the most recently active client, else the first (named
+    device first since round MA1b). The result names the device that played.
   - Tests only against a fake TIDAL Hi-Fi HTTP server built from the 9.0.1 swagger + source (never the real
     app, never a launched GUI); the reviewer does one read-only real check (`/health`, `/current`) with the
     owner's TIDAL Hi-Fi running.

@@ -617,6 +617,21 @@ def test_tidal_play_targets_the_named_device(hub_app):
     channel3, _ = _play_with(app.state.tidal_hub, [pc, show], records,
                              source="show-1")
     assert channel3.dispatched[0]["spec"].client_id == "show-1"
+    # round MA1b: a NAMED device outranks the asking client, both ways
+    channel4, out4 = _play_with(
+        app.state.tidal_hub, [pc, show], records, source="pc-1",
+        args={"query_or_id": "halo", "device": "on the Show"})
+    assert channel4.dispatched[0]["spec"].client_id == "show-1"
+    assert "Kitchen Show" in out4["line"]
+    channel5, _ = _play_with(
+        app.state.tidal_hub, [pc, show], records, source="show-1",
+        args={"query_or_id": "halo", "device": "my PC"})
+    assert channel5.dispatched[0]["spec"].client_id == "pc-1"
+    # a named device that matches nobody falls back to the asking client
+    channel6, _ = _play_with(
+        app.state.tidal_hub, [pc, show], records, source="pc-1",
+        args={"query_or_id": "halo", "device": "the TV"})
+    assert channel6.dispatched[0]["spec"].client_id == "pc-1"
 
 
 def test_tidal_play_falls_back_to_most_recent_then_first(hub_app):

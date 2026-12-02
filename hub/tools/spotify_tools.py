@@ -16,6 +16,7 @@ try:                                   # package mode (uv run python -m hub.serv
 except ImportError:                    # standalone mode (`python server.py` in hub/)
     from spotify import normalise_name  # type: ignore[no-redef]
 from .registry import ToolSpec
+from .tidal_tools import _device_words
 
 DESCRIPTIONS = {
     "spotify_play": (
@@ -32,7 +33,8 @@ DESCRIPTIONS = {
     "spotify_control": (
         "Control Spotify playback: pause | resume | next | prev | seek | "
         "volume | shuffle. value: seconds from track start (seek), 0-100 "
-        "(volume), true/false (shuffle)."),
+        "(volume), true/false (shuffle). device: only when the owner names "
+        "where ('pause the music on the Show'), pass those words."),
     "spotify_now_playing": (
         "What Spotify is playing right now (track, artists, device, "
         "position) — the only honest answer to 'what is this song'."),
@@ -77,6 +79,9 @@ SPECS = (
                                 "volume", "shuffle"]},
             "value": {"description": "seconds (seek), 0-100 (volume), "
                                      "true/false (shuffle)"},
+            "device": {"type": "string",
+                       "description": "the device the owner named, e.g. "
+                                      "'the Show'; empty = automatic"},
         },
         "required": ["action"],
     }, lambda a: f"Spotify: {str((a or {}).get('action', ''))[:16]}"),
@@ -206,12 +211,15 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
 
     def control(args: dict, ctx: dict | None = None):
         a = args or {}
-        # round MA1 hook (docs/MUSIC_ASSISTANT.md): a turn from a client
-        # whose Music Assistant player is playing/paused acts on THAT
-        # player through Home Assistant; None = Spotify, exactly as before
+        # round MA1 hook (docs/MUSIC_ASSISTANT.md): the NAMED device's
+        # (MA1b), else the asking client's Music Assistant player, when
+        # playing/paused, takes the action through Home Assistant; None =
+        # Spotify, exactly as before
         if music_assistant is not None and ctx is not None:
             ma_line = music_assistant.control_for_source(
-                str(a.get("action") or ""), a.get("value"), ctx)
+                str(a.get("action") or ""), a.get("value"), ctx,
+                device=str(a.get("device") or ""),
+                device_words=_device_words)
             if ma_line:
                 return ma_line
         r = hub.control(str(a.get("action") or ""), a.get("value"))

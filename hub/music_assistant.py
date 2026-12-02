@@ -13,14 +13,27 @@ What lives here:
 
 * `MusicAssistant` — a small blocking HA REST client: availability
   (`music_assistant` in `GET /api/config` components, cached 60 s), the MA
-  players (`integration_entities('music_assistant')` through
-  `POST /api/template`, then `GET /api/states`; fallback: media players
-  carrying MA's `mass_player_type` attribute), play / search / transport,
-  and the per-client memory of registered player names (persisted, so
-  "play X on the Show" works while the Show app is offline).
-* `pick_target` — round T3's target order (the asking client → the named
-  device → the most recently active) over the `tidal_play_local` clients
-  AND the clients that registered a Music Assistant player.
+  players (`integration_entities('music_assistant')` filtered to
+  `media_player.*` and rendered `tojson` through `POST /api/template`, then
+  `GET /api/states`; fallback: media players carrying MA's
+  `mass_player_type` attribute — an UNAVAILABLE MA player carries no such
+  attribute, so the template path is the one that sees it), play /
+  search / transport, and the per-client memory of registered player
+  names (persisted, so "play X on the Show" works while the Show app is
+  offline).
+* `pick_target` — the target order (round MA1b: the NAMED device → the
+  asking client → the most recently active → the first) over the
+  `tidal_play_local` clients AND the clients that registered a Music
+  Assistant player.
+
+Shapes are pinned from a REAL capture (HA + MA 2.10.15, 2026-12-02):
+the old `| list` template answered a Python repr (single quotes, button.*
+entities included); an unavailable MA player is `state: unavailable` with
+only device_class/icon/friendly_name/supported_features; `play_media` on
+an unavailable player answers `200 []` and plays nothing — so the hub
+checks the state first and never sends to an unavailable player; search
+URIs carry the provider INSTANCE id (`tidal--<id>://track/<n>`) and are
+passed to `play_media` verbatim.
 * `play_tidal` / `control_for_source` — the tool-side flows the narrow
   hooks in hub/tools/tidal_tools.py and hub/tools/spotify_tools.py call.
 
@@ -35,6 +48,7 @@ again `settle_s` later (2 s; injectable for tests) and the result says
 """
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import re
@@ -81,6 +95,40 @@ LINE_NO_PLAYER = ("Music Assistant doesn't see the Show's player yet — "
 LINE_NOT_INSTALLED = ("Music Assistant isn't set up in Home Assistant yet, "
                       "so the Show can't play TIDAL.")
 LINE_UNCONFIRMED = "Sent to Music Assistant, not confirmed playing yet"
+UNAVAILABLE = "unavailable"
+
+# media_player entities only, as a JSON list (verified live: HA's REST
+# template endpoint renders it as ["media_player.a", "media_player.b"]).
+TEMPLATE_PLAYERS = ("{{ integration_entities('music_assistant') "
+                    "| select('match', 'media_player\\.') | list "
+                    "| tojson }}")
+
+
+def line_offline(name: str) -> str:
+    """The plain line for an MA player HA reports `unavailable` (the
+    Show app's Sendspin player is not connected): nothing is sent."""
+    return (f"{name} is offline in Music Assistant right now "
+            f"(the Show app isn't connected).")
+
+
+def parse_entity_list(out) -> list | None:
+    """The template answer → [entity_id] or None. Accepts a JSON-typed
+    list, JSON text, and — last resort — a Python-repr string (what the
+    plain `| list` template renders)."""
+    ids = out
+    if isinstance(out, (str, bytes)):
+        text = out.decode() if isinstance(out, bytes) else out
+        text = text.strip()
+        try:
+            ids = json.loads(text)
+        except ValueError:
+            try:
+                ids = ast.literal_eval(text)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                return None
+    if not isinstance(ids, (list, tuple)):
+        return None
+    return [str(i) for i in ids if isinstance(i, str)]
 
 
 class MaError(Exception):
@@ -223,22 +271,18 @@ class MusicAssistant:
 
     # ── players ─────────────────────────────────────────────────────────
     def _ma_entity_ids(self) -> list | None:
-        """integration_entities('music_assistant') through the template
-        API; None when the template path fails (then the caller falls back
-        to the mass_player_type attribute)."""
+        """The integration's media_player entities through the template
+        API (TEMPLATE_PLAYERS); None when the template path fails (then the
+        caller falls back to the mass_player_type attribute)."""
         try:
-            out = self._request("POST", "/api/template", {
-                "template": "{{ integration_entities('music_assistant') "
-                            "| list | tojson }}"})
+            out = self._request("POST", "/api/template",
+                                {"template": TEMPLATE_PLAYERS})
         except MaError:
             return None
-        try:
-            ids = json.loads(out) if isinstance(out, str) else out
-        except ValueError:
+        ids = parse_entity_list(out)
+        if ids is None:
             return None
-        if not isinstance(ids, list):
-            return None
-        return [str(i) for i in ids if isinstance(i, str)]
+        return [i for i in ids if i.startswith("media_player.")]
 
     def players(self) -> list:
         """[{entity_id, name, state, media_title, media_artist}] for MA's
@@ -303,16 +347,44 @@ class MusicAssistant:
             "entity_id": entity_id, "media_id": media_id,
             "media_type": media_type, "enqueue": "replace"})
 
+    def config_entry_id(self, entity_id: str = "") -> str:
+        """The MA config entry: GET /api/config/config_entries/entry?
+        domain=music_assistant (a `loaded` entry first); fallback the
+        config_entry_id(<entity>) template. Raises MaError when neither
+        names one."""
+        try:
+            rows = self._request(
+                "GET", "/api/config/config_entries/entry"
+                       "?domain=music_assistant")
+        except MaError:
+            rows = None
+        if isinstance(rows, list):
+            entries = [r for r in rows if isinstance(r, dict)
+                       and r.get("entry_id")
+                       and r.get("domain", "music_assistant")
+                       == "music_assistant"]
+            entries.sort(key=lambda r: r.get("state") != "loaded")
+            if entries:
+                return str(entries[0]["entry_id"])
+        if entity_id and re.fullmatch(r"media_player\.[a-z0-9_]+",
+                                      entity_id):
+            try:
+                entry = self._request("POST", "/api/template", {
+                    "template": "{{ config_entry_id('%s') }}" % entity_id})
+            except MaError:
+                entry = ""
+            entry = str(entry or "").strip()
+            if entry and entry != "None":
+                return entry
+        raise MaError("Music Assistant search is unavailable")
+
     def search(self, entity_id: str, query: str, kind: str,
                limit: int = 3) -> list:
-        """Fallback search through music_assistant.search (needs the MA
-        config entry, read with the config_entry_id() template). Returns
-        compact rows {kind, uri, title, artists}."""
-        entry = self._request("POST", "/api/template", {
-            "template": "{{ config_entry_id('%s') }}" % entity_id})
-        entry = str(entry or "").strip()
-        if not entry or entry == "None":
-            raise MaError("Music Assistant search is unavailable")
+        """Fallback search through music_assistant.search. Returns compact
+        rows {kind, uri, title, artists}; `uri` is MA's own (it carries
+        the provider instance, `tidal--<id>://track/<n>`) and is played
+        verbatim."""
+        entry = self.config_entry_id(entity_id)
         out = self.call("music_assistant", "search", {
             "config_entry_id": entry, "name": query,
             "media_type": [kind], "limit": int(limit)}, return_response=True)
@@ -405,6 +477,13 @@ class MusicAssistant:
         if player is None:
             return {"playing": False, "player_online": False,
                     "line": LINE_NO_PLAYER}
+        if player["state"] == UNAVAILABLE:
+            # HA answers play_media on an unavailable player with 200 []
+            # and nothing plays (real capture) — never send, never claim
+            return {"playing": False, "player_online": False,
+                    "device": player["name"], "player": player["entity_id"],
+                    "via": "music_assistant",
+                    "line": line_offline(player["name"])}
         row, media_id, source = None, "", "tidal"
         try:
             row = tidal_hub.resolve_play(query, kind)
@@ -473,32 +552,61 @@ class MusicAssistant:
                 "line": f"{why} {row_line(row)} — offer this link to the "
                         f"user (do not read it aloud)."}
 
-    def control_for_source(self, action: str, value, ctx) -> str | None:
-        """spotify_control hook: when the turn's own client registered an
-        MA player that is playing/paused, act on THAT player through HA's
-        media_player transport and return a verified line; otherwise None
-        (Spotify handles it exactly as before)."""
+    def _resolve_named(self, device: str, device_words=None) -> str | None:
+        """client_id of the remembered MA client the owner NAMED (online
+        or not), or None."""
+        words_of = device_words or _default_words
+        words = words_of(device)
+        if not words:
+            return None
+        for cid, mem in self.remembered().items():
+            hay = _haystack(cid, mem or {}, str((mem or {}).get("player")
+                                                or ""))
+            if any(w in hay for w in words):
+                return cid
+        return None
+
+    def control_for_source(self, action: str, value, ctx,
+                           device: str = "", device_words=None) -> str | None:
+        """spotify_control hook. Target: the device the owner NAMED
+        (`device`, round MA1b — 'pause the music on the Show' from the PC),
+        else the turn's own client. When that client registered an MA
+        player that is playing/paused, act on THAT player through HA's
+        media_player transport and return a verified line; a NAMED player
+        that is unavailable gets the plain offline line (nothing sent).
+        Otherwise None (Spotify handles it exactly as before)."""
         turn = ctx if isinstance(ctx, dict) else {}
-        source = str(turn.get("source") or "").strip().lower()
-        if not source or not self.configured:
+        if not self.configured:
             return None
         mem = self.remembered()
         if not mem:
             return None
-        channel = turn.get("clients")
-        online = {}
-        fn = getattr(channel, "online_clients", None)
-        if fn is not None:
-            try:
-                online = {str(c.get("client_id") or ""): c
-                          for c in (fn() or [])}
-            except Exception:  # noqa: BLE001
-                online = {}
-        cid = next((c for c in mem if c.lower() == source and c in online),
-                   None)
-        if cid is None:
-            cid = next((c for c in mem if c in online and str(
-                online[c].get("kind") or "").lower() == source), None)
+        named = bool(str(device or "").strip())
+        cid = None
+        if named:
+            cid = self._resolve_named(device, device_words)
+            if cid is None:
+                # a named non-MA device (the PC, a Spotify speaker):
+                # Spotify, never the asking client's MA player
+                return None
+        else:
+            source = str(turn.get("source") or "").strip().lower()
+            if not source:
+                return None
+            channel = turn.get("clients")
+            online = {}
+            fn = getattr(channel, "online_clients", None)
+            if fn is not None:
+                try:
+                    online = {str(c.get("client_id") or ""): c
+                              for c in (fn() or [])}
+                except Exception:  # noqa: BLE001
+                    online = {}
+            cid = next((c for c in mem if c.lower() == source
+                        and c in online), None)
+            if cid is None:
+                cid = next((c for c in mem if c in online and str(
+                    online[c].get("kind") or "").lower() == source), None)
         if cid is None or not self.available():
             return None
         try:
@@ -508,6 +616,11 @@ class MusicAssistant:
         if player is None:
             return None
         state = player["state"]
+        if state == UNAVAILABLE:
+            # an implicit (asking-client) target that is offline is not
+            # playing anything through MA → Spotify as before; a NAMED one
+            # gets the plain line, never a claim
+            return line_offline(player["name"]) if named else None
         svc, data = None, {}
         if action == "pause" and state == "playing":
             svc = "media_pause"
@@ -557,8 +670,9 @@ class MusicAssistant:
 def _player_item(row: dict) -> dict:
     attrs = row.get("attributes") or {}
     return {"entity_id": str(row.get("entity_id") or ""),
-            "name": str(attrs.get("friendly_name") or row.get("entity_id")
-                        or ""),
+            # real friendly_names can carry a trailing space
+            "name": (str(attrs.get("friendly_name") or "").strip()
+                     or str(row.get("entity_id") or "")),
             "state": str(row.get("state") or "unknown"),
             "media_title": str(attrs.get("media_title") or ""),
             "media_artist": str(attrs.get("media_artist") or ""),
@@ -600,17 +714,21 @@ def _haystack(cid: str, rec: dict, player: str = "") -> str:
                      str(rec.get("kind") or ""), player]).lower()
 
 
+def _default_words(text) -> tuple:
+    return tuple(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
 def pick_target(specs: list, records: dict, remembered: dict,
                 source: str = "", device: str = "",
                 device_words=None) -> dict | None:
-    """The T3 order — the turn's own client, then the named device, then
-    the most recently active — over ONLINE tidal_play_local clients and
+    """The target order (round MA1b) — the device the owner NAMED, then
+    the turn's own client, then the most recently active, then the first —
+    over ONLINE tidal_play_local clients and
     clients that registered a Music Assistant player (remembered ones too
     for a NAMED device: the Show's player still plays while its app is
     offline). Returns {client_id, spec, player, online, reason} or None.
     `player` is the registered MA player name ('' = hand-off client)."""
-    words_of = device_words or (lambda t: tuple(
-        w for w in re.findall(r"[a-z0-9]+", str(t or "").lower())))
+    words_of = device_words or _default_words
     cands: list[dict] = []
     seen: dict[str, dict] = {}
     for s in specs:
@@ -644,6 +762,14 @@ def pick_target(specs: list, records: dict, remembered: dict,
         return {k: c[k] for k in ("client_id", "spec", "player", "online")} \
             | {"reason": reason}
 
+    # an explicitly named device outranks the asking client (owner: "play
+    # it on the Show" said at the PC plays on the Show)
+    words = words_of(device)
+    if words:
+        for pool in (live, [c for c in cands if not c["online"]]):
+            for c in pool:
+                if any(w in hay(c) for w in words):
+                    return done(c, "named")
     source = str(source or "").strip().lower()
     if source:
         for c in live:
@@ -653,12 +779,6 @@ def pick_target(specs: list, records: dict, remembered: dict,
         for c in live:
             if words and any(w in hay(c) for w in words):
                 return done(c, "turn")
-    words = words_of(device)
-    if words:
-        for pool in (live, [c for c in cands if not c["online"]]):
-            for c in pool:
-                if any(w in hay(c) for w in words):
-                    return done(c, "named")
     if not live:
         return None
 

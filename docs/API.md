@@ -1998,11 +1998,13 @@ kept when the client goes offline or deletes itself, so "play X on the
 Show" still works while the Show app is closed); a registration without a
 valid `music_player` forgets it.
 
-**`tidal_play` routing.** Target choice keeps round T3's order — the
-asking client, then the named `device`, then the most recently active —
-over the clients with `tidal_play_local` AND the clients with a
-`music_player` (for a NAMED device also remembered offline ones). When
-the chosen client has a `music_player`:
+**`tidal_play` routing.** Target choice (round MA1b order): the device
+the request NAMED (`device`), then the asking client, then the most
+recently active, then the first — over the clients with
+`tidal_play_local` AND the clients with a `music_player` (for a NAMED
+device also remembered offline ones). A named device that matches no
+client falls through to the asking client. When the chosen client has a
+`music_player`:
 
 - MA available (HA configured and `music_assistant` in HA's
   `GET /api/config` components, cached 60 s) → the MA player whose
@@ -2021,10 +2023,22 @@ the chosen client has a `music_player`:
   confirmed playing yet (…)". Extra result fields: `via:
   "music_assistant"`, `media_id`, `player` (entity id), `device` (player
   name), `search` (`tidal` or `ma_search`).
+- The player is `unavailable` in HA (the Show app's player isn't
+  connected) → nothing is sent (HA answers `play_media` on such a player
+  with `200 []` and plays nothing) and the line is "Riko Show is offline
+  in Music Assistant right now (the Show app isn't connected)." with
+  `playing:false, player_online:false`.
 - TIDAL catalogue unavailable (not configured / upstream / quota) → the
-  fallback is `music_assistant.search` (`?return_response`, the MA config
-  entry from the `config_entry_id()` template) and its first hit's `uri`.
-  "TIDAL found nothing" stays a plain error, no fallback.
+  fallback is `music_assistant.search` (`?return_response`, body
+  `{config_entry_id, name, media_type: [<kind>], limit}`) and its first
+  hit's `uri`. The config entry comes from
+  `GET /api/config/config_entries/entry?domain=music_assistant` (a
+  `loaded` entry first; fallback the `config_entry_id(<entity>)`
+  template). The answer's `service_response` has plural lists
+  (`artists`, `albums`, `tracks`, `playlists`, `radio`); item URIs carry
+  the provider INSTANCE (`tidal--<instance>://track/<id>`) and are passed
+  to `play_media` verbatim. "TIDAL found nothing" stays a plain error, no
+  fallback.
 - No MA player with that name → "Music Assistant doesn't see the Show's
   player yet — check Settings → Players in Music Assistant."
 - MA not available → "Music Assistant isn't set up in Home Assistant yet,
@@ -2037,13 +2051,18 @@ makes no Home Assistant call. `tidal_play` is also offered when TIDAL has
 no credentials but an MA player client exists and MA was last seen
 available.
 
-**Pause / resume / next / previous / volume.** `spotify_control` checks
-first: if the turn came from a client with a `music_player` whose MA
+**Pause / resume / next / previous / volume.** `spotify_control` takes
+an optional `device` (the same device words as `tidal_play`). The target
+is the NAMED device's `music_player` client (remembered offline ones
+too), else — with no `device` — the asking client. If that client's MA
 player is `playing`/`paused`, the action goes to that entity through HA
 `media_player.media_pause` / `media_play` / `media_next_track` /
 `media_previous_track` / `volume_set` (`volume_level` = value/100) and
-the line is verified from the re-read state (e.g. "Paused Riko Show.");
-otherwise Spotify handles it exactly as before.
+the line is verified from the re-read state (e.g. "Paused Riko Show.").
+A NAMED player that is `unavailable` gets the offline line above and
+nothing is sent. Otherwise (no MA target, a named non-MA device such as
+the PC, an idle player, or the asking client's own player unavailable)
+Spotify handles it exactly as before.
 
 **Token safety.** Only relative `/api/...` paths on `RIKO_HA_URL`'s own
 origin are requested, redirects are never followed (a 3xx is an error),
@@ -2062,9 +2081,14 @@ Read-only, behind the hub key. `200`:
 
 `configured` = HA URL + token set; `available` = the `music_assistant`
 integration is loaded in HA (re-checked on every status call); `players`
-= the integration's `media_player` entities (`integration_entities(
-'music_assistant')` through `POST /api/template`; fallback: media players
-carrying MA's `mass_player_type` attribute), `[]` when unavailable. Never
+= the integration's `media_player` entities, unavailable ones included
+(`{{ integration_entities('music_assistant') | select('match',
+'media_player\.') | list | tojson }}` through `POST /api/template`,
+accepted as a JSON list, JSON text or — last resort — a Python-repr
+string, which is what a plain `| list` renders; fallback: media players
+carrying MA's `mass_player_type` attribute, which an unavailable player
+lacks), `[]` when unavailable. Names are trimmed (real friendly names can
+end in a space). Never
 an error status: an unreachable HA reads `available: false`. The web
 TIDAL card shows it as one line ("Music Assistant: not installed" /
 "Music Assistant: ready — players: …").
@@ -2092,11 +2116,11 @@ Registration SHOULD carry `permission_default: "always"` for
 surprise; an owner-set permission still wins — otherwise the call asks the
 device for approval first). `tidal_play` dispatches `{kind,id,url,title,
 artist}` to ONE online client and waits for the result. **Which client
-plays (round T3):** the client the turn came from (the chat request's
-source/client tag, matched against client_id / kind / name), else a
-device the request NAMED (`device` argument, "my PC" / "the Show"), else
-the most recently active client, else the first registration — and the
-result's `line` names the device that played. Outcomes the model sees
+plays (round T3, reordered in MA1b):** a device the request NAMED
+(`device` argument, "my PC" / "the Show"), else the client the turn came
+from (the chat request's source/client tag, matched against client_id /
+kind / name), else the most recently active client, else the first
+registration — and the result's `line` names the device that played. Outcomes the model sees
 (spoken line never contains a URL):
 
 - nobody registered it → `playing:false, player_online:false` + "No TIDAL
