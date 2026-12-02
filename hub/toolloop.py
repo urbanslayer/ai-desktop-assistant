@@ -194,10 +194,22 @@ def run_turn(brain, llm_settings: dict, tools_cfg: dict, specs: list,
                 from . import tool_gate as _tg
             except (ImportError, SystemError):  # standalone hub/
                 import tool_gate as _tg  # type: ignore[no-redef]
+            _extra_specs = ctx.get("offerable_specs") or {}
             for _n in _added:
-                _s = by_name.get(_n) or _tg.offerable_spec(_n)
+                # the EXECUTABLE spec (from the turn builder's gated-out
+                # specs) — it must also enter by_name, or the very call the
+                # offer invites fails as "unknown tool" (live bug
+                # 2026-12-02: web_search/research/fetch_page after
+                # find_tools). A schema-only shim is offered only when it
+                # can run (it has a `run`), never as a dead schema.
+                _s = by_name.get(_n) or _extra_specs.get(_n)
+                if _s is None:
+                    _shim = _tg.offerable_spec(_n)
+                    _s = _shim if callable(getattr(_shim, "run", None)) \
+                        else None
                 if _s is None or not getattr(_s, "available", True):
                     continue
+                by_name.setdefault(_n, _s)
                 if not any(getattr(_o, "name", "") == _n for _o in offered):
                     offered.append(_s)
                 _gated = ctx.get("gated_out")

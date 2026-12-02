@@ -1925,6 +1925,7 @@ def create_app(data_dir, api_key: str | None = None,
         turn_timers_api = caps["turn_timers_api"]
         captured = (timer or {}).get("captured") or {}
         specs: list = []
+        by_name: dict = {}
         if tools_cfg.get("enabled"):
             permissions = tools_cfg.get("permissions") or {}
             hub_specs = build_hub_specs(
@@ -2085,6 +2086,25 @@ def create_app(data_dir, api_key: str | None = None,
             specs = [s for s in specs if s.name != "timer"]
         offered_names = [s.name for s in specs if s.available]
         timer_capture["tool_ids"] = list(offered_names)
+        # find_tools dispatch fix: the REAL (executable) specs of every
+        # gated-out tool, so a name find_tools offers mid-turn is added to
+        # the toolloop's dispatch map, not just to the offered schema list
+        # (a schema-only shim made every such call "unknown tool"). Same
+        # filters as the offer: permission != never, client tools only for
+        # this client, memory writes off in temporary chats, and the timer
+        # chain guard still holds on a fired timer's turn.
+        offerable: dict = {}
+        if by_name:
+            placed_now = {s.name for s in specs}
+            for n in caps["gated_out"]:
+                s = by_name.get(n)
+                if s is None or n in placed_now:
+                    continue
+                if timer is not None and n == "timer" and \
+                        not timers_settings().get("allow_chaining"):
+                    continue
+                offerable[n] = s
+        caps["offerable_specs"] = offerable
         return specs, offered_names, caps
 
     def build_stable_system(persona: dict, offered_names: list[str],
@@ -2872,6 +2892,10 @@ def create_app(data_dir, api_key: str | None = None,
                # (hub/tool_gate.py): a hallucinated call to one of them
                # gets the normal unknown-tool error, never a live call
                "gated_out": set(turn_caps.get("gated_out") or ()),
+               # executable specs find_tools may open mid-turn (toolloop
+               # offer hook adds them to its dispatch map)
+               "offerable_specs": dict(turn_caps.get("offerable_specs")
+                                       or {}),
                "deadline": time.monotonic()
                            + float(tools_cfg.get("max_seconds") or 120)}
         if stream is not None:

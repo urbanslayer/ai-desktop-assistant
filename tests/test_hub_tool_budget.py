@@ -216,7 +216,12 @@ def test_find_tools_appends_and_next_array_is_prefix_plus(tmp_path):
     added = names_second[len(names_first):]
     music = set(tool_gate.HUB_TOOL_GROUPS["music"])
     assert added and added[0] == "spotify_play"
-    assert set(added) <= music                   # only the music pack opened
+    # find_tools only advertises tools this turn can RUN (TIDAL is not
+    # configured on this hub, so its tools are no longer offered as dead
+    # schemas); the lower ranks may come from other packs' lexical matches
+    assert len(added) <= 3
+    assert not {"tidal_play", "tidal_search"} & set(added)
+    assert set(added) & music
     tool_msg = next(m for m in reqs[1]["messages"] if m.get("role") == "tool")
     assert "spotify_play(" in tool_msg["content"]
     assert "_offer_tools" not in tool_msg["content"]
@@ -264,6 +269,12 @@ def test_find_tools_executes_after_offer(tmp_path):
     tool_msgs = [m for m in reqs[-1]["messages"] if m.get("role") == "tool"]
     anim_msg = next(m for m in tool_msgs if m.get("tool_call_id") == "c2")
     assert "not offered" not in str(anim_msg["content"])
+    # the call really DISPATCHED (live bug 2026-12-02: the offer hook added
+    # a schema-only shim, so the call failed as plain "unknown tool")
+    assert "unknown tool" not in str(anim_msg["content"])
+    log = client.get("/api/tools/log").json()["entries"]
+    anim = [e for e in log if e["tool"] == "create_animation"]
+    assert anim and "unknown tool" not in anim[0]["error"]
 
 
 # ── semantic gating ─────────────────────────────────────────────────────────

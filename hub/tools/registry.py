@@ -142,6 +142,13 @@ def _find_tools_run(args: dict, ctx: dict) -> dict:
     gated = set((ctx or {}).get("gated_out") or ())
     index = _tg.search_index()
     cands = [n for n in index if n in gated]
+    # only names this turn can actually RUN (the turn builder's executable
+    # gated-out specs, available=True): never advertise a tool whose call
+    # would come back "unknown tool" (e.g. web_search without SearXNG)
+    runnable = (ctx or {}).get("offerable_specs")
+    if isinstance(runnable, dict):
+        cands = [n for n in cands if n in runnable
+                 and getattr(runnable[n], "available", True)]
     ranked = _tg.rank_for_query(q, cands) if q and cands else []
     top = ranked[:3]
     if top:
