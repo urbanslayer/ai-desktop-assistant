@@ -40,6 +40,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import conversations as _conv
     from . import model_caps as _model_caps
     from . import dashboard as _dashboard
+    from . import music_assistant as _music_assistant
     from . import emotion as _emotion
     from . import ha_meta as _ha_meta
     from . import homelab as _homelab
@@ -84,6 +85,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import conversations as _conv  # type: ignore[no-redef]
     import model_caps as _model_caps  # type: ignore[no-redef]
     import dashboard as _dashboard  # type: ignore[no-redef]
+    import music_assistant as _music_assistant  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
     import ha_meta as _ha_meta  # type: ignore[no-redef]
     import homelab as _homelab  # type: ignore[no-redef]
@@ -973,6 +975,13 @@ def create_app(data_dir, api_key: str | None = None,
     tidal_hub = _tidal.TidalHub(store, events, tidal_settings,
                                 defaults=tidal_defaults,
                                 on_change=bump_state)
+    # Music Assistant through Home Assistant (docs/MUSIC_ASSISTANT.md MA1):
+    # same HA URL/token pair as the dashboard proxy; it remembers each
+    # client's registered `music_player` name in the store.
+    music_assistant = _music_assistant.MusicAssistant(
+        str(mcp_defaults.get("ha_url") or os.getenv("RIKO_HA_URL", "")),
+        str(mcp_defaults.get("ha_token") or os.getenv("RIKO_HA_TOKEN", "")),
+        store=store)
 
     def tidal_error_response(e: Exception) -> JSONResponse:
         """Route-side mapping of hub/tidal.py errors (docs/API.md)."""
@@ -1957,12 +1966,14 @@ def create_app(data_dir, api_key: str | None = None,
             # tools ride the same per-turn build; they are LISTED while the
             # tools are on but only OFFERED once Spotify is configured
             # (ToolSpec.available -> toolloop/tool_prompt filtering).
-            hub_specs += build_spotify_specs(spotify_hub, tools_cfg)
+            hub_specs += build_spotify_specs(spotify_hub, tools_cfg,
+                                             music_assistant=music_assistant)
             # TIDAL (docs/ANDROID.md T1): listed while tools are on, only
             # OFFERED once the app credentials are in the hub's .env;
             # tidal_play hands off to the client tool tidal_play_local
             hub_specs += build_tidal_specs(tidal_hub, tools_cfg,
-                                           clients_hub)
+                                           clients_hub,
+                                           music_assistant=music_assistant)
             # read-aloud round (docs/READ_ALOUD.md): reading_list reads the
             # hub's own owner-wide bookmark store; the read/session tools
             # live on the desktop client
@@ -6471,6 +6482,10 @@ def create_app(data_dir, api_key: str | None = None,
                                        prefs=body.get("prefs"))
         except ValueError as e:
             return err(422, str(e))
+        # MA1: remember (or forget) the client's Music Assistant player name
+        music_assistant.note_registration(
+            client_id, body.get("music_player"), str(body.get("name") or ""),
+            str(body.get("kind") or "").strip().lower())
         return out
 
     @app.post("/api/clients/{client_id}/heartbeat")
@@ -6549,6 +6564,14 @@ def create_app(data_dir, api_key: str | None = None,
 
     def pinned_entities() -> list:
         return [_dashboard.entry_id(e) for e in pinned_entries()]
+
+    # ── Music Assistant status (docs/MUSIC_ASSISTANT.md MA1) — read-only,
+    # behind the hub key like every /api route; a literal path with no
+    # parameterised sibling under /api/music-assistant/.
+    @app.get("/api/music-assistant/status")
+    def get_music_assistant_status():
+        """{configured, available, players:[{entity_id, name, state}]}."""
+        return music_assistant.status()
 
     @app.get("/api/dashboard/ha/status")
     def get_dashboard_ha_status():
@@ -6737,6 +6760,7 @@ def create_app(data_dir, api_key: str | None = None,
     app.state.events = events          # tests: publish/read the same ring
     app.state.motion = motion          # tests: swap the motion service
     app.state.tidal_hub = tidal_hub    # tests: drive TIDAL directly (T1)
+    app.state.music_assistant = music_assistant   # tests: MA1 (settle_s)
     app.state.brain = brain
     app.state.mcp = mcp_manager
     app.state.pack_gate = pack_gate  # tests: poke the sticky window directly

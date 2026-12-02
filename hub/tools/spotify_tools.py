@@ -145,7 +145,8 @@ def _queued_line(r: dict) -> str:
     return line
 
 
-def build_spotify_specs(hub, tools_cfg: dict | None = None) -> list[ToolSpec]:
+def build_spotify_specs(hub, tools_cfg: dict | None = None,
+                        music_assistant=None) -> list[ToolSpec]:
     """The seven spotify_* specs bound to a SpotifyHub (hub/spotify.py).
     They are ALWAYS listed (permissions must stay editable while Spotify is
     off); `available` reflects enabled+configured, and every run answers in
@@ -155,6 +156,13 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None) -> list[ToolSpec]:
     def _available() -> bool:
         try:
             return bool(hub.configured())
+        except Exception:
+            return False
+
+    def _ma_offerable() -> bool:
+        try:
+            return bool(music_assistant is not None
+                        and music_assistant.offerable())
         except Exception:
             return False
 
@@ -196,8 +204,16 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None) -> list[ToolSpec]:
                      + " — say which one you meant if it wasn't this.")
         return line
 
-    def control(args: dict):
+    def control(args: dict, ctx: dict | None = None):
         a = args or {}
+        # round MA1 hook (docs/MUSIC_ASSISTANT.md): a turn from a client
+        # whose Music Assistant player is playing/paused acts on THAT
+        # player through Home Assistant; None = Spotify, exactly as before
+        if music_assistant is not None and ctx is not None:
+            ma_line = music_assistant.control_for_source(
+                str(a.get("action") or ""), a.get("value"), ctx)
+            if ma_line:
+                return ma_line
         r = hub.control(str(a.get("action") or ""), a.get("value"))
         act = r.get("action")
         if act == "pause":
@@ -269,8 +285,10 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None) -> list[ToolSpec]:
         specs.append(ToolSpec(
             name=name, display=name, description=DESCRIPTIONS[name],
             parameters=params, source="hub", risk=risk,
-            available=_available(),
-            needs_ctx=(name == "spotify_play"),
+            available=(_available() or (
+                name == "spotify_control" and _ma_offerable())),
+            needs_ctx=(name == "spotify_play" or (
+                name == "spotify_control" and music_assistant is not None)),
             run=runs[name], label=label))
     del cfg
     return specs
