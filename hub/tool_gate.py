@@ -230,13 +230,29 @@ class PackGate:
         self._state: dict[str, dict] = {}   # pid -> {turns, hits: pack->(turn, ts)}
         self._avec_cache: dict[int, list[float]] = {}  # CB1 anchor vectors
 
-    def _sem_score(self, texts: list[str], anchor: str) -> float:
-        """Max cosine(query, anchor) over the turn's texts (0.0 when the
-        embedder is not ready). Anchor vectors are cached per anchor text.
-        CALLER MUST HOLD self._lock (decide does) — this method takes it
-        not, so it must never lock itself (non-reentrant lock)."""
+    def _query_vectors(self, texts: list[str]) -> list:
+        """CB-int perf fix: embed each turn text ONCE per decide() — the
+        caller computes these before the entry sweep and passes them to
+        every _sem_score, so M anchors cost M embeds total, not N*M while
+        the gate lock is held. CALLER MUST HOLD self._lock (decide does)."""
         holder = _embed_holder
-        if holder is None or not anchor:
+        if holder is None:
+            return []
+        vecs = []
+        for t in texts:
+            qvec = holder.embed_one(str(t)[:400])
+            if qvec:
+                vecs.append(qvec)
+        return vecs
+
+    def _sem_score(self, qvecs: list, anchor: str) -> float:
+        """Max cosine(query, anchor) over the turn's PRECOMPUTED query
+        vectors (0.0 when the embedder is not ready). Anchor vectors are
+        cached per anchor text. CALLER MUST HOLD self._lock (decide does) —
+        this method takes it not, so it must never lock itself
+        (non-reentrant lock)."""
+        holder = _embed_holder
+        if holder is None or not anchor or not qvecs:
             return 0.0
         key = hash(anchor)
         avec = self._avec_cache.get(key)
@@ -250,10 +266,7 @@ class PackGate:
         except (ImportError, SystemError):
             from embed import cosine_matrix  # type: ignore[no-redef]
         best = 0.0
-        for t in texts:
-            qvec = holder.embed_one(str(t)[:400])
-            if not qvec:
-                continue
+        for qvec in qvecs:
             best = max(best, max(cosine_matrix(qvec, [avec])))
         return best
 
@@ -287,6 +300,11 @@ class PackGate:
         now = self._time()
         res = GateResult()
         with self._lock:
+            # CB-int perf fix: embed every turn text EXACTLY ONCE per
+            # decide() (the old code re-embedded all N texts inside every
+            # anchor's scoring pass: N*M embeds under the gate lock).
+            qvecs = (self._query_vectors(texts)
+                     if texts and _embed_holder is not None else [])
             book = self._book(pid)
             if record:
                 book["turns"] += 1
@@ -340,8 +358,8 @@ class PackGate:
                 # here, decided after the sweep: only a STRICT unique winner
                 # over the floor opens (a flat/degenerate embedder scores
                 # every anchor equally and then opens nothing at all).
-                if texts and e.anchor and _embed_holder is not None:
-                    sem_cands.append((self._sem_score(texts, e.anchor),
+                if qvecs and e.anchor:
+                    sem_cands.append((self._sem_score(qvecs, e.anchor),
                                       e.server))
                 res.gated_out[e.server] = (
                     "gating: relevant — no homelab keyword in the last "
@@ -362,20 +380,26 @@ class PackGate:
 # CB1 (docs/CONTEXT_BUDGET.md): the Home Assistant META pack splits. The
 # body's eyes/hands (ha_state, ha_control) stay always-on; the rarely-used
 # admin trio rides the same relevance gate as a homelab pack, as a virtual
-# pack appended at the END when a turn is about it (logs, history,
-# integrations, health, templates). Explicit admin nouns only — never words
+# pack appended at the END when a turn is about it (logs, integrations,
+# templates, add-ons, restarts). Explicit admin nouns only — never words
 # harvested off tool names ('status' stays generic). find_tools reaches it
 # and a match makes it sticky like any keyword hit.
 HA_ADMIN_PACK = "hub:ha_admin"
 HA_ADMIN_TOOLS = ("ha_history", "ha_logs", "ha_admin")
+# CB-int review: EXPLICIT admin vocabulary only. Everyday words the old
+# list carried ('history', 'error', 'config', 'health', 'log', 'when did',
+# 'last time', 'startup', 'backend', 'warning') match casual chat
+# ("what's the history of tea", "I got an error in my game") and pulled the
+# trio in with four turns of stickiness — dropped. Multi-word forms carry
+# the meaning instead ('entity history', 'error log(s)', 'system health',
+# 'ha logs'), so the admin turns stay open.
 _HA_ADMIN_TRIGGERS = frozenset({
-    "history", "logs", "log", "error", "errors", "warning", "warnings",
-    "integration", "integrations", "supervisor", "addon", "add-on",
-    "template", "jinja", "reboot", "rebooting", "startup", "health",
-    "config", "config_entries", "admin", "backend", "yaml",
+    "logs", "integration", "integrations", "supervisor", "addon", "add-on",
+    "template", "jinja", "reboot", "rebooting", "config_entries", "admin",
+    "yaml",
 }) | {  # multi-word
     "error log", "error logs", "system health", "home assistant logs",
-    "check the logs", "read the logs", "when did", "last time",
+    "check the logs", "read the logs",
     "restart home assistant", "ha logs", "entity history",
 }
 
@@ -467,7 +491,7 @@ HUB_TOOL_GROUPS: dict[str, tuple[str, ...]] = {
     "reading": ("reading_list",),
     "animation": ("create_animation", "generate_animation", "keep_animation",
                   "delete_animation", "list_animations", "adapt_animation"),
-    "web": ("web_search", "fetch_page"),
+    "web": ("web_search", "fetch_page", "research"),
 }
 HUB_GROUP_ORDER = tuple(HUB_TOOL_GROUPS)
 
@@ -602,7 +626,8 @@ HUB_GROUP_ANCHORS = {
                  "3D avatar: spin, twirl, wave, bow, curtsy, pose; preview "
                  "it, keep or delete it.",
     "web": "Search the web and read web pages: look up news, prices, "
-           "facts, open a link and read its text.",
+           "facts, open a link and read its text; research an open "
+           "question over several searches and report a summary.",
 }
 
 # discovery index for find_tools (docs/CONTEXT_BUDGET.md CB1): gated-out hub
@@ -662,11 +687,20 @@ def _group_tool_meta() -> dict[str, tuple[str, dict]]:
     except (ImportError, SystemError):  # standalone: hub/ is on sys.path
         from tools import (animation_tools, reading_tools, spotify_tools,
                            tidal_tools, web, registry)  # type: ignore
+    try:
+        from . import subloop
+    except (ImportError, SystemError):  # standalone: hub/ is on sys.path
+        import subloop  # type: ignore[no-redef]
+    _rs = subloop.research_spec("", False)
     meta: dict[str, tuple[str, dict]] = {
         "web_search": (registry.HUB_TOOL_DESCRIPTIONS["web_search"],
                        registry.WEB_SEARCH_BUDGET_SCHEMA),
         "fetch_page": (registry.HUB_TOOL_DESCRIPTIONS["fetch_page"],
                        web.FETCH_PAGE_SCHEMA),
+        # CB2 research(task): read the strings off the spec factory itself,
+        # so the find_tools shim is byte-identical to a normally-offered
+        # spec (availability depends on searxng there; meta does not).
+        "research": (_rs.description, _rs.parameters),
         "reading_list": (reading_tools.DESCRIPTION,
                          reading_tools.PARAMETERS),
     }

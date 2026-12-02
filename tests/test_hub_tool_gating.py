@@ -236,6 +236,39 @@ def test_gate_sticky_window_turns_and_ttl():
     assert "proxmox" not in gate.decide("p", [px], ["thanks"]).offered
 
 
+def test_gate_embeds_each_turn_text_once_per_decide(monkeypatch):
+    # CB-int perf fix: the query texts are embedded ONCE per decide() and
+    # reused across anchors (anchor vectors stay cached on the gate).
+    # N texts x M anchors must cost N + M embed calls on the first decide
+    # and N on later ones — NOT the old N*M while the gate lock is held.
+    class CountingEmb:
+        def __init__(self):
+            self.n = 0
+
+        def embed_one(self, text):
+            self.n += 1
+            return [1.0, 0.0]      # flat vector: the strict-winner rule
+                                   # opens nothing, but every embed counts
+    emb = CountingEmb()
+    monkeypatch.setattr(tool_gate, "_embed_holder", emb)
+    gate = tool_gate.PackGate()
+    entries = [tool_gate.PackEntry(server=f"pack{i}", gating="relevant",
+                                   tokens=frozenset(), phrases=frozenset(),
+                                   names=(f"mcp_pack{i}__tool",),
+                                   anchor=f"anchor prose number {i}")
+               for i in range(4)]
+    texts = ["hello there", "how are you", "tell me something nice"]
+    emb.n = 0
+    gate.decide("p", entries, texts)
+    assert emb.n == len(texts) + len(entries)   # N queries + M fresh anchors
+    emb.n = 0
+    gate.decide("p", entries, texts)
+    assert emb.n == len(texts)                  # anchors cached; texts once more
+    emb.n = 0
+    gate.decide("p", entries, texts, record=False)
+    assert emb.n == len(texts)
+
+
 def test_gate_record_false_reads_without_consuming():
     gate = tool_gate.PackGate()
     px = _entry("proxmox", "relevant", ["mcp_proxmox__status"])
@@ -446,11 +479,17 @@ def test_homelab_questions_still_come_in(tmp_path):
     # fake HA pack has generic tool names, so the trio is never built here.)
     admin = tool_gate._HA_ADMIN_TRIGGERS
     phrases = {p for p in admin if " " in p}
+    # CB-int review: everyday words off the old vocab ('history', 'error',
+    # 'when did', 'last time') must never open the trio in casual chat.
     for text in ("what time is it", "what's the weather like?",
-                 "turn on the lamp", "set a timer", "play some music"):
+                 "turn on the lamp", "set a timer", "play some music",
+                 "when did we last talk", "what's the history of tea",
+                 "I got an error in my game", "last time you said"):
         assert not tool_gate.match_pack([text], admin - phrases, phrases), text
-    assert tool_gate.match_pack(
-        ["check the home assistant error logs"], admin - phrases, phrases)
+    for text in ("check the home assistant error logs",
+                 "check the home assistant logs",
+                 "show the entity history for the lounge lamp"):
+        assert tool_gate.match_pack([text], admin - phrases, phrases), text
 
 
 # ── LAT2: hub built-in groups (music/reading/animation/web) ────────────────
@@ -466,6 +505,24 @@ def test_light_turn_gets_core_hub_tools_only(tmp_path):
     for group in tool_gate.HUB_TOOL_GROUPS.values():
         for name in group:
             assert name not in names, (name, "gated group leaked")
+
+
+def test_research_rides_the_web_group(tmp_path):
+    # CB-int: research(task) is NOT always-on — it sits in the gated web
+    # group (docs/CONTEXT_BUDGET.md CB2 follow-up) and stays findable via
+    # find_tools meanwhile.
+    assert "research" in tool_gate.HUB_TOOL_GROUPS["web"]
+    assert tool_gate.hub_group_for("research") == "web"
+    client = make_hub(tmp_path, tools_defaults=WEB_TOOLS)
+    chat(client, "what time is it")
+    assert "research" not in offered_names(client)
+    # discoverable while gated out: the find_tools index carries the spec
+    assert "research" in tool_gate.search_index()
+    client._llm.chat_requests.clear()
+    chat(client, "research the best NAS drives")
+    names = offered_names(client)
+    assert "research" in names
+    assert {"web_search", "fetch_page"} <= names   # the whole web group opens
 
 
 def test_hub_groups_come_in_when_the_message_is_about_them(tmp_path):
