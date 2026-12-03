@@ -62,6 +62,27 @@ interface DashboardFetcher {
 
     /** Tile artwork bytes (hub picture route or the external art URL). */
     fun fetchPicture(pathOrUrl: String): ByteArray?
+
+    // ── MA3 (docs/MUSIC_ASSISTANT.md "MA3 Android") — defaults keep older
+    //    fakes compiling; the hub-backed fetcher implements all of them. ──
+
+    /**
+     * GET /api/music-assistant/players for this client. null = the hub has
+     * no such route (older hub) or no Music Assistant; throws [HubException]
+     * for other hub failures.
+     */
+    fun maPlayers(): dev.riko.companion.hub.MaPlayers? = null
+
+    /** This Show's own MA player name (Settings > Music). */
+    fun maOwnName(): String = ""
+
+    /** POST /api/music-assistant/control for the tile's MA player. */
+    fun maControl(entityId: String, action: String): dev.riko.companion.hub.MaResult =
+        throw UnsupportedOperationException("no Music Assistant control")
+
+    /** POST /api/music-assistant/transfer: move the queue to [toEntityId]. */
+    fun maTransfer(toEntityId: String, fromEntityId: String?): dev.riko.companion.hub.MaResult =
+        throw UnsupportedOperationException("no Music Assistant transfer")
 }
 
 class HubDashboardFetcher(
@@ -122,7 +143,50 @@ class HubDashboardFetcher(
     }
 
     override fun fetchPicture(pathOrUrl: String): ByteArray? =
-        runCatching { hub().fetchBytes(pathOrUrl) }.getOrNull()
+        if (pathOrUrl.startsWith("/api/music-assistant/")) {
+            // MA3 art proxy: bounded read; failures reach the page's log.
+            hub().fetchImage(pathOrUrl)
+        } else {
+            runCatching { hub().fetchBytes(pathOrUrl) }.getOrNull()
+        }
+
+    /** MA3: an older hub answers 404 — remember that for a while instead of
+     *  asking on every poll (and log it once). */
+    private var maUnsupportedUntil = -1L
+
+    override fun maPlayers(): dev.riko.companion.hub.MaPlayers? {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (maUnsupportedUntil >= 0 && now < maUnsupportedUntil) return null
+        val client = hub()
+        if (!client.configured) return null
+        return try {
+            client.maPlayers(dev.riko.companion.core.ClientId.ensure(Riko.settings)).also {
+                maUnsupportedUntil = -1L
+            }
+        } catch (e: HubException) {
+            if (e.httpCode == 404 || e.httpCode == 503) {
+                if (maUnsupportedUntil < 0) {
+                    android.util.Log.i("Riko.music", "hub has no Music Assistant players (${e.httpCode}); retry in 5 min")
+                }
+                maUnsupportedUntil = now + MA_UNSUPPORTED_RETRY_MS
+                null
+            } else {
+                throw e
+            }
+        }
+    }
+
+    override fun maOwnName(): String = Riko.settings.maPlayerName
+
+    override fun maControl(entityId: String, action: String): dev.riko.companion.hub.MaResult =
+        hub().maControl(entityId, action, clientId = dev.riko.companion.core.ClientId.ensure(Riko.settings))
+
+    override fun maTransfer(toEntityId: String, fromEntityId: String?): dev.riko.companion.hub.MaResult =
+        hub().maTransfer(toEntityId, fromEntityId, dev.riko.companion.core.ClientId.ensure(Riko.settings))
+
+    companion object {
+        const val MA_UNSUPPORTED_RETRY_MS = 5 * 60_000L
+    }
 }
 
 /** MA2c: store snapshot → the pure model (null while not connected). */

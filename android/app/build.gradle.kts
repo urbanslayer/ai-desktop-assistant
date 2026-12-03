@@ -128,6 +128,12 @@ configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.all {
 // overrides (-Driko.oww.mel/-Driko.oww.emb, RIKO_OWW_MEL/RIKO_OWW_EMB) so a
 // quantized/optimized front-end build can be scored against the same fixture.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    // MA3: five PlaylistsLayout density sandboxes + the other Robolectric
+    // classes blow the default 512 MB test heap (OutOfMemoryError kills the
+    // whole executor). Bigger heap + periodic forks keep every sandbox set
+    // well under it.
+    maxHeapSize = "1536m"
+    setForkEvery(8L)
     listOf(
         "riko.oww.head" to "RIKO_OWW_HEAD",
         "riko.oww.mel" to "RIKO_OWW_MEL",

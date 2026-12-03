@@ -148,7 +148,8 @@ class DashboardLayoutTest {
         val activity = controller.get()
         try {
             val pager = activity.findViewById<ViewPager2>(R.id.pager)
-            assertEquals(5, pager.adapter!!.itemCount)
+            // home, dashboard 1-2, playlists (MA3), frame, more
+            assertEquals(6, pager.adapter!!.itemCount)
             val pane = activity.findViewById<View>(R.id.avatarPane)
             val mic = activity.findViewById<View>(R.id.micBtn)
             val gear = activity.findViewById<View>(R.id.gearBtn)
@@ -158,7 +159,7 @@ class DashboardLayoutTest {
 
             assertMicAndGearInContentColumn(activity, side)
 
-            for (pageIdx in 0..4) {
+            for (pageIdx in 0..5) {
                 pager.setCurrentItem(pageIdx, false)
                 layout()
                 layout() // a side re-order only settles after the first pass
@@ -254,7 +255,7 @@ class DashboardLayoutTest {
                     }
                     // 4) Touch targets: every clickable page control >= 48 dp.
                     if ((leaf is ImageButton || leaf is Switch || leaf.isClickable) &&
-                        pageIdx in 1..2
+                        (pageIdx in 1..2 || pageId == "playlists")
                     ) {
                         val min = (48 * dp).toInt()
                         assertTrue(

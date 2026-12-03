@@ -245,6 +245,23 @@
     <string name="dash_action_open">Open</string>
     <string name="dash_action_close">Close</string>
     <string name="dash_action_stop">Stop</string>
+    <!-- MA3: Playlists page + now-playing output picker -->
+    <string name="playlists_title">Playlists</string>
+    <string name="playlists_shuffle">Shuffle</string>
+    <string name="playlists_loading">Loading playlists…</string>
+    <string name="playlists_empty">No favourite playlists in Music Assistant</string>
+    <string name="playlists_error">Couldn\'t load playlists: %s</string>
+    <string name="playlists_hub_old">This hub has no Music Assistant playlists yet — update the hub</string>
+    <string name="playlists_starting">Starting %s…</string>
+    <string name="playlists_covers_failing">Covers aren\'t loading (%s)</string>
+    <string name="cd_output">Choose where the music plays</string>
+    <string name="output_title">Play on</string>
+    <string name="output_loading">Loading players…</string>
+    <string name="output_none">Music Assistant shows no players</string>
+    <string name="output_hub_old">This hub can\'t move music yet — update the hub</string>
+    <string name="output_error">Couldn\'t list players: %s</string>
+    <string name="output_moving">Moving to %s…</string>
+    <string name="output_on">on %s</string>
     <string name="cd_play_pause">Play or pause</string>
     <string name="cd_next">Next track</string>
     <string name="cd_prev">Previous track</string>

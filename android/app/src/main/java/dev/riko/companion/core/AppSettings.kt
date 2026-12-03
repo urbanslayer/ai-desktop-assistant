@@ -229,6 +229,14 @@ class AppSettings(private val store: KeyValueStore) {
         }
         set(v) = store.putString(KEY_MA_CODEC, if (v == MA_CODEC_OPUS) MA_CODEC_OPUS else MA_CODEC_FLAC)
 
+    /**
+     * MA3 (docs/MUSIC_ASSISTANT.md): the Playlists page's shuffle switch —
+     * how a tapped favourite playlist starts. Default ON, remembered.
+     */
+    var playlistShuffle: Boolean
+        get() = store.getBoolean(KEY_PLAYLIST_SHUFFLE, true)
+        set(v) = store.putBoolean(KEY_PLAYLIST_SHUFFLE, v)
+
     // ── Identity ────────────────────────────────────────────
     /** Stable registration id, `android-<8 hex>`, minted on first start. */
     var clientId: String
@@ -279,6 +287,7 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_MA_PLAYER_NAME = "ma_player_name"
         const val KEY_MA_SERVER_URL = "ma_server_url"
         const val KEY_MA_CODEC = "ma_codec"
+        const val KEY_PLAYLIST_SHUFFLE = "playlist_shuffle"
         const val DEFAULT_MA_PLAYER_NAME = "Riko Show"
         const val MAX_MA_PLAYER_NAME = 40
         const val MA_CODEC_FLAC = "flac"
