@@ -503,6 +503,8 @@ HUB_GROUP_TRIGGERS: dict[str, tuple[frozenset, frozenset]] = {
         "playlist", "playlists", "album", "albums", "artist", "artists",
         "track", "tracks", "pause", "resume", "skip", "volume", "radio",
         "listen", "band", "singer", "tune", "tunes", "loop", "soundtrack",
+        # round MA1d: 'shuffle my anime playlist on the Show'
+        "shuffle", "shuffled", "shuffling", "unshuffle", "repeat",
     }), frozenset({
         "put on", "turn up", "turn down", "some music", "next song",
         "keep playing", "my playlist", "my playlists", "more music",
@@ -616,7 +618,8 @@ SEM_GATE_FLOOR = 0.60
 # tool descriptions, joined in pack_entries().
 HUB_GROUP_ANCHORS = {
     "music": "Play music on Spotify or TIDAL: start a song, artist, album "
-             "or playlist, pause, resume or skip, change the volume, move "
+             "or playlist, pause, resume or skip, shuffle or repeat, "
+             "change the volume, move "
              "playback to another speaker, list playlists, like the current "
              "track.",
     "reading": "Read-aloud books on the desktop narrator: which book the "

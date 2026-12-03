@@ -66,15 +66,19 @@ DESCRIPTIONS = {
         "reply, NEVER read a url aloud (the link rides along for the "
         "screen)."),
     "tidal_play": (
-        "Play on TIDAL: query_or_id is a song/artist/album/playlist name "
+        "Play on TIDAL (your library playlists too; shuffle/repeat). "
+        "query_or_id is a song/artist/album/playlist name "
         "or an exact TIDAL id (digits = track/album, UUID = playlist). "
         "Resolves the best hit and hands it to the owner's online TIDAL "
-        "player app (their PC runs TIDAL Hi-Fi, the Echo Show app plays "
-        "TIDAL). When the owner names the device ('on my PC', 'on the "
-        "Show'), pass those exact words as device — the named device wins. "
-        "Otherwise the player is the device this request came from, else "
-        "the most recently active one. If no TIDAL player is online nothing starts — say that "
-        "plainly and offer the link; do not claim it is playing."),
+        "player (their PC runs TIDAL Hi-Fi; the Echo Show plays through "
+        "Music Assistant, which also has the owner's own playlists: 'my "
+        "anime playlist' = kind=playlist, query 'anime'). shuffle=true / "
+        "repeat=off|all|one set those for the Show. When the owner names "
+        "the device ('on my PC', 'on the Show'), pass those exact words as "
+        "device — the named device wins. Otherwise the player is the "
+        "device this request came from, else the most recently active one. "
+        "If no TIDAL player is online nothing starts — say that plainly "
+        "and offer the link; do not claim it is playing."),
 }
 
 SPECS = (
@@ -101,6 +105,12 @@ SPECS = (
                        "description": "the device the owner named for "
                                       "playback (e.g. 'my PC', 'the "
                                       "Show'), empty = pick automatically"},
+            "artist": {"type": "string",
+                       "description": "the artist, when the owner said "
+                                      "'X by Y'"},
+            "shuffle": {"type": "boolean",
+                        "description": "shuffle (playlists/albums)"},
+            "repeat": {"type": "string", "enum": ["off", "all", "one"]},
         },
         "required": ["query_or_id"],
     }, lambda a: f"playing “{str((a or {}).get('query_or_id', ''))[:60]}” "
@@ -245,8 +255,13 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
                                  device_words=_device_words)
             if ma_target is not None and ma_target["player"] and (
                     ma_target["spec"] is None or ma.available()):
+                # round MA1d: the owner's own words ride along, so an
+                # explicit 'shuffle' is applied even when the model
+                # didn't pass shuffle=true (hub-side backstop)
                 return ma.play_tidal(hub, a, ma_target, _row_line,
-                                     _play_payload)
+                                     _play_payload,
+                                     user_text=str(turn_ctx.get("user_text")
+                                                   or ""))
         row = hub.resolve_play(str(a.get("query_or_id") or ""),
                                str(a.get("kind") or ""))
         payload = _play_payload(row)

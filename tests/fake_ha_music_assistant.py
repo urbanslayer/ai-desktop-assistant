@@ -29,6 +29,24 @@ Music Assistant 2.10.15; entity names anonymised except "Riko Show"):
   * GET /api/config/config_entries/entry?domain=music_assistant →
     [{entry_id, domain, title, source, state: "loaded", ...}].
 
+Round MA1d (REAL captures, 2026-12-03, same HA/MA):
+  * POST /api/services/music_assistant/search?return_response
+    {config_entry_id, name: 'Hide and Seek (G)I-DLE', media_type:
+    ['track'], limit: 3} → tracks[0] = {media_type 'track', uri
+    'tidal--UJYC8JRi://track/515418152', name 'HIDE AND SEEK', version '',
+    artists [{name 'i-dle', uri 'tidal--UJYC8JRi://artist/10589753'}],
+    album {name 'HIDE AND SEEK', uri 'tidal--UJYC8JRi://album/515418151'}};
+    {name: 'hide and seek', artist: 'i-dle'} → the same top hit.
+  * POST /api/services/music_assistant/get_library?return_response
+    {config_entry_id, media_type: 'playlist', search: 'anime', limit: 5} →
+    {items: [{media_type 'playlist', uri 'library://playlist/13', name
+    'Anime', version '', image, favorite false, explicit null}], limit 5,
+    offset 0, order_by 'name', media_type 'playlist'}.
+  * media_player.riko_show supported_features 8320575 (SHUFFLE_SET +
+    REPEAT_SET); its attributes carry `shuffle` and `repeat`, which
+    media_player.shuffle_set {entity_id, shuffle} / repeat_set
+    {entity_id, repeat} update.
+
 Also from HA's REST docs: GET /api/config components, GET /api/states,
 GET /api/states/<id> (404 unknown), POST /api/services/<d>/<s> →
 [changed states]; media_player.media_pause / media_play /
@@ -56,6 +74,11 @@ PROVIDER = "tidal--UJYC8JRi"                 # MA provider instance id
 
 # the real search hit (MA 2.10.15)
 TRACK_URI = f"{PROVIDER}://track/102094077"
+# round MA1d real captures
+IDLE_TRACK_URI = f"{PROVIDER}://track/515418152"
+IDLE_ARTIST_URI = f"{PROVIDER}://artist/10589753"
+IDLE_ALBUM_URI = f"{PROVIDER}://album/515418151"
+ANIME_URI = "library://playlist/13"
 ARTIST_URI = f"{PROVIDER}://artist/9589733"
 ALBUM_URI = f"{PROVIDER}://album/194601863"
 
@@ -114,6 +137,41 @@ def real_search_response():
         "playlists": [], "radio": []}
 
 
+def idle_track():
+    """The real tracks[0] for 'Hide and Seek (G)I-DLE' (2026-12-03)."""
+    return {"media_type": "track", "uri": IDLE_TRACK_URI,
+            "name": "HIDE AND SEEK", "version": "",
+            "image": "https://resources.tidal.com/images/fake/320x320.jpg",
+            "favorite": False, "explicit": False,
+            "artists": [_artist("i-dle", IDLE_ARTIST_URI)],
+            "album": _album("HIDE AND SEEK", IDLE_ALBUM_URI)}
+
+
+def cover_track(uri=f"{PROVIDER}://track/1234567", artist="Imogen Heap"):
+    """A same-title track by someone else (what the TIDAL developer
+    catalogue answered live)."""
+    return {"media_type": "track", "uri": uri, "name": "Hide and Seek",
+            "version": "", "image": None, "favorite": False,
+            "explicit": False,
+            "artists": [_artist(artist, f"{PROVIDER}://artist/1")],
+            "album": _album("Speak for Yourself", f"{PROVIDER}://album/2")}
+
+
+def idle_search_response():
+    return {"artists": [_artist("i-dle", IDLE_ARTIST_URI)],
+            "albums": [_album("HIDE AND SEEK", IDLE_ALBUM_URI)],
+            "tracks": [idle_track(), cover_track()],
+            "playlists": [], "radio": []}
+
+
+def anime_playlist():
+    """The real library item (get_library, 2026-12-03)."""
+    return {"media_type": "playlist", "uri": ANIME_URI, "name": "Anime",
+            "version": "",
+            "image": "https://resources.tidal.com/images/fake/750x750.jpg",
+            "favorite": False, "explicit": None}
+
+
 class FakeHAMusicAssistant:
     def __init__(self, token: str = FAKE_TOKEN):
         self.token = token
@@ -134,6 +192,26 @@ class FakeHAMusicAssistant:
                         "media_album_name": "Chill Buster"},
         }
         self.search_results = real_search_response()
+        self.catalog.update({
+            IDLE_TRACK_URI: {"media_title": "HIDE AND SEEK",
+                             "media_artist": "i-dle",
+                             "media_album_name": "HIDE AND SEEK"},
+            f"{PROVIDER}://track/1234567": {"media_title": "Hide and Seek",
+                                            "media_artist": "Imogen Heap",
+                                            "media_album_name":
+                                                "Speak for Yourself"},
+            ANIME_URI: {"media_title": "Gurenge", "media_artist": "LiSA",
+                        "media_album_name": "Gurenge"},
+        })
+        # round MA1d: the owner's MA library (get_library) + per-name
+        # search answers (normalised name -> service_response); a name
+        # not listed answers `search_results`
+        self.library = {"playlist": [anime_playlist(),
+                                     dict(anime_playlist(),
+                                          uri="library://playlist/14",
+                                          name="Anime Openings")]}
+        self.search_by_name: dict = {}
+        self.modes_ok = True     # shuffle_set/repeat_set take effect
         self.states = [
             _player("media_player.riko_show", "Riko Show",
                     queue="rikoshowqueue"),
@@ -319,8 +397,28 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._reply(400, {"message": "Service call requires "
                                                     "responses but caller "
                                                     "did not ask"})
+            key = re.sub(r"[^0-9a-z]+", "", str(data.get("name") or "")
+                         .lower())
+            resp = f.search_by_name.get(key, f.search_results)
             return self._reply(200, {"changed_states": [],
-                                     "service_response": f.search_results})
+                                     "service_response": resp})
+        if domain == "music_assistant" and service == "get_library":
+            if not want_response:
+                return self._reply(400, {"message": "Service call requires "
+                                                    "responses but caller "
+                                                    "did not ask"})
+            mt = str(data.get("media_type") or "")
+            want = str(data.get("search") or "").lower()
+            limit = int(data.get("limit") or 25)
+            items = [it for it in f.library.get(mt, [])
+                     if not want or want in it["name"].lower()]
+            items.sort(key=lambda it: it["name"].lower())
+            return self._reply(200, {"changed_states": [],
+                                     "service_response": {
+                                         "items": items[:limit],
+                                         "limit": limit, "offset": 0,
+                                         "order_by": "name",
+                                         "media_type": mt}})
         if want_response:
             return self._reply(400, {"message": "Service does not support "
                                                 "responses"})
@@ -345,6 +443,14 @@ class _Handler(BaseHTTPRequestHandler):
                                         "media_next_track" else "Prev Song")
             elif service == "volume_set":
                 attrs["volume_level"] = data.get("volume_level")
+            elif service == "shuffle_set":
+                if f.modes_ok:
+                    attrs["shuffle"] = bool(data.get("shuffle"))
+            elif service == "repeat_set":
+                if str(data.get("repeat")) not in ("off", "all", "one"):
+                    return self._reply(400, {"message": "invalid repeat"})
+                if f.modes_ok:
+                    attrs["repeat"] = data.get("repeat")
             return self._reply(200, [row])
         return self._reply(400, {"message": "Service not found"})
 

@@ -27,7 +27,8 @@ The new path moves TIDAL off the Show:
   (TidalHandoff, the `com.aspiro.tidal` package query, the TIDAL status row/chip, and
   `tidal_play_local` on Android). The owner uninstalls the TIDAL app from the Show once a full track
   has played through MA.
-- Search stays in Riko (hub TIDAL catalog search). MA search is only a fallback.
+- Search stays in Riko (hub TIDAL catalog search). MA search is only a fallback. *(Superseded for
+  MA targets by round MA1d: Music Assistant searches first, the TIDAL catalogue is the fallback.)*
 - The desktop keeps TIDAL Hi-Fi and its `tidal_play_local` (round T3), unchanged.
 
 ## Owner setup (HA UI, not code)
@@ -222,6 +223,70 @@ with a fake clock and fake I/O) driven by `SendspinPlayer`; `ServerBrowser.kt` i
 `_sendspin._tcp` browse then shows no Riko advert (withdrawn, as spec'd); still the same connection with
 no retries 3 min later; crash buffer empty; TOTAL PSS 338 MB idle (GL avatar unchanged, same as MA2).
 "Riko Show" availability in Home Assistant + audible playback are the reviewer's checks.
+
+## Round MA1d (hub)
+
+Live evidence, 2026-12-03 (Show player `media_player.riko_show`, MA 2.10.15, owner's TIDAL account in MA):
+
+- "play hide and seek by i-dle on the show" → `tidal_play {query_or_id: 'Hide and Seek (G)I-DLE', device:
+  'the Show'}`. The hub's TIDAL developer catalogue found only Imogen Heap and covers; retries then hit
+  `TidalQuota` three times. MA's own `music_assistant.search` with the same name finds `HIDE AND SEEK` by
+  `i-dle` (`tidal--<instance>://track/<id>`) first time, and so does `{name: 'hide and seek', artist:
+  'i-dle'}`.
+- "shuffle my anime playlist on the show" → `find_tools('shuffle TIDAL playlist playback control')`
+  found no shuffle, so she said only Spotify can shuffle. The playlist is in MA's library
+  (`music_assistant.get_library {media_type: playlist, search: 'anime'}` → `library://playlist/13`
+  "Anime"), and the HA player supports `SHUFFLE_SET`/`REPEAT_SET` (attributes `shuffle`, `repeat`).
+
+**Search order for Music Assistant targets** (`MusicAssistant.ma_resolve`, hub/music_assistant.py):
+
+1. Exact TIDAL ids (4–12 digits, playlist UUID) skip MA and go to the TIDAL catalogue as before
+   (`tidal://<kind>/<id>`).
+2. A playlist request (`kind=playlist`, or the word "playlist(s)" in the query) → `music_assistant.get_library`
+   `{config_entry_id, media_type: "playlist", search: <name with my/the/playlist dropped>, limit: 5}`
+   (`?return_response`; answer `service_response.items`). The pick is by normalised name: an exact match
+   first, else the shortest name containing the request. Its `uri` (`library://playlist/<n>`) goes to
+   `play_media` verbatim, and the line says "your playlist “Anime”". If the library has no match, MA's
+   catalogue `search` with `media_type: ["playlist"]` is tried next.
+3. Everything else → one `music_assistant.search` `{config_entry_id, name, media_type: [<kind or track>],
+   limit: 5}`, plus `artist` as a separate field when the query reads "X by Y" or the model passed `artist`.
+   `pick_hit` takes the best row. The title must match (the hit's title words, also without its
+   `(…)`/`[…]` parts, all in the query, or the query's title words all in the hit's title + version).
+   Every leftover query word must then be explained by the hit's version or artist: compact
+   comparison, so "(G)I-DLE" ≈ "i-dle". Filler words or one stray letter are also allowed. An artist
+   match ranks higher, and an explicit artist that doesn't match rejects the row. So a same-title cover
+   is never picked over the asked-for artist, and with only covers MA gives no confident match.
+4. No confident MA match → the TIDAL developer catalogue (`resolve_play`) as before. If the catalogue is
+   unavailable (not configured / upstream / **quota** / not connected), MA's top hit plays instead, so a
+   TIDAL quota error is never the final answer while MA can search. "TIDAL found nothing" with no MA
+   match stays a plain error.
+
+The desktop's TIDAL Hi-Fi (`tidal_play_local`) is unchanged: it needs numeric TIDAL ids, so the
+catalogue stays primary there and no HA call is made.
+
+**Shuffle / repeat.** `tidal_play` takes optional `shuffle` (bool), `repeat` (`off|all|one`) and `artist`.
+For an MA target the hub sends `media_player.shuffle_set {entity_id, shuffle: true}` and/or
+`media_player.repeat_set {entity_id, repeat}` BEFORE `play_media` (MA's queue keeps the setting and shuffles
+the replaced queue). After the settle it reads the entity's `shuffle`/`repeat` attributes: the line says
+", shuffled" / ", repeat one" only when they confirm it, otherwise "(shuffle not confirmed)". Result fields
+`shuffle` (verified bool) and `repeat`. **Hub-side backstop:** if the owner's own words this turn
+(`user_text`) ask for shuffle ("shuffle", "shuffled", "on random", "random order", without a negation like
+"don't shuffle"/"shuffle off"), shuffle is applied even when the model didn't pass it. Only `shuffle: true`
+is acted on (a model-filled `false` never un-shuffles the owner's queue). `spotify_control` gains
+`shuffle` and `repeat` on the MA path: a named Show (any non-unavailable state) or the asking client's
+playing/paused player. `value` true/false (missing = on: a bare "shuffle" turns it on) or off/all/one
+(missing = all). Verified lines: "Shuffle is on on Riko Show.", "Repeat this track is on for Riko Show.".
+Spotify itself has no repeat action here (plain line).
+
+**Discoverability.** The `tidal_play` description starts "Play on TIDAL (your library playlists too;
+shuffle/repeat)" and the `spotify_control` description starts "Control playback: pause, resume, next, prev,
+shuffle, repeat, …". find_tools' signature line therefore shows shuffle for both. `shuffle`, `shuffled`,
+`shuffling`, `unshuffle` and `repeat` open the music group, and the music anchor mentions shuffle/repeat.
+
+**Tests:** `tests/test_hub_music_assistant_ma1d.py`. The fake HA (`tests/fake_ha_music_assistant.py`)
+gained the real `get_library` and i-dle `search` shapes plus `shuffle_set`/`repeat_set` updating the
+attributes. Both live requests run through a real chat turn and end in `play_media` on
+`media_player.riko_show` with the right uri; the shuffle request has verified shuffle.
 
 ## Shared rules for both rounds
 

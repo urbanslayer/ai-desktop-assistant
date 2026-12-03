@@ -6,8 +6,16 @@ Assistant (Sendspin) player instead — `music_player: {"kind": "sendspin",
 "name": "Riko Show"}` in its client registration — and the hub tells Music
 Assistant what to play through Home Assistant's `music_assistant.*` actions,
 with the HA token the hub already holds (RIKO_HA_URL / RIKO_HA_TOKEN).
-Search stays in Riko (hub/tidal.py); MA's own `music_assistant.search` is
-only the fallback when the TIDAL catalogue is unavailable.
+Round MA1d: for a Music Assistant target the hub searches through MUSIC
+ASSISTANT first — playlist requests through `music_assistant.get_library`
+(the owner's own library: "my anime playlist" → `library://playlist/13`),
+tracks/albums/artists through `music_assistant.search` with a best-match
+pick (`pick_hit`). The TIDAL developer catalogue (hub/tidal.py) is only the
+fallback for MA targets (it stays primary for the desktop's TIDAL Hi-Fi,
+which needs numeric TIDAL ids), and a catalogue quota/outage is never the
+final answer while MA can search. `shuffle`/`repeat` go through HA's
+`media_player.shuffle_set` / `repeat_set` and are verified from the
+entity's `shuffle` / `repeat` attributes.
 
 What lives here:
 
@@ -152,6 +160,193 @@ def _title_match(want, got) -> bool:
     containing the other counts, after normalising."""
     w, g = _norm(want), _norm(got)
     return bool(w and g) and (w in g or g in w)
+
+
+# ── round MA1d: query parsing + best-match pick ─────────────────────────
+_STOP_LEFT = frozenset({"by", "song", "songs", "track", "tracks", "feat",
+                        "ft", "featuring", "from", "album", "artist", "the",
+                        "a", "on", "tidal", "music", "please", "version",
+                        "play", "some", "of", "and", "my"})
+_PLAYLIST_FILLER = frozenset({"my", "the", "playlist", "playlists", "please",
+                              "our", "own", "called", "named", "shuffled",
+                              "shuffle", "on", "random"})
+_BY_RE = re.compile(r"^(.*?\S)\s+by\s+(\S.*)$", re.IGNORECASE)
+_PLAYLIST_WORD = re.compile(r"\bplaylists?\b", re.IGNORECASE)
+_SHUFFLE_WORD = re.compile(
+    r"\bshuffl\w*\b|\bon\s+random\b|\b(?:in\s+)?random\s+order\b",
+    re.IGNORECASE)
+_SHUFFLE_NOT = re.compile(
+    r"\b(?:don'?t|do\s+not|no|without|stop|turn\s+off|switch\s+off|"
+    r"disable|un)\s*(?:\w+\s+){0,2}shuffl|\bshuffl\w*\s+off\b|"
+    r"\bunshuffl", re.IGNORECASE)
+REPEAT_MODES = ("off", "all", "one")
+# exact TIDAL ids skip MA's search (numeric track/album/artist, UUID
+# playlist — hub/tidal.py DIGIT_ID_RE/UUID_RE shapes)
+_TIDAL_ID_RE = re.compile(r"^(?:\d{4,12}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+                          r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+# exception class NAMES meaning "the TIDAL catalogue can't answer now"
+_TIDAL_DOWN = ("TidalNotConfigured", "TidalUpstream", "TidalQuota",
+               "TidalNotConnected")
+
+
+def tokens(text) -> list:
+    s = unicodedata.normalize("NFKD", str(text or "")).casefold()
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.findall(r"[0-9a-z]+", s)
+
+
+def wants_shuffle(text) -> bool:
+    """The owner's own words ask for shuffle ('shuffle my anime playlist',
+    'play it shuffled', 'on random') and don't negate it."""
+    text = str(text or "")
+    return bool(_SHUFFLE_WORD.search(text)) and not _SHUFFLE_NOT.search(text)
+
+
+def repeat_mode(value) -> str:
+    """'off' | 'all' | 'one' from the model's value ('' = not asked)."""
+    if value is None or value == "":
+        return ""
+    if value is True:
+        return "all"
+    if value is False:
+        return "off"
+    v = str(value).strip().lower()
+    if v in REPEAT_MODES:
+        return v
+    if v in ("track", "song", "single", "this song", "this track", "1"):
+        return "one"
+    if v in ("on", "true", "yes", "playlist", "queue", "album", "context"):
+        return "all"
+    if v in ("false", "no", "none", "0", "stop"):
+        return "off"
+    return ""
+
+
+def bool_value(value, default: bool = True) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    v = str(value).strip().lower()
+    if v in ("false", "off", "no", "0", "disable", "disabled", "stop"):
+        return False
+    return True
+
+
+def is_playlist_request(query, kind: str = "") -> bool:
+    return kind == "playlist" or bool(_PLAYLIST_WORD.search(str(query or "")))
+
+
+def playlist_name(query) -> str:
+    """'my anime playlist' → 'anime' (original words, filler dropped)."""
+    words = re.findall(r"\S+", str(query or ""))
+    keep = [w for w in words
+            if not (tokens(w) and all(t in _PLAYLIST_FILLER
+                                      for t in tokens(w)))]
+    return " ".join(keep).strip(" .,!?\"'“”") or str(query or "").strip()
+
+
+def split_query(query, artist: str = "") -> tuple:
+    """(title, artist): an explicit `artist` wins; else 'X by Y' splits."""
+    query = str(query or "").strip()
+    artist = str(artist or "").strip()
+    if artist:
+        return query, artist
+    m = _BY_RE.match(query)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+    return query, ""
+
+
+_BRACKETS = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+
+
+def _hit_score(hit: dict, title: str, artist: str):
+    """Score of one MA search row for (title, artist); None = not this.
+    Title: the hit's title words (also without its '(…)'/'[From …]'
+    parts) all in the query, or the query's title words all in the
+    hit's. Then every query word left over must be explained by the hit's
+    version ('Lofi Hip Hop Mix'), its bracket words or its artist
+    (compact compare, so '(G)I-DLE' ≈ 'i-dle'), or be a filler word / a
+    stray letter."""
+    h_title = str(hit.get("title") or "")
+    h_base = _BRACKETS.sub(" ", h_title).strip() or h_title
+    full = f"{title} {artist}".strip()
+    q_toks = tokens(full)
+    t_toks = tokens(h_title)
+    b_toks = tokens(h_base)
+    core = tokens(title)
+    if not t_toks or not q_toks:
+        return None
+    qset = set(q_toks)
+    if not (set(t_toks) <= qset or set(b_toks) <= qset
+            or (core and set(core) <= set(t_toks)
+                | set(tokens(hit.get("version"))))
+            or (_norm(h_base) and _norm(h_base) in _norm(full))):
+        return None
+    rem = list(q_toks)
+    for t in t_toks + tokens(hit.get("version")):
+        if t in rem:
+            rem.remove(t)
+    remc = "".join(t for t in rem if t not in _STOP_LEFT)
+    artist_hit = False
+    names = [str(a).strip() for a in str(hit.get("artists") or "")
+             .split(",") if str(a).strip()]
+    for name in names:
+        na = _norm(name)
+        if not na:
+            continue
+        if na in remc:
+            remc = remc.replace(na, "", 1)
+            artist_hit = True
+        elif remc and remc in na and len(remc) >= 3:
+            remc = ""
+            artist_hit = True
+        if artist and (na in _norm(artist) or _norm(artist) in na):
+            artist_hit = True
+    if artist and not artist_hit:
+        return None
+    if len(remc) > 2:
+        return None
+    score = 1.0
+    if _norm(title) in (_norm(h_title), _norm(h_base)) \
+            or _norm(full) in (_norm(h_title), _norm(h_base)):
+        score += 1.0
+    if artist_hit:
+        score += 1.0
+    if not hit.get("version"):
+        score += 0.2
+    return score
+
+
+def pick_hit(hits: list, title: str, artist: str = "") -> dict | None:
+    """The best MA search row for the request, or None when no row really
+    matches (then the TIDAL catalogue gets its turn)."""
+    best, best_score = None, None
+    for i, hit in enumerate(hits or []):
+        sc = _hit_score(hit, title, artist)
+        if sc is None:
+            continue
+        sc -= i * 0.01
+        if best_score is None or sc > best_score:
+            best, best_score = hit, sc
+    return best
+
+
+def pick_playlist(items: list, name: str) -> dict | None:
+    """Library playlist by normalised name: exact first, else the
+    shortest name containing the request (or contained in it)."""
+    want = _norm(name)
+    if not want:
+        return None
+    rows = [it for it in items or [] if _norm(it.get("title"))]
+    for it in rows:
+        if _norm(it["title"]) == want:
+            return it
+    near = [it for it in rows if want in _norm(it["title"])
+            or _norm(it["title"]) in want]
+    return min(near, key=lambda it: len(_norm(it["title"]))) if near \
+        else None
 
 
 def media_id_for(kind: str, item_id: str) -> str:
@@ -379,29 +574,75 @@ class MusicAssistant:
         raise MaError("Music Assistant search is unavailable")
 
     def search(self, entity_id: str, query: str, kind: str,
-               limit: int = 3) -> list:
-        """Fallback search through music_assistant.search. Returns compact
-        rows {kind, uri, title, artists}; `uri` is MA's own (it carries
-        the provider instance, `tidal--<id>://track/<n>`) and is played
-        verbatim."""
+               limit: int = 3, artist: str = "") -> list:
+        """music_assistant.search (round MA1d: the FIRST search for MA
+        targets). Returns compact rows {kind, uri, title, artists,
+        version}; `uri` is MA's own (it carries the provider instance,
+        `tidal--<id>://track/<n>`) and is played verbatim. `artist` rides
+        as its own field (real capture: {name:'hide and seek',
+        artist:'i-dle'} finds the same top hit)."""
         entry = self.config_entry_id(entity_id)
-        out = self.call("music_assistant", "search", {
-            "config_entry_id": entry, "name": query,
-            "media_type": [kind], "limit": int(limit)}, return_response=True)
+        body = {"config_entry_id": entry, "name": query,
+                "media_type": [kind], "limit": int(limit)}
+        if artist:
+            body["artist"] = artist
+        out = self.call("music_assistant", "search", body,
+                        return_response=True)
         resp = (out or {}).get("service_response") if isinstance(out, dict) \
             else None
         items = (resp or {}).get(kind + "s") if isinstance(resp, dict) else None
-        rows = []
-        for it in items or []:
-            if not isinstance(it, dict) or not it.get("uri"):
-                continue
-            artists = ", ".join(str(a.get("name") or "")
-                                for a in (it.get("artists") or [])
-                                if isinstance(a, dict) and a.get("name"))
-            rows.append({"kind": kind, "uri": str(it["uri"]),
-                         "title": str(it.get("name") or ""),
-                         "artists": artists})
-        return rows
+        return [_media_row(it, kind) for it in items or []
+                if isinstance(it, dict) and it.get("uri")]
+
+    def library_playlists(self, entity_id: str, name: str,
+                          limit: int = 5) -> list:
+        """The owner's own MA library playlists matching `name`
+        (music_assistant.get_library, real capture: service_response
+        {items: [{media_type, uri: 'library://playlist/13', name, …}]})."""
+        entry = self.config_entry_id(entity_id)
+        out = self.call("music_assistant", "get_library", {
+            "config_entry_id": entry, "media_type": "playlist",
+            "search": name, "limit": int(limit)}, return_response=True)
+        resp = (out or {}).get("service_response") if isinstance(out, dict) \
+            else None
+        items = (resp or {}).get("items") if isinstance(resp, dict) else None
+        return [_media_row(it, "playlist") for it in items or []
+                if isinstance(it, dict) and it.get("uri")]
+
+    def ma_resolve(self, entity_id: str, query: str, kind: str = "",
+                   artist: str = "") -> tuple:
+        """Round MA1d: resolve through Music Assistant FIRST.
+        Returns (row|None, media_id, source, hits): a playlist request
+        looks in the owner's library (then MA's catalogue search for
+        playlists); anything else is one music_assistant.search with the
+        best-match pick. `hits` (the raw catalogue rows) let the caller
+        fall back to MA's top hit when the TIDAL catalogue is down."""
+        kind = kind if kind in MEDIA_TYPES else ""
+        if is_playlist_request(query, kind):
+            name = playlist_name(query)
+            lib = self.library_playlists(entity_id, name)
+            hit = pick_playlist(lib, name)
+            if hit is not None:
+                return (_hit_row(hit, library=True), hit["uri"],
+                        "ma_library", lib)
+            hits = self.search(entity_id, name, "playlist", limit=5)
+            hit = pick_playlist(hits, name)
+            if hit is not None:
+                return _hit_row(hit), hit["uri"], "ma_search", hits
+            return None, "", "", hits
+        title, artist = split_query(query, artist)
+        kind = kind or "track"
+        hits = self.search(entity_id, title, kind, limit=5, artist=artist)
+        hit = pick_hit(hits, title, artist)
+        if hit is None and artist:
+            # the artist field narrowed MA's search to nothing useful:
+            # one more try with the whole query as the name
+            more = self.search(entity_id, query, kind, limit=5)
+            hit = pick_hit(more, title, artist)
+            hits = hits or more
+        if hit is not None:
+            return _hit_row(hit), hit["uri"], "ma_search", hits
+        return None, "", "", hits
 
     # ── registered players (per client) ────────────────────────────────
     def _load(self) -> dict:
@@ -459,15 +700,31 @@ class MusicAssistant:
 
     # ── tool flows ──────────────────────────────────────────────────────
     def play_tidal(self, tidal_hub, args: dict, target: dict,
-                   row_line, payload_for, note: str = "") -> dict:
+                   row_line, payload_for, note: str = "",
+                   user_text: str = "") -> dict:
         """tidal_play for a client that registered an MA player.
         `row_line`/`payload_for` are tidal_tools' own formatters, so the
         lines match the hand-off path. `note` (round MA1c) rides after the
         player name in the result line — a redirected spotify_* call says
-        " (TIDAL via Music Assistant)" there."""
+        " (TIDAL via Music Assistant)" there.
+
+        Round MA1d: Music Assistant searches FIRST (`ma_resolve`: the
+        owner's library for playlists, MA's catalogue search with a
+        best-match pick otherwise); the TIDAL developer catalogue is the
+        fallback (and the path for exact TIDAL ids). A catalogue
+        quota/outage falls back to MA's top hit. `shuffle` (true, or the
+        owner's own words in `user_text` asking for it — hub-side
+        backstop) and `repeat` are set on the player BEFORE play_media and
+        the line says 'shuffled' only when the entity's `shuffle`
+        attribute confirms it."""
         player_name = target["player"]
         query = str(args.get("query_or_id") or "")
         kind = str(args.get("kind") or "").strip().lower().rstrip("s")
+        artist = str(args.get("artist") or "").strip()
+        shuffle = (args.get("shuffle") is True
+                   or str(args.get("shuffle")).strip().lower() == "true"
+                   or wants_shuffle(user_text))
+        repeat = repeat_mode(args.get("repeat"))
         if not self.available():
             return self._fail_line(tidal_hub, query, kind, LINE_NOT_INSTALLED,
                                    row_line, payload_for)
@@ -486,62 +743,91 @@ class MusicAssistant:
                     "device": player["name"], "player": player["entity_id"],
                     "via": "music_assistant",
                     "line": line_offline(player["name"])}
-        row, media_id, source = None, "", "tidal"
-        try:
-            row = tidal_hub.resolve_play(query, kind)
-            media_id = media_id_for(row["kind"], row["id"])
-        except Exception as e:  # noqa: BLE001 — classified below
-            if type(e).__name__ not in ("TidalNotConfigured", "TidalUpstream",
-                                        "TidalQuota", "TidalNotConnected"):
-                raise          # "TIDAL found nothing" etc. stay as before
-            source = "ma_search"
+        eid = player["entity_id"]
+        row, media_id, source, hits, ma_err = None, "", "", [], None
+        if not _TIDAL_ID_RE.match(query.strip()):
             try:
-                hits = self.search(player["entity_id"], query,
-                                   kind or "track")
+                row, media_id, source, hits = self.ma_resolve(
+                    eid, query, kind, artist)
             except MaError as me:
-                return {"playing": False, "player_online": True,
-                        "line": f"TIDAL search is unavailable and Music "
-                                f"Assistant search failed ({me})."}
-            if not hits:
-                return {"playing": False, "player_online": True,
-                        "line": f"Music Assistant found nothing for "
-                                f"“{query}”."}
-            hit = hits[0]
-            row = {"kind": hit["kind"], "id": "", "url": "",
-                   "title": hit["title"], "artists": hit["artists"]}
-            media_id = hit["uri"]
+                ma_err = me
+        if row is None:
+            try:
+                row = tidal_hub.resolve_play(query, kind)
+                media_id = media_id_for(row["kind"], row["id"])
+                source = "tidal"
+            except Exception as e:  # noqa: BLE001 — classified below
+                if type(e).__name__ not in _TIDAL_DOWN:
+                    raise      # "TIDAL found nothing" etc. stay as before
+                if hits:
+                    # the catalogue is down/rate-limited: MA's own top hit
+                    # beats a quota error as the final answer
+                    row, media_id, source = (_hit_row(hits[0]),
+                                             hits[0]["uri"], "ma_search")
+                elif ma_err is not None:
+                    return {"playing": False, "player_online": True,
+                            "line": f"TIDAL search is unavailable and Music "
+                                    f"Assistant search failed ({ma_err})."}
+                else:
+                    return {"playing": False, "player_online": True,
+                            "line": f"Music Assistant found nothing for "
+                                    f"“{query}”."}
         before = player
+        modes = []
+        if shuffle:
+            modes.append(("shuffle_set", {"shuffle": True}))
+        if repeat:
+            modes.append(("repeat_set", {"repeat": repeat}))
+        mode_errors = {}
+        for svc, data in modes:
+            try:
+                self.call("media_player", svc, {"entity_id": eid, **data})
+            except MaError as e:
+                mode_errors[svc] = str(e)
+        what = (f"your playlist “{row['title']}”" if row.get("library")
+                else row_line(row))
         try:
-            self.play_media(player["entity_id"], media_id, row["kind"])
+            self.play_media(eid, media_id, row["kind"])
         except MaError as e:
             return {"playing": False, "player_online": True,
                     **_safe_payload(row, payload_for),
                     "line": f"Music Assistant did not start "
-                            f"{row_line(row)} ({e})."}
+                            f"{what} ({e})."}
         self.sleep(self.settle_s)
         try:
-            after = self.state(player["entity_id"])
+            after = self.state(eid)
         except MaError:
             after = None
-        line = row_line(row)
         confirmed = bool(after) and confirms(row, after, before)
         out = {"playing": confirmed, "player_online": True,
                **_safe_payload(row, payload_for), "media_id": media_id,
-               "device": player["name"], "player": player["entity_id"],
+               "device": player["name"], "player": eid,
                "via": "music_assistant", "search": source}
+        if row.get("library"):
+            out["library"] = True
         if row.get("url"):
             out["link"] = row["url"]
+        extra = ""
+        if shuffle:
+            ok = bool(after) and after.get("shuffle") is True
+            out["shuffle"] = ok
+            extra += ", shuffled" if ok else " (shuffle not confirmed)"
+        if repeat:
+            ok = bool(after) and after.get("repeat") == repeat
+            out["repeat"] = (after or {}).get("repeat")
+            extra += (f", repeat {repeat}" if ok
+                      else f" (repeat {repeat} not confirmed)")
         alts = [x for x in (row.get("alternatives") or []) if x]
         alt_note = (" Other TIDAL matches: "
                     + ", ".join(f"“{x}”" for x in alts)
                     + " — say which one you meant if it wasn't this."
                     if alts else "")
         if confirmed:
-            out["line"] = (f"Playing {line} on {player['name']}{note}."
-                           + alt_note)
+            out["line"] = (f"Playing {what} on {player['name']}{note}"
+                           f"{extra}." + alt_note)
         else:
-            out["line"] = (f"{LINE_UNCONFIRMED} ({line} on "
-                           f"{player['name']}{note}).") + alt_note
+            out["line"] = (f"{LINE_UNCONFIRMED} ({what} on "
+                           f"{player['name']}{note}{extra}).") + alt_note
         return out
 
     def _fail_line(self, tidal_hub, query, kind, why, row_line,
@@ -647,9 +933,20 @@ class MusicAssistant:
             except (TypeError, ValueError):
                 return None
             svc, data = "volume_set", {"volume_level": round(pct / 100.0, 3)}
+        elif action == "shuffle" and (named_cid or state in ("playing",
+                                                             "paused")):
+            # round MA1d: a bare 'shuffle' (no value) turns it ON
+            svc, data = "shuffle_set", {"shuffle": bool_value(value)}
+        elif action == "repeat" and (named_cid or state in ("playing",
+                                                            "paused")):
+            mode = repeat_mode(value if value not in (None, "") else "all")
+            if not mode:
+                return (f"Repeat on {player['name']} takes off, all or "
+                        f"one.")
+            svc, data = "repeat_set", {"repeat": mode}
         if svc is None:
             if named_cid:
-                if action in ("seek", "shuffle"):
+                if action == "seek":
                     return (f"{action.capitalize()} isn't available for "
                             f"{player['name']} (Music Assistant).")
                 return (f"Nothing to {action} on {player['name']} right now "
@@ -681,7 +978,38 @@ class MusicAssistant:
                 return f"Skipped to the {word} track on {name}: " \
                        f"“{after['media_title']}”."
             return f"{LINE_UNCONFIRMED} ({word} track on {name})."
+        if svc == "shuffle_set":
+            on = data["shuffle"]
+            if after.get("shuffle") is on:
+                return f"Shuffle is {'on' if on else 'off'} on {name}."
+            return f"{LINE_UNCONFIRMED} (shuffle {'on' if on else 'off'} " \
+                   f"on {name})."
+        if svc == "repeat_set":
+            mode = data["repeat"]
+            if after.get("repeat") == mode:
+                return (f"Repeat is off on {name}." if mode == "off" else
+                        f"Repeat {'this track' if mode == 'one' else 'all'}"
+                        f" is on for {name}.")
+            return f"{LINE_UNCONFIRMED} (repeat {mode} on {name})."
         return f"Volume on {name} set to {round(float(value))}%."
+
+
+def _media_row(it: dict, kind: str) -> dict:
+    artists = ", ".join(str(a.get("name") or "")
+                        for a in (it.get("artists") or [])
+                        if isinstance(a, dict) and a.get("name"))
+    return {"kind": str(it.get("media_type") or kind) if str(
+                it.get("media_type") or "") in MEDIA_TYPES else kind,
+            "uri": str(it["uri"]), "title": str(it.get("name") or ""),
+            "artists": artists, "version": str(it.get("version") or "")}
+
+
+def _hit_row(hit: dict, library: bool = False) -> dict:
+    row = {"kind": hit["kind"], "id": "", "url": "", "title": hit["title"],
+           "artists": hit["artists"]}
+    if library:
+        row["library"] = True
+    return row
 
 
 def _player_item(row: dict) -> dict:
@@ -693,7 +1021,13 @@ def _player_item(row: dict) -> dict:
             "state": str(row.get("state") or "unknown"),
             "media_title": str(attrs.get("media_title") or ""),
             "media_artist": str(attrs.get("media_artist") or ""),
-            "media_album_name": str(attrs.get("media_album_name") or "")}
+            "media_album_name": str(attrs.get("media_album_name") or ""),
+            # round MA1d: real MA players carry both (shuffle bool,
+            # repeat 'off'|'all'|'one'); None when HA doesn't say
+            "shuffle": attrs.get("shuffle") if isinstance(
+                attrs.get("shuffle"), bool) else None,
+            "repeat": str(attrs.get("repeat")) if attrs.get("repeat")
+            else None}
 
 
 def _safe_payload(row: dict, payload_for) -> dict:
