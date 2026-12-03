@@ -9,8 +9,9 @@ its `tidal_play_local` (TIDAL Hi-Fi). These tests pin:
   usable; TIDAL Hi-Fi is the fallback when the entity is unavailable /
   missing, MA isn't in HA, or HA is unreachable;
 * "play X on my PC" from the SHOW targets the PC's MA player;
-* the MA1c spotify_* redirect for 'my PC' / the companion's player name,
-  with explicit "on Spotify" left on Spotify (the PC's 'Riko' player);
+* the MA1c spotify_* redirect for 'my PC' / the companion's player name
+  (round MA6a: explicit "on Spotify" plays there too, through MA — the
+  PC's own 'Riko' Spotify player is retired);
 * the Show's own routing unchanged;
 * GET /api/music-assistant/client-player (+ registration passthrough).
 """
@@ -237,50 +238,55 @@ def test_spotify_play_on_my_pc_redirects_to_the_pc_ma_player(ha, spot,
     assert spotify_plays(spot) == 0
 
 
-def test_explicit_spotify_on_my_pc_stays_on_spotify(ha, spot, spotify_hub):
+def test_explicit_spotify_on_my_pc_plays_through_ma(ha, spot, spotify_hub):
+    # round MA6a: the PC has no Spotify player of its own any more — an
+    # explicit "on Spotify on my PC" plays on the PC's MA player (Spotify
+    # items preferred; provider ranking is pinned in tests/test_ma6_*.py)
     sp = sp_specs(spotify_hub, make_ma(ha.url))
     out = sp["spotify_play"].run(
         {"query": "bohemian rhapsody", "device": "my PC"},
         sctx("pc-1", "play bohemian rhapsody on Spotify on my PC"))
-    assert isinstance(out, str) and "Spotify device “Riko”" in out
-    assert plays(ha) == []
-    assert spot.last("PUT", "/v1/me/player/play")["query"]["device_id"] \
-        == DEVICE_RIKO["id"]
+    assert isinstance(out, dict) and out["redirected_from"] == "spotify"
+    assert [p["data"]["entity_id"] for p in plays(ha)] == [PC_EID]
+    assert spotify_plays(spot) == 0
 
 
 def test_spotify_riko_device_untouched(ha, spot, spotify_hub):
+    # a real Connect device still called "Riko" stays on Spotify
     sp = sp_specs(spotify_hub, make_ma(ha.url))
     out = sp["spotify_play"].run({"query": "bohemian rhapsody",
                                   "device": "Riko"}, sctx("pc-1"))
     assert "Spotify device “Riko”" in out and plays(ha) == []
 
 
-def test_spotify_redirect_skips_an_offline_pc_player(ha, spot, spotify_hub):
+def test_spotify_redirect_with_an_offline_pc_player_is_a_plain_line(
+        ha, spot, spotify_hub):
     ha.set_unavailable(PC_EID)
     sp = sp_specs(spotify_hub, make_ma(ha.url))
     out = sp["spotify_play"].run({"query": "bohemian rhapsody",
                                   "device": "my PC"}, sctx("show-1"))
-    # 'my PC' on Spotify = the PC's own Spotify player 'Riko'
-    assert isinstance(out, str) and "Spotify device “Riko”" in out
-    assert plays(ha) == []
+    # round MA6a: no PC Spotify player to fall back to — nothing is sent
+    assert isinstance(out, dict) and out["playing"] is False
+    assert "companion on the PC" in out["line"]
+    assert plays(ha) == [] and spotify_plays(spot) == 0
 
 
-def test_control_on_my_pc_follows_whichever_pc_player_has_music(
+def test_control_on_my_pc_always_targets_the_pc_ma_player(
         ha, spot, spotify_hub):
     ma = make_ma(ha.url)
     sp = sp_specs(spotify_hub, ma)
-    # the PC's MA player is idle: 'pause on my PC' is Spotify's
+    # idle: a plain MA line, never Spotify (MA6a: no PC Spotify player)
     line = sp["spotify_control"].run({"action": "pause", "device": "my PC"},
                                      sctx("show-1"))
-    assert line == "Spotify paused."
-    assert not [s for s in ha.services if s["service"] == "media_pause"]
+    assert line == (f"Nothing to pause on {PC_NAME} right now (Music "
+                    f"Assistant player is idle).")
+    assert not spot.hits("PUT", "/v1/me/player/pause")
     # playing through MA: the PC's MA player pauses, Spotify untouched
     ha.find(PC_EID)["state"] = "playing"
-    before = spot.hits("PUT", "/v1/me/player/pause")
     line = sp["spotify_control"].run({"action": "pause", "device": "my PC"},
                                      sctx("show-1"))
     assert line == f"Paused {PC_NAME}."
-    assert spot.hits("PUT", "/v1/me/player/pause") == before
+    assert not spot.hits("PUT", "/v1/me/player/pause")
 
 
 # ── GET /api/music-assistant/client-player + registration ─────────────────

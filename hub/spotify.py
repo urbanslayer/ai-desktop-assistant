@@ -3,8 +3,9 @@
 The hub owns ONE Spotify connection under the owner's Developer Dashboard
 app: OAuth Authorization Code + PKCE (client id only — no secret), token
 exchange/refresh, and the Player API. The hub never streams audio; it only
-controls Spotify Connect devices (desktop playback is spotifyd, device name
-"Riko").
+controls Spotify Connect devices (the Echos, a phone; round MA6a retired
+the desktop's own "Riko" player — Music Assistant players play Spotify
+through MA, hub/tools/spotify_tools.py).
 
 Verified 2026 dev-mode rules this code obeys (docs/SPOTIFY_NOTES.md):
 - redirect URIs must be HTTPS or a 127.0.0.1 literal — so the callback
@@ -508,9 +509,9 @@ class SpotifyClient:
                 raise SpotifyError(
                     "Spotify refused the player command: 'Player command "
                     "failed: Restriction violated' (HTTP 403) and the hub "
-                    "has no target device to transfer to — start the "
-                    "desktop player (tray Music > Start player) or name a "
-                    "device explicitly")
+                    "has no target device to transfer to — open "
+                    "Spotify on the phone or an Echo, or name a device "
+                    "explicitly")
             # first play to a just-registered device: activate it, retry once
             try:
                 self._send("PUT", self.api_base.rstrip("/") + "/me/player",
@@ -1034,9 +1035,13 @@ class SpotifyHub:
 
     def resolve_device(self, name_or_id: str = "") -> dict:
         """Resolve a device by id, exact name, or unique substring; '' = the
-        settings player (device_name, default 'Riko'), else any active device."""
+        settings player (device_name, default 'Riko') when it is online,
+        else the ACTIVE device (round MA6a: the desktop has no Spotify
+        player of its own any more, so the settings name is usually
+        absent — the phone/Echo Spotify is playing on is the answer)."""
         devices = self.devices(force=True)
         needle = str(name_or_id or "").strip().lower()
+        unnamed = not needle
         if not needle:
             needle = str(self.settings().get("device_name")
                          or DEFAULT_DEVICE_NAME).strip().lower()
@@ -1046,14 +1051,18 @@ class SpotifyHub:
         hits = [d for d in devices if needle in d["name"].lower()]
         if len(hits) == 1:
             return hits[0]
+        if unnamed and not hits:
+            active = [d for d in devices if d.get("active")]
+            if len(active) == 1:
+                return active[0]
         named = ", ".join(sorted(d["name"] for d in devices)) or "none online"
         if len(hits) > 1:
             raise SpotifyError(f"device “{name_or_id}” matches several "
                                f"devices: {named}")
         raise SpotifyNoDevice(f"no Spotify Connect device named “{needle}” is "
-                           f"online right now — online: {named}. On the "
-                           f"desktop, start the player from the tray: Music "
-                           f"> Start player")
+                           f"online right now — online: {named}. Open "
+                           f"Spotify on a phone or wake an Echo, or name a "
+                           f"Music Assistant player (the Show, the PC)")
 
     def playlists(self, force: bool = False) -> list[dict]:
         """The owner's own playlists [{name, uri, tracks}] — GET
@@ -1458,8 +1467,8 @@ class SpotifyHub:
             if not snap.get("playing"):
                 error = ("Spotify accepted the start but its snapshot still "
                          "says nothing is playing — if the music stays "
-                         "silent, start the desktop player (tray Music > "
-                         "Start player) and ask again")
+                         "silent, check the Spotify device it went to and "
+                         "ask again")
         except SpotifyError as e:
             error = str(e)
         return {"ok": True, "label": str(rec.get("label") or ""),

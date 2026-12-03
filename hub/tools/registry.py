@@ -315,7 +315,8 @@ def client_tools_prompt(spec_names: list[str]) -> str:
 
 
 def music_default_prompt(prefs: dict | None,
-                         offered_names: list[str]) -> str:
+                         offered_names: list[str],
+                         music_assistant: bool = False) -> str:
     """One volatile line: the asking DEVICE's default music service
     (docs/ANDROID.md round T2 — owner: "make TIDAL the default, on the
     Show, for music"). A client declares it in its registration `prefs`
@@ -323,13 +324,25 @@ def music_default_prompt(prefs: dict | None,
     tidal_play and a tidal_play_local client tool are actually offered,
     so it never steers a turn that cannot play TIDAL. VOLATILE by design:
     it is device-scoped text and must not touch the cached stable prefix
-    (docs/API.md "Prompt cache layout", skill riko-hub-prompt-cache)."""
+    (docs/API.md "Prompt cache layout", skill riko-hub-prompt-cache).
+
+    Round MA6a (docs/MUSIC_ASSISTANT.md "MA6"): `music_assistant` = the
+    asking client registered a Music Assistant player and MA is up. Then
+    music_default collapses to Music Assistant — 'tidal' AND 'spotify'
+    (still accepted from older clients) both get the Music Assistant
+    line: TIDAL by default, Spotify through MA when the owner names it."""
     prefs = prefs if isinstance(prefs, dict) else {}
-    if str(prefs.get("music_default") or "").strip().lower() != "tidal":
-        return ""
+    service = str(prefs.get("music_default") or "").strip().lower()
     names = [str(n) for n in (offered_names or [])]
     has_play = any(n == "tidal_play" or n.endswith("__tidal_play")
                    for n in names)
+    if music_assistant and service in ("tidal", "spotify") and has_play:
+        return ("This device plays music through Music Assistant (TIDAL by "
+                "default): when the owner asks for music WITHOUT naming a "
+                "service here, use tidal_play; when they name Spotify, "
+                "spotify_play plays it here through Music Assistant too. ")
+    if service != "tidal":
+        return ""
     has_local = any(n.endswith("tidal_play_local") for n in names)
     if not (has_play and has_local):
         return ""
@@ -452,18 +465,21 @@ def _commands_line(spec_names) -> str:
 
 def _music_line(spec_names) -> str:
     """One line while the spotify_* tools are offered (docs/SPOTIFY_NOTES.md,
-    docs/TOOLS.md): the Web API steers Spotify Connect devices only — the
-    device named in Settings (default 'Riko') is this desktop's player.
-    The tidal_* half (docs/ANDROID.md T1): TIDAL playback is a client-side
-    hand-off (tidal_play → tidal_play_local on the Show), never hub-side."""
+    docs/TOOLS.md): the Web API steers real Spotify Connect devices (Echos,
+    a phone). Round MA6a: the desktop has no Spotify player of its own any
+    more; the Show and the PC are Music Assistant players, where Spotify
+    plays through MA. The tidal_* half (docs/ANDROID.md T1, MA1): TIDAL
+    plays on Music Assistant players or the PC's TIDAL Hi-Fi."""
     names = [str(n) for n in (spec_names or [])]
     if not any(n.endswith("spotify_play") or "__spotify_play" in n
                for n in names):
         line = ""
     else:
-        line = ("For music requests use spotify_* tools; the device named Riko "
-                "is the desktop player (spotify_devices shows what is online, "
-                "spotify_play/spotify_transfer pick where it plays). For the "
+        line = ("For music requests use spotify_* tools; Spotify Connect "
+                "devices are the Echos and phone (spotify_devices shows what "
+                "is online), and the Show and the PC are Music Assistant "
+                "players where Spotify plays through Music Assistant "
+                "(spotify_play/spotify_transfer pick where it plays). For the "
                 "owner's own playlists (\"my X playlist\") use spotify_play "
                 "with kind=playlist — library first; spotify_playlists lists "
                 "what they have. Never claim you cannot play music while "

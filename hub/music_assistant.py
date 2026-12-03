@@ -188,7 +188,8 @@ def _title_match(want, got) -> bool:
 # ── round MA1d: query parsing + best-match pick ─────────────────────────
 _STOP_LEFT = frozenset({"by", "song", "songs", "track", "tracks", "feat",
                         "ft", "featuring", "from", "album", "artist", "the",
-                        "a", "on", "tidal", "music", "please", "version",
+                        "a", "on", "tidal", "spotify", "music", "please",
+                        "version",
                         "play", "some", "of", "and", "my"})
 _PLAYLIST_FILLER = frozenset({"my", "the", "playlist", "playlists", "please",
                               "our", "own", "called", "named", "shuffled",
@@ -342,34 +343,165 @@ def _hit_score(hit: dict, title: str, artist: str):
     return score
 
 
-def pick_hit(hits: list, title: str, artist: str = "") -> dict | None:
+# ── round MA6a: provider preference (docs/MUSIC_ASSISTANT.md "MA6") ─────
+# MA has a Spotify provider next to TIDAL now, and its search mixes both
+# (live 2026-12-03: 'Mr. Brightside' answered `spotify--<inst>://track/..`
+# FIRST, then `tidal--<inst>://track/..`). TIDAL is the owner's preferred
+# service: among equally good matches the pick prefers TIDAL, then Spotify,
+# then any other provider — unless the owner named Spotify (then Spotify
+# first). `library://` items are provider-neutral; their provider comes from
+# `provider_mappings` when MA sends it, else from the cover's CDN host.
+PROVIDERS = ("tidal", "spotify")
+_SPOTIFY_SAID = re.compile(r"\bspotify\b", re.IGNORECASE)
+_SERVICE_PHRASE = re.compile(
+    r"\s*\b(?:on|from|via|in|using|with)\s+(?:spotify|tidal)\b\s*",
+    re.IGNORECASE)
+_IMAGE_HOSTS = (("resources.tidal.com", "tidal"), ("scdn.co", "spotify"),
+                ("spotifycdn.com", "spotify"))
+SPOTIFY_REF_RE = re.compile(
+    r"^(?:spotify:(track|album|playlist|artist):([A-Za-z0-9]{8,40})|"
+    r"https?://(?:www\.)?open\.spotify\.com/(?:intl-[a-z-]+/)?"
+    r"(track|album|playlist|artist)/([A-Za-z0-9]{8,40})(?:[?#].*)?)$",
+    re.IGNORECASE)
+
+
+def uri_provider(uri) -> str:
+    """'tidal--UJYC8JRi://track/1' → 'tidal', 'spotify://track/x' →
+    'spotify', 'library://playlist/13' → '' (provider-neutral)."""
+    m = re.match(r"^([a-z0-9_]+)(?:--[^:/]*)?://", str(uri or "").strip(),
+                 re.IGNORECASE)
+    if not m:
+        return ""
+    dom = m.group(1).lower()
+    return "" if dom == "library" else dom
+
+
+def item_providers(item: dict) -> tuple:
+    """The provider domains of one MA item (raw or compact row): its URI's
+    scheme, else `provider_mappings` (absent in HA's get_library answer —
+    handled), else a top-level `provider`, else the cover's CDN host."""
+    if not isinstance(item, dict):
+        return ()
+    if isinstance(item.get("providers"), (list, tuple)):
+        return tuple(item["providers"])
+    dom = uri_provider(item.get("uri"))
+    if dom:
+        return (dom,)
+    out = []
+    for pm in item.get("provider_mappings") or []:
+        if isinstance(pm, dict):
+            d = str(pm.get("provider_domain") or "").lower() \
+                or uri_provider(f"{pm.get('provider_instance') or ''}://")
+            if d and d not in out:
+                out.append(d)
+    if not out and item.get("provider"):
+        d = uri_provider(f"{item.get('provider')}://")
+        if d:
+            out.append(d)
+    if not out:
+        img = item.get("image")
+        if isinstance(img, dict):
+            img = img.get("path") or img.get("url") or ""
+        host = re.sub(r"^https?://", "", str(img or "")).split("/")[0].lower()
+        for needle, dom in _IMAGE_HOSTS:
+            if host == needle or host.endswith("." + needle):
+                out.append(dom)
+                break
+    return tuple(out)
+
+
+def preferred_provider(user_text: str = "", query: str = "",
+                       default: str = "tidal") -> str:
+    """'spotify' when the owner named Spotify (the word in their own text or
+    the query, or a Spotify link/URI); otherwise `default` (TIDAL)."""
+    q = str(query or "").strip()
+    if SPOTIFY_REF_RE.match(q) or _SPOTIFY_SAID.search(
+            f"{user_text or ''} {q}"):
+        return "spotify"
+    return default if default in PROVIDERS else "tidal"
+
+
+def provider_rank(item, prefer: str = "tidal") -> int:
+    """Higher = better: the preferred service 3, the other of TIDAL/Spotify
+    2, an unknown/neutral provider 1, any other provider 0."""
+    prefer = prefer if prefer in PROVIDERS else "tidal"
+    order = [prefer] + [p for p in PROVIDERS if p != prefer]
+    provs = item_providers(item) if isinstance(item, dict) else (
+        (uri_provider(item),) if uri_provider(item) else ())
+    if not provs:
+        return 1
+    best = 0
+    for p in provs:
+        if p in order:
+            best = max(best, 3 - order.index(p))
+    return best
+
+
+def strip_service(query) -> str:
+    """'Mr. Brightside on Spotify' → 'Mr. Brightside' (the service is a
+    routing word, not part of the title)."""
+    q = _SERVICE_PHRASE.sub(" ", str(query or "")).strip()
+    return q or str(query or "").strip()
+
+
+def spotify_media_id(query) -> str:
+    """A Spotify link/URI → MA's provider-domain URI ('spotify://track/<id>',
+    resolved like 'tidal://…' by MA's parse_uri); '' for anything else."""
+    m = SPOTIFY_REF_RE.match(str(query or "").strip())
+    if not m:
+        return ""
+    kind = (m.group(1) or m.group(3)).lower()
+    ident = m.group(2) or m.group(4)
+    return f"spotify://{kind}/{ident}"
+
+
+def pick_hit(hits: list, title: str, artist: str = "",
+             prefer: str = "tidal") -> dict | None:
     """The best MA search row for the request, or None when no row really
-    matches (then the TIDAL catalogue gets its turn)."""
-    best, best_score = None, None
+    matches (then the TIDAL catalogue gets its turn). Among equally good
+    matches (round MA6a) the preferred provider wins, then MA's order."""
+    best, best_key = None, None
     for i, hit in enumerate(hits or []):
         sc = _hit_score(hit, title, artist)
         if sc is None:
             continue
-        sc -= i * 0.01
-        if best_score is None or sc > best_score:
-            best, best_score = hit, sc
+        key = (round(sc, 3), provider_rank(hit, prefer), -i)
+        if best_key is None or key > best_key:
+            best, best_key = hit, key
     return best
 
 
-def pick_playlist(items: list, name: str) -> dict | None:
+def top_hit(hits: list, prefer: str = "tidal") -> dict | None:
+    """MA's top hit from the preferred provider (MA's order otherwise) —
+    the fallback when no row matched confidently."""
+    rows = [h for h in hits or [] if isinstance(h, dict) and h.get("uri")]
+    if not rows:
+        return None
+    return max(enumerate(rows),
+               key=lambda p: (provider_rank(p[1], prefer), -p[0]))[1]
+
+
+def pick_playlist(items: list, name: str,
+                  prefer: str = "tidal") -> dict | None:
     """Library playlist by normalised name: exact first, else the
-    shortest name containing the request (or contained in it)."""
+    shortest name containing the request (or contained in it). Two
+    playlists with the same name (round MA6a: one per provider) → the
+    preferred provider's."""
     want = _norm(name)
     if not want:
         return None
     rows = [it for it in items or [] if _norm(it.get("title"))]
-    for it in rows:
-        if _norm(it["title"]) == want:
-            return it
-    near = [it for it in rows if want in _norm(it["title"])
-            or _norm(it["title"]) in want]
-    return min(near, key=lambda it: len(_norm(it["title"]))) if near \
-        else None
+    exact = [(i, it) for i, it in enumerate(rows)
+             if _norm(it["title"]) == want]
+    if exact:
+        return max(exact, key=lambda p: (provider_rank(p[1], prefer),
+                                         -p[0]))[1]
+    near = [(i, it) for i, it in enumerate(rows)
+            if want in _norm(it["title"]) or _norm(it["title"]) in want]
+    if not near:
+        return None
+    return min(near, key=lambda p: (len(_norm(p[1]["title"])),
+                                    -provider_rank(p[1], prefer), p[0]))[1]
 
 
 def media_id_for(kind: str, item_id: str) -> str:
@@ -711,35 +843,38 @@ class MusicAssistant:
                 if isinstance(it, dict) and it.get("uri")]
 
     def ma_resolve(self, entity_id: str, query: str, kind: str = "",
-                   artist: str = "") -> tuple:
+                   artist: str = "", prefer: str = "tidal") -> tuple:
         """Round MA1d: resolve through Music Assistant FIRST.
         Returns (row|None, media_id, source, hits): a playlist request
         looks in the owner's library (then MA's catalogue search for
         playlists); anything else is one music_assistant.search with the
         best-match pick. `hits` (the raw catalogue rows) let the caller
-        fall back to MA's top hit when the TIDAL catalogue is down."""
+        fall back to MA's top hit when the TIDAL catalogue is down.
+        Round MA6a: `prefer` ('tidal' | 'spotify') breaks ties between
+        equally good rows from different providers (MA mixes them)."""
         kind = kind if kind in MEDIA_TYPES else ""
+        query = strip_service(query)
         if is_playlist_request(query, kind):
             name = playlist_name(query)
             lib = self.library_playlists(entity_id, name)
-            hit = pick_playlist(lib, name)
+            hit = pick_playlist(lib, name, prefer)
             if hit is not None:
                 return (_hit_row(hit, library=True), hit["uri"],
                         "ma_library", lib)
             hits = self.search(entity_id, name, "playlist", limit=5)
-            hit = pick_playlist(hits, name)
+            hit = pick_playlist(hits, name, prefer)
             if hit is not None:
                 return _hit_row(hit), hit["uri"], "ma_search", hits
             return None, "", "", hits
         title, artist = split_query(query, artist)
         kind = kind or "track"
         hits = self.search(entity_id, title, kind, limit=5, artist=artist)
-        hit = pick_hit(hits, title, artist)
+        hit = pick_hit(hits, title, artist, prefer)
         if hit is None and artist:
             # the artist field narrowed MA's search to nothing useful:
             # one more try with the whole query as the name
             more = self.search(entity_id, query, kind, limit=5)
-            hit = pick_hit(more, title, artist)
+            hit = pick_hit(more, title, artist, prefer)
             hits = hits or more
         if hit is not None:
             return _hit_row(hit), hit["uri"], "ma_search", hits
@@ -801,8 +936,8 @@ class MusicAssistant:
 
     # ── tool flows ──────────────────────────────────────────────────────
     def play_tidal(self, tidal_hub, args: dict, target: dict,
-                   row_line, payload_for, note: str = "",
-                   user_text: str = "") -> dict:
+                   row_line, payload_for, note: str | None = "",
+                   user_text: str = "", prefer: str | None = None) -> dict:
         """tidal_play for a client that registered an MA player.
         `row_line`/`payload_for` are tidal_tools' own formatters, so the
         lines match the hand-off path. `note` (round MA1c) rides after the
@@ -817,7 +952,16 @@ class MusicAssistant:
         owner's own words in `user_text` asking for it — hub-side
         backstop) and `repeat` are set on the player BEFORE play_media and
         the line says 'shuffled' only when the entity's `shuffle`
-        attribute confirms it."""
+        attribute confirms it.
+
+        Round MA6a: `prefer` ('tidal' | 'spotify'; None = from the owner's
+        own words: 'spotify' when they named Spotify or sent a Spotify link,
+        else TIDAL) picks between equally good TIDAL and Spotify items in
+        MA's mixed results. With Spotify preferred the TIDAL developer
+        catalogue is not asked (it only knows TIDAL); a Spotify link plays
+        directly as `spotify://<kind>/<id>`. `note=None` derives the note
+        from the provider that actually played (" (Spotify via Music
+        Assistant)" / " (TIDAL via Music Assistant)")."""
         player_name = target["player"]
         query = str(args.get("query_or_id") or "")
         kind = str(args.get("kind") or "").strip().lower().rstrip("s")
@@ -826,6 +970,8 @@ class MusicAssistant:
                    or str(args.get("shuffle")).strip().lower() == "true"
                    or wants_shuffle(user_text))
         repeat = repeat_mode(args.get("repeat"))
+        if prefer not in PROVIDERS:
+            prefer = preferred_provider(user_text, query)
         if not self.available():
             return self._fail_line(tidal_hub, query, kind, LINE_NOT_INSTALLED,
                                    row_line, payload_for)
@@ -847,12 +993,25 @@ class MusicAssistant:
                                          pc=bool(target.get("pc")))}
         eid = player["entity_id"]
         row, media_id, source, hits, ma_err = None, "", "", [], None
-        if not _TIDAL_ID_RE.match(query.strip()):
+        sp_id = spotify_media_id(query)
+        if sp_id:
+            # a Spotify link/URI needs no search: MA resolves the
+            # provider-domain URI itself (round MA6a)
+            sp_kind = sp_id.split("://", 1)[1].split("/", 1)[0]
+            row = {"kind": sp_kind, "id": "", "url": "", "title": "",
+                   "artists": "", "providers": ["spotify"]}
+            media_id, source = sp_id, "spotify_link"
+        elif not _TIDAL_ID_RE.match(query.strip()):
             try:
                 row, media_id, source, hits = self.ma_resolve(
-                    eid, query, kind, artist)
+                    eid, query, kind, artist, prefer=prefer)
             except MaError as me:
                 ma_err = me
+        if row is None and prefer == "spotify" and hits:
+            # the owner asked for Spotify: the TIDAL catalogue can't
+            # answer that — MA's top Spotify hit is the answer
+            top = top_hit(hits, prefer)
+            row, media_id, source = _hit_row(top), top["uri"], "ma_search"
         if row is None:
             try:
                 row = tidal_hub.resolve_play(query, kind)
@@ -863,9 +1022,11 @@ class MusicAssistant:
                     raise      # "TIDAL found nothing" etc. stay as before
                 if hits:
                     # the catalogue is down/rate-limited: MA's own top hit
-                    # beats a quota error as the final answer
-                    row, media_id, source = (_hit_row(hits[0]),
-                                             hits[0]["uri"], "ma_search")
+                    # (preferred provider first, round MA6a) beats a quota
+                    # error as the final answer
+                    top = top_hit(hits, prefer)
+                    row, media_id, source = (_hit_row(top), top["uri"],
+                                             "ma_search")
                 elif ma_err is not None:
                     return {"playing": False, "player_online": True,
                             "line": f"TIDAL search is unavailable and Music "
@@ -886,8 +1047,18 @@ class MusicAssistant:
                 self.call("media_player", svc, {"entity_id": eid, **data})
             except MaError as e:
                 mode_errors[svc] = str(e)
-        what = (f"your playlist “{row['title']}”" if row.get("library")
-                else row_line(row))
+        if row.get("library"):
+            what = f"your playlist “{row['title']}”"
+        elif not row.get("title"):
+            what = f"the Spotify {row['kind']} you linked"
+        else:
+            what = row_line(row)
+        played_by = uri_provider(media_id) or next(
+            iter(item_providers(row)), "")
+        if note is None:
+            note = {"tidal": " (TIDAL via Music Assistant)",
+                    "spotify": " (Spotify via Music Assistant)"}.get(
+                played_by, " (via Music Assistant)")
         try:
             self.play_media(eid, media_id, row["kind"])
         except MaError as e:
@@ -904,7 +1075,8 @@ class MusicAssistant:
         out = {"playing": confirmed, "player_online": True,
                **_safe_payload(row, payload_for), "media_id": media_id,
                "device": player["name"], "player": eid,
-               "via": "music_assistant", "search": source}
+               "via": "music_assistant", "search": source,
+               "provider": played_by}
         if row.get("library"):
             out["library"] = True
         if row.get("url"):
@@ -1013,6 +1185,31 @@ class MusicAssistant:
             return None
         if player is None:
             return None
+        return self._control(player, action, value, named=named,
+                             explicit=bool(named_cid))
+
+    def control_player(self, name: str, action: str, value) -> str | None:
+        """Round MA6a: a spotify_control the owner aimed at ANY Music
+        Assistant player by its MA name (the TV stick, a speaker nobody
+        registered as a Riko client). None when MA is down or has no such
+        player (then Spotify keeps the call); otherwise a verified line."""
+        if not self.configured or not name or not self.available():
+            return None
+        try:
+            player = self.find_player(name)
+        except MaError:
+            return None
+        if player is None:
+            return None
+        return self._control(player, action, value, named=True,
+                             explicit=True)
+
+    def _control(self, player: dict, action: str, value, named: bool,
+                 explicit: bool) -> str | None:
+        """The transport half of control_for_source: `explicit` = the
+        owner aimed at THIS player (a plain line instead of None when
+        there is nothing to act on)."""
+        named_cid = explicit
         state = player["state"]
         if state == UNAVAILABLE:
             # an implicit (asking-client) target that is offline is not
@@ -1103,12 +1300,15 @@ def _media_row(it: dict, kind: str) -> dict:
     return {"kind": str(it.get("media_type") or kind) if str(
                 it.get("media_type") or "") in MEDIA_TYPES else kind,
             "uri": str(it["uri"]), "title": str(it.get("name") or ""),
-            "artists": artists, "version": str(it.get("version") or "")}
+            "artists": artists, "version": str(it.get("version") or ""),
+            # round MA6a: provider domains for the TIDAL/Spotify preference
+            "providers": list(item_providers(it))}
 
 
 def _hit_row(hit: dict, library: bool = False) -> dict:
     row = {"kind": hit["kind"], "id": "", "url": "", "title": hit["title"],
-           "artists": hit["artists"]}
+           "artists": hit["artists"],
+           "providers": list(item_providers(hit))}
     if library:
         row["library"] = True
     return row
@@ -1149,6 +1349,8 @@ def confirms(row: dict, after: dict, before: dict | None = None) -> bool:
         return False
     kind = row.get("kind")
     title = row.get("title") or ""
+    if not title:
+        kind = ""           # a linked item: nothing to compare (MA6a)
     if kind == "track":
         return _title_match(title, after.get("media_title"))
     if kind == "album":
