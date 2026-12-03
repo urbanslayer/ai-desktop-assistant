@@ -40,6 +40,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import conversations as _conv
     from . import model_caps as _model_caps
     from . import dashboard as _dashboard
+    from . import dashboard_strip as _strip
     from . import music_assistant as _music_assistant
     from . import music_assistant_panel as _ma_panel
     from . import emotion as _emotion
@@ -86,6 +87,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import conversations as _conv  # type: ignore[no-redef]
     import model_caps as _model_caps  # type: ignore[no-redef]
     import dashboard as _dashboard  # type: ignore[no-redef]
+    import dashboard_strip as _strip  # type: ignore[no-redef]
     import music_assistant as _music_assistant  # type: ignore[no-redef]
     import music_assistant_panel as _ma_panel  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
@@ -6760,6 +6762,59 @@ def create_app(data_dir, api_key: str | None = None,
         store.set_json("dashboard", {"ha_entities": clean})
         ha_dash.invalidate_states()                 # tiles react at once
         return {"ha_entities": clean}
+
+    # ── Round DB1 (docs/DASHBOARD.md): the info strip — owner settings,
+    # headlines from RSS/Atom feeds (fetch_page SSRF guard, 1 MB, 10 s,
+    # no DTDs) and synced lyrics from lrclib (cached in the store). All
+    # logic lives in hub/dashboard_strip.py; the services ride app.state so
+    # tests can swap the HTTP getter/guard for fakes.
+    def strip_config() -> dict:
+        cfg = dict(_strip.STRIP_DEFAULTS)
+        saved = store.get_json("dashboard_strip", {})
+        if isinstance(saved, dict):
+            cfg.update({k: v for k, v in saved.items()
+                        if k in _strip.STRIP_DEFAULTS})
+        return cfg
+
+    strip_headlines = _strip.Headlines(
+        strip_config,
+        lambda: bool(tools_settings().get("allow_private_fetch")))
+    strip_lyrics = _strip.Lyrics(
+        store, lambda: bool(strip_config().get("lyrics", True)))
+    app.state.strip_headlines = strip_headlines
+    app.state.strip_lyrics = strip_lyrics
+
+    @app.get("/api/dashboard/strip")
+    def get_dashboard_strip():
+        """The strip's stored settings {feeds, per_feed, refresh_minutes,
+        lyrics} (defaults filled in)."""
+        return strip_config()
+
+    @app.put("/api/dashboard/strip")
+    async def put_dashboard_strip(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return dash_msg("invalid JSON body")
+        try:
+            clean = _strip.normalize_config(body, strip_config())
+        except _strip.StripError as e:
+            return dash_msg(str(e))
+        store.set_json("dashboard_strip", clean)
+        strip_headlines.invalidate()
+        return clean
+
+    @app.get("/api/dashboard/headlines")
+    def get_dashboard_headlines():
+        """{items:[{source,title}], updated, configured, refresh_s}."""
+        return strip_headlines.get()
+
+    @app.get("/api/dashboard/lyrics")
+    def get_dashboard_lyrics(title: str = "", artist: str = "",
+                             album: str = "", duration: float = 0.0):
+        """{found, instrumental, synced:[{t_ms,line}], source:"lrclib"}."""
+        return strip_lyrics.get(title[:300], artist[:300], album[:300],
+                                duration if 0 <= duration < 36000 else 0.0)
 
     @app.get("/api/dashboard/ha/states")
     def get_dashboard_ha_states():

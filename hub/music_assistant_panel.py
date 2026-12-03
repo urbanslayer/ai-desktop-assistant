@@ -126,6 +126,22 @@ def same_origin(url, origin: str) -> bool:
         return False
 
 
+def _num(v):
+    """A finite non-negative float, or None (HA attrs may be junk)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(f, 3) if f == f and 0 <= f < 1e7 else None
+
+
+def _iso(v):
+    """HA's media_position_updated_at as a string, or None."""
+    return str(v)[:40] if isinstance(v, str) and v.strip() else None
+
+
 def _volume(attrs: dict):
     v = attrs.get("volume_level")
     if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -430,7 +446,13 @@ class MaPanel:
                 "album": item["media_album_name"],
                 "has_art": self.art_source(attrs) is not None,
                 "shuffle": item["shuffle"], "repeat": item["repeat"],
-                "volume": _volume(attrs)}
+                "volume": _volume(attrs),
+                # Round DB1 (docs/DASHBOARD.md): lyrics timing for remote
+                # players — HA's media_position is the position AT
+                # media_position_updated_at (extrapolate while playing).
+                "position_s": _num(attrs.get("media_position")),
+                "position_updated_at": _iso(attrs.get("media_position_updated_at")),
+                "duration_s": _num(attrs.get("media_duration"))}
 
     def players(self, client_id: str = "") -> dict:
         rows = self._rows()

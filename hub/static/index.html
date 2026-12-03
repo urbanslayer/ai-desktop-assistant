@@ -739,6 +739,30 @@
       <div class="err" id="dash-err"></div>
       <div class="hint" id="dash-ok"></div>
     </div>
+
+    <!-- Round DB1 (docs/DASHBOARD.md): the Show's full-width info strip -->
+    <div class="card">
+      <h2>Dashboard strip</h2>
+      <p class="hint">The Android dashboard's info strip shows running timers, synced
+        lyrics while music plays (lrclib.net) and otherwise a ticker of headlines from
+        these RSS/Atom feeds (public http/https URLs, one per line, max 20).</p>
+      <label>Feed URLs (one per line)</label>
+      <textarea id="strip-feeds" rows="4" style="width:100%"
+                placeholder="https://example.com/rss.xml"></textarea>
+      <div class="row">
+        <div><label>Headlines per feed</label>
+          <input id="strip-per-feed" type="number" min="1" max="20" placeholder="5"></div>
+        <div><label>Refresh every (minutes)</label>
+          <input id="strip-refresh" type="number" min="5" max="1440" placeholder="15"></div>
+        <div><label>&nbsp;</label>
+          <label><input id="strip-lyrics" type="checkbox"> Show lyrics while music plays</label></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="strip-save" disabled>Save strip</button>
+      </div>
+      <div class="err" id="strip-err"></div>
+      <div class="hint" id="strip-ok"></div>
+    </div>
   </section>
 
   <!-- ──────────────────────────── chat ── -->
@@ -2199,7 +2223,7 @@ $("keysave").onclick = () => setKey($("hubtoken").value.trim());
 $("hubtoken").addEventListener("keydown", (e) => { if (e.key === "Enter") setKey($("hubtoken").value.trim()); });
 $("keyclear").onclick = () => { $("hubtoken").value = ""; setKey(""); };
 document.querySelectorAll("nav button").forEach((b) =>
-  b.onclick = () => { show(b.dataset.tab); if (b.dataset.tab === "settings") { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); loadDash(); } });
+  b.onclick = () => { show(b.dataset.tab); if (b.dataset.tab === "settings") { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); loadDash(); loadStrip(); } });
 $("psave").onclick = savePersona;
 $("pcancel").onclick = startCreate;
 $("hpick").onchange = loadHistory;
@@ -2755,8 +2779,39 @@ $("dash-save").onclick = async () => {
   } catch (e) { dashErr(e.message); }
 };
 
+/* ── dashboard strip (Round DB1, docs/DASHBOARD.md) ──
+   Rows show the STORED values; Save stays disabled until they loaded. */
+function stripErr(m) { $("strip-err").textContent = m || ""; $("strip-ok").textContent = ""; }
+function stripOk(m) { $("strip-ok").textContent = m || ""; $("strip-err").textContent = ""; }
+function renderStrip(cfg) {
+  $("strip-feeds").value = (cfg.feeds || []).join("\n");
+  $("strip-per-feed").value = cfg.per_feed;
+  $("strip-refresh").value = cfg.refresh_minutes;
+  $("strip-lyrics").checked = !!cfg.lyrics;
+}
+async function loadStrip() {
+  stripErr("");
+  try {
+    renderStrip(await api("/api/dashboard/strip"));
+    $("strip-save").disabled = false;
+  } catch (e) { stripErr(e.message); }
+}
+$("strip-save").onclick = async () => {
+  stripErr("");
+  const body = {
+    feeds: $("strip-feeds").value.split("\n").map((x) => x.trim()).filter(Boolean),
+    per_feed: parseInt($("strip-per-feed").value, 10) || 5,
+    refresh_minutes: parseInt($("strip-refresh").value, 10) || 15,
+    lyrics: $("strip-lyrics").checked,
+  };
+  try {
+    renderStrip(await api("/api/dashboard/strip", { method: "PUT", json: body }));
+    stripOk("saved — the Show picks it up on its next refresh.");
+  } catch (e) { stripErr(e.message); }
+};
+
 startCreate();
-poll().then(() => { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); loadDash(); });
+poll().then(() => { loadSettings(); loadSpotify(); loadTidal(); loadTouch(); loadDash(); loadStrip(); });
 setInterval(poll, 3000);
 eventsLoop();  // tool progress in the chat box; restarts on tab switch too
 </script>
