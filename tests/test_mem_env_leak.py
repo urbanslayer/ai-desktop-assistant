@@ -210,33 +210,3 @@ def test_client_tools_launch_env(clean_keys, monkeypatch):
     for _, kw in calls:
         assert "MALLOC_ARENA_MAX" not in kw["env"]
         assert kw["env"]["PATH"] == os.environ["PATH"]
-
-
-def test_managed_players_spawn_without_her_caps(clean_keys, tmp_path, monkeypatch):
-    from riko.music import soloist, spotifyd
-    memtuning.setdefault(os.environ, "MKL_NUM_THREADS", "1")
-    monkeypatch.setenv("RIKO_SOLOIST_HOME", str(tmp_path / "soloist"))
-    monkeypatch.setenv("RIKO_SOLOIST_CACHE", str(tmp_path / "soloist-cache"))
-    monkeypatch.setenv("RIKO_SPOTIFYD_CACHE", str(tmp_path / "spotifyd-cache"))
-
-    proc = types.SimpleNamespace(stdout=None, poll=lambda: None, pid=1)
-    calls = []
-
-    def fake_popen(argv, **kw):
-        calls.append((argv, kw))
-        return proc
-
-    sp = soloist.SoloistPlayer({"soloist": {}}, popen=fake_popen,
-                               updater=object())
-    got, err = sp._spawn()
-    assert got is proc and err == ""
-    env = calls[0][1]["env"]
-    assert "MKL_NUM_THREADS" not in env
-    assert env["PATH"] == os.environ["PATH"]
-
-    sd = spotifyd.SpotifydPlayer({"spotifyd": "managed"}, popen=fake_popen)
-    # start() does config/credential work first; assert the spawn line
-    # directly (the full managed start is covered in test_desktop_spotifyd).
-    import inspect
-    src = inspect.getsource(sd.__class__)
-    assert "env=memtuning.owner_env()" in src

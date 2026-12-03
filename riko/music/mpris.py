@@ -1,6 +1,13 @@
 """MPRIS2 export so media widgets see her music (docs/SOLOIST.md).
 
-Soloist has no MPRIS of its own (the official docs never mention it — it is
+Round MA6a (docs/MUSIC_ASSISTANT.md "MA6"): the desktop's own Spotify player
+(Soloist) is retired and the desktop no longer passes a Soloist WS or a
+local-active witness; this export now mirrors the hub's Spotify now-playing
+only (mode `any`: a phone/Echo playing Spotify shows as a remote in the
+bar). The PC's Music Assistant player has the companion's own MPRIS. The
+`ws`/`set_local_active` seams below stay for the pure rule's tests.
+
+History: Soloist has no MPRIS of its own (the official docs never mention it — it is
 a headless Connect player), so a dux-shell-style bar (DankMaterialShell-like
 Quickshell bars, any playerctl-based widget) shows nothing while she plays.
 Riko therefore exports `org.mpris.MediaPlayer2.riko` on the session bus with

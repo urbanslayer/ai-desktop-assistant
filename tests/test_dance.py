@@ -2,7 +2,10 @@
 
 The rule — dance happens ONLY while a track plays on HER OWN player and the
 owner's toggle is on — lives once in riko/music/dance.py and is unit-tested
-here with a dict, exactly like mpris.qualifies. The session turns it into
+here with a dict. Round MA6a (docs/MUSIC_ASSISTANT.md "MA6"): her own player
+is the PC's Music Assistant player (MA4); the retired Soloist/spotifyd
+"Riko" Spotify player and its local-active witness are gone, so a Spotify
+snapshot never dances. The session turns it into
 'dance:state {"on":bool,"bpm":int}' page commands: on every verdict change,
 with the page's music seed (its ready report), and on a tray toggle. The
 groove itself (moves, clamps, fade, leg IK) is client/js/dance.js and its
@@ -22,66 +25,54 @@ import requests
 
 from conftest import free_port, make_cfg
 from riko import appstate, hub_client, session, viewer
+from riko.music import ma_companion as mac
 from riko.music.dance import should_dance
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 
-SNAP = {"playing": True, "uri": "spotify:track:abc", "track": "Curtsey Song",
-        "artists": "Riko", "album": "Home", "duration_ms": 200000,
-        "position_ms": 1500, "device": "Riko", "context_uri": "spotify:album:x"}
+PC = "Desk PC"                       # made-up MA companion player name
+SNAP = mac.ticker_snapshot({"registered": True, "known": True,
+                            "state": "playing", "playing": True,
+                            "title": "Curtsey Song", "artist": "Riko",
+                            "album": "Home", "player": PC,
+                            "entity_id": "media_player.desk_pc"})
+SPOTIFY_SNAP = {"playing": True, "uri": "spotify:track:abc",
+                "track": "Curtsey Song", "artists": "Riko", "album": "Home",
+                "duration_ms": 200000, "position_ms": 1500, "device": "Riko",
+                "context_uri": "spotify:album:x"}
+
+
+def pc_session(cfg):
+    s = session.Session(cfg, source="desktop")
+    s.music_ma_player = PC           # what CompanionWatcher sets in run()
+    return s
 
 
 # ── the rule (riko/music/dance.py, pure) ─────────────────────────────────────
 
 def test_should_dance_rule():
-    ours = {"playing": True, "device": "Riko"}
-    assert should_dance(ours, True)
-    assert should_dance(ours, True, " riko ")         # trimmed, any case
+    assert should_dance(SNAP, True, ma_player=PC)
+    assert should_dance(SNAP, True, ma_player=" desk pc ")   # any case/space
     # the owner's toggle owns the switch…
-    assert not should_dance(ours, False)
-    # …and only HER player starts the groove: a paused player, a phone
-    # speaker, a room speaker or a lookalike name never do (owner decision:
-    # persona names confuse which device is hers, so this is exact-match).
-    assert not should_dance({**ours, "playing": False}, True)
-    assert not should_dance({**ours, "device": "Galaxy Buds"}, True)
-    assert not should_dance({**ours, "device": "Kitchen Speaker"}, True)
-    assert not should_dance({**ours, "device": "Riko Studio"}, True)
-    assert not should_dance({**ours, "device": ""}, True)
-    assert not should_dance({}, True)
-    assert not should_dance(None, True)
-    # our OWN device name unknown => never start dancing by guessing
-    assert not should_dance(ours, True, "")
-    assert not should_dance(ours, True, None)
+    assert not should_dance(SNAP, False, ma_player=PC)
+    # …and only HER player starts the groove: paused, another MA player,
+    # an unknown own player, or nothing at all never do
+    assert not should_dance({**SNAP, "playing": False}, True, ma_player=PC)
+    assert not should_dance({**SNAP, "device": "Riko Show"}, True,
+                            ma_player=PC)
+    assert not should_dance(SNAP, True, ma_player="")
+    assert not should_dance(SNAP, True)
+    assert not should_dance({}, True, ma_player=PC)
+    assert not should_dance(None, True, ma_player=PC)
 
 
-def test_should_dance_local_active_fallback():
-    """Live bug D1.1 (docs/DANCE.md): the hub's currently-playing endpoint
-    has no device object, so OUR player's snapshot arrives with device "".
-    Then the LOCAL Soloist feed (the same signal ducking uses) names the
-    device the hub cannot — but a snapshot that names ANOTHER device is
-    trusted absolutely, even while Soloist claims active."""
-    live = {"playing": True, "device": ""}
-    assert should_dance(live, True, local_active=True)
-    # no local witness (no feed, or the feed never spoke) => never guess
-    assert not should_dance(live, True)
-    assert not should_dance(live, True, local_active=None)
-    assert not should_dance(live, True, local_active=False)
-    # a paused local player still says no
-    assert not should_dance({**live, "playing": False}, True,
-                            local_active=True)
-    # the toggle outranks everything, local witness included
-    assert not should_dance(live, False, local_active=True)
-    # a NAMED device is trusted absolutely: ours dances regardless of the
-    # feed, another one never does — even with the feed claiming active
-    ours = {"playing": True, "device": "Riko"}
-    assert should_dance(ours, True, local_active=False)
-    assert should_dance(ours, True, local_active=None)
-    other = {"playing": True, "device": "Kitchen Echo"}
-    assert not should_dance(other, True, local_active=True)
-    assert not should_dance({**other, "device": " Kitchen Echo "}, True,
-                            local_active=True)
-    # an empty device_name still means "we don't know ours": no guessing
-    assert not should_dance(live, True, "", local_active=True)
+def test_spotify_snapshots_never_dance():
+    """Round MA6a: the desktop has no Spotify player of its own, so no
+    Spotify snapshot — not even one naming the old "Riko" device or a
+    deviceless live one — starts the groove."""
+    for snap in (SPOTIFY_SNAP, {**SPOTIFY_SNAP, "device": ""},
+                 {**SPOTIFY_SNAP, "device": PC}):
+        assert not should_dance(snap, True, ma_player=PC), snap
 
 
 def test_shipped_config_enables_dance_at_default_tempo():
@@ -135,99 +126,15 @@ def payload(cmd):
     return json.loads(cmd[len("dance:state "):])
 
 
-# The owner's live D1.1 snapshot, verbatim: the hub's now-playing feed
-# while Soloist played "Diesel Power" on the PC. device "" is NOT a test
-# fixture invention — Spotify's currently-playing endpoint has no device
-# object at all, so EVERY real snapshot of HER player arrives deviceless.
-LIVE_SNAP = {"playing": True, "uri": "spotify:track:2zKT0JYK2Ap1YgWMXoibnP",
-             "track": "Diesel Power", "artists": "The Prodigy",
-             "album": "The Fat of the Land", "duration_ms": 257600,
-             "position_ms": 92319, "device": "", "context_uri": "",
-             "art_url": "https://i.scdn.co/image/x"}
-
-
-def test_live_empty_device_snapshot_dances_on_local_feed(dance_env):
-    """The D1.1 live bug, end to end on the session side: toggle on, track
-    playing, snapshot device "" (exactly what the hub sent), the local
-    Soloist feed reporting Soloist active => dance:state on:true reaches
-    the page queue. Then the feed reports the playback left the PC
-    mid-song => on:false, no hub event needed."""
+def test_spotify_hub_events_never_start_the_groove(dance_env):
+    """A Spotify now_playing event (phone, Echo) reaches only the MPRIS
+    mirror: no music:state, no dance:state for the page (MA6a)."""
     cfg, url = dance_env
-    s = session.Session(cfg, source="desktop")
+    s = pc_session(cfg)
     try:
-        s.set_music_local_active(True)          # the feed's witness, as fed
-        #                                              by desktop.py's wiring
-        s._emit_music_state(dict(LIVE_SNAP))
-        got = dance_cmds(url)
-        assert got and payload(got[-1]) == {"on": True, "bpm": 112}
-        # device '' + feed NOT active: she never dances on a guess
-        s.set_music_local_active(False)         # moved to the phone mid-song
-        got = dance_cmds(url)
-        assert got and payload(got[-1]) == {"on": False, "bpm": 112}
-    finally:
-        s.close()
-
-
-def test_empty_device_without_local_witness_never_dances(dance_env):
-    """No local feed (or one that never reported): a deviceless snapshot
-    stays off — the fallback must not turn every hub song into a dance."""
-    cfg, url = dance_env
-    s = session.Session(cfg, source="desktop")
-    try:
-        assert s.music_local_active is None
-        s._emit_music_state(dict(LIVE_SNAP))
-        got = dance_cmds(url)
-        assert got and payload(got[-1])["on"] is False
-    finally:
-        s.close()
-
-
-def test_named_devices_outrank_the_local_feed(dance_env):
-    """A snapshot that NAMES a device is trusted absolutely: 'Kitchen
-    Echo' + feed active => off; 'Riko' + feed inactive/absent => on."""
-    cfg, url = dance_env
-    s = session.Session(cfg, source="desktop")
-    try:
-        s.set_music_local_active(True)
-        s._emit_music_state({**LIVE_SNAP, "device": "Kitchen Echo"})
-        got = dance_cmds(url)
-        assert got and payload(got[-1])["on"] is False
-        s.close()
-        s = session.Session(cfg, source="desktop")
-        s._emit_music_state({**LIVE_SNAP, "device": "Riko"})   # no feed at all
-        got = dance_cmds(url)
-        assert got and payload(got[-1])["on"] is True
-        s.set_music_local_active(False)              # verdict unchanged: quiet
+        s._on_now_playing(dict(SPOTIFY_SNAP))
         assert dance_cmds(url, timeout=0.6, stop_empty=0.0) == []
-    finally:
-        s.close()
-
-
-def test_local_active_change_re_evaluates_mid_song_without_hub_event(dance_env,
-                                                                     capsys):
-    """The active flag flips the verdict for the CURRENT song (playback
-    moving to/from the PC), and every verdict change logs its why to the
-    owner's console (docs/DANCE.md D1.1-desktop)."""
-    cfg, url = dance_env
-    s = session.Session(cfg, source="desktop")
-    try:
-        s._emit_music_state({**LIVE_SNAP, "device": "Riko"})   # on already
-        assert dance_cmds(url)
-        out = capsys.readouterr().out
-        assert "[dance] on (device=Riko, local_active=None)" in out
-        s.set_music_local_active(True)      # verdict unchanged (named ours)
-        assert dance_cmds(url, timeout=0.6, stop_empty=0.0) == []
-        out = capsys.readouterr().out
-        assert "[dance]" not in out         # only VERDICT changes log
-        s._emit_music_state(dict(LIVE_SNAP))          # hub re-broadcast, ""
-        assert dance_cmds(url, timeout=0.6, stop_empty=0.0) == []
-        out = capsys.readouterr().out
-        assert "[dance]" not in out         # same verdict, same silence
-        s.set_music_local_active(False)     # moved away mid-song
-        got = dance_cmds(url)
-        assert got and payload(got[-1])["on"] is False
-        out = capsys.readouterr().out
-        assert "[dance] off (device=, local_active=False)" in out
+        assert s._music_state is None
     finally:
         s.close()
 
@@ -237,7 +144,7 @@ def test_play_pause_phone_cycle_emits_only_on_changes(dance_env):
     phone takes the device off. The verdict rides every music:state path;
     the dedup keeps the page from re-painting the same answer."""
     cfg, url = dance_env
-    s = session.Session(cfg, source="desktop")
+    s = pc_session(cfg)
     try:
         s._emit_music_state(SNAP)
         got = dance_cmds(url)
@@ -250,7 +157,7 @@ def test_play_pause_phone_cycle_emits_only_on_changes(dance_env):
         s._emit_music_state(SNAP)                      # resume: dancing again
         got = dance_cmds(url)
         assert got and payload(got[-1])["on"] is True
-        s._emit_music_state({**SNAP, "device": "Galaxy Buds"})
+        s._emit_music_state({**SNAP, "device": "Riko Show"})  # not the PC's
         got = dance_cmds(url)
         assert got and payload(got[-1])["on"] is False
     finally:
@@ -264,7 +171,7 @@ def test_dance_settings_toggle_strings_and_bpm_clamp(dance_env):
     def sess(music):
         c = json.loads(json.dumps(cfg))     # a private copy of the shape
         c.setdefault("desktop", {})["music"] = dict(music)
-        s = session.Session(c, source="desktop")
+        s = pc_session(c)
         made.append(s)
         return s
     try:
@@ -280,8 +187,9 @@ def test_dance_settings_toggle_strings_and_bpm_clamp(dance_env):
         # the emit-side verdict follows the same rule
         assert sess({"dance": "off"})._music_dance(SNAP) == (False, 112)
         assert sess({"dance_bpm": 300})._music_dance(SNAP) == (True, 160)
+        # the retired device_name key changes nothing (MA6a)
         assert sess({"device_name": "Riko-Studio"})._music_dance(
-            {**SNAP, "device": "Riko-Studio"})[0] is True
+            {**SNAP, "device": "Riko-Studio"})[0] is False
     finally:
         for s in made:
             s.close()
@@ -292,7 +200,7 @@ def test_toggle_off_stops_mid_song_and_on_resumes_without_new_event(dance_env):
     stops her immediately, on resumes the groove with no new music event
     (docs/DANCE.md 'toggle' emission)."""
     cfg, url = dance_env
-    s = session.Session(cfg, source="desktop")
+    s = pc_session(cfg)
     try:
         s._emit_music_state(SNAP)                      # song playing: on
         assert dance_cmds(url)
@@ -344,15 +252,17 @@ def _desktop_mod():
 def test_page_ready_seed_carries_the_dance_state(dance_env, monkeypatch):
     """The page's opening /control/music-state fetch is its ready report
     AND its song seed; the desktop answers the groove state alongside it
-    (docs/DANCE.md D1) — and the seed is dedup-free."""
+    (docs/DANCE.md D1) — and the seed is dedup-free. MA6a: the seed is the
+    PC's own MA player (the MA4 source hook)."""
     import requests
     cfg, url = dance_env
     desktop = _desktop_mod()
-    s = session.Session(cfg, source="desktop")
+    s = pc_session(cfg)
     try:
         desktop.set_music_seed_hook(s.dance_seed)
-        monkeypatch.setattr(hub_client.HubClient, "spotify_now_playing",
-                            lambda self: dict(SNAP))
+        desktop.set_ma_source_hook(s.music_ma_source)
+        s.set_music_ma(dict(SNAP))
+        requests.get(f"{url}/next", timeout=5)         # drain the paint
         out = desktop.music_control_cmd("music-state", {})
         assert out["ok"] and out["now_playing"]["track"] == "Curtsey Song"
         got = dance_cmds(url)
@@ -366,6 +276,7 @@ def test_page_ready_seed_carries_the_dance_state(dance_env, monkeypatch):
         assert got and payload(got[-1]) == {"on": True, "bpm": 112}
     finally:
         desktop.set_music_seed_hook(None)
+        desktop.set_ma_source_hook(None)
         s.close()
 
 
@@ -385,89 +296,15 @@ def test_bridge_forwards_dance_commands_to_page():
     assert 'elif cmd.startswith("music:"):' in src
 
 
-def test_desktop_wires_the_feed_active_state_into_the_dance_verdict():
-    """D1.1-desktop wiring lives in desktop.py run(): the SoloistFeed must
-    hand its active-state to the session (the dance verdict's local
-    witness) AND to the MPRIS publisher. A dropped callback argument falls
-    off the end silently — the bug-C lesson — so pin the wiring in source
-    exactly like the bridge forwarding above."""
+def test_desktop_has_no_spotify_player_dance_source():
+    """Round MA6a: run() no longer builds a Soloist feed or a local-active
+    witness — the dance verdict follows the MA4 source only (pinned in
+    source, the bug-C lesson: a leftover wiring line would fail at boot)."""
     src = (REPO / "desktop.py").read_text()
-    assert "on_active=local_active_changed" in src
-    wiring = src.split("def local_active_changed")[1].split("music_feed")[0]
-    assert "session.set_music_local_active(active)" in wiring
-    assert "mpris_export.set_local_active(active)" in wiring
-
-
-def test_feed_active_and_beat_reach_page_end_to_end(dance_env, monkeypatch):
-    """The owner's exact D1.1 scenario through the real seams: Soloist's
-    WS says 'I am the active device' + a playing event, the beat closure
-    asks the hub and gets the live payload (device ''), and the page's
-    command queue receives dance:state on:true. Then playback transfers to
-    the phone (device_changed is_active:false, no hub event) and on:false
-    comes back. Closures mirror desktop.py run() verbatim."""
-    from riko.music.soloist import SoloistFeed
-
-    cfg, url = dance_env
-
-    class LiveConn:
-        def __init__(self):
-            self.msgs = [
-                {"type": "auth_state", "logged_in": True, "is_active": True,
-                 "device_name": "Riko"},
-                {"type": "playback_state", "status": "playing",
-                 "item": {"uri": LIVE_SNAP["uri"], "entity_type": "track",
-                          "decorations":
-                              {"identity":
-                               {"name": LIVE_SNAP["track"]}}}}]
-
-        def send(self, data):
-            pass
-
-        def recv(self, timeout=None):
-            if self.msgs:
-                return json.dumps(self.msgs.pop(0))
-            raise TimeoutError
-
-        def close(self):
-            pass
-
-    conn = LiveConn()
-
-    class LiveWs:
-        def open(self):
-            return conn
-
-    monkeypatch.setattr(hub_client.HubClient, "spotify_wake",
-                        lambda self: None)
-    monkeypatch.setattr(hub_client.HubClient, "spotify_now_playing",
-                        lambda self: dict(LIVE_SNAP))   # device: "" — live shape
-    s = session.Session(cfg, source="desktop")
-
-    def beat(local):                      # desktop.py playback_beat, verbatim
-        try:
-            snap = s.hub.spotify_now_playing()
-        except Exception:
-            snap = local
-        s.music_local(snap)
-
-    feed = SoloistFeed(LiveWs(), beat, log=lambda *a: None, retry_s=0.05,
-                       recv_timeout=0.05,
-                       on_active=s.set_music_local_active)
-    feed.start()
-    try:
-        got = dance_cmds(url)
-        assert got and payload(got[-1]) == {"on": True, "bpm": 112}, \
-            "deviceless live snapshot + active local feed must start the dance"
-        assert feed.is_active is True
-        conn.msgs.append({"type": "device_changed", "is_active": False,
-                          "device_name": ""})          # moved to the phone
-        got = dance_cmds(url)
-        assert got and payload(got[-1])["on"] is False, \
-            "the transfer must stop the dance without a hub event"
-        assert feed.is_active is False
-    finally:
-        feed.stop()
-        s.close()
+    for gone in ("SoloistFeed", "set_music_local_active", "local_active",
+                 "music_soloist", "music_spotifyd"):
+        assert gone not in src, gone
+    assert "on_change=session.set_music_ma" in src
 
 
 # ── tray checkbox (the test_desktop_mpris pattern) ────────────────────────────
@@ -485,16 +322,9 @@ def test_music_menu_dance_checkbox(qapp, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QMenu
     desktop = _desktop_mod()
 
-    class MenuPlayer:
-        kind, mode = "soloist", "managed"
-
-        def status(self):
-            return {"mode": "managed", "running": True, "kind": "soloist"}
-
     flips = []
     parent = QMenu()                                   # keep a ref (shiboken)
-    menu = desktop.build_music_menu(parent, MenuPlayer(),
-                                    notify=lambda *a: None,
+    menu = desktop.build_music_menu(parent, notify=lambda *a: None,
                                     dance=True, on_dance=flips.append)
     acts = {a.text(): a for a in menu.actions()}
     box = next(a for t, a in acts.items() if "Dance" in t)
@@ -530,20 +360,19 @@ def test_dance_state_diagnostic_both_sides(dance_env, qapp, capsys):
     cfg, url = dance_env
     viewer._dance_state.update({"updated": None, "page": None, "verdict": None})
     desktop._dance_state_prev = None
-    s = session.Session(cfg, source="desktop")
+    s = pc_session(cfg)
     try:
         capsys.readouterr()
         s.log_dance_verdict()                        # startup line, forced
         out = capsys.readouterr().out
         assert "[dance] verdict on=0" in out         # no music yet: off, said once
-        s.set_music_local_active(True)
-        s._emit_music_state(dict(LIVE_SNAP))         # music on HER player
+        s.set_music_ma(dict(SNAP))                   # music on HER player
         dance_cmds(url)                              # drain the page queue
         out = capsys.readouterr().out
         assert "[dance] verdict on=1" in out         # change prints at once
         # same verdict again twice within 30 s: no repeat lines
-        s._emit_music_state(dict(LIVE_SNAP))
-        s._emit_music_state(dict(LIVE_SNAP))
+        s._emit_music_state(dict(SNAP))
+        s._emit_music_state(dict(SNAP))
         assert "[dance] verdict" not in capsys.readouterr().out
         # the page's POST route stores it even before any control handler
         page = {"on": True, "status": "speaking", "it": 0.35, "w": 0.35,
@@ -564,14 +393,13 @@ def test_dance_state_diagnostic_both_sides(dance_env, qapp, capsys):
         requests.post(f"{url}/control/dance-state", json=dict(page, busy=""),
                       timeout=5)
         # verdict flips: prints immediately regardless of the 30 s window
-        s.set_music_local_active(False)
+        s.set_music_ma(dict(SNAP, playing=False))    # paused on the PC
         dance_cmds(url)
         assert "[dance] verdict on=0" in capsys.readouterr().out
         got = requests.get(f"{url}/dance-state", timeout=5).json()
         assert set(got) == {"updated", "page", "verdict"}
         assert got["page"] == dict(page, busy="")    # last POST won
-        assert got["verdict"] == {"on": False, "bpm": 112,
-                                  "device": "", "local_active": False}
+        assert got["verdict"] == {"on": False, "bpm": 112, "device": PC}
     finally:
         s.close()
         viewer._dance_state.update({"updated": None, "page": None, "verdict": None})

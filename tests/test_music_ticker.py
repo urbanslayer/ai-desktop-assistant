@@ -1,11 +1,13 @@
 """Song ticker plumbing on the desktop side (docs/SPOTIFY_NOTES.md).
 
-The desktop session is the ticker's courier: the hub's `now_playing` event
-(events long-poll) and the late-client seed become `music:state {json}`
-commands on the page queue — never blocking Qt (the follower thread emits
-into the viewer queue). The tray checkbox persists through appstate like
-the other toggles. Hub-side behaviour lives in tests/test_hub_spotify.py;
-the page-side painting policy in client/js/ticker.test.js.
+Round MA6a (docs/MUSIC_ASSISTANT.md "MA6"): the ticker's only source is
+the PC's own Music Assistant player (MA4, tests/test_ma4_dance_ticker.py);
+the desktop's Spotify player (Soloist) and its WS fast path are retired.
+The hub's Spotify `now_playing` events (a phone, an Echo) and the
+late-client seed now feed only Riko's MPRIS mirror — never the page. The
+tray checkbox persists through appstate like the other toggles; the
+ticker button goes to POST /api/music-assistant/control. Page-side
+painting policy: client/js/ticker.test.js.
 """
 import json
 import time
@@ -52,46 +54,40 @@ SNAP = {"playing": True, "uri": "spotify:track:abc", "track": "Curtsey Song",
         "position_ms": 1500, "device": "Riko", "context_uri": "spotify:album:x"}
 
 
-def test_now_playing_event_forwarded_as_command(ticker_env):
+def collect_music(url, seconds):
+    """All music:state payloads seen on the page queue for `seconds`."""
+    out, deadline = [], time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        evs = requests.get(f"{url}/next", timeout=5).json().get("events") or []
+        out += [json.loads(e["cmd"][len("music:state "):])
+                for e in evs
+                if str(e.get("cmd", "")).startswith("music:state ")]
+        time.sleep(0.05)
+    return out
+
+
+def test_spotify_now_playing_event_feeds_mpris_never_the_page(ticker_env):
     cfg, url, fake_hub = ticker_env
     s = session.Session(cfg, source="desktop")
+    fed = []
+    s.on_music_state = fed.append
     s.follow_hub_events(wait=1)
     try:
         fake_hub.push_event("now_playing", **SNAP)
-        cmds = next_commands(url)
-        music = [c for c in cmds if c["cmd"].startswith("music:state ")]
-        assert music, f"no music:state among {cmds}"
-        payload = json.loads(music[-1]["cmd"][len("music:state "):])
-        assert payload == {k: SNAP[k] for k in (
-            "playing", "uri", "track", "artists", "album",
-            "duration_ms", "position_ms", "device", "context_uri")}
-        # envelope keys (seq/time/type) stay on the hub side
-        assert "seq" not in payload and "persona_id" not in payload
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not any(
+                f.get("uri") == SNAP["uri"] for f in fed):
+            time.sleep(0.02)
+        mirrored = [f for f in fed if f.get("uri") == SNAP["uri"]]
+        assert mirrored and mirrored[-1]["track"] == "Curtsey Song"
+        assert collect_music(url, 0.6) == []         # the ticker stays MA-only
     finally:
         s.close()
 
 
-def test_idle_snapshot_forwarded_so_the_page_hides(ticker_env):
-    """The hub publishes idle as playing:false/uri:'' — the page needs that
-    exact transition to hide the ticker, so it must NOT be filtered."""
-    cfg, url, fake_hub = ticker_env
-    s = session.Session(cfg, source="desktop")
-    s.follow_hub_events(wait=1)
-    try:
-        fake_hub.push_event("now_playing", playing=False, uri="", track="",
-                            artists="", album="", duration_ms=0,
-                            position_ms=0, device="", context_uri="")
-        cmds = next_commands(url)
-        music = [json.loads(c["cmd"][len("music:state "):])
-                 for c in cmds if c["cmd"].startswith("music:state ")]
-        assert music and music[-1]["uri"] == "" and music[-1]["playing"] is False
-    finally:
-        s.close()
-
-
-def test_late_client_seed_asks_hub_once(ticker_env, monkeypatch):
-    """follow_hub_events seeds the ticker from GET /api/spotify/now-playing
-    so a page opened mid-song shows the bar without waiting for a change."""
+def test_late_client_seed_asks_hub_once_for_mpris(ticker_env, monkeypatch):
+    """follow_hub_events seeds Riko's MPRIS mirror from GET
+    /api/spotify/now-playing once; nothing reaches the page."""
     cfg, url, fake_hub = ticker_env
     calls = []
 
@@ -100,16 +96,16 @@ def test_late_client_seed_asks_hub_once(ticker_env, monkeypatch):
         return dict(SNAP)
     monkeypatch.setattr(hub_client.HubClient, "spotify_now_playing", fake_np)
     s = session.Session(cfg, source="desktop")
+    fed = []
+    s.on_music_state = fed.append
     s.follow_hub_events(wait=1)
     try:
-        cmds = next_commands(url)
-        music = [c for c in cmds if c["cmd"].startswith("music:state ")]
-        assert music, f"no seed command among {cmds}"
-        assert json.loads(music[-1]["cmd"][len("music:state "):])["track"] == "Curtsey Song"
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and not calls:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not fed:
             time.sleep(0.02)
+        assert fed and fed[-1]["track"] == "Curtsey Song"
         assert calls == [1]      # exactly one seed call
+        assert collect_music(url, 0.4) == []
     finally:
         s.close()
 
@@ -148,218 +144,9 @@ def test_music_ticker_appstate_roundtrip(monkeypatch, tmp_path):
     assert appstate.load_music_ticker() is True
 
 
-# ── fast path: desktop-local Soloist beat → page paint + hub nudge ──────────
-# (docs/SPOTIFY_NOTES.md, 2026-11-11 live-bug round)
-
-def collect_music(url, seconds):
-    """All music:state payloads seen on the page queue for `seconds`."""
-    out, deadline = [], time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        evs = requests.get(f"{url}/next", timeout=5).json().get("events") or []
-        out += [json.loads(e["cmd"][len("music:state "):])
-                for e in evs
-                if str(e.get("cmd", "")).startswith("music:state ")]
-        time.sleep(0.05)
-    return out
-
-
-def test_music_local_paints_and_nudges(ticker_env, monkeypatch):
-    """The Soloist feed's beat: forward at once + nudge the hub's fast poll.
-    A hub event that merely CONFIRMS the same state is not repainted (no
-    flicker); newer hub state always wins."""
-    cfg, url, fake_hub = ticker_env
-    nudges = []
-    monkeypatch.setattr(hub_client.HubClient, "spotify_wake",
-                        lambda self: nudges.append(1))
-    s = session.Session(cfg, source="desktop")
-    s.follow_hub_events(wait=1)
-    try:
-        s.music_local(dict(SNAP))
-        got = collect_music(url, 0.6)
-        assert got and got[-1]["uri"] == SNAP["uri"]
-        assert len(nudges) == 1                       # hub fast poll nudged
-        # the hub's confirming event (same uri+playing): skipped, no repaint
-        fake_hub.push_event("now_playing", **SNAP)
-        assert collect_music(url, 1.0) == []
-        # newer hub state inside the same window: forwarded, newest wins
-        other = dict(SNAP, uri="spotify:track:next", track="Next Song")
-        fake_hub.push_event("now_playing", **other)
-        got = collect_music(url, 3.0)
-        assert got and got[-1]["uri"] == "spotify:track:next"
-        assert len(nudges) == 1                       # events never re-nudge
-    finally:
-        s.close()
-
-
-def test_music_local_stale_confirmation_forwards(ticker_env, monkeypatch):
-    """Outside the reconcile window the hub event is NOT a confirmation:
-    it forwards again (the page policy is idempotent, hiding wins)."""
-    cfg, url, fake_hub = ticker_env
-    monkeypatch.setattr(hub_client.HubClient, "spotify_wake",
-                        lambda self: None)
-    s = session.Session(cfg, source="desktop")
-    s.follow_hub_events(wait=1)
-    try:
-        s.music_local(dict(SNAP))
-        assert collect_music(url, 0.6)
-        s._music_fast = (SNAP["uri"], True, time.time() - 60.0)  # window gone
-        fake_hub.push_event("now_playing", **SNAP)
-        got = collect_music(url, 3.0)
-        assert got and got[-1]["uri"] == SNAP["uri"]
-    finally:
-        s.close()
-
-
-class _FakeFeedConn:
-    """One quiet fake of the Soloist WS seam: auth + one playing event,
-    then silence (TimeoutError, like the real sync client)."""
-
-    def __init__(self):
-        self.msgs = [{"type": "auth_state", "logged_in": True,
-                      "is_active": True, "device_name": "Riko"},
-                     {"type": "playback_state", "status": "playing",
-                      "item": {"uri": "spotify:track:soloist-x",
-                               "entity_type": "track",
-                               "decorations": {
-                                   "identity": {"name": "Soloist Song"}}}}]
-
-    def send(self, data):
-        pass
-
-    def recv(self, timeout=None):
-        if self.msgs:
-            return json.dumps(self.msgs.pop(0))
-        raise TimeoutError
-
-    def close(self):
-        pass
-
-
-class _FakeFeedWs:
-    def open(self):
-        return _FakeFeedConn()
-
-
-def _beat_closure(s):
-    """The desktop.py closure, verbatim logic."""
-    def beat(local):
-        try:
-            snap = s.hub.spotify_now_playing()
-        except Exception:
-            snap = local
-        s.music_local(snap)
-    return beat
-
-
-def test_feed_beat_closure_reaches_page_end_to_end(ticker_env, monkeypatch):
-    """Soloist WS event → desktop beat closure → hub now-playing GET → page
-    music:state: painted from the HUB's answer (single source of truth),
-    never from the locally-mapped WS snapshot."""
-    from riko.music.soloist import SoloistFeed
-
-    cfg, url, fake_hub = ticker_env
-    hub2 = dict(SNAP, uri="spotify:track:hub-truth", track="Hub Truth")
-    calls = []
-
-    def np(self):
-        calls.append(1)
-        return dict(SNAP) if len(calls) == 1 else dict(hub2)
-    monkeypatch.setattr(hub_client.HubClient, "spotify_wake",
-                        lambda self: None)
-    monkeypatch.setattr(hub_client.HubClient, "spotify_now_playing", np)
-    s = session.Session(cfg, source="desktop")
-    s.follow_hub_events(wait=1)          # the seed paints SNAP first
-    feed = SoloistFeed(_FakeFeedWs(), _beat_closure(s), log=lambda *a: None,
-                       retry_s=0.05, recv_timeout=0.05)
-    feed.start()
-    try:
-        got = collect_music(url, 2.0)
-        # beat → hub GET (call 2) → HUB answer painted, not the local map
-        assert got and got[-1]["uri"] == "spotify:track:hub-truth"
-        assert all(g["uri"] != "spotify:track:soloist-x" for g in got)
-    finally:
-        feed.stop()
-        s.close()
-
-
-def test_beat_paints_local_snapshot_when_hub_unreachable(ticker_env,
-                                                         monkeypatch):
-    """Hub down mid-beat: painting the locally-mapped Soloist snapshot is
-    better than leaving the page dark (docs/SPOTIFY_NOTES.md)."""
-    from riko.music.soloist import SoloistFeed
-
-    cfg, url, fake_hub = ticker_env
-
-    def flaky(self):
-        raise hub_client.HubUnreachable("hub is down")
-    monkeypatch.setattr(hub_client.HubClient, "spotify_wake",
-                        lambda self: None)
-    monkeypatch.setattr(hub_client.HubClient, "spotify_now_playing", flaky)
-    s = session.Session(cfg, source="desktop")
-    s.follow_hub_events(wait=1)          # seed fails silently (hub down)
-    feed = SoloistFeed(_FakeFeedWs(), _beat_closure(s), log=lambda *a: None,
-                       retry_s=0.05, recv_timeout=0.05)
-    feed.start()
-    try:
-        got = collect_music(url, 2.0)
-        assert got and got[-1]["uri"] == "spotify:track:soloist-x"
-        assert got[-1]["track"] == "Soloist Song"
-    finally:
-        feed.stop()
-        s.close()
-
-
-# ── the local active-device witness (docs/DANCE.md live bug D1.1) ────────────
-
 import pathlib                                      # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-
-
-def test_feed_reports_active_state_changes():
-    """D1.1-desktop (docs/DANCE.md): the hub's now-playing snapshot carries
-    no device name, so the feed's is_active tracking (auth_state /
-    device_changed / playback_state — the same signal ducking reads) is
-    the dance verdict's and MPRIS 'riko' gate's only local witness. It
-    must fire on REAL changes only (dedupe keeps re-broadcasts quiet),
-    report the state the feed starts in, and a lost connection means no
-    witness (None -> callback False), never a stale 'active'."""
-    from riko.music.soloist import SoloistFeed
-
-    seen = []
-    f = SoloistFeed(None, lambda s: None, on_active=seen.append,
-                    log=lambda *a: None)
-    assert f.is_active is None               # never reported yet
-    f.feed({"type": "auth_state", "logged_in": True, "is_active": True,
-            "device_name": "Riko"})
-    assert seen == [True] and f.is_active is True      # learns its start state
-    f.feed({"type": "device_changed", "is_active": True,
-            "device_name": "Riko"})
-    assert seen == [True]                    # same answer: silence
-    f.feed({"type": "playback_state", "status": "playing", "item": None,
-            "is_active": True})
-    assert seen == [True]                    # still silence
-    f.feed({"type": "device_changed", "is_active": False,
-            "device_name": ""})
-    assert seen == [True, False] and f.is_active is False   # moved away
-    f.feed({"type": "playback_state", "status": "playing", "item": None,
-            "is_active": True})
-    assert seen == [True, False, True]       # came back to the PC
-    f.feed({"type": "volume_changed", "volume": 40})    # not an active signal
-    assert seen == [True, False, True]
-    f.reset()                                # connection lost: no witness
-    assert seen == [True, False, True, False] and f.is_active is None
-    # a broken callback never breaks the feed's state machine
-    boom = SoloistFeed(None, lambda s: None,
-                       on_active=lambda a: 1 / 0,
-                       log=lambda *a: None)
-    assert boom.feed({"type": "auth_state", "logged_in": True,
-                      "is_active": True}) is False
-    assert boom.is_active is True
-    # on_active stays optional (old callers keep working)
-    plain = SoloistFeed(None, lambda s: None, log=lambda *a: None)
-    plain.feed({"type": "auth_state", "logged_in": True, "is_active": True})
-    assert plain.is_active is True
 
 
 # ── bugs C + E: the page's commands must actually be wired (2026-11-12) ──────
@@ -402,40 +189,59 @@ def test_press_arbitration_passes_ticker_hits_to_the_page():
                                           "limbs": []}, 5, 5)
 
 
+PC_SNAP = {"playing": True, "uri": "ma:media_player.desk_pc:HIDE AND SEEK",
+           "track": "HIDE AND SEEK", "artists": "(G)I-DLE", "album": "",
+           "device": "Desk PC", "source": "music_assistant",
+           "entity_id": "media_player.desk_pc"}
+
+
 class _CtlHub:
     def __init__(self, boom=False):
-        self.controls, self.boom = [], boom
+        self.controls, self.spotify, self.boom = [], [], boom
 
-    def spotify_control(self, action):
-        # real shape from POST /api/spotify/control: {ok, action, now_playing}
-        self.controls.append(action)
+    def ma_control(self, entity_id, action):
+        # real shape from POST /api/music-assistant/control (MA3)
+        self.controls.append((entity_id, action))
         if self.boom:
             raise hub_client.HubError("hub is down", status=503)
-        return {"ok": True, "action": action,
-                "now_playing": {"playing": action == "play",
-                                "uri": "spotify:track:1", "track": "x"}}
+        return {"ok": True, "line": "ok",
+                "player": {"entity_id": entity_id, "name": "Desk PC",
+                           "state": "playing" if action == "play"
+                           else "paused",
+                           "title": "HIDE AND SEEK", "artist": "(G)I-DLE",
+                           "album": ""}}
+
+    def spotify_control(self, action):
+        self.spotify.append(action)
+        return {"ok": True, "action": action, "now_playing": None}
 
     def spotify_now_playing(self):
-        # real shape from GET /api/spotify/now-playing: the bare snapshot
-        return {"playing": True, "uri": "spotify:track:1",
-                "track": "HIDE AND SEEK", "artists": "(G)I-DLE"}
+        self.spotify.append("now-playing")
+        return {"playing": True, "uri": "spotify:track:1", "track": "x"}
 
 
-def _ctl(monkeypatch, hub):
+def _ctl(monkeypatch, hub, source=PC_SNAP):
     desktop = _desktop_mod()
     monkeypatch.setattr(desktop.hub_client, "get", lambda: hub)
+    monkeypatch.setattr(desktop, "_music_seed_hook", None)
+    monkeypatch.setattr(desktop, "_ma_source_hook",
+                        (lambda: dict(source)) if source else None)
     return desktop
 
 
-def test_music_control_cmd_reaches_the_hub(monkeypatch):
-    # bug E desktop leg: the viewer command must land on the hub
+def test_music_control_cmd_reaches_the_pc_ma_player(monkeypatch):
+    # bug E desktop leg: the viewer command must land on the hub — round
+    # MA6a: on the PC's own MA player, never Spotify
     hub = _CtlHub()
     desktop = _ctl(monkeypatch, hub)
     for action in ("play", "pause", "toggle", "next", "previous"):
         out = desktop.music_control_cmd("music-control", {"action": action})
         assert out["ok"] is True
-        assert out["now_playing"]["uri"] == "spotify:track:1"
-    assert hub.controls == ["play", "pause", "toggle", "next", "previous"]
+        assert out["now_playing"]["track"] == "HIDE AND SEEK"
+    assert [a for _, a in hub.controls] == ["play", "pause", "toggle",
+                                            "next", "previous"]
+    assert {e for e, _ in hub.controls} == {"media_player.desk_pc"}
+    assert hub.spotify == []
 
 
 def test_music_control_cmd_rejects_junk_actions(monkeypatch):
@@ -461,3 +267,14 @@ def test_music_state_cmd_seeds_the_late_opened_ticker(monkeypatch):
     # shape as the music:state event payload
     assert out["ok"] is True
     assert out["now_playing"]["track"] == "HIDE AND SEEK"
+    assert hub.spotify == []
+
+
+def test_no_pc_player_music_means_an_empty_seed_and_no_spotify(monkeypatch):
+    hub = _CtlHub()
+    desktop = _ctl(monkeypatch, hub, source=None)
+    assert desktop.music_control_cmd("music-state", {}) == {
+        "ok": True, "now_playing": {}}
+    out = desktop.music_control_cmd("music-control", {"action": "pause"})
+    assert out["ok"] is False and out["status"] == 409
+    assert hub.spotify == [] and hub.controls == []
