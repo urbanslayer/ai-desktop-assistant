@@ -5,6 +5,8 @@ check: a full TIDAL track played on "Riko Show" through HA `music_assistant.play
 title matched, pause OK), and the chat "play … on the Show" played through MA. MA1c redirects
 spotify_play/control/transfer that name the Show (or come from it) to MA. Pending: the owner hears
 ducking on real music, then uninstalls the TIDAL app from the Show.
+Round MA1d (hub, 2026-12-03): Music Assistant searches first for the Show (library playlists, catalogue
+best match), the TIDAL catalogue is the fallback; shuffle/repeat verified. Merged-ready, not deployed.
 
 ## Why
 
