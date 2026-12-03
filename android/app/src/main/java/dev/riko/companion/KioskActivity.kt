@@ -1314,6 +1314,25 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
      * verdict path (accept → persona switch, reject → log only) can be
      * exercised on device while PSS is sampled. No audio, no ASR call.
      */
+    /**
+     * MA6b debug entry (debug builds only — src/debug's DebugDanceReceiver):
+     * force the dance verdict on/off for an on-device perf measurement
+     * WITHOUT playing music (the Show's MA volume is the owner's); null =
+     * back to the real "her MA player is playing" verdict. The next player
+     * state change also restores the real verdict.
+     */
+    fun debugForceDance(on: Boolean?) {
+        runOnUiThread {
+            if (on == null) {
+                showDance?.evaluate(force = true)
+            } else {
+                avatarView?.setDance(
+                    dev.riko.companion.music.ShowDance.Verdict(on, Riko.settings.danceBpm, "debug"),
+                )
+            }
+        }
+    }
+
     fun debugInjectWake(personaId: String, transcript: String?) {
         runOnUiThread {
             session.onWakeAddressed(personaId, 0.90f)
