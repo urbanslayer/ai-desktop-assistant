@@ -517,3 +517,42 @@ Trial acceptance (one Echo first):
 - Riko's routing must not claim "shuffled" on an Alexa player, since shuffle is unsupported there.
 - Ask the owner about the public HTTPS setup (existing reverse proxy, domain, router port forward)
   before planning hosting.
+
+## MA6: Spotify through Music Assistant; client Spotify players retired; the Show dances (owner, 2026-12-03)
+
+Owner: "we should remove the playing via spotify on the desktop app and android app, since i
+connected spotify to music assistant as well." Owner also asked for the Show avatar to dance while
+the Show's own MA player plays.
+
+Live facts:
+- MA now has a Spotify provider next to TIDAL. Search returns both: `spotify--<inst>://...` and
+  `tidal--<inst>://...`. Spotify hits can come FIRST in MA's order.
+- The library now holds 65 playlists across both providers.
+
+Hub (MA6a):
+- Provider preference: TIDAL is the owner's preferred service.
+  - With no service named, MA picks prefer TIDAL (tidal-- or tidal://), then Spotify, then others.
+  - "on Spotify" or a Spotify link prefers Spotify items from MA.
+- Spotify requests for an MA target (the Show, the PC player, any MA player) play through MA,
+  using Spotify items when the owner said Spotify.
+- The hub's Spotify Web API stays ONLY for real Spotify Connect devices: the Amazon Echos, phone,
+  other. It is retired only after the MA5 Alexa trial succeeds.
+- `music_default` on clients collapses to Music Assistant.
+
+Desktop (MA6a):
+- Remove the desktop's own Spotify player: Soloist/spotifyd, the 'Riko' Spotify Connect device,
+  the tray Music submenu items Start/Stop/Connect Spotify/Update Soloist, and SoloistDuck/MprisDuck
+  wiring for it.
+- Ticker, dance and duck follow the PC's MA player only (MA4).
+- Keep TIDAL Hi-Fi as the PC fallback for now; it is a separate retirement step.
+- Config keys for the removed player are ignored with a one-time log line, not a crash.
+
+Android (MA6b):
+- Remove the Show's Spotify playback choice (`music_default` Spotify option, Spotify branch in
+  AndroidClientTools). Every Show play goes to its MA player.
+- The dashboard tile may still SHOW hub Spotify now-playing, but only as display.
+- The Show avatar dances (client/js/dance.js, same rules as docs/DANCE.md) while the in-app Sendspin
+  player is PLAYING. It goes gentle while she talks or listens, and stops on pause/stop/transfer
+  away.
+- Today ViewerServer `/dance-state` answers `{}`. Measure page fps and app PSS before and after; if
+  the Show can't hold it, ship a lighter dance mode and report.
