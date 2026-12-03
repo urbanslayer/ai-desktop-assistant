@@ -14,6 +14,7 @@ import dev.riko.companion.pages.playlists.PlaylistsFetcher
 import dev.riko.companion.pages.playlists.PlaylistsPage
 import kotlinx.coroutines.Dispatchers
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -154,10 +155,39 @@ abstract class PlaylistsLayoutTestBase {
                 val c = Rect(r)
                 if (c.intersect(content)) c to r else null
             }
+            // Cells >= 96 dp; where two rows of 96 dp can't fit the viewport
+            // (Robolectric's taller bottom strip at the Show's px), the
+            // height may drop to what fits two complete rows, never < 48 dp.
+            val m2 = 2 * (PlaylistsPage.CELL_MARGIN_DP * dp).toInt()
+            val minH = if (content.height() >= 2 * ((96 * dp).toInt() + m2)) 96 else 48
             for ((_, r) in shown) {
-                assertTrue("$tag: cell ${r.width()}x${r.height()} < 96 dp",
-                    r.width() >= (96 * dp).toInt() - 1 && r.height() >= (96 * dp).toInt() - 1)
+                assertTrue("$tag: cell ${r.width()}x${r.height()} < 96 dp wide / $minH dp tall (content $content)",
+                    r.width() >= (96 * dp).toInt() - 1 && r.height() >= (minH * dp).toInt() - 1)
             }
+
+            // Whole rows (device bug: row 2 of 7 favourites was cut at the
+            // grid's bottom edge with its names hidden). Every row that is
+            // shown at all is shown COMPLETELY, names included; with room
+            // for two rows of >= 48 dp cells, at least two rows show — so 7
+            // favourites in <= 4 columns are all fully visible, no scroll.
+            val margin = (PlaylistsPage.CELL_MARGIN_DP * dp).toInt()
+            val rowsFit = content.height() / ((48 * dp).toInt() + 2 * margin)
+            val full = cells.filter { val r = own(it); content.contains(r) }
+            val span = (grid.layoutManager as androidx.recyclerview.widget.GridLayoutManager).spanCount
+            val rowsNeeded = (count + span - 1) / span
+            val fullRows = full.map { own(it).top }.distinct().size
+            assertTrue("$tag: $fullRows full rows shown, want ${minOf(rowsNeeded, 2)} (content $content, span $span)",
+                rowsFit < 2 || fullRows >= minOf(rowsNeeded, 2))
+            if (rowsNeeded <= 2 && rowsFit >= 2) {
+                assertEquals("$tag: all $count favourites fully visible", count, full.size)
+            }
+            for (cell in full) {
+                val name = (cell as ViewGroup).getChildAt(1)
+                val nr = own(name)
+                assertTrue("$tag: name $nr not inside its cell ${own(cell)} / content $content",
+                    name.visibility == View.VISIBLE && nr.height() > 0 && own(cell).contains(nr) && content.contains(nr))
+            }
+            assertFalse("$tag: page root scrolled", page.scrollY != 0)
 
             // Pairwise disjoint: visible cells + switch vs mic, gear, dots,
             // pane — and cells vs each other. (The grid BOX itself is a
@@ -211,6 +241,12 @@ class PlaylistsLayoutEcho195Test : PlaylistsLayoutTestBase()
 /** The Show's REAL screen: 960x480 px at 195 dpi = 788x394 dp. */
 @Config(qualifiers = "w788dp-h394dp-land-195dpi")
 class PlaylistsLayoutEchoRealPxTest : PlaylistsLayoutTestBase()
+
+/** The Show's real APP WINDOW (dumpsys: 960x421 px, the nav-bar inset off
+ *  the bottom) at 195 dpi = 788x345 dp — the device-check geometry where
+ *  row 2 was cut: pager 340 px tall, grid viewport 249 px. */
+@Config(qualifiers = "w788dp-h345dp-land-195dpi")
+class PlaylistsLayoutEchoWindowTest : PlaylistsLayoutTestBase()
 
 @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
 class PlaylistsLayoutTabletTest : PlaylistsLayoutTestBase()

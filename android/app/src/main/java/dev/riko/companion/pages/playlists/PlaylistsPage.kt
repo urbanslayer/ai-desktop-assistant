@@ -127,6 +127,13 @@ class PlaylistsPage internal constructor(
     internal var cellPx = 0
         private set
 
+    /**
+     * Cell HEIGHT in px chosen from the settled grid geometry (0 = not yet
+     * known: cells stay square). See [cellHeightFor].
+     */
+    internal var cellHeightPx = 0
+        private set
+
     private val applyStableLayout = Runnable { applyStableLayout() }
 
     private val adapter = Adapter()
@@ -212,6 +219,49 @@ class PlaylistsPage internal constructor(
         internal fun spanFor(widthPx: Int, density: Float): Int {
             val target = (110 * density).toInt().coerceAtLeast(1)
             return (widthPx / target).coerceIn(1, 8)
+        }
+
+        /** Margin around every cell (dp): 6 dp between neighbours. */
+        const val CELL_MARGIN_DP = 3
+
+        /** Preferred minimum cell edge (kiosk touch target). */
+        const val MIN_CELL_DP = 96
+
+        /** Hard floor when [MIN_CELL_DP] can't fit two full rows. */
+        const val FLOOR_CELL_DP = 48
+
+        /**
+         * Cell height for [count] items in [span] columns, [cellW] px wide,
+         * in a viewport [availH] px tall (padding already removed), every
+         * cell with [marginPx] on each side. Pure + idempotent.
+         *
+         * Rows shown whole = as many as fit at >= 96 dp, but at least TWO
+         * whenever two are needed and two still fit at >= 48 dp (the Show:
+         * 7 favourites = 2 rows of 4, both complete with names); the cell
+         * is then min(width-derived, availH / rows - margins), so the
+         * visible rows end exactly at the viewport's bottom and anything
+         * beyond scrolls inside the grid.
+         */
+        internal fun cellHeightFor(
+            count: Int,
+            span: Int,
+            cellW: Int,
+            availH: Int,
+            marginPx: Int,
+            density: Float,
+        ): Int {
+            if (cellW <= 0 || availH <= 0) return cellW.coerceAtLeast(0)
+            val rowsNeeded = ((count.coerceAtLeast(1) + span - 1) / span).coerceAtLeast(1)
+            val minPx = (MIN_CELL_DP * density).toInt()
+            val floorPx = (FLOOR_CELL_DP * density).toInt()
+            val fit96 = availH / (minPx + 2 * marginPx)
+            val rows = when {
+                fit96 >= 2 -> minOf(rowsNeeded, fit96)
+                rowsNeeded >= 2 && availH / 2 - 2 * marginPx >= floorPx -> 2
+                else -> 1
+            }
+            val fitted = availH / rows - 2 * marginPx
+            return minOf(cellW, fitted).coerceAtLeast(minOf(cellW, floorPx))
         }
     }
 
@@ -306,13 +356,10 @@ class PlaylistsPage internal constructor(
         val grid = binding.playlistsGrid
         val box = binding.playlistsGridBox
         if (box.width <= 0 || grid.width <= 0 || grid.height <= 0) return
-        val span = spanFor(box.width, ctx.resources.displayMetrics.density)
+        val density = ctx.resources.displayMetrics.density
+        val span = spanFor(box.width, density)
         val lm = grid.layoutManager as GridLayoutManager
         var dirty = false
-        val cell = box.width / span
-        if (cell != cellPx) {
-            cellPx = cell // cover decode target
-        }
         if (lm.spanCount != span) {
             // spanCount alone re-lays out (and re-measures every cell → the
             // 96 dp min holds even after the first frame). NOT
@@ -330,6 +377,18 @@ class PlaylistsPage internal constructor(
         val need = if (tops.isEmpty()) 0 else (bottom - tops.min() + gap).coerceAtLeast(0)
         if (grid.paddingBottom != need) {
             grid.setPadding(0, 0, 0, need)
+            dirty = true
+        }
+        // Cell size from the SETTLED viewport (grid height minus the chrome
+        // band): width from the span, height = min(width, the height that
+        // shows whole rows). A change re-measures only the bound cells.
+        val margin = ctx.dp(CELL_MARGIN_DP)
+        val cellW = box.width / span - 2 * margin
+        val cellH = cellHeightFor(items.size, span, cellW, grid.height - need, margin, density)
+        cellPx = maxOf(cellW, cellH) // cover decode target
+        if (cellH != cellHeightPx) {
+            cellHeightPx = cellH
+            for (i in 0 until grid.childCount) (grid.getChildAt(i) as? Cell)?.fixedHeight = cellH
             dirty = true
         }
         if (dirty && binding.root.isAttachedToWindow) {
@@ -416,9 +475,24 @@ class PlaylistsPage internal constructor(
             )
         }
 
+        /** Height from the page's settled geometry; 0 = square. */
+        var fixedHeight = 0
+            set(value) {
+                if (field != value) {
+                    field = value
+                    requestLayout()
+                }
+            }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            // Always square: the grid's span sets the width.
-            super.onMeasure(widthMeasureSpec, widthMeasureSpec)
+            // The grid's span sets the width; the height is the page's
+            // whole-rows height (square until that is known).
+            val h = if (fixedHeight > 0) {
+                MeasureSpec.makeMeasureSpec(fixedHeight, MeasureSpec.EXACTLY)
+            } else {
+                widthMeasureSpec
+            }
+            super.onMeasure(widthMeasureSpec, h)
         }
     }
 
@@ -442,7 +516,8 @@ class PlaylistsPage internal constructor(
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
             val cell = Cell(parent.context)
-            val m = ctx.dp(4)
+            val m = ctx.dp(CELL_MARGIN_DP)
+            cell.fixedHeight = cellHeightPx
             cell.layoutParams = RecyclerView.LayoutParams(
                 RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(m, m, m, m) }
@@ -454,11 +529,15 @@ class PlaylistsPage internal constructor(
             holder.cell.name.text = p.name
             holder.cell.contentDescription = p.name
             holder.cell.setOnClickListener { onTap(p) }
-            if (holder.boundId == p.id && holder.bitmap != null) return
+            holder.cell.fixedHeight = cellHeightPx
+            // Same playlist re-bound (a relayout): keep the cover AND an
+            // in-flight fetch — swapping the placeholder back in would
+            // request another layout pass for nothing.
+            if (holder.boundId == p.id && (holder.bitmap != null || holder.job != null)) return
             holder.clearCover()
             holder.boundId = p.id
             if (!p.hasImage) return
-            val px = (cellPx - 2 * ctx.dp(4)).coerceAtLeast(ctx.dp(96))
+            val px = cellPx.coerceAtLeast(ctx.dp(MIN_CELL_DP))
             holder.job = scope.launch {
                 val r = withContext(ioDispatcher) { runCatching { fetcher.cover(p, px) } }
                 val bmp = r.getOrNull()

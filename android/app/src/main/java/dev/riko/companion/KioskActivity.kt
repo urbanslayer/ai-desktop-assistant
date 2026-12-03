@@ -262,20 +262,26 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     // ── pager + pages ───────────────────────────────────────
 
+    /** One page-change callback for the activity's lifetime: setupPager()
+     *  runs again on every page-list rebuild, and ViewPager2 keeps
+     *  callbacks across adapter swaps (re-registering stacked duplicates). */
+    private val pageChange = object : ViewPager2.OnPageChangeCallback() {
+        override fun onPageSelected(position: Int) {
+            updateDots(position)
+            val id = pagerPages.getOrNull(position)?.id
+            framePageCurrent = id == "frame"
+            updateFrameVisibility()
+            // A6: the dashboard page id drives which page may poll.
+            dashboardPageCurrent = id?.removePrefix("dashboard")?.toIntOrNull() ?: -1
+            currentPageId = id.orEmpty() // MA3: generic page gate
+        }
+    }
+
     private fun setupPager() {
         pagerPages = PageRegistry.pages
         binding.pager.adapter = PageAdapter()
-        binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-            override fun onPageSelected(position: Int) {
-                updateDots(position)
-                val id = pagerPages.getOrNull(position)?.id
-                framePageCurrent = id == "frame"
-                updateFrameVisibility()
-                // A6: the dashboard page id drives which page may poll.
-                dashboardPageCurrent = id?.removePrefix("dashboard")?.toIntOrNull() ?: -1
-                currentPageId = id.orEmpty() // MA3: generic page gate
-            }
-        })
+        binding.pager.unregisterOnPageChangeCallback(pageChange)
+        binding.pager.registerOnPageChangeCallback(pageChange)
         updateDots(0)
     }
 
