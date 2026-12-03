@@ -43,6 +43,12 @@ data class MaPlayer(
     val repeat: String = "",
     /** 0..1, or null when the hub doesn't know. */
     val volume: Double? = null,
+    /** DB1: HA media_position (s) AT [positionUpdatedAtMs]; null = unknown. */
+    val positionS: Double? = null,
+    /** DB1: epoch ms of media_position_updated_at; 0 = unknown. */
+    val positionUpdatedAtMs: Long = 0L,
+    /** DB1: media_duration (s); null = unknown. */
+    val durationS: Double? = null,
 ) {
     val playing: Boolean get() = state == "playing"
     val paused: Boolean get() = state == "paused"
@@ -70,7 +76,29 @@ data class MaPlayer(
             } else {
                 null
             },
+            positionS = optFinite(o, "position_s"),
+            positionUpdatedAtMs = parseIsoMs(o.optStringOrEmpty("position_updated_at")),
+            durationS = optFinite(o, "duration_s"),
         )
+
+        private fun optFinite(o: JSONObject, key: String): Double? =
+            if (o.has(key) && !o.isNull(key)) o.optDouble(key, Double.NaN).takeIf { it.isFinite() } else null
+
+        /** HA's ISO-8601 stamp (microseconds, offset) → epoch ms; 0 = unparseable. */
+        fun parseIsoMs(s: String): Long =
+            if (s.isBlank()) {
+                0L
+            } else {
+                try {
+                    java.time.OffsetDateTime.parse(s).toInstant().toEpochMilli()
+                } catch (e: Exception) {
+                    try {
+                        java.time.Instant.parse(s).toEpochMilli()
+                    } catch (e2: Exception) {
+                        0L
+                    }
+                }
+            }
     }
 }
 

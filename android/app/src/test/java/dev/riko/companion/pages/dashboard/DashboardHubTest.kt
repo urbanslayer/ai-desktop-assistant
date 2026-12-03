@@ -161,4 +161,36 @@ class DashboardHubTest {
         }
         assertTrue(e.httpCode == 502)
     }
+
+    // ── DB1 strip routes ────────────────────────────────────
+
+    @Test
+    fun `strip routes hit the documented paths with the key`() {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{\"cancelled\":7,\"label\":\"x\"}"))
+        client.cancelTimer(7)
+        var req = take()
+        assertEquals("DELETE", req.method)
+        assertEquals("/api/timers/7", req.path)
+        assertEquals("Bearer test-key", req.getHeader("Authorization"))
+
+        server.enqueue(json("""{"items":[{"source":"S","title":"T"}],"updated":null,"configured":true,"refresh_s":900}"""))
+        assertEquals("T", client.headlines().items.single().title)
+        assertEquals("/api/dashboard/headlines", take().path)
+
+        server.enqueue(json("""{"found":true,"instrumental":false,"synced":[{"t_ms":0,"line":"a"}],"source":"lrclib"}"""))
+        val ly = client.lyrics("One Last Kiss", "Hikaru Utada & Co", "", 252.0)
+        assertTrue(ly.usable)
+        req = take()
+        assertEquals(
+            "/api/dashboard/lyrics?title=One%20Last%20Kiss&artist=Hikaru%20Utada%20%26%20Co&duration=252.0",
+            req.path,
+        )
+    }
+
+    @Test
+    fun `an older hub without the strip routes answers 404`() {
+        server.enqueue(json("""{"detail":"Not Found"}""", 404))
+        val e = assertThrows(HubException::class.java) { client.headlines() }
+        assertEquals(404, e.httpCode)
+    }
 }

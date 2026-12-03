@@ -32,8 +32,8 @@
         app:iconSpaceReserved="false" />
 
     <ListPreference
-        app:key="dash_page_timers"
-        app:title="@string/dash_timers"
+        app:key="dash_page_strip"
+        app:title="@string/dash_info_strip"
         app:summary="@string/pref_dash_tile_page_title"
         app:entries="@array/dash_tile_page_entries"
         app:entryValues="@array/dash_tile_page_values"

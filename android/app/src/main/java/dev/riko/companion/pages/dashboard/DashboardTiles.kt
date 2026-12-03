@@ -14,7 +14,6 @@ import android.widget.Switch
 import android.widget.TextView
 import androidx.appcompat.widget.AppCompatImageButton
 import dev.riko.companion.R
-import dev.riko.companion.hub.Timer
 
 internal fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -86,38 +85,6 @@ internal class ClockTile(
     fun render(timeText: CharSequence, dateText: CharSequence) {
         if (time.text != timeText) time.text = timeText
         if (date.text != dateText) date.text = dateText
-    }
-}
-
-/** Her running timers with the remaining time on the right of each row. */
-internal class TimersTile(private val context: Context) :
-    TileCard(context, context.getString(R.string.dash_timers)) {
-
-    fun renderRows(rows: List<Pair<String, String>>) {
-        clearBody()
-        for ((label, remaining) in rows) {
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-            val name = textView(context, 14f, Color.WHITE).apply {
-                text = label
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                maxLines = 1
-            }
-            val left = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            row.addView(name, left)
-            row.addView(
-                textView(context, 16f, ACCENT, bold = true).apply {
-                    text = remaining
-                    maxLines = 1
-                },
-            )
-            body.addView(row)
-        }
-    }
-
-    fun renderMessage(text: String) {
-        if (body.childCount == 1 && (body.getChildAt(0) as? TextView)?.text == text) return
-        clearBody()
-        add(text, 14f, MUTED)
     }
 }
 

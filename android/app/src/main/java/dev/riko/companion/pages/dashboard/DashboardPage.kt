@@ -54,7 +54,10 @@ class DashboardPage internal constructor(
         private set
 
     private var clockTile: ClockTile? = null
-    private var timersTile: TimersTile? = null
+
+    /** DB1: the full-width info strip (replaced the Timers tile). */
+    internal var strip: InfoStrip? = null
+        private set
     private var nowTile: NowPlayingTile? = null
     private var haContainer: LinearLayout? = null
 
@@ -69,6 +72,17 @@ class DashboardPage internal constructor(
 
     private var timersData: List<Timer>? = null
     private var timersError: String? = null
+
+    /** DB1 strip state: last headlines (null = none/older hub), when they
+     *  were asked for, and the lyrics of the current track. */
+    private var headlinesData: dev.riko.companion.hub.Headlines? = null
+    private var lastHeadlinesMs = -1L
+    private var lyricsKey = ""
+    private var lyricsLines: List<dev.riko.companion.hub.LyricLine>? = null
+    private var lyricsFetching = ""
+    private var inAppProgressUnwatch: (() -> Unit)? = null
+    private var tickerFor: dev.riko.companion.hub.Headlines? = null
+    private var tickerLine = ""
     private var nowData: NowPlaying? = null
     private var nowError: String? = null
     private var haData: List<HaTile>? = null
@@ -98,8 +112,11 @@ class DashboardPage internal constructor(
     internal var outputPicker: OutputPicker? = null
         private set
 
-    private val needsTimers get() = TileLayout.TIMERS in tiles
-    private val needsNow get() = TileLayout.NOW_PLAYING in tiles
+    private val needsStrip get() = TileLayout.STRIP in tiles
+    private val needsNowTile get() = TileLayout.NOW_PLAYING in tiles
+
+    /** Now-playing data feeds the tile AND the strip's lyrics. */
+    private val needsNow get() = needsNowTile || needsStrip
     private val needsHa get() = TileLayout.HA in tiles
 
     init {
@@ -107,6 +124,9 @@ class DashboardPage internal constructor(
         binding.root.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: android.view.View) {
                 if (needsNow && inAppUnwatch == null) inAppUnwatch = fetcher.watchInApp(::onInAppChanged)
+                if (needsStrip && inAppProgressUnwatch == null) {
+                    inAppProgressUnwatch = fetcher.watchInAppProgress(::onInAppProgress)
+                }
                 startLoop()
                 renderDynamic() // clock/date correct the moment the page shows
             }
@@ -115,6 +135,9 @@ class DashboardPage internal constructor(
                 outputPicker?.dismiss()
                 inAppUnwatch?.invoke()
                 inAppUnwatch = null
+                inAppProgressUnwatch?.invoke()
+                inAppProgressUnwatch = null
+                strip?.setRunning(false) // nothing animates off-screen
                 loopScope?.cancel()
                 loopScope = null
             }
@@ -131,6 +154,9 @@ class DashboardPage internal constructor(
         outputPicker?.dismiss()
         inAppUnwatch?.invoke()
         inAppUnwatch = null
+        inAppProgressUnwatch?.invoke()
+        inAppProgressUnwatch = null
+        strip?.release()
         loopScope?.cancel()
         scope.cancel()
     }
@@ -188,9 +214,20 @@ class DashboardPage internal constructor(
             val rowLp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, row.weight,
             )
+            if (row.fixedDp > 0) {
+                // DB1: the strip's row has a FIXED height (no weight), so
+                // nothing it shows can change the page's measured layout.
+                rowLp.height = ctx.dp(row.fixedDp)
+                rowLp.weight = 0f
+            }
             if (rowIdx > 0) rowLp.topMargin = ctx.dp(10)
             val haRow = row.tiles == listOf(TileLayout.HA)
-            if (rowIdx == grid.lastIndex && !haRow) {
+            // DB1: the strip spans the FULL width of row 1 (identical
+            // edges): the floating mic hangs below the pager, beside the
+            // dots row, so the strip needs no mic keep-out (the layout
+            // tests prove the rects are disjoint at the Show's density).
+            val stripRow = row.tiles == listOf(TileLayout.STRIP)
+            if (rowIdx == grid.lastIndex && !haRow && !stripRow) {
                 if (micRight) rowLp.marginEnd = micInset else rowLp.marginStart = micInset
             }
             column.addView(line, rowLp)
@@ -200,7 +237,7 @@ class DashboardPage internal constructor(
                 line.addView(tileView(kind, paired = row.tiles.size > 1), lp)
             }
         }
-        renderTimers()
+        renderStrip()
         renderNow()
         renderHa()
     }
@@ -216,7 +253,7 @@ class DashboardPage internal constructor(
         TileLayout.NOW_PLAYING -> NowPlayingTile(ctx, { button -> onNowButton(button) }, { openOutputPicker() })
             .also { nowTile = it }.root
 
-        TileLayout.TIMERS -> TimersTile(ctx).also { timersTile = it }.root
+        TileLayout.STRIP -> InfoStrip(ctx, ::onStopTimer).also { strip = it }.root
 
         // HA tiles get added under a plain container in rows of two; the
         // container stretches so page 2 fills the screen (A6b review item 5).
@@ -239,14 +276,21 @@ class DashboardPage internal constructor(
                 // source from the stored layers + the CURRENT in-app snapshot.
                 if (!wasVisible && needsNow && lastFetchMs >= 0) recomputeNow()
                 wasVisible = true
+                strip?.setRunning(true)
                 val nowMs = SystemClock.elapsedRealtime()
                 if (lastFetchMs < 0 || nowMs - lastFetchMs >= pollMs()) refreshAll()
                 // A poll that started visible can finish after the page hid
                 // (IO hops); a hidden page renders nothing.
-                if (visibility()) renderDynamic() else wasVisible = false
+                if (visibility()) {
+                    renderDynamic()
+                } else {
+                    wasVisible = false
+                    strip?.setRunning(false)
+                }
                 delay(min(1_000L, pollMs().coerceAtLeast(50L)))
             } else {
                 wasVisible = false
+                strip?.setRunning(false) // hidden: no marquee, no lyric schedule
                 delay(500L)
             }
         }
@@ -254,7 +298,22 @@ class DashboardPage internal constructor(
 
     private suspend fun refreshAll() {
         lastFetchMs = SystemClock.elapsedRealtime()
-        val t = if (needsTimers) runCatching { withContext(Dispatchers.IO) { fetcher.timers() } } else null
+        val t = if (needsStrip) runCatching { withContext(Dispatchers.IO) { fetcher.timers() } } else null
+        // DB1: headlines at most once per the hub's own refresh interval
+        // (refresh_s, floor 60 s) — the hub re-reads feeds no faster.
+        val hlDue = needsStrip && (
+            lastHeadlinesMs < 0 ||
+                SystemClock.elapsedRealtime() - lastHeadlinesMs >=
+                (headlinesData?.refreshS ?: 300).coerceAtLeast(60) * 1000L
+            )
+        if (hlDue) {
+            lastHeadlinesMs = SystemClock.elapsedRealtime()
+            withContext(Dispatchers.IO) { runCatching { fetcher.headlines() } }
+                .onSuccess { headlinesData = it }
+                .onFailure { e ->
+                    android.util.Log.w("Riko.strip", "headlines failed: ${e.javaClass.simpleName}: ${e.message}")
+                }
+        }
         // MA2c: the two polled layers fail independently, and a playing
         // in-app player wins even while the hub is down.
         val n = if (needsNow) {
@@ -319,6 +378,13 @@ class DashboardPage internal constructor(
         if (!needsNow || !visibility()) return // the next visible poll picks it up
         recomputeNow()
         renderNow()
+        renderStrip()
+    }
+
+    /** DB1: a fresh in-app position anchor → re-sync the lyric schedule. */
+    private fun onInAppProgress() {
+        if (!needsStrip || !visibility()) return
+        if (nowData?.source == NowSource.SENDSPIN) renderStrip()
     }
 
     private fun shortError(e: Throwable): String = when (e) {
@@ -334,26 +400,97 @@ class DashboardPage internal constructor(
             DateFormat.getTimeFormat(ctx).format(Date()),
             SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(Date()),
         )
-        renderTimers()
+        renderStrip()
         renderNow()
         renderHa()
     }
 
-    private fun renderTimers() {
-        val tile = timersTile ?: return
-        val error = timersError
-        if (error != null) {
-            tile.renderMessage(error)
+    /**
+     * DB1 strip: timers chips (independent of the lane) + the lane's
+     * priority — lyrics of the now-playing track (in-app Sendspin or a
+     * remote MA player, with a position) > headlines > "No timers".
+     */
+    private fun renderStrip() {
+        val s = strip ?: return
+        val force = StripDebug.force
+        val pending = if (force == StripDebug.EMPTY) emptyList() else visibleTimers(timersData.orEmpty())
+        s.setTimers(pending, System.currentTimeMillis())
+        val hl = when (force) {
+            StripDebug.EMPTY -> null
+            StripDebug.HEADLINES -> StripDebug.fakeHeadlines
+            else -> headlinesData
+        }
+        val emptyLine = timersError ?: if (hl != null && !hl.configured) {
+            ctx.getString(R.string.dash_no_timers) + " · " + ctx.getString(R.string.dash_strip_feeds_hint)
+        } else {
+            ctx.getString(R.string.dash_no_timers)
+        }
+        if (hl !== tickerFor) { // rebuild the one ticker line only on new data
+            tickerFor = hl
+            tickerLine = tickerText(hl?.items.orEmpty())
+        }
+        s.setHeadlines(tickerLine, emptyLine)
+        if (force != null) {
+            s.setLyrics(null, null)
             return
         }
-        val data = timersData ?: return
-        val now = System.currentTimeMillis()
-        val pending = visibleTimers(data)
-        // A6b: the grid row has a fixed slice of the screen — show at most 2
-        // timers and summarise the rest so the tile can never need scrolling.
-        val rows = pending.take(2).map { timerLabel(it) to remainingText(it.dueAtMs, now) }.toMutableList()
-        if (pending.size > 2) rows += "+${pending.size - 2} more" to ""
-        if (rows.isEmpty()) tile.renderMessage(ctx.getString(R.string.dash_no_timers)) else tile.renderRows(rows)
+        // Lyrics: which track, which clock.
+        val d = nowData
+        var clock: LyricClock? = null
+        var durationS = 0.0
+        when (d?.source) {
+            NowSource.SENDSPIN -> {
+                clock = fetcher.inAppLyricClock()
+                durationS = 0.0
+            }
+            NowSource.MA -> lastMaPlayers?.byId(d.entityId)?.let { p ->
+                clock = maLyricClock(p, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+                durationS = p.durationS ?: 0.0
+            }
+            else -> {}
+        }
+        val key = if (d != null && d.title.isNotBlank() && (d.source == NowSource.SENDSPIN || d.source == NowSource.MA)) {
+            "${d.title}\u0000${d.artist}"
+        } else {
+            ""
+        }
+        if (key != lyricsKey) {
+            lyricsKey = key
+            lyricsLines = null
+            if (key.isNotEmpty() && d != null) fetchLyrics(key, d.title, d.artist, d.album, durationS)
+        }
+        val lines = lyricsLines?.takeIf { key.isNotEmpty() }
+        s.setLyrics(lines, if (lines.isNullOrEmpty()) null else clock)
+    }
+
+    private fun fetchLyrics(key: String, title: String, artist: String, album: String, durationS: Double) {
+        if (lyricsFetching == key) return
+        lyricsFetching = key
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { fetcher.lyrics(title, artist, album, durationS) } }
+            if (lyricsFetching == key) lyricsFetching = ""
+            r.exceptionOrNull()?.let { e ->
+                android.util.Log.w("Riko.strip", "lyrics failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            if (lyricsKey != key) return@launch // track moved on meanwhile
+            val ly = r.getOrNull()
+            lyricsLines = if (ly != null && ly.usable) ly.synced else emptyList()
+            if (visibility()) renderStrip()
+        }
+    }
+
+    /** DB1: a chip tap stops that timer (hub cancel; ringing ones too). */
+    private fun onStopTimer(t: Timer) {
+        timersData = timersData?.filter { it.id != t.id } // optimistic
+        renderStrip()
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { fetcher.cancelTimer(t.id) } }
+            r.exceptionOrNull()?.let { e ->
+                android.util.Log.w("Riko.strip", "stop timer ${t.id} failed: ${e.javaClass.simpleName}: ${e.message}")
+                if (e is HubException) host.showChip(e.chipText())
+            }
+            lastFetchMs = 0L // pull the truth on the next tick
+        }
     }
 
     private fun renderNow() {

@@ -395,6 +395,25 @@ class HubClient(
         }
     }
 
+    /** DB1: DELETE /api/timers/{id} — stop a pending or ringing timer (the
+     *  strip's chip tap; 409 = it already ended). */
+    fun cancelTimer(id: Int) {
+        val request = Request.Builder().url(url("/api/timers/$id")).delete().authorize().build()
+        execute(callClient, request).close()
+    }
+
+    /** DB1: GET /api/dashboard/headlines (docs/API.md "Dashboard info strip"). */
+    fun headlines(): Headlines = Headlines.from(getJson(callClient, "/api/dashboard/headlines"))
+
+    /** DB1: GET /api/dashboard/lyrics — synced lines via the hub's lrclib cache. */
+    fun lyrics(title: String, artist: String, album: String, durationS: Double): Lyrics {
+        val q = StringBuilder("/api/dashboard/lyrics?title=").append(pathSegment(title))
+            .append("&artist=").append(pathSegment(artist))
+        if (album.isNotBlank()) q.append("&album=").append(pathSegment(album))
+        if (durationS > 0) q.append("&duration=").append(String.format(java.util.Locale.ROOT, "%.1f", durationS))
+        return Lyrics.from(getJson(callClient, q.toString()))
+    }
+
     /**
      * GET /api/spotify/now-playing. null = 409 (not connected) or 429 (inside
      * Spotify quota back-off) — both are normal "no snapshot here" answers

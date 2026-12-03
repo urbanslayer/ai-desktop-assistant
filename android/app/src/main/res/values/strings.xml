@@ -239,9 +239,11 @@
     <string name="pref_music_close_idle_summary">A music app Riko saw (Spotify…) that sat not playing for 10 minutes gets closed while Riko is on screen, and immediately when memory runs low. Never while it is playing.</string>
     <string name="dash_clock">Clock</string>
     <string name="dash_now_playing">Now playing</string>
-    <string name="dash_timers">Timers</string>
     <string name="dash_home_assistant">Home Assistant</string>
     <string name="dash_no_timers">No timers</string>
+    <string name="dash_info_strip">Info strip</string>
+    <string name="dash_strip_feeds_hint">add news feeds on the hub page</string>
+    <string name="dash_strip_cd_timer">Stop timer %s</string>
     <string name="dash_nothing_playing">Nothing playing</string>
     <string name="dash_ha_offline">Home Assistant offline</string>
     <string name="dash_ha_pin_hint">Pin Home Assistant entities in the hub web Settings</string>

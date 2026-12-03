@@ -22,9 +22,9 @@ class DashboardModelsTest {
     // ── tile layout ─────────────────────────────────────────
 
     @Test
-    fun `defaults put clock now-playing timers on page 1 and HA on page 2`() {
+    fun `defaults put clock now-playing and the info strip on page 1 and HA on page 2`() {
         val layout = TileLayout.parse("", 2)
-        assertEquals(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING, TileLayout.TIMERS), TileLayout.tilesForPage(layout, 1))
+        assertEquals(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING, TileLayout.STRIP), TileLayout.tilesForPage(layout, 1))
         assertEquals(listOf(TileLayout.HA), TileLayout.tilesForPage(layout, 2))
     }
 
@@ -39,8 +39,22 @@ class DashboardModelsTest {
 
     @Test
     fun `format round-trips through parse`() {
-        val stored = "clock=1;now_playing=2;timers=1;ha=3"
+        val stored = "clock=1;now_playing=2;strip=1;ha=3"
         assertEquals(stored, TileLayout.format(TileLayout.parse(stored, 3)))
+    }
+
+    @Test
+    fun `saved layouts with timers migrate to the info strip`() {
+        // DB1: a pre-DB1 layout keeps its page for the strip, formats as strip.
+        val old = TileLayout.parse("clock=1;now_playing=2;timers=3;ha=1", 3)
+        assertEquals(3, old.getValue(TileLayout.STRIP))
+        assertFalse(TileLayout.TIMERS in old)
+        assertEquals("clock=1;now_playing=2;strip=3;ha=1", TileLayout.format(old))
+        // an explicit strip= wins over a leftover timers= in either order
+        assertEquals(2, TileLayout.parse("strip=2;timers=1", 3).getValue(TileLayout.STRIP))
+        assertEquals(2, TileLayout.parse("timers=1;strip=2", 3).getValue(TileLayout.STRIP))
+        // junk numbers fall back to the default page
+        assertEquals(1, TileLayout.parse("timers=x", 2).getValue(TileLayout.STRIP))
     }
 
     // ── timers ──────────────────────────────────────────────
@@ -205,13 +219,16 @@ class DashboardModelsTest {
     // ── no-scroll grid plan (A6b) ───────────────────────────
 
     @Test
-    fun `default page one lays out as clock plus now playing over timers`() {
-        val rows = TileLayout.gridForPage(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING, TileLayout.TIMERS))
+    fun `default page one lays out as clock plus now playing over the fixed-height strip`() {
+        val rows = TileLayout.gridForPage(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING, TileLayout.STRIP))
         assertEquals(2, rows.size)
         assertEquals(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING), rows[0].tiles)
-        assertEquals(listOf(TileLayout.TIMERS), rows[1].tiles)
-        assertTrue("top row must out-size the timer strip", rows[0].weight > rows[1].weight * 1.5)
-        assertTrue(rows.all { it.weight > 0f })
+        assertEquals(listOf(TileLayout.STRIP), rows[1].tiles)
+        // DB1: the strip is a fixed-height row (no weight) so its content
+        // never changes the page's measured layout; the top row fills.
+        assertEquals(TileLayout.STRIP_DP, rows[1].fixedDp)
+        assertEquals(0f, rows[1].weight)
+        assertTrue(rows[0].weight > 0f && rows[0].fixedDp == 0)
     }
 
     @Test

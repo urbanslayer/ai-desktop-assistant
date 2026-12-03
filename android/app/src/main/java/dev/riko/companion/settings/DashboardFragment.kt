@@ -13,7 +13,7 @@ import dev.riko.companion.pages.dashboard.TileLayout
  * A6 "Dashboard" settings (docs/ANDROID.md): how many swipeable dashboard
  * pages there are, which tile sits on which page and how often a VISIBLE
  * page re-reads its data. Defaults follow the spec: page 1 = clock + now
- * playing + timers, page 2 = Home Assistant. Also carries the
+ * playing + the info strip (DB1), page 2 = Home Assistant. Also carries the
  * notification-listener status row — the grant itself is the owner's call.
  */
 class DashboardFragment : PreferenceFragmentCompat() {
@@ -86,7 +86,7 @@ class DashboardFragment : PreferenceFragmentCompat() {
         private val TILE_KEYS = mapOf(
             TileLayout.CLOCK to "dash_page_clock",
             TileLayout.NOW_PLAYING to "dash_page_now_playing",
-            TileLayout.TIMERS to "dash_page_timers",
+            TileLayout.STRIP to "dash_page_strip",
             TileLayout.HA to "dash_page_ha",
         )
     }

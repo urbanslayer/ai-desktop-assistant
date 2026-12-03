@@ -251,18 +251,18 @@ class DashboardPageTest {
         assertEquals(listOf("light.kitchen" to "turn_on"), fetcher.haActions)
     }
 
-    // ── clock + timers on page 1 ────────────────────────────
+    // ── clock + timers (DB1: chips in the info strip) on page 1 ──
 
     @Test
-    fun `page one shows a ticking clock and timer rows`() {
+    fun `page one shows a ticking clock and timer chips`() {
         val fetcher = FakeFetcher(
             timersResult = listOf(Timer(1, "pasta", "", System.currentTimeMillis() + 5 * 60_000, "pending")),
         )
         buildPage(1, FakeHost(), fetcher)
         advance(200)
         assertTrue("clock like HH:mm expected", texts().any { Regex("\\d{1,2}:\\d{2}").containsMatchIn(it) })
-        assertTrue("timer label expected", texts().any { it == "pasta" })
-        assertTrue("remaining time expected", texts().any { Regex("\\d+m").matches(it) })
+        // DB1: one chip "label m:ss" ("pasta 4:59") in the strip
+        assertTrue("timer chip expected in ${texts()}", texts().any { Regex("pasta \\d:\\d{2}").matches(it) })
     }
 
     @Test

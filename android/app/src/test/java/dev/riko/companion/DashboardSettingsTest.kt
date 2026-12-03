@@ -30,7 +30,7 @@ class DashboardSettingsTest {
         assertEquals(2, s.dashboardPages)
         assertEquals(10, s.dashboardRefreshSeconds)
         val layout = TileLayout.parse(s.dashboardTilePages, s.dashboardPages)
-        assertEquals(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING, TileLayout.TIMERS), TileLayout.tilesForPage(layout, 1))
+        assertEquals(listOf(TileLayout.CLOCK, TileLayout.NOW_PLAYING, TileLayout.STRIP), TileLayout.tilesForPage(layout, 1))
         assertEquals(listOf(TileLayout.HA), TileLayout.tilesForPage(layout, 2))
     }
 
@@ -50,6 +50,7 @@ class DashboardSettingsTest {
         Riko.init(app)
         Riko.settings.dashboardPages = 3
         Riko.settings.dashboardRefreshSeconds = 30
+        // DB1: a pre-DB1 saved layout (timers=3) shows on the strip's row.
         Riko.settings.dashboardTilePages = "clock=2;now_playing=1;timers=3;ha=1"
 
         val activity = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
@@ -66,7 +67,7 @@ class DashboardSettingsTest {
 
         assertEquals("2", fragment.findPreference<androidx.preference.ListPreference>("dash_page_clock")!!.value)
         assertEquals("1", fragment.findPreference<androidx.preference.ListPreference>("dash_page_now_playing")!!.value)
-        assertEquals("3", fragment.findPreference<androidx.preference.ListPreference>("dash_page_timers")!!.value)
+        assertEquals("3", fragment.findPreference<androidx.preference.ListPreference>("dash_page_strip")!!.value)
         assertEquals("1", fragment.findPreference<androidx.preference.ListPreference>("dash_page_ha")!!.value)
 
         // listener row: nothing grants it in a test process → not granted + adb cmd

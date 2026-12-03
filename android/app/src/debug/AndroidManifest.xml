@@ -39,5 +39,16 @@
                 <action android:name="dev.riko.companion.DEBUG_DANCE" />
             </intent-filter>
         </receiver>
+        <!-- DB1: force the dashboard strip's content (headlines ticker /
+             empty) for on-device perf measurement (DebugStripReceiver;
+             same DUMP lock). -->
+        <receiver
+            android:name=".debug.DebugStripReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="dev.riko.companion.DEBUG_STRIP" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
