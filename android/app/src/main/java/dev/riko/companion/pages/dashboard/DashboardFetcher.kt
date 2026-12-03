@@ -1,12 +1,14 @@
 package dev.riko.companion.pages.dashboard
 
 import android.content.Context
+import android.graphics.Bitmap
 import dev.riko.companion.Riko
 import dev.riko.companion.hub.HubClient
 import dev.riko.companion.hub.HubException
 import dev.riko.companion.hub.SpotifyNow
 import dev.riko.companion.hub.Timer
 import dev.riko.companion.media.MediaWatch
+import dev.riko.companion.music.InAppNowPlaying
 
 /** HA is up from the hub's view but down/unconfigured (tile: offline line). */
 class HaOfflineException : Exception("home assistant offline")
@@ -15,7 +17,9 @@ class HaOfflineException : Exception("home assistant offline")
  * Everything the dashboard pages fetch — an interface so the Robolectric
  * tests drive the poll loop with a fake and count calls (the "polling stops
  * while hidden" rule), while the app runs the hub-backed one.
- * All methods block; the page only calls them on an IO thread.
+ * All methods block; the page only calls them on an IO thread — except the
+ * in-app (MA2c) ones, which only read a volatile snapshot and are called on
+ * main.
  */
 interface DashboardFetcher {
     fun timers(): List<Timer>
@@ -25,6 +29,19 @@ interface DashboardFetcher {
 
     /** A6 layer 1: the hub's Spotify snapshot (null = not connected/back-off). */
     fun spotifyNow(): SpotifyNow?
+
+    /** MA2c layer 0: the in-app Music Assistant player (null = not connected). */
+    fun inAppMedia(): InAppMedia?
+
+    /** MA2c: the in-app player's current artwork, already tile-sized. */
+    fun inAppArt(): Bitmap?
+
+    /**
+     * MA2c: call [listener] on the main thread whenever the in-app player's
+     * track, state or art changes (a track skip shows at once instead of on
+     * the next poll). Returns the unsubscribe call.
+     */
+    fun watchInApp(listener: () -> Unit): () -> Unit
 
     /**
      * Pinned HA entities as tiles. null = nothing pinned yet (pin hint);
@@ -36,14 +53,21 @@ interface DashboardFetcher {
     /** One whitelisted action (hub/dashboard.py DOMAIN_ACTIONS); fresh tile. */
     fun haAction(entityId: String, action: String): HaTile
 
-    /** Transport press: the local session or the hub's Spotify routes. */
-    fun controlNowPlaying(button: String, local: Boolean)
+    /**
+     * Transport press for the tile's current [source]: the in-app player's
+     * controller commands, the local session, or the hub's Spotify routes.
+     * [playing] is what the tile shows (play/pause picks play or pause).
+     */
+    fun controlNowPlaying(button: String, source: NowSource, playing: Boolean)
 
     /** Tile artwork bytes (hub picture route or the external art URL). */
     fun fetchPicture(pathOrUrl: String): ByteArray?
 }
 
-class HubDashboardFetcher(private val context: Context) : DashboardFetcher {
+class HubDashboardFetcher(
+    private val context: Context,
+    private val inApp: InAppNowPlaying = InAppNowPlaying.shared,
+) : DashboardFetcher {
     // Same per-call client as KioskSession (settings may change at any time).
     private fun hub(): HubClient = HubClient(Riko.settings.hubUrl) { Riko.secure.hubKey }
 
@@ -52,6 +76,15 @@ class HubDashboardFetcher(private val context: Context) : DashboardFetcher {
     override fun localMedia(): LocalMedia? = MediaWatch.refreshNow(context)
 
     override fun spotifyNow(): SpotifyNow? = hub().spotifyNowPlaying()
+
+    override fun inAppMedia(): InAppMedia? = inAppMediaOf(inApp.snapshot)
+
+    override fun inAppArt(): Bitmap? = inApp.snapshot.art
+
+    override fun watchInApp(listener: () -> Unit): () -> Unit {
+        inApp.addListener(listener)
+        return { inApp.removeListener(listener) }
+    }
 
     override fun haTiles(): List<HaTile>? {
         val status = hub().dashboardHaStatus()
@@ -69,8 +102,14 @@ class HubDashboardFetcher(private val context: Context) : DashboardFetcher {
     override fun haAction(entityId: String, action: String): HaTile =
         haTile(hub().dashboardHaAction(entityId, action))
 
-    override fun controlNowPlaying(button: String, local: Boolean) {
-        if (local) {
+    override fun controlNowPlaying(button: String, source: NowSource, playing: Boolean) {
+        if (source == NowSource.SENDSPIN) {
+            // MA2c: the Sendspin controller role on our own connection — no
+            // hub needed. (The hub's /api/spotify/control has no device
+            // argument, so it can't reach Music Assistant: no hub fallback.)
+            val ok = Riko.musicPlayerAllowed && Riko.sendspin.control(button)
+            if (!ok) throw Exception("music assistant control unavailable")
+        } else if (source == NowSource.LOCAL) {
             // T2: without the listener grant (or a live MediaController) the
             // AudioManager media-key route still drives the active session —
             // play/pause/next/previous need no permission at all.
@@ -85,3 +124,7 @@ class HubDashboardFetcher(private val context: Context) : DashboardFetcher {
     override fun fetchPicture(pathOrUrl: String): ByteArray? =
         runCatching { hub().fetchBytes(pathOrUrl) }.getOrNull()
 }
+
+/** MA2c: store snapshot → the pure model (null while not connected). */
+internal fun inAppMediaOf(s: InAppNowPlaying.Snapshot): InAppMedia? =
+    if (!s.connected) null else InAppMedia(s.title, s.artist, s.album, s.playing, connected = true)

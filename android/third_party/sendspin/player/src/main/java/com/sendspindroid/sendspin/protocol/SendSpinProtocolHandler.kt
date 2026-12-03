@@ -315,6 +315,7 @@ abstract class SendSpinProtocolHandler(
             unpairedAccessEnabled = isUnpairedAccessEnabled(),
             supportedPairMethods = getSupportedPairMethods(),
             colorRole = claimsColorRole(),
+            artworkRole = claimsArtworkRole(),
         )
         sendProtocolMessage(text)
         // Logged whole, not truncated. The pairing fields sit at the end of the
@@ -456,6 +457,15 @@ abstract class SendSpinProtocolHandler(
     /** Whether client/hello lists `color@v1`. */
     protected open fun claimsColorRole(): Boolean = true
 
+    /** Riko MA2c: whether client/hello lists `artwork@v1` (upstream: not in low-memory mode). */
+    protected open fun claimsArtworkRole(): Boolean = !isLowMemoryMode()
+
+    /** Riko MA2c: album-art edge requested in client/state (upstream: REQUEST_SIZE). */
+    protected open fun artworkRequestPx(): Int = SendSpinProtocol.Artwork.REQUEST_SIZE
+
+    /** Riko MA2c: whether client/state asks for the artist image channel (upstream: yes). */
+    protected open fun requestsArtistArtwork(): Boolean = true
+
     /**
      * The pairing methods this client currently offers.
      *
@@ -491,6 +501,8 @@ abstract class SendSpinProtocolHandler(
                 playerRoleActive = activeRoles.contains(ROLE_PLAYER_V1),
                 format = preferredFormat,
                 artworkRoleActive = activeRoles.contains(SendSpinProtocol.Roles.ARTWORK),
+                artworkSizePx = artworkRequestPx(),
+                artistArtwork = requestsArtistArtwork(),
             )
         }
     }

@@ -84,6 +84,9 @@ object MessageBuilder {
         unpairedAccessEnabled: Boolean = true,
         supportedPairMethods: List<PairMethodDescriptor> = listOf(PairMethodDescriptor.PAIRING_PSK),
         colorRole: Boolean = true,
+        // Riko MA2c: claim artwork@v1 independently of lowMemoryMode (the
+        // Show keeps small buffers but wants a tile-sized cover).
+        artworkRole: Boolean = !lowMemoryMode,
     ): String {
         val message = buildJsonObject {
             put("type", SendSpinProtocol.MessageType.CLIENT_HELLO)
@@ -93,7 +96,7 @@ object MessageBuilder {
                     add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.PLAYER))
                     add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.CONTROLLER))
                     add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.METADATA))
-                    if (!lowMemoryMode) {
+                    if (artworkRole) {
                         add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.ARTWORK))
                     }
                     if (colorRole) {
@@ -316,6 +319,10 @@ object MessageBuilder {
         playerRoleActive: Boolean = true,
         format: FormatEntry? = null,
         artworkRoleActive: Boolean = false,
+        // Riko MA2c: requested album-art edge, and whether to ask for the
+        // artist image channel at all.
+        artworkSizePx: Int = SendSpinProtocol.Artwork.REQUEST_SIZE,
+        artistArtwork: Boolean = true,
     ): String {
         val message = buildJsonObject {
             put("type", SendSpinProtocol.MessageType.CLIENT_STATE)
@@ -359,10 +366,10 @@ object MessageBuilder {
                         add(buildJsonObject {
                             put("source", "album")
                             put("format", "jpeg")
-                            put("width", SendSpinProtocol.Artwork.REQUEST_SIZE)
-                            put("height", SendSpinProtocol.Artwork.REQUEST_SIZE)
+                            put("width", artworkSizePx)
+                            put("height", artworkSizePx)
                         })
-                        add(buildJsonObject {
+                        if (artistArtwork) add(buildJsonObject {
                             put("source", "artist")
                             put("format", "jpeg")
                             put("width", SendSpinProtocol.Artwork.ARTIST_REQUEST_SIZE)

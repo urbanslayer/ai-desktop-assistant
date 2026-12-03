@@ -7,6 +7,14 @@ spotify_play/control/transfer that name the Show (or come from it) to MA. Pendin
 ducking on real music, then uninstalls the TIDAL app from the Show.
 Round MA1d (hub, 2026-12-03): Music Assistant searches first for the Show (library playlists, catalogue
 best match), the TIDAL catalogue is the fallback; shuffle/repeat verified. Merged-ready, not deployed.
+Round MA2c (Android, 2026-12-03, branch `ma2c-android`): the Show's dashboard now-playing tile shows the
+in-app Sendspin player (owner bug: MA played on "Riko Show" while the tile said nothing). `music/InAppNowPlaying.kt`
+holds title/artist/album, the server's playback state and a tile-sized RGB_565 cover (raw bytes never kept);
+source order in-app playing > local playing > hub playing > in-app paused > local paused > hub paused > empty;
+tile buttons use the Sendspin controller role (no hub); a track skip re-renders at once. The vendored client now
+claims `artwork@v1` in low-memory mode at 160 px, album channel only (third_party README). On the Show: title,
+artist, album, cover and pause icon matched MA's track after a restart, and the next track replaced it on its own; TOTAL PSS 357 MB. Buttons not pressed on
+the device (owner listening) — covered by unit tests only.
 
 ## Why
 

@@ -171,6 +171,11 @@ class MusicAssistantPlayerTest {
         assertEquals(listOf("server-1"), h2.trustStore().listRecords().map { it.serverId })
         assertEquals(25, h2.outputDelayMs())
         assertTrue(h2.lowMemoryMode)
+        // MA2c: the tile's cover — artwork role on despite low-memory mode,
+        // tile-sized, album channel only.
+        assertTrue(h2.artworkRole)
+        assertEquals(InAppNowPlaying.ART_MAX_PX, h2.artworkSizePx)
+        assertFalse(h2.artistArtwork)
 
         val other = RikoSendspinHost(settings, SecureStore(KeyValueStore.MapStore()), "0.1")
         assertNotEquals(id1, other.clientIdentity().clientId)

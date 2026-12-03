@@ -523,6 +523,11 @@ class SendSpin(
 
     override fun claimsColorRole(): Boolean = host.serverColors
 
+    // Riko MA2c: artwork role/size/channels from the host.
+    override fun claimsArtworkRole(): Boolean = host.artworkRole
+    override fun artworkRequestPx(): Int = host.artworkSizePx
+    override fun requestsArtistArtwork(): Boolean = host.artistArtwork
+
     /**
      * The category that admitted this connection, defaulting to the Sentinel
      * before a handshake has matched anything - the least-privileged answer,

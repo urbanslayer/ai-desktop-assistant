@@ -47,6 +47,11 @@ import kotlinx.coroutines.withContext
  * of it, and comes back when the duck releases. The reported `client/state`
  * volume stays the server's own — the duck is local.
  *
+ * Now playing (MA2c): metadata, the server's playback state and the
+ * decoded artwork go to [InAppNowPlaying] for the dashboard tile, whose
+ * transport buttons come back through [control] (the Sendspin `controller`
+ * role, so they work without the hub).
+ *
  * Logs go to the `Riko.music` tag on state changes and errors only.
  * Call every public method on the main thread.
  */
@@ -54,6 +59,8 @@ class SendspinPlayer(
     private val context: Context,
     private val hostFactory: () -> RikoSendspinHost,
     private val duck: LocalDuck = LocalDuck.shared,
+    /** MA2c: the dashboard tile's view of this player (title/art/state). */
+    private val nowStore: InAppNowPlaying = InAppNowPlaying.shared,
 ) {
     data class Config(val name: String, val serverUrl: String, val codec: String)
 
@@ -75,6 +82,9 @@ class SendspinPlayer(
     private var host: RikoSendspinHost? = null
     private var scope: CoroutineScope? = null
     private var engine: SendSpinEngine? = null
+
+    /** Written on main; [control] may read it from the dashboard's IO thread. */
+    @Volatile
     private var current: SendSpin? = null
     private var dialClient: SendSpin? = null
     private var inboundClient: SendSpin? = null
@@ -207,6 +217,7 @@ class SendspinPlayer(
         }, "SendspinStop").start()
         host = null
         nowPlaying = ""
+        nowStore.clear()
         setStatus(STATUS_OFF)
     }
 
@@ -293,6 +304,7 @@ class SendspinPlayer(
             return false
         }
         if (current !== client) useClient(client)
+        nowStore.setConnected(true)
         Log.i(TAG, "connected to $name as '${config?.name}' (${if (dialled) "dialled" else "server-initiated"})")
         return true
     }
@@ -316,6 +328,27 @@ class SendspinPlayer(
         engine?.endStream()
         engine?.releasePlayer()
         nowPlaying = ""
+        nowStore.clear()
+    }
+
+    /**
+     * MA2c: a dashboard transport press (`play_pause` / `next` / `prev`)
+     * as a Sendspin controller command on the live connection. False when
+     * there is no connection or the server doesn't accept that command
+     * right now (controller role inactive, or not in its
+     * `supported_commands`) — the tile then shows an error instead of
+     * pretending. Play/pause follows the server's own playback state.
+     * Any thread: the library's send is thread-safe.
+     */
+    fun control(button: String): Boolean {
+        val c = current ?: return false
+        val cmd = controllerCommand(button, nowStore.snapshot.playing) ?: return false
+        if (!c.canSendCommand(cmd)) {
+            Log.w(TAG, "controller command '$cmd' not accepted by the server now")
+            return false
+        }
+        c.sendCommand(cmd)
+        return true
     }
 
     private fun applyGain() {
@@ -347,6 +380,7 @@ class SendspinPlayer(
         private fun applyServer(state: PlaybackStateType) {
             if (client !== current) return
             engine?.applyServerPlayback(state)
+            nowStore.setPlaying(state == PlaybackStateType.PLAYING)
             if (state == PlaybackStateType.PLAYING) applyGain()
         }
 
@@ -355,11 +389,27 @@ class SendspinPlayer(
                 metadata.title?.ifEmpty { null },
                 metadata.artist?.ifEmpty { null },
             ).joinToString(" — ")
-            main.post { if (client === current) nowPlaying = line }
+            val title = metadata.title.orEmpty()
+            val artist = metadata.artist?.ifEmpty { null } ?: metadata.albumArtist.orEmpty()
+            val album = metadata.album.orEmpty()
+            main.post {
+                if (client !== current) return@post
+                nowPlaying = line
+                nowStore.setTrack(title, artist, album)
+            }
         }
 
-        override fun onArtwork(imageData: ByteArray) {}
-        override fun onArtworkCleared() {}
+        override fun onArtwork(imageData: ByteArray) {
+            // Decode here (the receive thread, off main) straight to a
+            // tile-sized RGB_565 bitmap; only the bitmap crosses to main, the
+            // raw bytes die with this call (MA2c memory rule).
+            val bmp = InAppNowPlaying.decodeArtwork(imageData)
+            main.post { if (client === current) nowStore.setArt(bmp) }
+        }
+
+        override fun onArtworkCleared() {
+            main.post { if (client === current) nowStore.setArt(null) }
+        }
 
         override fun onStreamStart(codec: String, sampleRate: Int, channels: Int, bitDepth: Int, codecHeader: ByteArray?) {
             Log.i(TAG, "stream start $codec ${sampleRate}Hz ${channels}ch ${bitDepth}bit")
@@ -372,6 +422,7 @@ class SendspinPlayer(
 
         override fun onStreamEnd() {
             engine?.onStreamEnd()
+            main.post { if (client === current) nowStore.setArt(null) }
         }
 
         override fun onAudioChunk(serverTimeMicros: Long, audioData: ByteArray) {
@@ -426,6 +477,14 @@ class SendspinPlayer(
          * slider feels even (a linear amplitude crowds the audible range at
          * the top), times the local duck while she speaks.
          */
+        /** MA2c: tile button → Sendspin controller command (null = unknown). */
+        fun controllerCommand(button: String, playing: Boolean): String? = when (button) {
+            "play_pause" -> if (playing) "pause" else "play"
+            "next" -> "next"
+            "prev" -> "previous"
+            else -> null
+        }
+
         fun gainFor(volume: Int, ducked: Boolean): Float {
             val v = volume.coerceIn(0, 100) / 100f
             val g = v * v
