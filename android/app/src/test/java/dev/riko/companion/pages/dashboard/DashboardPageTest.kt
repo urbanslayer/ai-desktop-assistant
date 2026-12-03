@@ -119,6 +119,18 @@ class DashboardPageTest {
         }
 
         override fun fetchPicture(pathOrUrl: String): ByteArray? = null
+
+        /** Race seam: when set, maPlayers() (an IO-thread hop inside the
+         *  poll) signals [maEntered] and blocks until [maGate] opens. */
+        @Volatile var maEntered: java.util.concurrent.CountDownLatch? = null
+        @Volatile var maGate: java.util.concurrent.CountDownLatch? = null
+
+        override fun maPlayers(): dev.riko.companion.hub.MaPlayers? {
+            calls += "ma"
+            maEntered?.countDown()
+            maGate?.await(5, TimeUnit.SECONDS)
+            return null
+        }
     }
 
     private var activity: Activity? = null
@@ -436,6 +448,39 @@ class DashboardPageTest {
         assertTrue(texts().none { it == "Hidden change" })
         p.stop()
         assertEquals("stop() must unsubscribe", 0, fetcher.inAppListeners.size)
+    }
+
+    @Test
+    fun `a poll in flight when the page hides never renders an in-app change`() {
+        // Race (MA3 merge gate): a poll that started while visible finishes
+        // after the page was hidden; its completion must not re-pick the
+        // source from the (now changed) in-app snapshot and render it.
+        val host = FakeHost(visible = true)
+        val fetcher = FakeFetcher(inApp = InAppMedia("A", "B", "", playing = true))
+        buildPage(1, host, fetcher, pollMs = 50L)
+        advance(200)
+        assertTrue(texts().any { it == "A" })
+
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val gate = java.util.concurrent.CountDownLatch(1)
+        fetcher.maEntered = entered
+        fetcher.maGate = gate
+        val deadline = System.currentTimeMillis() + 3_000
+        while (entered.count > 0 && System.currentTimeMillis() < deadline) advance(20)
+        assertEquals("a poll must be blocked inside maPlayers()", 0L, entered.count)
+
+        host.visible = false
+        fetcher.changeInApp(InAppMedia("Hidden change", "B", "", playing = true))
+        fetcher.maEntered = null
+        fetcher.maGate = null
+        gate.countDown() // the in-flight poll completes while hidden
+        advance(300)
+        assertTrue("hidden page rendered a change: ${texts()}", texts().none { it == "Hidden change" })
+        assertTrue("hidden page keeps what it showed: ${texts()}", texts().any { it == "A" })
+
+        host.visible = true
+        advance(300)
+        assertTrue("visible again must show the change: ${texts()}", texts().any { it == "Hidden change" })
     }
 
     private fun findPlayPause(p: DashboardPage): ImageButton {
