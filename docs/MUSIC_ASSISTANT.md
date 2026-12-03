@@ -399,3 +399,21 @@ All routes are behind the hub key. Literal paths are registered before any param
   - "play X on my PC" routes to that MA player instead of, or as well as, TIDAL Hi-Fi.
   - Her voice ducks it through the desktop's MprisDuck, if its MPRIS Volume is writable. Check this
     live.
+
+### MA4 plan (queued until MA3 merges; touches desktop + hub)
+
+- Live 2026-12-03: the owner exposed the companion's player to HA. It shows as `media_player.<pc
+  name>`, a `mass_player_type: player`, with the same supported_features as Riko Show.
+- The companion's own config is `~/.config/music-assistant-companion/settings.json`, holding
+  `sendspin_enabled`, `sendspin_player_name` and `volume_control_mode`. Riko reads it and never writes
+  it.
+- Its MPRIS name is `org.mpris.MediaPlayer2.io_music_assistant_companion.instance<pid>`. Volume is
+  writable. The MPRIS entry mirrors whatever MA queue the app is CONTROLLING, which may be another
+  player's.
+- **Desktop:** while the companion runs with `sendspin_enabled`, register
+  `music_player {kind: "sendspin", name: <sendspin_player_name>}`.
+- **Hub:** for a client that has both a music_player and `tidal_play_local`, Music Assistant wins
+  while its HA entity is available. TIDAL Hi-Fi is the fallback. (Reviewer decision; the owner can
+  flip it.)
+- **Ducking:** MprisDuck ducks the companion only while the PC's own MA player is playing (hub/HA
+  state), never because its MPRIS mirrors a remote player. Restore the exact volume in a `finally`.
