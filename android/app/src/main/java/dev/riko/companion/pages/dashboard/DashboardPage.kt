@@ -231,13 +231,22 @@ class DashboardPage internal constructor(
     // ── poll loop ───────────────────────────────────────────
 
     private suspend fun loop() {
+        var wasVisible = false
         while (currentCoroutineContext().isActive) {
             if (visibility()) {
+                // Back from hidden: in-app changes were ignored meanwhile
+                // (onInAppChanged / a poll finishing hidden), so re-pick the
+                // source from the stored layers + the CURRENT in-app snapshot.
+                if (!wasVisible && needsNow && lastFetchMs >= 0) recomputeNow()
+                wasVisible = true
                 val nowMs = SystemClock.elapsedRealtime()
                 if (lastFetchMs < 0 || nowMs - lastFetchMs >= pollMs()) refreshAll()
-                renderDynamic()
+                // A poll that started visible can finish after the page hid
+                // (IO hops); a hidden page renders nothing.
+                if (visibility()) renderDynamic() else wasVisible = false
                 delay(min(1_000L, pollMs().coerceAtLeast(50L)))
             } else {
+                wasVisible = false
                 delay(500L)
             }
         }
@@ -279,7 +288,11 @@ class DashboardPage internal constructor(
             lastLocal = local.getOrNull()
             lastHub = hub.getOrNull()
             lastNowFail = local.exceptionOrNull() ?: hub.exceptionOrNull()
-            recomputeNow()
+            // The poll may finish after the page hid (MA3 added an IO hop):
+            // keep the polled layers, but don't re-pick from the in-app
+            // snapshot — a hidden page ignores in-app changes, and the loop
+            // recomputes when the page is visible again.
+            if (visibility()) recomputeNow()
         }
         h?.onSuccess { haData = it; haError = null }
             ?.onFailure { haError = shortError(it) }
