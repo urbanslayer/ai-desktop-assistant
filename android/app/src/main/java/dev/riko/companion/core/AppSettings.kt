@@ -147,7 +147,8 @@ class AppSettings(private val store: KeyValueStore) {
         set(v) = store.putInt(KEY_DASHBOARD_PAGES, v.coerceIn(1, MAX_DASHBOARD_PAGES))
     /**
      * Which dashboard page each tile sits on, stored as
-     * `clock=1;now_playing=1;timers=1;ha=2` (parsed/clamped by
+     * `clock=1;now_playing=1;strip=1;ha=2` (a pre-DB1 `timers=` reads as
+     * `strip=`; parsed/clamped by
      * [dev.riko.companion.pages.dashboard.TileLayout]).
      */
     var dashboardTilePages: String

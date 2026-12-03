@@ -396,11 +396,15 @@ class SendspinPlayer(
             val title = metadata.title.orEmpty()
             val artist = metadata.artist?.ifEmpty { null } ?: metadata.albumArtist.orEmpty()
             val album = metadata.album.orEmpty()
+            // DB1: the strip's lyrics clock (already extrapolated to "now" by
+            // the library); null progress = the server sent none.
+            val prog = metadata.progress
             main.post {
                 if (client !== current) return@post
                 if (line != nowPlaying) Log.i(TAG, "track: $line")
                 nowPlaying = line
                 nowStore.setTrack(title, artist, album)
+                if (prog != null) nowStore.setProgress(positionMs, prog.trackDuration, prog.playbackSpeed)
             }
         }
 

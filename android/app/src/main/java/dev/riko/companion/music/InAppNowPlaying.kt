@@ -52,6 +52,45 @@ class InAppNowPlaying(private val now: () -> Long = { SystemClock.elapsedRealtim
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
     /**
+     * DB1 (docs/DASHBOARD.md): the playback position for the strip's lyrics,
+     * as an ANCHOR: [positionMs] was the position at [atMs] on [now]'s clock;
+     * extrapolate while [Snapshot.playing]. Kept OUT of [Snapshot] on
+     * purpose: the server sends progress with every metadata message, and a
+     * snapshot change re-renders the whole now-playing tile; the strip
+     * listens to [addProgressListener] instead (no per-message tile work).
+     */
+    data class Progress(val positionMs: Long, val durationMs: Long, val atMs: Long, val speed: Int = 1000) {
+        /** Position on [now]'s clock; frozen while not [playing]. */
+        fun positionAt(nowMs: Long, playing: Boolean): Long {
+            val p = if (playing) positionMs + (nowMs - atMs).coerceAtLeast(0L) * speed / 1000 else positionMs
+            return if (durationMs > 0) p.coerceIn(0L, durationMs) else p.coerceAtLeast(0L)
+        }
+    }
+
+    @Volatile
+    var progress: Progress? = null
+        private set
+
+    private val progressListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun addProgressListener(listener: () -> Unit) {
+        progressListeners += listener
+    }
+
+    fun removeProgressListener(listener: () -> Unit) {
+        progressListeners -= listener
+    }
+
+    /** Main thread: a fresh position anchor from the server's metadata. */
+    fun setProgress(positionMs: Long, durationMs: Long, speed: Int = 1000) {
+        progress = Progress(positionMs.coerceAtLeast(0L), durationMs.coerceAtLeast(0L), now(), speed)
+        for (l in progressListeners) l()
+    }
+
+    /** The current clock reading (the anchor clock for [Progress.atMs]). */
+    fun clockMs(): Long = now()
+
+    /**
      * When the current [Snapshot.art] arrived; [Long.MIN_VALUE] after an
      * artwork-cleared message, so the kept bitmap never survives the next
      * track change. Main thread only, like every writer.
@@ -134,6 +173,7 @@ class InAppNowPlaying(private val now: () -> Long = { SystemClock.elapsedRealtim
     /** Disconnect / player stopped: forget everything, art included. */
     fun clear() {
         artAt = Long.MIN_VALUE
+        progress = null
         update(Snapshot())
     }
 

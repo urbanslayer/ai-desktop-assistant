@@ -71,7 +71,7 @@ class PagerFlingTest {
         Riko.settings.dashboardPages = 2
         // The now-playing tile (output button) on dashboard 2, right next
         // to Playlists: the owner's failing tap.
-        Riko.settings.dashboardTilePages = "clock=2;now_playing=2;timers=1;ha=1"
+        Riko.settings.dashboardTilePages = "clock=2;now_playing=2;strip=1;ha=1"
     }
 
     @After

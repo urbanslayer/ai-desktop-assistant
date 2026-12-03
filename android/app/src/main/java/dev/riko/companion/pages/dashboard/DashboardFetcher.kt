@@ -83,6 +83,23 @@ interface DashboardFetcher {
     /** POST /api/music-assistant/transfer: move the queue to [toEntityId]. */
     fun maTransfer(toEntityId: String, fromEntityId: String?): dev.riko.companion.hub.MaResult =
         throw UnsupportedOperationException("no Music Assistant transfer")
+
+    // ── DB1 info strip (docs/DASHBOARD.md) — defaults = an older hub ──
+
+    /** GET /api/dashboard/headlines; null = the hub has no such route. */
+    fun headlines(): dev.riko.companion.hub.Headlines? = null
+
+    /** GET /api/dashboard/lyrics; null = the hub has no such route. */
+    fun lyrics(title: String, artist: String, album: String, durationS: Double): dev.riko.companion.hub.Lyrics? = null
+
+    /** DELETE /api/timers/{id} (the chip tap = stop). */
+    fun cancelTimer(id: Int) {}
+
+    /** The in-app player's lyrics clock (null = no position known). */
+    fun inAppLyricClock(): LyricClock? = null
+
+    /** Main-thread callback on every new in-app position anchor. */
+    fun watchInAppProgress(listener: () -> Unit): () -> Unit = {}
 }
 
 class HubDashboardFetcher(
@@ -183,6 +200,51 @@ class HubDashboardFetcher(
 
     override fun maTransfer(toEntityId: String, fromEntityId: String?): dev.riko.companion.hub.MaResult =
         hub().maTransfer(toEntityId, fromEntityId, dev.riko.companion.core.ClientId.ensure(Riko.settings))
+
+    /** DB1: an older hub 404s the strip routes — ask again in 5 min. */
+    private var stripUnsupportedUntil = -1L
+
+    private fun <T> stripCall(block: (HubClient) -> T): T? {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (stripUnsupportedUntil >= 0 && now < stripUnsupportedUntil) return null
+        val client = hub()
+        if (!client.configured) return null
+        return try {
+            block(client).also { stripUnsupportedUntil = -1L }
+        } catch (e: HubException) {
+            if (e.httpCode == 404) {
+                if (stripUnsupportedUntil < 0) {
+                    android.util.Log.i("Riko.strip", "hub has no dashboard strip routes (404); retry in 5 min")
+                }
+                stripUnsupportedUntil = now + MA_UNSUPPORTED_RETRY_MS
+                null
+            } else {
+                throw e
+            }
+        }
+    }
+
+    override fun headlines(): dev.riko.companion.hub.Headlines? = stripCall { it.headlines() }
+
+    override fun lyrics(title: String, artist: String, album: String, durationS: Double): dev.riko.companion.hub.Lyrics? =
+        stripCall { it.lyrics(title, artist, album, durationS) }
+
+    override fun cancelTimer(id: Int) {
+        hub().cancelTimer(id)
+    }
+
+    override fun inAppLyricClock(): LyricClock? {
+        val p = inApp.progress ?: return null
+        val s = inApp.snapshot
+        if (!s.connected) return null
+        val now = inApp.clockMs()
+        return LyricClock(p.positionAt(now, s.playing), now, s.playing)
+    }
+
+    override fun watchInAppProgress(listener: () -> Unit): () -> Unit {
+        inApp.addProgressListener(listener)
+        return { inApp.removeProgressListener(listener) }
+    }
 
     companion object {
         const val MA_UNSUPPORTED_RETRY_MS = 5 * 60_000L

@@ -330,7 +330,10 @@ def test_players_list_and_active(env):
     assert stick == {"entity_id": STICK, "name": "Streaming Stick",
                      "state": "playing", "title": "Old Song",
                      "artist": "Old Artist", "album": "", "has_art": False,
-                     "shuffle": False, "repeat": "off", "volume": 20}
+                     "shuffle": False, "repeat": "off", "volume": 20,
+                     # DB1: lyrics timing fields (none in this capture)
+                     "position_s": None, "position_updated_at": None,
+                     "duration_s": None}
     show = next(p for p in body["players"] if p["entity_id"] == SHOW)
     assert show["has_art"] is True
     assert body["active"] is None

@@ -19,29 +19,43 @@ import dev.riko.companion.hub.Timer
 object TileLayout {
     const val CLOCK = "clock"
     const val NOW_PLAYING = "now_playing"
+
+    /**
+     * DB1 (docs/DASHBOARD.md): the full-width info strip (timers chips +
+     * lyrics + headlines ticker) replaced the Timers tile everywhere.
+     */
+    const val STRIP = "strip"
+
+    /** Pre-DB1 kind name: a saved `timers=N` migrates to `strip=N`. */
     const val TIMERS = "timers"
     const val HA = "ha"
 
     /** Every tile kind the layout knows, in display order. */
-    val KINDS = listOf(CLOCK, NOW_PLAYING, TIMERS, HA)
+    val KINDS = listOf(CLOCK, NOW_PLAYING, STRIP, HA)
 
-    /** docs/ANDROID.md defaults: page 1 = clock + now playing + timers,
+    /** docs/ANDROID.md defaults: page 1 = clock + now playing + the strip,
      *  page 2 = Home Assistant. */
-    val DEFAULTS = mapOf(CLOCK to 1, NOW_PLAYING to 1, TIMERS to 1, HA to 2)
+    val DEFAULTS = mapOf(CLOCK to 1, NOW_PLAYING to 1, STRIP to 1, HA to 2)
 
     /**
      * Parse the stored `clock=1;ha=2` text: unknown kinds and bad numbers
      * fall back to the default, every page number is clamped into 1..pages
-     * (so a tile set to page 3 with only 1 page follows that page).
+     * (so a tile set to page 3 with only 1 page follows that page). DB1: a
+     * legacy `timers=N` is read as `strip=N` (an explicit `strip=` wins).
      */
     fun parse(spec: String, pages: Int): Map<String, Int> {
         val out = KINDS.associateWith { DEFAULTS.getValue(it).coerceIn(1, pages) }.toMutableMap()
+        var stripSeen = false
         spec.split(';', '\n').forEach { part ->
             val kv = part.split('=', limit = 2)
-            if (kv.size == 2 && kv[0].trim() in KINDS) {
-                val p = kv[1].trim().toIntOrNull()
-                if (p != null) out[kv[0].trim()] = p.coerceIn(1, pages)
-            }
+            if (kv.size != 2) return@forEach
+            val key = kv[0].trim()
+            val kind = if (key == TIMERS) STRIP else key
+            if (kind !in KINDS) return@forEach
+            if (key == TIMERS && stripSeen) return@forEach
+            val p = kv[1].trim().toIntOrNull() ?: return@forEach
+            out[kind] = p.coerceIn(1, pages)
+            if (key == STRIP) stripSeen = true
         }
         return out
     }
@@ -58,14 +72,17 @@ object TileLayout {
      * A6b no-scroll grid plan (device review): rows top-to-bottom, each row a
      * side-by-side list; [weight] sizes the row against the page height.
      * Clock + Now playing share the tall top row (clock left, now playing
-     * right — the old stacked column clipped the transport buttons); the
-     * short Timers strip stays compact so the grid fills the taller A6c
-     * pager (content column down to the slim dots row) without stretching
-     * one-line tiles. The caller reserves the floating-mic corner on the
-     * bottom row (DashboardPage.buildLayout) — the weights know nothing
-     * about it.
+     * right). DB1: the info strip is a FIXED-height row ([fixedDp]) spanning
+     * the full width of row 1 — a fixed height means swapping lyric lines or
+     * ticker text never changes its measured size (no page relayout); rows
+     * after it share the rest by weight. The caller reserves the
+     * floating-mic corner on a bottom row that is NOT the strip
+     * (DashboardPage.buildLayout).
      */
-    data class GridRow(val tiles: List<String>, val weight: Float)
+    data class GridRow(val tiles: List<String>, val weight: Float, val fixedDp: Int = 0)
+
+    /** DB1: the strip's fixed height (header-less: chips + two lyric lines). */
+    const val STRIP_DP = 76
 
     fun gridForPage(tiles: List<String>): List<GridRow> {
         val rest = KINDS.filter { it in tiles }.toMutableList()
@@ -75,15 +92,14 @@ object TileLayout {
             rest -= setOf(CLOCK, NOW_PLAYING)
         }
         for (kind in rest) {
-            val weight = when (kind) {
-                // 0.8 keeps the strip tall enough for its header + ~4 body
-                // rows at 480 px (0.5 clipped 'No timers' on the device).
-                TIMERS -> 0.8f
-                CLOCK -> 0.8f
-                else -> 1.05f
+            rows += when (kind) {
+                STRIP -> GridRow(listOf(kind), 0f, fixedDp = STRIP_DP)
+                CLOCK -> GridRow(listOf(kind), 0.8f)
+                else -> GridRow(listOf(kind), 1.05f)
             }
-            rows += GridRow(listOf(kind), weight)
         }
+        // A page holding ONLY fixed rows still needs something to fill it:
+        // the last fixed row then sits at the top and the page stays calm.
         return rows
     }
 }
@@ -115,6 +131,95 @@ fun visibleTimers(timers: List<Timer>): List<Timer> =
 /** Tile line for one timer: its label, or the prompt when it has none. */
 fun timerLabel(t: Timer): String =
     t.label.ifBlank { t.prompt.trim().split("\n").firstOrNull() ?: "" }.ifBlank { "timer ${t.id}" }
+
+/**
+ * DB1 chip text: the label (≤ 14 chars) + a compact remaining time — m:ss
+ * under an hour ("Pasta 4:12"), else the tile's "1h 05m" style; a due or
+ * ringing timer reads "now".
+ */
+fun chipText(t: Timer, nowMs: Long): String {
+    val label = timerLabel(t).let { if (it.length > 14) it.take(13).trimEnd() + "…" else it }
+    return "$label ${chipRemaining(t.dueAtMs, nowMs, ringing = t.status == "firing")}"
+}
+
+fun chipRemaining(dueAtMs: Long, nowMs: Long, ringing: Boolean = false): String {
+    if (ringing) return "now"
+    if (dueAtMs <= 0) return "?"
+    val delta = dueAtMs - nowMs
+    if (delta <= 0) return "now"
+    val s = (delta + 999) / 1000
+    return if (s < 3600) "%d:%02d".format(s / 60, s % 60) else remainingText(dueAtMs, nowMs)
+}
+
+// ── DB1 info strip ──────────────────────────────────────────
+
+/** What the strip's main lane shows (chips are independent of it). */
+enum class StripMode { LYRICS, HEADLINES, EMPTY }
+
+/** docs/DASHBOARD.md priorities 2–4 for the lane. */
+fun stripMode(lyricsReady: Boolean, headlineCount: Int): StripMode = when {
+    lyricsReady -> StripMode.LYRICS
+    headlineCount > 0 -> StripMode.HEADLINES
+    else -> StripMode.EMPTY
+}
+
+/** Index of the line showing at [posMs] (-1 = before the first line). */
+fun lyricIndexAt(lines: List<dev.riko.companion.hub.LyricLine>, posMs: Long): Int {
+    var lo = 0
+    var hi = lines.size - 1
+    var ans = -1
+    while (lo <= hi) {
+        val mid = (lo + hi) ushr 1
+        if (lines[mid].tMs <= posMs) {
+            ans = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return ans
+}
+
+/** ms until the line after [index] starts (null = no later line). */
+fun msUntilNextLine(lines: List<dev.riko.companion.hub.LyricLine>, index: Int, posMs: Long): Long? =
+    lines.getOrNull(index + 1)?.let { (it.tMs - posMs).coerceAtLeast(0L) }
+
+/**
+ * The ticker's one line: "Source · Headline" joined by a wide separator,
+ * capped so a long feed list can't build a huge TextView.
+ */
+fun tickerText(items: List<dev.riko.companion.hub.Headline>, maxChars: Int = 3000): String {
+    val sb = StringBuilder()
+    for (h in items) {
+        val piece = if (h.source.isBlank()) h.title else "${h.source} · ${h.title}"
+        if (sb.isNotEmpty()) {
+            if (sb.length + piece.length + 5 > maxChars) break
+            sb.append("     ")
+        }
+        sb.append(piece.take(maxChars))
+    }
+    return sb.toString()
+}
+
+/**
+ * Playback position anchor for the lyrics clock: [posMs] at [atElapsedMs]
+ * (elapsedRealtime), extrapolated while [playing].
+ */
+data class LyricClock(val posMs: Long, val atElapsedMs: Long, val playing: Boolean) {
+    fun positionAt(elapsedMs: Long): Long =
+        if (playing) posMs + (elapsedMs - atElapsedMs).coerceAtLeast(0L) else posMs
+}
+
+/**
+ * MA remote player → lyrics clock: HA's position is the position AT its
+ * updated stamp (wall clock); convert to an elapsedRealtime anchor.
+ */
+fun maLyricClock(p: dev.riko.companion.hub.MaPlayer, wallNowMs: Long, elapsedNowMs: Long): LyricClock? {
+    val pos = p.positionS ?: return null
+    val base = (pos * 1000).toLong()
+    val since = if (p.positionUpdatedAtMs > 0 && p.playing) (wallNowMs - p.positionUpdatedAtMs).coerceAtLeast(0L) else 0L
+    return LyricClock(base + since, elapsedNowMs, p.playing)
+}
 
 // ── now playing ─────────────────────────────────────────────
 

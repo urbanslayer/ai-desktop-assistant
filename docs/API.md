@@ -2327,11 +2327,16 @@ not in your Music Assistant favourites or library." (nothing sent).
 {"players": [{"entity_id": "media_player.riko_show", "name": "Riko Show",
               "state": "playing", "title": "Gurenge", "artist": "LiSA",
               "album": "Gurenge", "has_art": true, "shuffle": true,
-              "repeat": "off", "volume": 12}],
+              "repeat": "off", "volume": 12, "position_s": 61.5,
+              "position_updated_at": "2026-12-03T10:00:00.000000+00:00",
+              "duration_s": 254.0}],
  "active": "media_player.riko_show"}
 ```
 
-`volume` 0–100 (`null` when HA has none). `active` = the MA player this
+`volume` 0–100 (`null` when HA has none). Round DB1: `position_s` is HA's
+`media_position` AT `position_updated_at` (extrapolate by wall-clock time
+while `state` is `playing`), `duration_s` = `media_duration`; each is
+`null` when HA has none (lyrics timing for remote players). `active` = the MA player this
 client last started a playlist on or moved the queue to (persisted;
 `null` when none or no longer an MA player).
 
@@ -3817,3 +3822,58 @@ verbatim, so no URL or token can leak:
 
 (`GET /api/dashboard/config` and its `PUT` are pure hub-side and never
 produce the 503/502 rows.)
+
+### Dashboard info strip (Round DB1, docs/DASHBOARD.md)
+
+The Android dashboard's full-width strip: timers chips + synced lyrics
+while music plays + a headlines ticker. Behind the hub key like every
+`/api/` route; errors use the dashboard `{error, detail}` shape (400).
+
+#### GET / PUT /api/dashboard/strip
+
+Owner settings (hub web page → Settings → "Dashboard strip"). The GET
+answers the stored values with defaults filled in; the PUT merges the
+known keys it is given (unknown key, non-http(s) feed, out-of-range
+number → 400) and answers the stored object.
+
+```json
+{"feeds": ["https://example.com/rss.xml"], "per_feed": 5,
+ "refresh_minutes": 15, "lyrics": true}
+```
+
+`feeds` ≤ 20 http/https URLs (blank lines dropped, duplicates merged);
+`per_feed` 1–20; `refresh_minutes` 5–1440.
+
+#### GET /api/dashboard/headlines
+
+```json
+{"items": [{"source": "Example News", "title": "First story"},
+           {"source": "Example Atom", "title": "Atom one"}],
+ "updated": "2026-12-03T10:00:00Z", "configured": true, "refresh_s": 900}
+```
+
+Items interleave the feeds (round-robin), `per_feed` from each. Feeds are
+re-read at most every `refresh_minutes` (`refresh_s` tells the client how
+often asking again is useful); each fetch goes through the fetch_page SSRF
+guard (public hosts only unless `RIKO_ALLOW_PRIVATE_FETCH` /
+`tools.allow_private_fetch`, re-checked on every redirect hop), 1 MB cap,
+10 s timeout. A document with a DOCTYPE/ENTITY declaration is refused
+(stdlib XML, no entity expansion). Titles are HTML-stripped and capped at
+200 characters. A failing feed keeps its last good items (logged once per
+distinct error). `configured: false` = no feeds set (the Show shows a hint).
+
+#### GET /api/dashboard/lyrics?title=&artist=&album=&duration=
+
+```json
+{"found": true, "instrumental": false, "source": "lrclib", "cached": false,
+ "synced": [{"t_ms": 1000, "line": "first line"}, {"t_ms": 3500, "line": "second"}]}
+```
+
+lrclib.net `/api/get` (title/artist/album/duration), then `/api/search`
+(nearest duration within 10 s) as the fallback; only synced lyrics count
+(`found`). `instrumental: true` = the track has no words. Cached in the hub
+store per normalised title+artist: hits 30 days, misses 1 day (≤ 500
+tracks). An lrclib outage answers `found: false` + `error` and caches
+nothing. Lyrics off in the strip settings → `{found: false, disabled:
+true}` with no request. The only header sent to lrclib is a descriptive
+User-Agent.
