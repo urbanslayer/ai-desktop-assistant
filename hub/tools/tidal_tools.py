@@ -70,8 +70,9 @@ DESCRIPTIONS = {
         "query_or_id is a song/artist/album/playlist name "
         "or an exact TIDAL id (digits = track/album, UUID = playlist). "
         "Resolves the best hit and hands it to the owner's online TIDAL "
-        "player (their PC runs TIDAL Hi-Fi; the Echo Show plays through "
-        "Music Assistant, which also has the owner's own playlists: 'my "
+        "player (the Echo Show and — while its Music Assistant companion "
+        "runs — the PC play through Music Assistant, the PC's TIDAL Hi-Fi "
+        "app is the fallback; MA also has the owner's own playlists: 'my "
         "anime playlist' = kind=playlist, query 'anime'). shuffle=true / "
         "repeat=off|all|one set those for the Show. When the owner names "
         "the device ('on my PC', 'on the Show'), pass those exact words as "
@@ -248,6 +249,7 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
         # Home Assistant. Without MA clients this block is skipped and the
         # T3 path below runs exactly as before.
         ma_target = None
+        ma_fallback = ""
         if ma is not None and ma.has_clients():
             ma_target = _ma_pick(specs, records, ma.remembered(),
                                  source=str(turn_ctx.get("source") or ""),
@@ -258,10 +260,20 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
                 # round MA1d: the owner's own words ride along, so an
                 # explicit 'shuffle' is applied even when the model
                 # didn't pass shuffle=true (hub-side backstop)
-                return ma.play_tidal(hub, a, ma_target, _row_line,
-                                     _play_payload,
-                                     user_text=str(turn_ctx.get("user_text")
-                                                   or ""))
+                out = ma.play_tidal(hub, a, ma_target, _row_line,
+                                    _play_payload,
+                                    user_text=str(turn_ctx.get("user_text")
+                                                  or ""))
+                # round MA4: a client with BOTH a Music Assistant player
+                # and tidal_play_local (the PC: MA desktop companion +
+                # TIDAL Hi-Fi) plays through MA while its HA entity is
+                # usable; when MA could not even reach the player (HA
+                # unreachable, no such player, player offline — nothing
+                # was sent) TIDAL Hi-Fi is the fallback.
+                if ma_target["spec"] is None or out.get("player_online",
+                                                        True):
+                    return out
+                ma_fallback = str(out.get("line") or "")
         row = hub.resolve_play(str(a.get("query_or_id") or ""),
                                str(a.get("kind") or ""))
         payload = _play_payload(row)
@@ -305,10 +317,17 @@ def build_tidal_specs(hub, tools_cfg: dict | None = None,
                     "line": f"The TIDAL player did not start "
                             f"{line} ({out.get('error') or 'no answer'})."
                             + alt_note}
-        return {"playing": True, "player_online": True, **payload,
-                "link": row["url"], "player": spec.client_id,
-                "device": player_name,
-                "line": f"Playing {line} on {player_name}." + alt_note}
+        out = {"playing": True, "player_online": True, **payload,
+               "link": row["url"], "player": spec.client_id,
+               "device": player_name,
+               "line": f"Playing {line} on {player_name}." + alt_note}
+        if ma_fallback:
+            out["via"] = "tidal_hifi"
+            out["fallback_from"] = "music_assistant"
+            out["line"] = (f"Playing {line} on {player_name} with TIDAL "
+                           f"Hi-Fi (Music Assistant couldn't use the PC's "
+                           f"player: {ma_fallback})" + alt_note)
+        return out
 
     runs = {"tidal_search": search, "tidal_play": play}
     specs = []

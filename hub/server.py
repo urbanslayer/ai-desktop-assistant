@@ -6585,6 +6585,25 @@ def create_app(data_dir, api_key: str | None = None,
         """{configured, available, players:[{entity_id, name, state}]}."""
         return music_assistant.status()
 
+    @app.get("/api/music-assistant/client-player")
+    def get_ma_client_player(client_id: str = ""):
+        """Round MA4 (docs/API.md "Music Assistant client player"): the
+        state of the MA player a client REGISTERED (the PC's desktop
+        companion) — {client_id, registered, player, known, available,
+        entity_id, state, playing, title, artist, album}. Cached ~1.5 s
+        hub-side; `known: false` = HA/MA could not say (the desktop then
+        never ducks/dances). Read-only, behind the hub key."""
+        cid = str(client_id or "").strip()
+        mem = music_assistant.remembered().get(cid) if cid else None
+        name = str((mem or {}).get("player") or "")
+        if not name:
+            return {"client_id": cid, "registered": False, "player": "",
+                    "known": False, "available": False, "entity_id": "",
+                    "state": "", "playing": False, "title": "",
+                    "artist": "", "album": ""}
+        snap = music_assistant.player_snapshot(name)
+        return {"client_id": cid, "registered": True, **snap}
+
     # ── Music Assistant panel (docs/MUSIC_ASSISTANT.md round MA3): the
     # Show's favourite-playlists page + output picker. Literal paths
     # first; the image/art proxies apply the SAME allowlist as the data

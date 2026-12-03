@@ -751,6 +751,10 @@ class ClientRuntime:
         # awareness wiring (start_desktop / desktop.py install these)
         self.awareness_toggle = None   # fn(enabled) -> bool
         self.awareness_tray = None     # fn(enabled), Qt-queued tray tick
+        # round MA4 (docs/MUSIC_ASSISTANT.md): the Music Assistant player
+        # this PC hosts (the desktop companion's Sendspin player), rides
+        # every registration; None = none (the hub forgets it)
+        self.music_player = None
 
     # ── lifecycle ────────────────────────────────────────────
     def start(self):
@@ -774,9 +778,12 @@ class ClientRuntime:
         return self._registered.wait(timeout)
 
     def _register(self):
+        extra = {"music_player": self.music_player} if self.music_player \
+            else {}
         out = self.hub.client_register(
             self.client_id, name=self.name, kind=self.kind,
-            platform=self.platform_name, tools=self.tools, body=self.body)
+            platform=self.platform_name, tools=self.tools, body=self.body,
+            **extra)
         if self._heartbeat_override is None:
             hb = out.get("heartbeat_s") or out.get("heartbeat_seconds") or 30
             self._heartbeat_s = min(30.0, max(5.0, float(hb)))
@@ -800,6 +807,23 @@ class ClientRuntime:
                       f"re-register: {e}")
                 return {"ok": False, "error": str(e)}
         return {"ok": True, "tools": len(self.tools)}
+
+    def set_music_player(self, music_player):
+        """Round MA4: the desktop companion's MA player appeared, vanished
+        or was renamed — re-register so the hub's routing follows (a hub
+        that is down gets it at the next re-register). Idempotent."""
+        mp = dict(music_player) if music_player else None
+        if mp == self.music_player:
+            return {"ok": True, "changed": False}
+        self.music_player = mp
+        if self._registered.is_set():
+            try:
+                self._register()
+            except hub_client.HubError as e:
+                print(f"[client] the music player changed but the hub "
+                      f"refused a re-register: {e}")
+                return {"ok": False, "changed": True, "error": str(e)}
+        return {"ok": True, "changed": True}
 
     def set_body(self, raw):
         """The avatar page reports the gesture library it can actually play

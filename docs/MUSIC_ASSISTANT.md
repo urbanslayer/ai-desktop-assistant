@@ -17,6 +17,10 @@ claims `artwork@v1` in low-memory mode at 160 px, album channel only (third_part
 artist, album, cover and pause icon matched MA's track after a restart, and the next track replaced it on its own; TOTAL PSS 357 MB. Buttons not pressed on
 the device (owner listening) — covered by unit tests only.
 
+Round MA4 (desktop + hub, 2026-12-03, branch `ma4`): the PC plays TIDAL through Music Assistant via the
+official MA desktop companion's player, TIDAL Hi-Fi is the fallback. Implemented and tested, not deployed;
+owner live check pending (details in "Round MA4" below).
+
 ## Why
 
 The TIDAL Android app (T2 hand-off) costs 50–135 MB on the 1 GB Echo Show 5. It took part in the
@@ -441,6 +445,50 @@ All routes are behind the hub key. Literal paths are registered before any param
   flip it.)
 - **Ducking:** MprisDuck ducks the companion only while the PC's own MA player is playing (hub/HA
   state), never because its MPRIS mirrors a remote player. Restore the exact volume in a `finally`.
+
+### Round MA4 (implemented 2026-12-03, branch `ma4`; not deployed)
+
+Status: desktop + hub done, 4 new test files (`tests/test_ma4_*.py`). Owner live check pending: restart
+`desktop.py` and the hub, then "play X" at the PC, "play X on my PC" at the Show, and a voice reply while
+the PC's MA player plays (the companion's volume should dip and come back).
+
+- **Desktop registration** (`riko/music/ma_companion.py`): `CompanionWatcher` reads the companion's
+  `settings.json` READ-ONLY (path: env `RIKO_MA_COMPANION_CONFIG`, else
+  `desktop.music.ma_companion_config`, else `$XDG_CONFIG_HOME`/`~/.config` +
+  `music-assistant-companion/settings.json`). `sendspin_enabled: true` + a non-empty
+  `sendspin_player_name` + the companion running (a `music-assistant-companion` process in `/proc`, or
+  its MPRIS name on the session bus) → `music_player {kind: "sendspin", name}` rides every client
+  registration (`ClientRuntime.set_music_player` re-registers on change). Re-checked every 30 s, so
+  start / stop / rename reach the hub within 30 s. `desktop.music.music_assistant: false` turns MA4
+  off (default true).
+- **Hub routing** (`hub/tools/tidal_tools.py`, `hub/tools/spotify_tools.py`, `hub/music_assistant.py`):
+  MA wins for the PC while its HA entity is usable; TIDAL Hi-Fi (`tidal_play_local`) is the fallback
+  when HA/MA or the entity is unavailable (nothing was sent to MA). "my PC"/"this computer"/the player
+  name target the PC's MA player from any client (the Show too). Explicit "Spotify" stays on Spotify
+  (the PC's "Riko" player). MA1d search order, shuffle/repeat verification and the Show's routing are
+  unchanged. Docs: docs/API.md "The PC as a Music Assistant player".
+- **Hub state for the desktop**: new `GET /api/music-assistant/client-player?client_id=` (cached
+  ~1.5 s). `known: false` = unknown = never "playing".
+- **Ducking** (`MaCompanionDuck`, chained after the Spotify/TIDAL ducks with `DuckChain`): at speech
+  start it asks `PcPlayerState` (hub answer ≤ 2 s old, else one 1 s fetch) whether the PC's OWN MA
+  player is playing. Only then does it read the companion's MPRIS Volume (failure = no duck), set
+  `volume × duck_volume`, and restore the exact level in a `finally` when she stops. It never ducks
+  because MPRIS says Playing (the companion mirrors remote queues). Idempotent across nested lines.
+  The generic `MprisDuck` never lists the companion (fixed player names only).
+- **Ticker + dance** (`riko/session.py`, `riko/music/dance.py`): `PcPlayerState` polls the hub every
+  2 s while the PC player plays (5 s otherwise) and hands the session a snapshot with
+  `source: "music_assistant"` only while the PC's own player is playing/paused with a title. It wins
+  over Spotify while playing (or paused while Spotify isn't playing); Spotify's state comes back when
+  it stops. She dances to it only while it PLAYS and names the registered player. The ticker button
+  then controls that player through `POST /api/music-assistant/control`. Riko's own MPRIS export keeps
+  mirroring Spotify only (the companion has its own MPRIS).
+
+Decisions the owner may want to flip:
+- MA wins over TIDAL Hi-Fi whenever the PC's MA entity is usable (reviewer decision from the plan).
+- An MA answer after something was sent ("not confirmed playing yet", "Music Assistant found nothing")
+  is final; only "nothing could be sent" falls back to Hi-Fi.
+- While both play, the PC's MA player owns the ticker/dance over Spotify.
+- "my PC" with the PC's MA player offline means Spotify's "Riko" player for `spotify_*` calls.
 
 ## MA5: TIDAL on the Amazon Echos via MA's Alexa provider (trial; owner approved 2026-12-03)
 

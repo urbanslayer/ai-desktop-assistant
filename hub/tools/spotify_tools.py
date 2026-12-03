@@ -16,12 +16,13 @@ import re
 try:                                   # package mode (uv run python -m hub.server)
     from ..spotify import SpotifyNoDevice, normalise_name, parse_spotify_ref
     from ..music_assistant import named_client, strict_words_match, \
-        device_tokens
+        device_tokens, is_pc, names_pc
 except ImportError:                    # standalone mode (`python server.py` in hub/)
     from spotify import (SpotifyNoDevice, normalise_name,  # type: ignore[no-redef]
                          parse_spotify_ref)
     from music_assistant import (named_client,  # type: ignore[no-redef]
-                                 strict_words_match, device_tokens)
+                                 strict_words_match, device_tokens, is_pc,
+                                 names_pc)
 from .registry import ToolSpec
 from .tidal_tools import _device_words, _play_payload, _row_line
 
@@ -222,12 +223,61 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
     def _player_for(cid: str) -> str:
         return str((ma.remembered().get(cid) or {}).get("player") or "")
 
-    def _ma_player_named(device: str) -> str:
+    def _pc_cid(cid) -> bool:
+        try:
+            return bool(cid) and is_pc(ma.remembered().get(cid) or {})
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _pc_usable(cid, a: dict, turn_ctx: dict) -> bool:
+        """Round MA4: a redirect to the PC's Music Assistant companion
+        player happens only while its HA entity is usable and the owner
+        did not ask for Spotify; otherwise Spotify keeps the call (the
+        PC's Spotify player is 'Riko')."""
+        if _said_spotify(a, turn_ctx):
+            return False
+        try:
+            return ma.player_ready(_player_for(cid)) is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _pc_has_music(cid, a: dict, turn_ctx) -> bool:
+        """The PC's MA player is playing or paused (and Spotify wasn't
+        named) — only then does a control named at the PC go to MA."""
+        if _said_spotify(a, turn_ctx if isinstance(turn_ctx, dict) else {}):
+            return False
+        try:
+            player = ma.player_ready(_player_for(cid))
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(player) and player["state"] in ("playing", "paused")
+
+    def _redirect_cid(device: str, a: dict, turn_ctx: dict):
+        """The remembered MA client a NAMED device redirects to, or None.
+        The Show keeps its MA1c rule; the PC (round MA4) only while
+        usable and Spotify wasn't asked for."""
+        cid = _named_ma(device)
+        if cid and _pc_cid(cid) and not _pc_usable(cid, a, turn_ctx):
+            return None
+        return cid
+
+    def _spotify_device(device: str) -> str:
+        """'my PC' on the Spotify path = the desktop's own Spotify player
+        (Settings device_name, '' = that default) — round MA4: 'play X on
+        Spotify on my PC' must not fail on a device literally called
+        'my PC'."""
+        return "" if names_pc(device) else device
+
+    def _ma_player_named(device: str, a: dict | None = None,
+                         turn_ctx: dict | None = None) -> str:
         """Loose fallback after Spotify said no device has that name: a
         remembered client (any word, show<->echo), else ANY Music
-        Assistant player whose name carries every word."""
+        Assistant player whose name carries every word. The PC's player
+        (round MA4) only while usable and Spotify wasn't asked for."""
         cid = _named_ma(device, loose=True)
         if cid:
+            if _pc_cid(cid) and not _pc_usable(cid, a or {}, turn_ctx or {}):
+                return ""
             return _player_for(cid)
         try:
             if not ma.available():
@@ -298,17 +348,19 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
         if _ma_ready():
             # MA1c: the named device is a Music Assistant client (the
             # Show) → TIDAL through MA, before any Spotify device lookup
-            cid = _named_ma(device) if device else (
+            cid = _redirect_cid(device, a, turn_ctx) if device else (
                 None if _said_spotify(a, turn_ctx)
                 else _implicit_cid(turn_ctx))
             if cid:
                 return _ma_play(a, _player_for(cid),
                                 str(turn_ctx.get("user_text") or ""))
+        if device and names_pc(device):
+            a = dict(a, device=_spotify_device(device))
         try:
             return _spotify_play(a, turn_ctx)
         except SpotifyNoDevice:
-            player = _ma_player_named(device) if (device and _ma_ready()) \
-                else ""
+            player = _ma_player_named(device, a, turn_ctx) \
+                if (device and _ma_ready()) else ""
             if not player:
                 raise
             return _ma_play(a, player, str(turn_ctx.get("user_text") or ""))
@@ -363,11 +415,20 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
         device = str(a.get("device") or "").strip()
         if music_assistant is not None and ctx is not None:
             named = None
+            skip_ma = False
             if device and _ma_ready():
                 named = _named_ma(device)
                 if named is None and not _is_spotify_device(device):
                     named = _named_ma(device, loose=True)
-            if named or not device:
+                if named and _pc_cid(named) and not _pc_has_music(
+                        named, a, ctx):
+                    # round MA4: 'pause the music on my PC' while the PC's
+                    # MA player has nothing loaded = the PC's Spotify
+                    # player ('Riko'), exactly as before MA4
+                    named = None
+                    device = ""
+                    skip_ma = True
+            if not skip_ma and (named or not device):
                 ma_line = music_assistant.control_for_source(
                     str(a.get("action") or ""), a.get("value"), ctx,
                     device="", device_words=_device_words,
@@ -446,14 +507,18 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
 
     def transfer(args: dict, ctx: dict | None = None):
         device = str((args or {}).get("device") or "")
+        turn_ctx = ctx if isinstance(ctx, dict) else {}
         if _ma_ready():
-            cid = _named_ma(device)
+            cid = _redirect_cid(device, {}, turn_ctx)
             if cid:
                 return _move_to_ma(_player_for(cid))
         try:
-            r = hub.transfer(device)
+            r = hub.transfer(_spotify_device(device) or (
+                str(hub.settings().get("device_name") or "Riko")
+                if names_pc(device) else device))
         except SpotifyNoDevice:
-            player = _ma_player_named(device) if _ma_ready() else ""
+            player = _ma_player_named(device, {}, turn_ctx) \
+                if _ma_ready() else ""
             if not player:
                 raise
             return _move_to_ma(player)

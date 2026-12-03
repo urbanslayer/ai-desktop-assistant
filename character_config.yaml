@@ -280,6 +280,23 @@ desktop:
     duck_volume: 0.15    # player volume multiplier while she speaks
                          # (Soloist: loopback WebSocket; spotifyd: D-Bus/
                          # MPRIS; both silent no-ops when unavailable)
+    music_assistant: true  # the PC as a Music Assistant player
+                         # (docs/MUSIC_ASSISTANT.md round MA4): while the
+                         # official MA desktop companion runs with its
+                         # Sendspin player on, Riko registers that player
+                         # with the hub, so "play X" (TIDAL) on this PC goes
+                         # through Music Assistant — TIDAL Hi-Fi below stays
+                         # the fallback when MA/HA or the player is offline.
+                         # Her voice ducks the companion (its MPRIS Volume,
+                         # same duck_volume) and the ticker/dance follow it
+                         # ONLY while the hub says the PC's own MA player is
+                         # playing. Riko only READS the companion's settings
+                         # (~/.config/music-assistant-companion/
+                         # settings.json: sendspin_enabled,
+                         # sendspin_player_name), never writes them.
+                         # false = none of this.
+    # ma_companion_config: ""  # override that settings path (env
+                         # RIKO_MA_COMPANION_CONFIG wins)
 
   tidal_hifi:            # TIDAL on THIS PC (docs/ANDROID.md round T3): the
                          # client tool tidal_play_local plays through the

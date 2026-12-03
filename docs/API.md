@@ -2137,6 +2137,58 @@ origin are requested, redirects are never followed (a 3xx is an error),
 URIs or artwork in HA answers are never fetched, and the token never
 appears in a result, log line or error.
 
+**The PC as a Music Assistant player (round MA4,** docs/MUSIC_ASSISTANT.md
+"Round MA4"). The desktop registers the Music Assistant desktop
+companion's Sendspin player as its `music_player` (same field as above,
+e.g. `{"kind": "sendspin", "name": "Desk PC"}`) while the companion runs
+with `sendspin_enabled`, re-checked every 30 s; a registration without it
+(companion stopped, player off, `desktop.music.music_assistant: false`)
+forgets it. A remembered client whose registration `kind` is `desktop` is
+"the PC":
+
+- `tidal_play` for a client with BOTH a `music_player` and
+  `tidal_play_local` plays through Music Assistant (the flow above) while
+  the HA entity is usable. When nothing could be sent — HA unreachable,
+  `music_assistant` not in HA, no entity with that name, or the entity is
+  `unavailable` — the same request is handed to `tidal_play_local` (TIDAL
+  Hi-Fi) instead; that result carries `via: "tidal_hifi"`,
+  `fallback_from: "music_assistant"` and the line "Playing “Halo” by
+  Beyoncé on Riko desktop with TIDAL Hi-Fi (Music Assistant couldn't use
+  the PC's player: …)". An MA answer after something was sent (e.g.
+  "not confirmed playing yet", "Music Assistant found nothing") stands.
+- Device words "PC", "computer", "desktop", "laptop" ("my PC", "this
+  computer") name the PC's player from ANY client, including the Show;
+  its MA player name ("Desk PC") names it too. The offline line reads
+  "… (the Music Assistant companion on the PC isn't connected)."
+- Wrong-tool redirect: `spotify_play` / `spotify_transfer` naming the PC
+  (or its player name) redirect to its MA player only while the entity is
+  usable AND the owner didn't name Spotify; otherwise Spotify keeps the
+  call and "my PC" means the desktop's Spotify player (Settings
+  `device_name`, "Riko"). `spotify_control` naming the PC acts on its MA
+  player only while that player is `playing`/`paused` (and Spotify wasn't
+  named); otherwise Spotify, exactly as before.
+
+#### GET /api/music-assistant/client-player
+
+Round MA4, read-only, behind the hub key: `?client_id=<id>` → the state of
+the Music Assistant player that client REGISTERED (the desktop uses it to
+decide ducking, the dance and the ticker — never the companion's MPRIS,
+which mirrors whatever queue the companion controls).
+
+```json
+{"client_id": "pc-1", "registered": true, "player": "Desk PC",
+ "known": true, "available": true, "entity_id": "media_player.desk_pc",
+ "state": "playing", "playing": true, "title": "Halo",
+ "artist": "Beyoncé", "album": "I AM... SASHA FIERCE"}
+```
+
+`registered: false` (everything else empty) when the client has no
+remembered player. `known: false` when HA/MA could not answer (HA down,
+integration missing) — callers must treat that as "not playing". A
+`known: true` answer with an empty `entity_id` means MA has no player of
+that name. Cached ~1.5 s per player hub-side (entity id resolution 60 s),
+so a desktop polling every 2–5 s costs about one `GET /api/states/<id>`.
+
 #### GET /api/music-assistant/status
 
 Read-only, behind the hub key. `200`:

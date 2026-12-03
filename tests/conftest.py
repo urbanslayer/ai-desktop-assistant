@@ -37,6 +37,12 @@ os.environ.setdefault("RIKO_AVATAR_CACHE", os.path.join(_TEST_STATE_ROOT, "avata
 # owner's ~/.cache/riko or ~/.config/riko.
 os.environ.setdefault("RIKO_READING_CACHE",
                       os.path.join(_TEST_STATE_ROOT, "reading_cache"))
+# round MA4: the Music Assistant desktop companion's settings are READ by
+# the desktop — tests never see the owner's file (a missing temp path =
+# no companion); tests that want one write their own temp file.
+os.environ.setdefault("RIKO_MA_COMPANION_CONFIG",
+                      os.path.join(_TEST_STATE_ROOT, "ma-companion",
+                                   "settings.json"))
 # Belt and braces: anything resolving XDG_CONFIG_HOME/riko also lands in
 # the throwaway dir instead of the owner's ~/.config/riko.
 os.environ.setdefault("XDG_CONFIG_HOME", os.path.join(_TEST_STATE_ROOT, "xdg"))

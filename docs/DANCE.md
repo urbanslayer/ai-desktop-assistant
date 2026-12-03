@@ -91,6 +91,16 @@ avatar should dance along; small movements are fine; a set of pre-created defaul
   - Director: while dancing, suppress autonomous idle gestures and roam starts; forced/asked-for
     actions unchanged. Keep the director pure.
 
+- **Round MA4 source (docs/MUSIC_ASSISTANT.md "Round MA4"):** the PC's OWN Music Assistant player
+  (the MA desktop companion) is a second now-playing source. The desktop asks the HUB
+  (`GET /api/music-assistant/client-player`) for that player's state; the companion's MPRIS is never
+  used, because it mirrors whatever queue the companion controls (the Show's too). The session gets a
+  snapshot with `source: "music_assistant"` while that player plays or is paused with a title.
+  `should_dance(..., ma_player=<registered name>)` dances to it only while it PLAYS and names that
+  player, never with the Spotify device rule. It wins over Spotify for ticker + dance while playing
+  (or paused while Spotify isn't playing). The ticker button then controls it via the hub's MA control
+  route.
+
 ## Limits (gates)
 
 Relative to the rest pose, every frame, both intensities:
