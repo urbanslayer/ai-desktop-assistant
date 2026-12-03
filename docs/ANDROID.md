@@ -820,6 +820,7 @@ playing audio.
 | A7f | Wake fixes: post-"yes?" listen window survives the echo tail; single-frame patience default; `fire suppressed:` diag lines (patience/refractory/warm-up/hold/busy) | done 2026-11-30 on branch `android/a7f` (see *Voice input* A7f bullets incl. the device check) |
 | MA2 | Music Assistant (Sendspin) player in the app, local duck, `music_player` registration; TIDAL-app hand-off removed; toolchain AGP 8.13.1 / Kotlin 2.2.21 / compileSdk 36 (docs/MUSIC_ASSISTANT.md) | on the Show 2026-12-02, branch `ma2-android`: MA discovers + connects "Riko Show"; MA-driven playback pending the reviewer (see *Music Assistant player (MA2)*) |
 | MA2b | Show self-heals its server link: browse `_sendspin-server._tcp`, grace 10 s then client-initiated dial, backoff 5→60 s, `another_server` recovery, one connection at a time (`music/ServerLink.kt`) | on the Show 2026-12-02, branch `ma2b-android`: dialled the owner's MA 11 s after launch, advert withdrawn, crash-free (see *Music Assistant player (MA2 + MA2b)*) |
+| MA2c | Dashboard now-playing tile shows the in-app Music Assistant (Sendspin) player: title/artist/album, play state, tile-sized cover (artwork role claimed in low-memory mode), controller-role buttons, instant re-render on track change; source order in-app > local > hub (playing, then paused) | on the Show 2026-12-03, branch `ma2c-android`: tile matched MA's track with its cover after a restart and followed the next track, crash-free, PSS 357 MB; buttons unit-tested only (owner was listening) |
 
 ### Round A1 scope (basic functionality)
 
