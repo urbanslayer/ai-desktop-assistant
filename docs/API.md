@@ -2107,19 +2107,20 @@ Spotify anyway:
   The line names the player and the path: "Playing “Chill Buster” by DJ
   Cutman on Riko Show (TIDAL via Music Assistant)."; the result also
   carries `redirected_from: "spotify"`. Only literal words count here
-  (no phone/speaker→android expansion), and the Spotify desktop player's
-  own name (Settings `device_name`, default "Riko") never matches, so real
-  Connect devices ("Living Room Echo", "Riko") stay on Spotify.
+  (no phone/speaker→android expansion), and the Spotify Settings device
+  name (`device_name`, default "Riko") never matches, so real Connect
+  devices ("Living Room Echo", "Riko") stay on Spotify.
 - Spotify answers "no Spotify Connect device named …" (`SpotifyNoDevice`)
   → a looser match (ANY word, show↔echo) against the `music_player`
   clients, then any MA player whose name carries every word, redirects
   instead of failing. With no match the Spotify error stands.
-- No `device`, and the turn comes FROM a client whose registration
-  `prefs.music_default` is `tidal` and that registered a `music_player`
-  (MA available) → the same redirect to that client's player, unless the
-  owner said "Spotify": the hub checks the turn's own user text (chat
-  turns pass it to the tools as `user_text`) and the tool's `query` (a
-  Spotify URI/link counts as naming Spotify).
+- No `device`, and the turn comes FROM a client that registered a
+  `music_player` whose entity is usable → the same redirect to that
+  client's player (round MA6a: whatever `prefs.music_default` says, and
+  also when the owner said "Spotify" — then Spotify items are preferred;
+  the hub reads the turn's own user text, passed to the tools as
+  `user_text`, and the tool's `query`, where a Spotify URI/link counts as
+  naming Spotify).
 - `spotify_control` with a named device resolves the same way (every
   word; the looser match only when no online Spotify device has that
   name). A named MA player never falls through to Spotify: nothing to act
@@ -2161,12 +2162,60 @@ forgets it. A remembered client whose registration `kind` is `desktop` is
   its MA player name ("Desk PC") names it too. The offline line reads
   "… (the Music Assistant companion on the PC isn't connected)."
 - Wrong-tool redirect: `spotify_play` / `spotify_transfer` naming the PC
-  (or its player name) redirect to its MA player only while the entity is
-  usable AND the owner didn't name Spotify; otherwise Spotify keeps the
-  call and "my PC" means the desktop's Spotify player (Settings
-  `device_name`, "Riko"). `spotify_control` naming the PC acts on its MA
-  player only while that player is `playing`/`paused` (and Spotify wasn't
-  named); otherwise Spotify, exactly as before.
+  (or its player name) go to its MA player while the entity is usable —
+  round MA6a: also when the owner names Spotify (Spotify items preferred,
+  below). With the entity unusable nothing is sent: "… is offline in Music
+  Assistant right now (the Music Assistant companion on the PC isn't
+  connected)." (or "The PC's Music Assistant player isn't usable right
+  now, so nothing was sent — the PC has no Spotify Connect player of its
+  own any more."). `spotify_control` naming the PC always acts on its MA
+  player (idle → "Nothing to pause on Desk PC right now …").
+
+**Spotify through Music Assistant (round MA6a,** docs/MUSIC_ASSISTANT.md
+"MA6"). Music Assistant has a Spotify provider next to TIDAL; its search
+mixes both (`spotify--<inst>://track/..` can come before
+`tidal--<inst>://track/..`). The desktop's own Spotify player (Soloist /
+spotifyd, Connect name "Riko") is retired.
+
+- **Provider preference.** Among equally good MA matches (`pick_hit`
+  score ties; MA's own order breaks the rest) TIDAL wins, then Spotify,
+  then any other provider. When the owner names Spotify — the word in the
+  turn's `user_text` or the query, or a Spotify URI/open.spotify.com link —
+  Spotify items win instead. A `spotify_*` call with no owner words at all
+  (an API caller) prefers Spotify; a chat turn whose words don't say
+  Spotify keeps TIDAL (the model often reaches for `spotify_play` on a
+  plain "play X"). A better match (asked-for artist, exact title) still
+  beats the preferred provider. Library playlists (`library://playlist/
+  <n>`) are provider-neutral: the exact name wins first; two playlists with
+  the same name go to the preferred provider, read from
+  `provider_mappings` when MA sends them, else from the cover's CDN host
+  (`resources.tidal.com` vs `*.scdn.co`), else neutral. With Spotify
+  preferred and no confident match, MA's top Spotify hit plays (the TIDAL
+  developer catalogue isn't asked). A Spotify link plays directly as
+  `spotify://<kind>/<id>`. Results carry `provider` (`tidal` /
+  `spotify` / …); redirected `spotify_*` lines say "(TIDAL via Music
+  Assistant)" or "(Spotify via Music Assistant)" after what actually
+  played.
+- **Routing.** `spotify_play` / `spotify_control` / `spotify_transfer`
+  aimed at ANY Music Assistant player go through MA: a registered client
+  (the Show, the PC — words as above) or any MA player whose name carries
+  every word of `device` (e.g. a TV stick nobody registered), checked
+  before Spotify's device lookup. `spotify_transfer` to an MA player plays
+  Spotify's current track there from MA's Spotify provider first and
+  pauses Spotify once confirmed. A `spotify_play` with NO device from a
+  client whose registered MA player is usable plays on that player,
+  whatever its `prefs.music_default` says.
+- **Spotify Connect devices** (the Echos, a phone) keep the Spotify Web
+  API exactly as before. A device still literally named after Settings
+  `device_name` ("Riko") stays on Spotify. With no device and no usable
+  MA player, the Web API uses the Settings device when it is online, else
+  the ACTIVE Connect device.
+- **`music_default`.** Clients may keep sending `prefs.music_default`
+  (`tidal` | `spotify`); for a client with a registered MA player (MA up)
+  both collapse to Music Assistant and the volatile prompt line reads
+  "This device plays music through Music Assistant (TIDAL by default):
+  … when they name Spotify, spotify_play plays it here through Music
+  Assistant too."
 
 #### GET /api/music-assistant/client-player
 

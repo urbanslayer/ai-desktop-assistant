@@ -21,6 +21,11 @@ Round MA4 (desktop + hub, 2026-12-03, branch `ma4`): the PC plays TIDAL through 
 official MA desktop companion's player, TIDAL Hi-Fi is the fallback. Implemented and tested, not deployed;
 owner live check pending (details in "Round MA4" below).
 
+Round MA6a (hub + desktop, 2026-12-03, branch `ma6a`): TIDAL-preferred provider ranking in Music Assistant
+picks (Spotify when the owner says Spotify), Spotify requests for any MA player go through MA, and the
+desktop's own Spotify player (Soloist/spotifyd) is removed. Implemented and tested, not deployed; owner live
+check pending (details in "MA6a status" below).
+
 ## Why
 
 The TIDAL Android app (T2 hand-off) costs 50–135 MB on the 1 GB Echo Show 5. It took part in the
@@ -546,6 +551,24 @@ Desktop (MA6a):
 - Ticker, dance and duck follow the PC's MA player only (MA4).
 - Keep TIDAL Hi-Fi as the PC fallback for now; it is a separate retirement step.
 - Config keys for the removed player are ignored with a one-time log line, not a crash.
+
+MA6a status (2026-12-03, branch `ma6a`; not deployed):
+- Hub: `pick_hit` / `pick_playlist` / `top_hit` rank equal matches TIDAL > Spotify > others
+  (Spotify first when the owner says Spotify, sends a Spotify link, or an API caller uses a `spotify_*`
+  tool with no owner words); library playlists read `provider_mappings`, else the cover CDN host. A
+  Spotify link plays as `spotify://<kind>/<id>`. `spotify_play/control/transfer` aimed at the Show, the
+  PC or any MA player (by name) go through MA; a deviceless `spotify_play` from a client with a usable
+  MA player plays there; Echos/phone keep the Web API (deviceless with no MA player = the ACTIVE
+  Connect device). `music_default` tidal|spotify → one Music Assistant prompt line. MA4 TIDAL Hi-Fi
+  fallback unchanged. Docs: docs/API.md "Spotify through Music Assistant".
+- Desktop: `riko/music/soloist.py`, `spotifyd.py` and their tests deleted; the generic MPRIS duck
+  moved to `riko/music/mpris_duck.py`. Tray Music keeps Connect Spotify (the hub's Spotify still
+  controls Echos/phone), ticker, MPRIS, dance. Old keys log one line (`riko/music/retired.py`).
+  Ticker/dance follow the PC's MA player only; Riko's MPRIS mirrors hub Spotify now-playing.
+- Tests: `tests/test_ma6_provider_preference.py`, `tests/test_ma6_spotify_routing.py`,
+  `tests/test_ma6_desktop.py`.
+- Left as is: the hub's retry-after-failure replay still maps "here"/"on the desktop" to the
+  Spotify Settings `device_name` ("Riko"); with no such device online it fails honestly.
 
 Android (MA6b):
 - Remove the Show's Spotify playback choice (`music_default` Spotify option, Spotify branch in

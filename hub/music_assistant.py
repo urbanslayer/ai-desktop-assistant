@@ -366,7 +366,7 @@ SPOTIFY_REF_RE = re.compile(
 
 
 def uri_provider(uri) -> str:
-    """'tidal--UJYC8JRi://track/1' → 'tidal', 'spotify://track/x' →
+    """'tidal--Pw3nQ7aL://track/1' → 'tidal', 'spotify://track/x' →
     'spotify', 'library://playlist/13' → '' (provider-neutral)."""
     m = re.match(r"^([a-z0-9_]+)(?:--[^:/]*)?://", str(uri or "").strip(),
                  re.IGNORECASE)

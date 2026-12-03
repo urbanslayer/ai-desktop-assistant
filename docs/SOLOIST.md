@@ -1,5 +1,17 @@
 # Spotify Soloist as Riko's desktop player (2026-11-11)
 
+> **Retired in round MA6a (docs/MUSIC_ASSISTANT.md "MA6", 2026-12-03).** The
+> desktop no longer runs Soloist or spotifyd: `riko/music/soloist.py` and
+> `riko/music/spotifyd.py` are deleted, the tray's Start/Stop/status/"Update
+> Soloist now" items are gone, and old `desktop.music` keys (`player`,
+> `soloist`, `spotifyd`, `device_name`, `backend`, …) are ignored with one log
+> line. The PC plays through the Music Assistant desktop companion (MA4;
+> Spotify plays there through MA), TIDAL Hi-Fi stays the fallback. Still
+> current from this doc: "Music starts after her announcement" (the hub's
+> deferred Spotify start, used for Spotify Connect devices) and the hub's
+> Spotify connection (tray "Connect Spotify…" + the 127.0.0.1:8911 listener).
+> The rest is history.
+
 Owner decision (verbatim choice): "Riko manages Soloist herself: tray Start/Stop
 keeps working, auto-updates from Spotify's official download server before
 builds expire, no third-party helper".

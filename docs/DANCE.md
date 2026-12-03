@@ -1,5 +1,11 @@
 # Dancing to music (round D1)
 
+> **Round MA6a (docs/MUSIC_ASSISTANT.md "MA6"):** "her own player" is the
+> PC's Music Assistant player (MA4 source, `source: "music_assistant"` naming
+> the registered player, playing). The retired Soloist/spotifyd "Riko" player
+> and its local-active witness are gone: a Spotify snapshot never starts the
+> groove (`riko/music/dance.py should_dance(snap, enabled, ma_player)`).
+
 Status: **D1 DONE 2026-11-24** (merged f62cf77; 6 moves gated on sample, Jahoda and Furina; owner live test pending). Owner request: "when music is playing, the
 avatar should dance along; small movements are fine; a set of pre-created default movements is fine."
 
