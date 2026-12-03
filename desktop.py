@@ -52,6 +52,7 @@ from riko import tts, viewer
 from riko import roam as roam_state
 from riko.config import load_config
 from riko.music import oauth_local as music_oauth
+from riko.music import ma_companion as music_ma
 from riko.music import mpris as music_mpris
 from riko.music import soloist as music_soloist
 from riko.music import spotifyd as music_spotifyd
@@ -1107,6 +1108,45 @@ def set_music_seed_hook(fn):
     _music_seed_hook = fn
 
 
+_ma_source_hook = None  # run() sets this to session.music_ma_source (MA4)
+
+
+def set_ma_source_hook(fn):
+    """Round MA4 (docs/MUSIC_ASSISTANT.md): while the ticker shows the PC's
+    OWN Music Assistant player, its button controls THAT player through
+    the hub's MA control route instead of Spotify."""
+    global _ma_source_hook
+    _ma_source_hook = fn
+
+
+def _ma_ticker_cmd(cmd: str, action: str, ma_snap: dict) -> dict:
+    """music-control / music-state while the MA snapshot is the source."""
+    if cmd == "music-state":
+        if _music_seed_hook is not None:
+            try:
+                _music_seed_hook(None)    # verdict for the CURRENT source
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True, "now_playing": ma_snap}
+    try:
+        out = hub_client.get().ma_control(ma_snap.get("entity_id"), action)
+    except hub_client.HubError as e:
+        return {"ok": False, "error": str(e), "status": e.status}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    player = (out or {}).get("player") if isinstance(out, dict) else None
+    snap = None
+    if isinstance(player, dict):
+        snap = music_ma.ticker_snapshot({
+            "known": True, "state": player.get("state"),
+            "title": player.get("title"), "artist": player.get("artist"),
+            "album": player.get("album"),
+            "entity_id": player.get("entity_id"),
+            "player": ma_snap.get("device")})
+    return {"ok": bool((out or {}).get("ok", True)), "action": action,
+            "now_playing": snap}
+
+
 def music_control_cmd(cmd: str, args: dict) -> dict:
     """The /control/music-control + /control/music-state branch (song
     ticker, docs/SPOTIFY_NOTES.md). The page's transport button (toggle/
@@ -1124,6 +1164,14 @@ def music_control_cmd(cmd: str, args: dict) -> dict:
         if action not in ("play", "pause", "toggle", "next", "previous"):
             return {"ok": False,
                     "error": "action must be play|pause|toggle|next|previous"}
+    ma_snap = None
+    if _ma_source_hook is not None:
+        try:
+            ma_snap = _ma_source_hook()
+        except Exception:  # noqa: BLE001
+            ma_snap = None
+    if isinstance(ma_snap, dict) and ma_snap.get("entity_id"):
+        return _ma_ticker_cmd(cmd, action, ma_snap)
     try:
         hc = hub_client.get()
         out = (hc.spotify_now_playing() if cmd == "music-state"
@@ -2597,7 +2645,51 @@ def main():
         # (different players; MprisDuck already covers tidal-hifi when
         # the app exports MPRIS — never a second duck for it)
         music_duck = music_tidal.DuckChain(music_duck, tidal_pack.duck)
-    if music_player.mode != "off" or tidal_pack is not None:
+    music_hooked = music_player.mode != "off" or tidal_pack is not None
+    # ── round MA4 (docs/MUSIC_ASSISTANT.md): the PC as a Music Assistant
+    # player. The official MA desktop companion hosts a Sendspin player;
+    # while it runs with that player on, the client registers it as
+    # music_player (the Show's MA2 field) and the hub routes TIDAL there
+    # (TIDAL Hi-Fi stays the fallback). Re-checked every 30 s. Its duck,
+    # the ticker and the dance follow the PC's OWN player as the HUB sees
+    # it (never the companion's MPRIS — it mirrors remote queues too).
+    # desktop.music.music_assistant: false turns all of it off.
+    ma_duck = None
+    if runtime is not None and music_ma.enabled(music_cfg):
+        try:
+            _ma_cid = runtime.client_id
+            ma_state = music_ma.PcPlayerState(
+                lambda: hub_client.get().ma_client_player(
+                    _ma_cid, timeout=music_ma.FETCH_TIMEOUT_S),
+                on_change=session.set_music_ma,
+                log=lambda line: print(line, flush=True))
+            ma_watch = music_ma.CompanionWatcher(
+                runtime.set_music_player, music_cfg,
+                log=lambda line: print(line, flush=True))
+
+            def _ma_player_changed(mp, _state=ma_state):
+                session.music_ma_player = str((mp or {}).get("name") or "")
+                _state.set_active(mp)
+            ma_watch.listeners.append(_ma_player_changed)
+            ma_duck = music_ma.MaCompanionDuck(
+                ma_state, music_cfg.get("duck_volume",
+                                        music_ma.DEFAULT_DUCK_FRACTION))
+            set_ma_source_hook(session.music_ma_source)
+            ma_state.start()
+            ma_watch.start()
+            app.aboutToQuit.connect(ma_watch.stop)
+            app.aboutToQuit.connect(ma_state.stop)
+        except Exception as e:  # noqa: BLE001 — MA4 off must not kill the app
+            ma_duck = None
+            print(f"[music] Music Assistant player support unavailable "
+                  f"({e})", flush=True)
+    if ma_duck is not None:
+        # a different player from every duck above (the companion's own
+        # MPRIS name, which MprisDuck never touches) → chained, never a
+        # second owner of one player
+        music_duck = (music_tidal.DuckChain(music_duck, ma_duck)
+                      if music_hooked else ma_duck)
+    if music_hooked or ma_duck is not None:
         session.on_speak = music_duck.on_speak
         # shutdown with a live duck (she was mid-line when the app closed):
         # restore before the player dies, else the dip is baked into the

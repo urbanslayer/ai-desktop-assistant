@@ -227,17 +227,22 @@ class HubClient:
         return self._json("GET", "/api/clients")
 
     def client_register(self, client_id, name, kind="desktop", platform="",
-                        tools=(), body=None):
+                        tools=(), body=None, music_player=None):
         """Publish this app's tools; the model sees them as <kind>__<name>.
 
         `body` (docs/BODY.md §1) is an optional {actions: [...], expressions:
         [...]} of gesture/expression names this client can play right now.
+        `music_player` (docs/MUSIC_ASSISTANT.md MA4) is the Music Assistant
+        player this PC hosts — {"kind": "sendspin", "name": ...}, the same
+        field the Show registers; omitted = none (the hub forgets it).
         """
         body_json = {"name": name, "kind": kind, "tools": list(tools)}
         if platform:
             body_json["platform"] = platform
         if body is not None:
             body_json["body"] = body
+        if music_player:
+            body_json["music_player"] = dict(music_player)
         return self._json("POST", f"/api/clients/{client_id}/register", json=body_json)
 
     def client_heartbeat(self, client_id):
@@ -296,6 +301,20 @@ class HubClient:
         """GET /api/spotify/now-playing: the fresh-enough snapshot.
         HubError(status=409) while Spotify is not connected."""
         return self._json("GET", "/api/spotify/now-playing")
+
+    def ma_client_player(self, client_id, timeout=1.0):
+        """GET /api/music-assistant/client-player (round MA4): the hub's
+        view of the MA player this client registered — {registered, known,
+        playing, state, title, artist, album, entity_id, player}."""
+        return self._json("GET", "/api/music-assistant/client-player",
+                          params={"client_id": client_id}, timeout=timeout)
+
+    def ma_control(self, entity_id, action, timeout=10):
+        """POST /api/music-assistant/control (MA3) — the ticker button
+        while the PC's own MA player is the ticker's source (MA4)."""
+        return self._json("POST", "/api/music-assistant/control",
+                          json={"entity_id": entity_id, "action": action},
+                          timeout=timeout)
 
     def spotify_wake(self):
         """POST /api/spotify/wake: nudge the hub's fast now_playing poll

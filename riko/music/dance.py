@@ -19,7 +19,12 @@ echoes it, so "where does the tempo come from" has one answer too.
 from __future__ import annotations
 
 
-def should_dance(snap, enabled, device_name="Riko", local_active=None):
+def _norm(text):
+    return "".join(ch for ch in str(text or "").casefold() if ch.isalnum())
+
+
+def should_dance(snap, enabled, device_name="Riko", local_active=None,
+                 ma_player=""):
     """True iff the dance toggle is on and `snap` is OUR player actually
     playing.
 
@@ -39,9 +44,20 @@ def should_dance(snap, enabled, device_name="Riko", local_active=None):
     device is trusted absolutely: another device never dances, even when
     the feed claims active. None (no local feed / never reported) falls
     back to no — this module stays pure, the caller injects the signal.
+
+    Round MA4 (docs/MUSIC_ASSISTANT.md): a snapshot with ``source:
+    "music_assistant"`` is the PC's OWN Music Assistant player (desktop
+    companion) as the HUB reports it — it dances only when it is playing
+    and names ``ma_player`` (the player this PC registered). The
+    companion's MPRIS never produces such a snapshot: it mirrors remote
+    queues too.
     """
     if not enabled or not isinstance(snap, dict):
         return False
+    if snap.get("source") == "music_assistant":
+        want = _norm(ma_player)
+        return bool(want) and _norm(snap.get("device")) == want \
+            and snap.get("playing") is True
     want = str(device_name or "").strip().lower()
     if not want:
         return False
