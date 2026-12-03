@@ -305,3 +305,86 @@ attributes. Both live requests run through a real chat turn and end in `play_med
 - One heavy job at a time (Gradle, MA docker, full pytest): wrap in `flock
   $TMPDIR/riko-heavy.lock`.
 - Commit after each green milestone.
+
+## Round MA3: favourite-playlists page + output picker (owner request 2026-12-03)
+
+Owner decisions:
+- The Show gets a **Playlists** page right after the dashboard. It shows the owner's
+  Music Assistant FAVOURITE playlists as a cover grid. Tapping one plays it on Riko Show at once.
+- A shuffle switch at the top of the page decides how a tapped playlist starts. It defaults to on and
+  is remembered.
+- The now-playing tile gets a small **output** button. It opens a popup listing the Music Assistant
+  players (Riko Show, plus other MA players such as the TV/Roku and later the PC). Picking one moves
+  the current queue there with `music_assistant.transfer_queue`.
+- Once the music has moved elsewhere, the tile keeps showing it (title, artist, cover, state) and its
+  buttons control that player through the hub.
+
+Verified live (reviewer, 2026-12-03):
+- `music_assistant.get_library` with `{config_entry_id, media_type: "playlist", favorite: true,
+  limit: 50}` returns 7 items. Each is `{media_type: "playlist", uri: "library://playlist/<n>", name,
+  version: "", image: "https://resources.tidal.com/images/.../1080x1080.jpg", favorite: true,
+  explicit: null}`.
+- The library has 27 playlists in total.
+- HA also exposes `music_assistant.transfer_queue` and `get_queue`.
+
+### MA3 hub (hub/**, tests, docs/API.md)
+
+All routes are behind the hub key. Literal paths are registered before any parameterised sibling.
+
+- `GET /api/music-assistant/playlists?favorite=1` → `{playlists: [{id, uri, name, has_image}]}`.
+  `id` is a short opaque id (e.g. the library number), and the list is cached for about 2 min.
+- `GET /api/music-assistant/playlists/{id}/image`: proxy for the cover of a playlist in the CURRENT
+  cached list only.
+  - Allowed hosts: `https://resources.tidal.com/` (public CDN, fetched WITHOUT any token), or a
+    relative MA/HA image path fetched with the HA token only from RIKO_HA_URL's host.
+  - Ask the CDN for a smaller size than 1080, e.g. by rewriting `/1080x1080.jpg` to `/320x320.jpg`
+    when that variant exists.
+  - No redirects, a 2 MB cap, an `image/*` content type, and a short cache.
+- `POST /api/music-assistant/play {playlist_id | uri, shuffle?: bool, client_id?}`.
+  - The target is the asking client's remembered MA player (the Show sends its own client id).
+  - The uri must belong to the favourites/library listing; arbitrary uris are refused.
+  - Shuffle is set before play and checked afterwards (the MA1d helpers do this).
+- `GET /api/music-assistant/players` → each MA player as `{entity_id, name, state, title, artist,
+  album, has_art, shuffle, repeat, volume}`, plus `active` = the player most recently playing a queue
+  started from or moved by this client.
+- `GET /api/music-assistant/players/{entity_id}/art`: proxy of the entity's `entity_picture`.
+  - Only for MA player entities in the current list.
+  - Relative HA paths only (`/api/media_player_proxy/...`), fetched from RIKO_HA_URL's host. MA's
+    absolute `entity_picture` URLs (`http://<lan>:8095/imageproxy/...`) are fetched only when the host
+    equals the host advertised by MA in HA's config entry, and never with the HA token. If unsure,
+    prefer `entity_picture_local`.
+- `POST /api/music-assistant/transfer {to_entity_id, from_entity_id?}`.
+  - The source defaults to the asking client's player, or else the currently playing MA player.
+  - It calls `music_assistant.transfer_queue {entity_id: <target>, source_player: <source>}`, then
+    checks that the target is playing and answers `{ok, line}`.
+- `POST /api/music-assistant/control {entity_id, action: play|pause|toggle|next|previous|shuffle|
+  repeat|volume, value?}` works on MA players only.
+- **Tests:** build the fake HA from the real shapes above and the MA1d fakes. Prove that no token goes
+  to the tidal CDN or any foreign host, and that the allowlist is enforced.
+
+### MA3 Android (android/**)
+
+- **New `pages/playlists/PlaylistsPage`**, inserted in the pager right after the dashboard.
+  - A grid of covers with names, with a minimum 96 dp target. Covers are downsampled RGB_565, only the
+    visible ones are kept, and image fetches stay off the main thread.
+  - A shuffle switch at the top is persisted in AppSettings (default on).
+  - It has loading, empty ("No favourite playlists in Music Assistant") and error states.
+  - It refreshes when the page is opened and every 5 min while visible.
+  - A tap calls hub play, shows a chip with the hub's line, and the tile picks the music up.
+- **Now-playing tile:**
+  - An output button (≥48 dp) opens a popup/dialog listing the MA players: name, state and a tick on
+    the current one. Picking one calls transfer. The list comes from `GET /players`.
+  - When the in-app player isn't playing but the hub reports an `active` MA player that is playing or
+    paused, the tile shows it (title, artist, art via the art proxy, play state). Its buttons use hub
+    control.
+  - Source priority: in-app Sendspin > hub MA active > local session > Spotify (paused states
+    likewise).
+- **Layout tests** at the real density (Echo Show 5 = 195 dpi, 960x480) for both avatar sides, plus a
+  1280x800 tablet. Nothing covers the avatar column; mic, gear and dots are disjoint from the grid and
+  tile.
+- **Device check:**
+  - Open the Playlists page and confirm the 7 favourites show.
+  - Tap one with shuffle on, then confirm in HA that Riko Show is playing with shuffle on.
+  - Open the output popup and confirm it lists the players. Don't transfer to the TV unless the owner
+    is told first.
+  - Screenshots go in `$TMPDIR/android/ma3/`, taken after `uiautomator dump` confirms the page.
