@@ -214,8 +214,14 @@
     <!-- A6 dashboard widgets -->
     <string name="cat_dashboard">Dashboard</string>
     <string name="cat_music">Music</string>
-    <string name="pref_music_default_title">Default music service</string>
-    <string name="pref_music_default_summary">used when she is asked for music without naming a service on this device</string>
+    <string name="pref_music_section_summary">Music Assistant player, dancing</string>
+    <!-- MA6b dance (docs/DANCE.md) -->
+    <string name="pref_dance_title">Dance to music</string>
+    <string name="pref_dance_on">on — she dances while this Show\u2019s Music Assistant player plays</string>
+    <string name="pref_dance_off">off — she never dances</string>
+    <string name="pref_dance_bpm_title">Dance tempo (BPM)</string>
+    <string name="pref_dance_bpm_fmt">%1$d BPM</string>
+    <string name="pref_dance_bpm_dialog">Fixed tempo of her dance moves, 70–160 (default 112).</string>
     <!-- MA2 Music Assistant player (docs/MUSIC_ASSISTANT.md) -->
     <string name="pref_ma_player_title">Music Assistant player</string>
     <string name="pref_ma_player_off">off — Music Assistant cannot play on this Show</string>
@@ -227,8 +233,6 @@
     <string name="pref_ma_codec_title">Stream codec</string>
     <string name="ma_codec_flac">FLAC (lossless)</string>
     <string name="ma_codec_opus">Opus (smaller)</string>
-    <string name="music_default_ma">Music Assistant (TIDAL)</string>
-    <string name="music_default_spotify">Spotify</string>
     <string name="pref_music_now_playing_summary">pause / next / volume work from the now-playing tile; play/pause/next also work through Android media keys without any grant</string>
     <!-- MEM1: idle music app eviction -->
     <string name="pref_music_close_idle_title">Close idle music apps</string>

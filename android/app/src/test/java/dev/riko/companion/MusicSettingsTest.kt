@@ -10,6 +10,7 @@ import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SwitchPreference
 import androidx.test.core.app.ActivityScenario
+import dev.riko.companion.core.AppSettings
 import dev.riko.companion.settings.SettingsActivity
 import dev.riko.companion.settings.SettingsRegistry
 import org.junit.After
@@ -28,8 +29,9 @@ import org.robolectric.annotation.Config
 /**
  * MA2 Settings > Music, launched for real on the Show's landscape screen
  * (and a phone portrait one below): the Music Assistant rows show their
- * STORED values, edits write AppSettings, the default-service picker offers
- * Music Assistant / Spotify, and nothing TIDAL-app specific is left.
+ * STORED values, edits write AppSettings, nothing TIDAL-app specific is
+ * left, MA6b removed the Spotify/default-service picker and added the dance
+ * switch + tempo rows (stored values, BPM clamped 70–160).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(qualifiers = "w960dp-h480dp-land-mdpi")
@@ -41,7 +43,8 @@ open class MusicSettingsTest {
         Riko.settings.maPlayerName = ""
         Riko.settings.maServerUrl = ""
         Riko.settings.maCodec = "flac"
-        Riko.settings.musicDefault = ""
+        Riko.settings.danceOn = true
+        Riko.settings.danceBpm = AppSettings.DEFAULT_DANCE_BPM
     }
 
     @After
@@ -90,9 +93,12 @@ open class MusicSettingsTest {
                         .contains("mDNS"),
                 )
                 assertEquals("FLAC (lossless)", f.findPreference<ListPreference>("ma_codec")!!.summary)
-                val def = f.findPreference<ListPreference>("music_default")!!
-                assertEquals("Music Assistant (TIDAL)", def.summary)
-                assertEquals(listOf("Music Assistant (TIDAL)", "Spotify"), def.entries.map { it.toString() })
+                assertNull("MA6b: no default-service picker", f.findPreference<Preference>("music_default"))
+                assertNoSpotifyChoice(f.preferenceScreen)
+                val dance = f.findPreference<SwitchPreference>("dance_on")!!
+                assertTrue(dance.isChecked)
+                assertTrue(dance.summary.toString(), dance.summary.toString().startsWith("on"))
+                assertEquals("112 BPM", f.findPreference<EditTextPreference>("dance_bpm")!!.summary)
                 assertNull("TIDAL-app status row removed", f.findPreference<Preference>("tidal_app_status"))
                 // the rows are really on screen (laid out, not just inflated)
                 assertNotNull(f.listView)
@@ -122,12 +128,34 @@ open class MusicSettingsTest {
                 on.callChangeListener(false)
                 assertFalse(Riko.settings.maPlayerOn)
                 assertTrue(on.summary.toString().startsWith("off"))
-                assertEquals("Spotify", f.findPreference<ListPreference>("music_default")!!.summary)
-                f.findPreference<ListPreference>("music_default")!!.callChangeListener("tidal")
-                assertEquals("tidal", Riko.settings.musicDefault)
-                assertEquals("Music Assistant (TIDAL)", f.findPreference<ListPreference>("music_default")!!.summary)
+                val dance = f.findPreference<SwitchPreference>("dance_on")!!
+                dance.callChangeListener(false)
+                assertFalse(Riko.settings.danceOn)
+                assertTrue(dance.summary.toString().startsWith("off"))
+                val bpm = f.findPreference<EditTextPreference>("dance_bpm")!!
+                edit(f, bpm, "128")
+                assertEquals(128, Riko.settings.danceBpm)
+                assertEquals("128 BPM", bpm.summary)
+                edit(f, bpm, "300")
+                assertEquals("clamped", 160, Riko.settings.danceBpm)
+                assertEquals("160 BPM", bpm.summary)
+                assertEquals("dialog shows the stored value", "160", bpm.text)
+                edit(f, bpm, "fast")
+                assertEquals("junk keeps the stored value", 160, Riko.settings.danceBpm)
             }
         }
+    }
+}
+
+/** No row, entry or summary on the Music screen offers Spotify playback. */
+private fun assertNoSpotifyChoice(group: androidx.preference.PreferenceGroup) {
+    for (i in 0 until group.preferenceCount) {
+        val p = group.getPreference(i)
+        if (p is androidx.preference.PreferenceGroup) assertNoSpotifyChoice(p)
+        if (p is ListPreference) {
+            assertFalse(p.key, p.entries.orEmpty().any { it.toString().contains("Spotify") })
+        }
+        assertFalse(p.key, p.title?.toString().orEmpty().contains("Spotify"))
     }
 }
 

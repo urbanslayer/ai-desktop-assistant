@@ -309,6 +309,49 @@ open class AvatarPane(
         server?.pushEvent(JSONObject().put("type", "status").put("state", stateName))
     }
 
+    // ── MA6b dance (docs/DANCE.md, docs/MUSIC_ASSISTANT.md "MA6") ──
+    // The app decides "her own MA player is playing" (music.ShowDance) and
+    // sends the page the desktop's command, `dance:state {"on","bpm"}`; the
+    // page (client/js/dance.js) does the rest: gentle while she talks or
+    // listens, yields to gestures, ~1 s fade out. The latest verdict is
+    // re-sent whenever a page comes up (first load, persona reload,
+    // renderer recreate), so a page opened mid-song starts dancing.
+
+    @Volatile
+    private var danceVerdict: dev.riko.companion.music.ShowDance.Verdict? = null
+
+    @Volatile
+    private var dancePage: JSONObject? = null
+
+    @Volatile
+    private var danceUpdatedMs = 0L
+
+    /** Main or any thread: remember + forward the dance verdict to the page. */
+    fun setDance(v: dev.riko.companion.music.ShowDance.Verdict) {
+        danceVerdict = v
+        danceUpdatedMs = System.currentTimeMillis()
+        // one line per CHANGE only (ShowDance emits on change)
+        Log.i(TAG, "[dance] verdict on=${v.on} bpm=${v.bpm} reason=${v.reason}")
+        pushDanceCommand()
+    }
+
+    private fun pushDanceCommand() {
+        val v = danceVerdict ?: return
+        server?.pushEvent(JSONObject().put("type", "command").put("cmd", v.command()))
+    }
+
+    override fun danceStateJson(): JSONObject {
+        val v = danceVerdict
+        return JSONObject()
+            .put("updated", if (danceUpdatedMs > 0) danceUpdatedMs / 1000.0 else JSONObject.NULL)
+            .put("page", dancePage ?: JSONObject.NULL)
+            .put(
+                "verdict",
+                if (v == null) JSONObject.NULL
+                else JSONObject().put("on", v.on).put("bpm", v.bpm).put("reason", v.reason),
+            )
+    }
+
     private fun pushPersonaEvent() {
         server?.pushEvent(
             JSONObject()
@@ -564,6 +607,12 @@ open class AvatarPane(
             }
             JSONObject().put("ok", true).put("changed", true)
         }
+        "dance-state" -> {
+            // the page posts its dance summary only on change (dance_report.js)
+            dancePage = body
+            danceUpdatedMs = System.currentTimeMillis()
+            JSONObject().put("ok", true)
+        }
         "snapshot" -> {
             saveSnapshot(body.optString("persona"), body.optString("png"))
             JSONObject().put("ok", true)
@@ -606,6 +655,7 @@ open class AvatarPane(
                 main.postDelayed(memSampler, MEMORY_SAMPLE_INTERVAL_MS)
                 Riko.settings.avatarStatus = ""
                 Log.i(TAG, "avatar pane live (voiceReady=$ready)")
+                pushDanceCommand() // MA6b: a fresh page learns the current verdict
             }
         }
     }

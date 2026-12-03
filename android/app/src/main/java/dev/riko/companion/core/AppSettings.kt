@@ -159,20 +159,37 @@ class AppSettings(private val store: KeyValueStore) {
             .coerceIn(MIN_DASHBOARD_REFRESH_S, 600)
         set(v) = store.putInt(KEY_DASHBOARD_REFRESH, v.coerceIn(MIN_DASHBOARD_REFRESH_S, 600))
 
-    // ── Music (T2) ──────────────────────────────────────────
+    // ── Music (T2 → MA6b) ───────────────────────────────────
     /**
-     * Settings > Music default service: "" = automatic (Music Assistant
-     * while the MA player is on — the owner's "TIDAL on the Show" — else
-     * Spotify), "tidal" (= Music Assistant, which plays the hub's TIDAL
-     * catalogue here) or "spotify" = explicit. The app sends the resolved
-     * value to the hub as registration prefs `music_default` (docs/API.md).
+     * MA6b (docs/MUSIC_ASSISTANT.md "MA6"): every play on this Show goes to
+     * its own Music Assistant player — the hub plays "on Spotify" through
+     * MA's Spotify provider — so the registration `music_default` is always
+     * Music Assistant (wire value "tidal", docs/API.md). The old Settings >
+     * Music choice is gone; [migrateMusicDefault] drops a stored "spotify"
+     * (or any) value silently.
      */
-    var musicDefault: String
-        get() = store.getString(KEY_MUSIC_DEFAULT, "")
-        set(v) = store.putString(
-            KEY_MUSIC_DEFAULT,
-            if (v == MUSIC_TIDAL || v == MUSIC_SPOTIFY) v else "",
-        )
+    val musicDefault: String
+        get() = MUSIC_TIDAL
+
+    /** MA6b: forget the retired per-device music choice (no-op when absent). */
+    fun migrateMusicDefault() {
+        if (store.getString(KEY_MUSIC_DEFAULT, "").isNotEmpty()) store.remove(KEY_MUSIC_DEFAULT)
+    }
+
+    /**
+     * MA6b dance (docs/DANCE.md, Settings > Music "Dance to music", default
+     * ON): the avatar dances while the Show's own Music Assistant player
+     * plays. Off = never.
+     */
+    var danceOn: Boolean
+        get() = store.getBoolean(KEY_DANCE_ON, true)
+        set(v) = store.putBoolean(KEY_DANCE_ON, v)
+
+    /** Fixed dance tempo (docs/DANCE.md `dance_bpm`): default 112, clamped 70–160. */
+    var danceBpm: Int
+        get() = clampBpm(store.getInt(KEY_DANCE_BPM, DEFAULT_DANCE_BPM))
+        set(v) = store.putInt(KEY_DANCE_BPM, clampBpm(v))
+
     /**
      * MEM1 (Settings > Music "Close idle music apps", default ON): Riko
      * evicts any music app whose MediaSession it has seen sitting NOT
@@ -282,6 +299,13 @@ class AppSettings(private val store: KeyValueStore) {
         const val KEY_PRESENCE_LAST_GREET = "presence_last_greeting_ms"
         const val KEY_MUSIC_DEFAULT = "music_default"
         const val KEY_MUSIC_CLOSE_IDLE = "music_close_idle"
+        const val KEY_DANCE_ON = "dance_on"
+        const val KEY_DANCE_BPM = "dance_bpm"
+        const val DEFAULT_DANCE_BPM = 112
+        const val MIN_DANCE_BPM = 70
+        const val MAX_DANCE_BPM = 160
+
+        fun clampBpm(v: Int): Int = v.coerceIn(MIN_DANCE_BPM, MAX_DANCE_BPM)
         const val KEY_KIOSK_RECOVERY = "kiosk_recovery_on"
         const val KEY_MA_PLAYER_ON = "ma_player_on"
         const val KEY_MA_PLAYER_NAME = "ma_player_name"
@@ -330,8 +354,8 @@ class AppSettings(private val store: KeyValueStore) {
         const val MODE_ALWAYS = "always"
         const val MODE_WAKE_WORD = "wake_word"
 
+        /** Wire value of registration `music_default` = Music Assistant (docs/API.md). */
         const val MUSIC_TIDAL = "tidal"
-        const val MUSIC_SPOTIFY = "spotify"
 
         const val AVATAR_LEFT = "left"
         const val AVATAR_RIGHT = "right"

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Settings > Music. MA2 (docs/MUSIC_ASSISTANT.md): the in-app Music
-     Assistant (Sendspin) player rows first, then the device's default music
-     service (registration prefs `music_default`), idle-app eviction (MEM1)
+     Assistant (Sendspin) player rows first, then the MA6b dance rows (dance
+     while that player plays + fixed tempo), idle-app eviction (MEM1)
      and the media-listener status. Every row's summary is bound from the
      stored value in MusicFragment (no static summaries hiding it). -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
@@ -36,12 +36,20 @@
         app:entryValues="@array/ma_codec_values"
         app:iconSpaceReserved="false" />
 
-    <ListPreference
-        app:key="music_default"
+    <!-- MA6b (docs/DANCE.md): she dances while THIS Show's MA player plays.
+         Every play on the Show goes to that player (MA6: no Spotify choice). -->
+    <SwitchPreference
+        app:key="dance_on"
         android:persistent="false"
-        app:title="@string/pref_music_default_title"
-        app:entries="@array/music_default_entries"
-        app:entryValues="@array/music_default_values"
+        app:title="@string/pref_dance_title"
+        app:iconSpaceReserved="false" />
+
+    <EditTextPreference
+        app:key="dance_bpm"
+        android:persistent="false"
+        app:title="@string/pref_dance_bpm_title"
+        app:dialogTitle="@string/pref_dance_bpm_title"
+        app:dialogMessage="@string/pref_dance_bpm_dialog"
         app:iconSpaceReserved="false" />
 
     <!-- MEM1: evict music apps seen idle (not playing) for 10 min while
