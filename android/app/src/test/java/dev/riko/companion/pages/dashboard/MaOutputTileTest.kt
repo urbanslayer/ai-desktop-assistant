@@ -144,8 +144,15 @@ class MaOutputTileTest {
     }
 
     private fun advance(ms: Long) {
-        // One bounded virtual-time idle (see PlaylistsLayoutTest.advance).
-        shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS)
+        // Fetches hop to real Dispatchers.IO threads: a single virtual-time
+        // idle returns before they post back (green alone, red under full-suite
+        // load). Pump in small steps with real sleeps, as DashboardPageTest does;
+        // one activity per test, so no pager-attach livelock here.
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) {
+            shadowOf(Looper.getMainLooper()).idleFor(20, TimeUnit.MILLISECONDS)
+            Thread.sleep(5)
+        }
     }
 
     private fun all(v: View, out: MutableList<View> = mutableListOf()): MutableList<View> {

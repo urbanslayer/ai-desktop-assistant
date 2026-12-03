@@ -12,6 +12,7 @@ import dev.riko.companion.hub.MaPlaylist
 import dev.riko.companion.hub.MaResult
 import dev.riko.companion.pages.playlists.PlaylistsFetcher
 import dev.riko.companion.pages.playlists.PlaylistsPage
+import kotlinx.coroutines.Dispatchers
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -47,11 +48,15 @@ abstract class PlaylistsLayoutTestBase {
     @Before
     fun fake() {
         savedFactory = PlaylistsPage.fetcherFactory
+        // Fake I/O inline on the pumped looper: a real Dispatchers.IO hop can
+        // lose the race against the virtual clock under full-suite load.
+        PlaylistsPage.ioDispatcher = Dispatchers.Unconfined
     }
 
     @After
     fun restore() {
         savedFactory?.let { PlaylistsPage.fetcherFactory = it }
+        PlaylistsPage.ioDispatcher = Dispatchers.IO
     }
 
     private fun own(v: View): Rect {

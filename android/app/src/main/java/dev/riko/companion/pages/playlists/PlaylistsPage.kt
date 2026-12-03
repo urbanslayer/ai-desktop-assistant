@@ -30,6 +30,7 @@ import dev.riko.companion.pages.PageHost
 import dev.riko.companion.pages.PageRegistry
 import dev.riko.companion.pages.dashboard.decodeSampled
 import dev.riko.companion.pages.dashboard.dp
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -188,6 +189,14 @@ class PlaylistsPage internal constructor(
         @JvmStatic
         internal var fetcherFactory: (Context) -> PlaylistsFetcher = { HubPlaylistsFetcher() }
 
+        /**
+         * Test seam: where hub/cover I/O runs. Always [Dispatchers.IO] in the
+         * app; layout tests use an inline dispatcher so a real IO thread can't
+         * lose the race against Robolectric's virtual clock under suite load.
+         */
+        @JvmStatic
+        internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+
         fun create(host: PageHost, parent: ViewGroup): View {
             val ctx = parent.context
             val binding = PagePlaylistsBinding.inflate(LayoutInflater.from(ctx), parent, false)
@@ -233,7 +242,7 @@ class PlaylistsPage internal constructor(
         fetching = true
         lastFetchMs = SystemClock.elapsedRealtime()
         if (items.isEmpty() && errorText == null) renderMessage()
-        val r = withContext(Dispatchers.IO) { runCatching { fetcher.playlists() } }
+        val r = withContext(ioDispatcher) { runCatching { fetcher.playlists() } }
         fetching = false
         r.onSuccess { list ->
             errorText = null
@@ -338,7 +347,7 @@ class PlaylistsPage internal constructor(
         renderStatus()
         val shuffle = binding.playlistsShuffle.isChecked
         scope.launch {
-            val r = withContext(Dispatchers.IO) { runCatching { fetcher.play(p, shuffle) } }
+            val r = withContext(ioDispatcher) { runCatching { fetcher.play(p, shuffle) } }
             playingId = null
             r.onSuccess { res ->
                 val line = res.line.ifBlank { p.name }
@@ -451,7 +460,7 @@ class PlaylistsPage internal constructor(
             if (!p.hasImage) return
             val px = (cellPx - 2 * ctx.dp(4)).coerceAtLeast(ctx.dp(96))
             holder.job = scope.launch {
-                val r = withContext(Dispatchers.IO) { runCatching { fetcher.cover(p, px) } }
+                val r = withContext(ioDispatcher) { runCatching { fetcher.cover(p, px) } }
                 val bmp = r.getOrNull()
                 if (holder.boundId != p.id || holder.job == null) {
                     bmp?.recycle() // rebound/recycled meanwhile

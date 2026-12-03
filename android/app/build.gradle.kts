@@ -130,8 +130,8 @@ configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.all {
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     // MA3: five PlaylistsLayout density sandboxes + the other Robolectric
     // classes blow the default 512 MB test heap (OutOfMemoryError kills the
-    // whole executor). Bigger heap + periodic forks keep every sandbox set
-    // well under it.
+    // whole executor). Heap alone still OOMs late in the run (measured:
+    // ViewerServerTest); bigger heap + a fresh JVM every 8 classes is green.
     maxHeapSize = "1536m"
     setForkEvery(8L)
     listOf(
