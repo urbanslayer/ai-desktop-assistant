@@ -1,6 +1,30 @@
 
 ## Round DB1: the full-width info strip (owner request 2026-12-03)
 
+**Status:** implemented 2026-12-03 on branch `db1` (hub + Android; not deployed). Hub: strip
+settings `GET/PUT /api/dashboard/strip` + web Settings card "Dashboard strip", `GET
+/api/dashboard/headlines`, `GET /api/dashboard/lyrics`, MA players `position_s` /
+`position_updated_at` / `duration_s` (docs/API.md "Dashboard info strip"). Android: the strip
+replaced the Timers tile (saved `timers=N` layouts read as `strip=N`; Settings row "Info strip").
+Device check on the Show with the OLD hub (routes 404 → "No timers", logged once, retried every
+5 min): crash-free; debug A/B (DebugStripReceiver, fake headlines vs empty) fps 15 both, PSS
+within ±3 MB, app RenderThread 6 → 18 % and main 12 → 16 % of one core while the ticker runs.
+Lyrics and live headlines still need the hub deploy and a device re-check.
+
+**Implementation notes (deviations, reviewer please confirm):**
+- The marquee is ONE TextView moved by ONE ValueAnimator, but stepped at 30 steps/s through a
+  draw-time canvas offset instead of `translationX`. On the device, `setTranslationX` notifies
+  accessibility on every change, so `uiautomator dump` never reached idle ("could not get idle
+  state"), which broke the dump-before-screencap rule. Per-vsync translationX also cost the
+  RenderThread ~20 % of a core, against ~12 % at 30 steps/s. Neither version ever lays out.
+- The strip row has a fixed height (76 dp); chips have a fixed width per timer set, and lyric
+  lines are fixed-size single lines. A Robolectric test counts global layouts while the strip
+  animates and swaps lyrics (≤ 1, with a live-counter sanity check).
+- The Show had no timer stop before DB1, so a chip tap calls the hub's existing `DELETE
+  /api/timers/{id}` (pending or ringing).
+- In-app lyrics query without a duration (lrclib `/api/get` takes it as optional). Spotify/local
+  sessions carry no position, so they fall through to headlines.
+
 Owner: "change the timers widget, since it doesnt even fit the screen properly, so have it run across
 both the time/date and the now playing widget and put lyrics in it if something is playing, something
 set from the hub - a scrolling ticker of headlines etc from specific configured websites or something

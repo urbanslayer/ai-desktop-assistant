@@ -360,7 +360,7 @@ internal class InfoStrip(
      * The ticker's one line, drawn shifted by [offsetX] (an invalidate, never
      * a layout and never an accessibility event).
      */
-    internal class TickerText(context: Context) : TextView(context) {
+    internal class TickerText(context: Context) : androidx.appcompat.widget.AppCompatTextView(context) {
         var offsetX = 0f
             set(v) {
                 if (v != field) {
