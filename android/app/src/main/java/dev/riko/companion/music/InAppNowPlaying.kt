@@ -2,6 +2,7 @@ package dev.riko.companion.music
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -18,8 +19,19 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Memory (1 GB Show, ~77 MB heap): only the CURRENT artwork is held, decoded
  * by [decodeArtwork] straight to a tile-sized RGB_565 bitmap. The server's
  * raw image bytes are never stored here or anywhere else.
+ *
+ * MA2d: the cover's lifetime follows the TRACK, not the stream. Music
+ * Assistant pauses with a player-only `stream/end` and resumes with a new
+ * player `stream/start` WITHOUT re-sending the image (captured on the Show),
+ * so stream boundaries, pause/resume, an artwork-cleared message and brief
+ * reconnects keep the bitmap. It is replaced when new art arrives and
+ * dropped only when the track identity (title/artist/album) changes and no
+ * new art came within [ART_GRACE_MS] of that change, when the server stops
+ * with no track, or on [clear] (player stopped/disabled).
+ *
+ * [now] is a monotonic millisecond clock (injectable for tests).
  */
-class InAppNowPlaying {
+class InAppNowPlaying(private val now: () -> Long = { SystemClock.elapsedRealtime() }) {
 
     data class Snapshot(
         /** A server connection is up (the player is a live source at all). */
@@ -39,6 +51,13 @@ class InAppNowPlaying {
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
+    /**
+     * When the current [Snapshot.art] arrived; [Long.MIN_VALUE] after an
+     * artwork-cleared message, so the kept bitmap never survives the next
+     * track change. Main thread only, like every writer.
+     */
+    private var artAt: Long = Long.MIN_VALUE
+
     /** [listener] runs on the main thread after every change. */
     fun addListener(listener: () -> Unit) {
         listeners += listener
@@ -54,20 +73,67 @@ class InAppNowPlaying {
         update(if (connected) snapshot.copy(connected = true) else Snapshot())
     }
 
+    /**
+     * The connection ended (it may come back in a moment): the source is
+     * offline and not playing, but the track and its cover are kept, so a
+     * reconnect within the same track shows them again at once.
+     */
+    fun setDisconnected() {
+        update(snapshot.copy(connected = false, playing = false))
+    }
+
+    /**
+     * Metadata from the server. A different track identity drops the
+     * current cover unless it arrived within [ART_GRACE_MS] (the server may
+     * send the new track's image just before its metadata). An all-blank
+     * track (queue cleared, metadata role gone) always drops it.
+     */
     fun setTrack(title: String, artist: String, album: String) {
-        update(snapshot.copy(title = title, artist = artist, album = album))
+        val cur = snapshot
+        val changed = cur.title != title || cur.artist != artist || cur.album != album
+        var art = cur.art
+        if (changed && art != null) {
+            val blank = title.isEmpty() && artist.isEmpty() && album.isEmpty()
+            val fresh = artAt != Long.MIN_VALUE && now() - artAt <= ART_GRACE_MS
+            if (blank || !fresh) art = null
+        }
+        update(cur.copy(title = title, artist = artist, album = album, art = art))
     }
 
     fun setPlaying(playing: Boolean) {
         update(snapshot.copy(playing = playing))
     }
 
+    /**
+     * The server's playback state went to `stopped`: with no track left the
+     * cover goes too; a stop that still names a track keeps it (the next
+     * metadata decides).
+     */
+    fun setStopped() {
+        val cur = snapshot
+        val blank = cur.title.isEmpty() && cur.artist.isEmpty() && cur.album.isEmpty()
+        update(cur.copy(playing = false, art = if (blank) null else cur.art))
+    }
+
+    /** New artwork for the current (or just-starting) track; null = undecodable, ignored. */
     fun setArt(art: Bitmap?) {
+        if (art == null) return
+        artAt = now()
         update(snapshot.copy(art = art))
+    }
+
+    /**
+     * The server cleared the artwork (artwork stream ended or an empty
+     * image). MA2d: the cover stays while the track is the same; it is only
+     * marked stale, so the next track change drops it unless new art comes.
+     */
+    fun artworkCleared() {
+        artAt = Long.MIN_VALUE
     }
 
     /** Disconnect / player stopped: forget everything, art included. */
     fun clear() {
+        artAt = Long.MIN_VALUE
         update(Snapshot())
     }
 
@@ -88,6 +154,13 @@ class InAppNowPlaying {
          * decoding stops at the first power-of-two sample at or above this.
          */
         const val ART_MAX_PX = 160
+
+        /**
+         * MA2d: how recent the cover must be to survive a track-identity
+         * change (art and metadata for a new track are scheduled to the same
+         * play moment, so they land within a few hundred ms of each other).
+         */
+        const val ART_GRACE_MS = 5_000L
 
         /**
          * Server artwork bytes → a small RGB_565 bitmap, or null when the

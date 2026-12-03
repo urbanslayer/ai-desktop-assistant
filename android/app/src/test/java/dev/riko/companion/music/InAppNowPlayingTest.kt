@@ -100,19 +100,21 @@ class InAppNowPlayingTest {
         assertSame(art, store.snapshot.art)
         assertTrue(store.snapshot.playing)
 
-        store.setArt(null) // onArtworkCleared / stream end
-        assertNull(store.snapshot.art)
+        store.artworkCleared() // MA2d: same track keeps its cover
+        store.setArt(null) // undecodable image: ignored
+        assertSame(art, store.snapshot.art)
         assertEquals("Lion", store.snapshot.title)
 
         store.clear() // disconnect
         assertFalse(store.snapshot.connected)
         assertEquals("", store.snapshot.title)
         assertFalse(store.snapshot.playing)
-        assertEquals(6, calls)
+        assertNull(store.snapshot.art)
+        assertEquals(5, calls)
 
         store.removeListener(l)
         store.setConnected(true)
-        assertEquals(6, calls)
+        assertEquals(5, calls)
     }
 
     @Test
