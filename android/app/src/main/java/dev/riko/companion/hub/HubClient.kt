@@ -449,7 +449,103 @@ class HubClient(
      */
     fun fetchBytes(pathOrUrl: String): ByteArray = fetchAudio(pathOrUrl)
 
+    // ── MA3 Music Assistant routes (docs/MUSIC_ASSISTANT.md "MA3 hub") ──
+
+    /** play/transfer wait for the hub to confirm the player state (~2 s
+     *  settle hub-side), so they get a longer read than regular calls. */
+    private val maClient by lazy {
+        base.newBuilder().readTimeout(30, TimeUnit.SECONDS).build()
+    }
+
+    /** GET /api/music-assistant/playlists?favorite=1 → the owner's favourites. */
+    fun maPlaylists(favorite: Boolean = true): List<MaPlaylist> {
+        val o = getJson(callClient, "/api/music-assistant/playlists" + if (favorite) "?favorite=1" else "")
+        val arr = o.optJSONArray("playlists") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.let(MaPlaylist::from)?.takeIf { it.id.isNotBlank() }
+        }
+    }
+
+    /**
+     * POST /api/music-assistant/play {playlist_id, shuffle, client_id}: plays
+     * on THIS client's remembered MA player (the Show's own), shuffle set
+     * before play and verified by the hub.
+     */
+    fun maPlay(playlistId: String, shuffle: Boolean, clientId: String): MaResult {
+        val body = JSONObject().put("playlist_id", playlistId).put("shuffle", shuffle)
+        if (clientId.isNotBlank()) body.put("client_id", clientId)
+        return MaResult.from(postJson(maClient, "/api/music-assistant/play", body))
+    }
+
+    /** GET /api/music-assistant/players?client_id= — `active` is per client. */
+    fun maPlayers(clientId: String): MaPlayers {
+        val q = if (clientId.isBlank()) "" else "?client_id=${pathSegment(clientId)}"
+        return MaPlayers.from(getJson(callClient, "/api/music-assistant/players$q"))
+    }
+
+    /** POST /api/music-assistant/transfer {to_entity_id, from_entity_id?, client_id}. */
+    fun maTransfer(toEntityId: String, fromEntityId: String?, clientId: String): MaResult {
+        val body = JSONObject().put("to_entity_id", toEntityId)
+        if (!fromEntityId.isNullOrBlank()) body.put("from_entity_id", fromEntityId)
+        if (clientId.isNotBlank()) body.put("client_id", clientId)
+        return MaResult.from(postJson(maClient, "/api/music-assistant/transfer", body))
+    }
+
+    /** POST /api/music-assistant/control {entity_id, action, value?} (MA players only). */
+    fun maControl(entityId: String, action: String, value: Any? = null, clientId: String = ""): MaResult {
+        val body = JSONObject().put("entity_id", entityId).put("action", action)
+        if (value != null) body.put("value", value)
+        if (clientId.isNotBlank()) body.put("client_id", clientId)
+        return MaResult.from(postJson(maClient, "/api/music-assistant/control", body))
+    }
+
+    /**
+     * GET a HUB-RELATIVE image path (playlist cover / player art proxy) with
+     * the key, reading at most [maxBytes] (the hub caps its proxies at 2 MB;
+     * anything bigger is refused here instead of buffered). Absolute URLs are
+     * refused: the hub key never leaves for another host.
+     */
+    fun fetchImage(path: String, maxBytes: Int = MAX_IMAGE_BYTES): ByteArray {
+        if (!path.startsWith("/") || path.startsWith("//")) {
+            throw HubException(HubErrorKind.BAD_RESPONSE, message = "image path must be hub-relative")
+        }
+        val request = Request.Builder().url(url(path)).get().authorize().build()
+        execute(callClient, request).use { resp ->
+            val body = resp.body ?: return ByteArray(0)
+            val type = body.contentType()
+            if (type != null && type.type != "image") {
+                throw HubException(HubErrorKind.BAD_RESPONSE, message = "not an image ($type)")
+            }
+            val declared = body.contentLength()
+            if (declared > maxBytes) {
+                throw HubException(HubErrorKind.BAD_RESPONSE, message = "image too large ($declared bytes)")
+            }
+            return try {
+                body.byteStream().use { input ->
+                    val out = java.io.ByteArrayOutputStream(if (declared in 1..maxBytes) declared.toInt() else 16_384)
+                    val buf = ByteArray(16_384)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw HubException(HubErrorKind.BAD_RESPONSE, message = "image too large")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            } catch (e: IOException) {
+                throw classifyIo(e)
+            }
+        }
+    }
+
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        /** Same cap as the hub's MA3 image proxies. */
+        const val MAX_IMAGE_BYTES = 2 * 1024 * 1024
     }
 }

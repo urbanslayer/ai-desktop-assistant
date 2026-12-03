@@ -14,9 +14,17 @@
          content column (pager + dots row + floating mic). A4: no static
          negative margin here. KioskActivity grows the PANE only
          (applyPaneReach) down to just above the bottom strip; the content
-         column keeps its bounds so pages never slide under anything. -->
+         column keeps its bounds so pages never slide under anything.
+         baselineAligned=false is load-bearing (MA3 pager fix): with the
+         default (true) a horizontal LinearLayout measures its 0dp-weighted
+         child (the content column) UNSPECIFIED x UNSPECIFIED first, so the
+         ViewPager2's RecyclerView auto-measures and lays out EVERY page at
+         wrap size inside each window measure; on the Playlists page that
+         re-bound grid cells every pass (a ~10 Hz relayout loop) and the
+         re-anchoring mid-settle made quick swipes skip a page. -->
     <LinearLayout
         android:id="@+id/contentRow"
+        android:baselineAligned="false"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"

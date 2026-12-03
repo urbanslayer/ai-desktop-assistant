@@ -37,7 +37,7 @@ import kotlin.math.min
 class DashboardPage internal constructor(
     val binding: PageDashboardBinding,
     val pageNumber: Int,
-    host: PageHost,
+    private val host: PageHost,
     val fetcher: DashboardFetcher,
     val visibility: () -> Boolean,
     val pollMs: () -> Long,
@@ -86,6 +86,18 @@ class DashboardPage internal constructor(
     private var lastNowFail: Throwable? = null
     private var inAppUnwatch: (() -> Unit)? = null
 
+    /** MA3: the last players answer (null = none/older hub) and the MA
+     *  layer picked from it; failures are logged once per distinct error. */
+    internal var lastMaPlayers: dev.riko.companion.hub.MaPlayers? = null
+        private set
+    private var lastMa: MaNow? = null
+    private var lastMaLogged = ""
+    private var lastArtLogged = ""
+
+    /** MA3: the open output picker (tests drive it). */
+    internal var outputPicker: OutputPicker? = null
+        private set
+
     private val needsTimers get() = TileLayout.TIMERS in tiles
     private val needsNow get() = TileLayout.NOW_PLAYING in tiles
     private val needsHa get() = TileLayout.HA in tiles
@@ -100,6 +112,7 @@ class DashboardPage internal constructor(
             }
 
             override fun onViewDetachedFromWindow(v: android.view.View) {
+                outputPicker?.dismiss()
                 inAppUnwatch?.invoke()
                 inAppUnwatch = null
                 loopScope?.cancel()
@@ -115,6 +128,7 @@ class DashboardPage internal constructor(
     }
 
     fun stop() {
+        outputPicker?.dismiss()
         inAppUnwatch?.invoke()
         inAppUnwatch = null
         loopScope?.cancel()
@@ -199,7 +213,7 @@ class DashboardPage internal constructor(
         TileLayout.CLOCK -> ClockTile(ctx, if (paired) 40f else 52f)
             .also { clockTile = it }.root
 
-        TileLayout.NOW_PLAYING -> NowPlayingTile(ctx) { button -> onNowButton(button) }
+        TileLayout.NOW_PLAYING -> NowPlayingTile(ctx, { button -> onNowButton(button) }, { openOutputPicker() })
             .also { nowTile = it }.root
 
         TileLayout.TIMERS -> TimersTile(ctx).also { timersTile = it }.root
@@ -241,9 +255,25 @@ class DashboardPage internal constructor(
         } else {
             null
         }
+        // MA3: the hub's Music Assistant players (the tile's MA layer). Its
+        // own failure never blanks the tile; it is logged once per error.
+        val m = if (needsNow) withContext(Dispatchers.IO) { runCatching { fetcher.maPlayers() } } else null
         val h = if (needsHa) runCatching { withContext(Dispatchers.IO) { fetcher.haTiles() } } else null
         t?.onSuccess { timersData = it; timersError = null }
             ?.onFailure { timersError = shortError(it) }
+        m?.onSuccess { players ->
+            lastMaPlayers = players
+            lastMa = maNowOf(players, fetcher.maOwnName())
+            lastMaLogged = ""
+        }?.onFailure { e ->
+            lastMaPlayers = null
+            lastMa = null
+            val sig = "${e.javaClass.simpleName}: ${e.message}"
+            if (sig != lastMaLogged) {
+                lastMaLogged = sig
+                android.util.Log.w("Riko.music", "music assistant players failed: $sig")
+            }
+        }
         if (n != null) {
             val (local, hub) = n
             lastLocal = local.getOrNull()
@@ -261,9 +291,9 @@ class DashboardPage internal constructor(
      * the in-app player owns the tile.
      */
     private fun recomputeNow() {
-        val choice = chooseNowPlaying(lastLocal, lastHub, fetcher.inAppMedia())
+        val choice = chooseNowPlaying(lastLocal, lastHub, fetcher.inAppMedia(), lastMa)
         val fail = lastNowFail
-        if (fail != null && choice.source != NowSource.SENDSPIN) {
+        if (fail != null && choice.source != NowSource.SENDSPIN && choice.source != NowSource.MA) {
             nowError = shortError(fail)
         } else {
             nowData = choice
@@ -364,11 +394,20 @@ class DashboardPage internal constructor(
         }
         artFetching = url
         scope.launch {
-            val bmp = withContext(Dispatchers.IO) {
+            val ma = url.startsWith("/api/music-assistant/")
+            val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    fetcher.fetchPicture(url)?.let { decodeSampled(it, ctx.dp(112)) }
-                }.getOrNull()
+                    fetcher.fetchPicture(url)?.let { decodeSampled(it, ctx.dp(112), rgb565 = ma) }
+                }
             }
+            res.exceptionOrNull()?.let { e ->
+                val sig = "${e.javaClass.simpleName}: ${e.message}"
+                if (sig != lastArtLogged) { // once per distinct failure
+                    lastArtLogged = sig
+                    android.util.Log.w("Riko.music", "now-playing art failed: $sig")
+                }
+            }
+            val bmp = res.getOrNull()
             if (artFetching == url) {
                 artFetching = ""
                 tile.lastArtUrl = url
@@ -464,16 +503,85 @@ class DashboardPage internal constructor(
         val data = nowData ?: return
         scope.launch {
             val r = withContext(Dispatchers.IO) {
-                runCatching { fetcher.controlNowPlaying(button, data.source, data.playing) }
+                runCatching {
+                    if (data.controlsMa) {
+                        // MA3: music moved to another MA player → hub control.
+                        val action = maActionFor(button, data.playing) ?: return@runCatching
+                        fetcher.maControl(data.entityId, action)
+                    } else {
+                        fetcher.controlNowPlaying(button, data.source, data.playing)
+                    }
+                    Unit
+                }
+            }
+            r.exceptionOrNull()?.let { e ->
+                android.util.Log.w("Riko.music", "tile $button (${data.source}) failed: ${e.javaClass.simpleName}: ${e.message}")
             }
             r.onFailure { nowError = shortError(it) }
             // In-app: no optimistic flip — the server's own state update
             // reaches the tile through watchInApp within a moment (truthful).
-            if (r.isSuccess && button == "play_pause" && !data.controlsInApp) {
+            if (r.isSuccess && button == "play_pause" && !data.controlsInApp && !data.controlsMa) {
                 nowData = data.copy(playing = !data.playing) // optimistic until the next poll
             }
             lastFetchMs = 0L // pull the truth on the next tick
             renderNow()
+        }
+    }
+
+    // ── MA3 output picker ──────────────────────────────────
+
+    /** The MA entity playing what the tile shows (tick + transfer source). */
+    private fun currentMaEntity(players: dev.riko.companion.hub.MaPlayers?): String {
+        val data = nowData
+        return when {
+            data?.source == NowSource.MA -> data.entityId
+            data?.source == NowSource.SENDSPIN ->
+                players?.players?.firstOrNull { samePlayerName(it.name, fetcher.maOwnName()) }?.entityId.orEmpty()
+            else -> players?.active.orEmpty()
+        }
+    }
+
+    private fun openOutputPicker() {
+        val tile = nowTile ?: return
+        val picker = outputPicker ?: OutputPicker(tile.root, binding.root) { onOutputPicked(it) }
+            .also { outputPicker = it }
+        picker.showMessage(ctx.getString(R.string.output_loading))
+        picker.show()
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { fetcher.maPlayers() } }
+            if (!picker.isShowing) return@launch
+            r.onSuccess { players ->
+                if (players == null) {
+                    picker.showMessage(ctx.getString(R.string.output_hub_old))
+                } else {
+                    lastMaPlayers = players
+                    picker.showPlayers(players.players, currentMaEntity(players))
+                }
+            }.onFailure { e ->
+                android.util.Log.w("Riko.music", "output picker players failed: ${e.javaClass.simpleName}: ${e.message}")
+                val why = if (e is HubException) e.chipText() else ctx.getString(R.string.frame_error)
+                picker.showMessage(ctx.getString(R.string.output_error, why))
+            }
+        }
+    }
+
+    private fun onOutputPicked(target: dev.riko.companion.hub.MaPlayer) {
+        val from = currentMaEntity(lastMaPlayers)
+        outputPicker?.dismiss()
+        if (target.entityId == from) return // already playing there
+        host.showChip(ctx.getString(R.string.output_moving, target.name))
+        scope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching { fetcher.maTransfer(target.entityId, from.ifBlank { null }) }
+            }
+            r.onSuccess { res ->
+                if (!res.ok) android.util.Log.w("Riko.music", "transfer to ${target.entityId} not confirmed: ${res.line}")
+                host.showChip(res.line.ifBlank { ctx.getString(R.string.output_on, target.name) })
+            }.onFailure { e ->
+                android.util.Log.w("Riko.music", "transfer to ${target.entityId} failed: ${e.javaClass.simpleName}: ${e.message}")
+                host.showChip(if (e is HubException) e.chipText() else ctx.getString(R.string.frame_error))
+            }
+            lastFetchMs = 0L // the tile follows the music on the next tick
         }
     }
 

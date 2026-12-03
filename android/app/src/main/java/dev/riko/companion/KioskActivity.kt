@@ -262,19 +262,26 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     // ── pager + pages ───────────────────────────────────────
 
+    /** One page-change callback for the activity's lifetime: setupPager()
+     *  runs again on every page-list rebuild, and ViewPager2 keeps
+     *  callbacks across adapter swaps (re-registering stacked duplicates). */
+    private val pageChange = object : ViewPager2.OnPageChangeCallback() {
+        override fun onPageSelected(position: Int) {
+            updateDots(position)
+            val id = pagerPages.getOrNull(position)?.id
+            framePageCurrent = id == "frame"
+            updateFrameVisibility()
+            // A6: the dashboard page id drives which page may poll.
+            dashboardPageCurrent = id?.removePrefix("dashboard")?.toIntOrNull() ?: -1
+            currentPageId = id.orEmpty() // MA3: generic page gate
+        }
+    }
+
     private fun setupPager() {
         pagerPages = PageRegistry.pages
         binding.pager.adapter = PageAdapter()
-        binding.pager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-            override fun onPageSelected(position: Int) {
-                updateDots(position)
-                val id = pagerPages.getOrNull(position)?.id
-                framePageCurrent = id == "frame"
-                updateFrameVisibility()
-                // A6: the dashboard page id drives which page may poll.
-                dashboardPageCurrent = id?.removePrefix("dashboard")?.toIntOrNull() ?: -1
-            }
-        })
+        binding.pager.unregisterOnPageChangeCallback(pageChange)
+        binding.pager.registerOnPageChangeCallback(pageChange)
         updateDots(0)
     }
 
@@ -302,6 +309,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     /** A6: which dashboard page (1-based) is currently selected, -1 = none. */
     private var dashboardPageCurrent = -1
+
+    /** MA3: the selected page's id (pageVisible). */
+    private var currentPageId = ""
 
     /** The frame page decodes only when visible: current page AND started. */
     private fun updateFrameVisibility() {
@@ -1015,6 +1025,22 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     override fun dashboardVisible(page: Int): Boolean =
         dashboardPageCurrent == page && lifecycle.currentState
             .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+
+    /** MA3: the same rule for any page by id (Playlists). */
+    override fun pageVisible(id: String): Boolean =
+        (pagerPages.getOrNull(binding.pager.currentItem)?.id ?: currentPageId) == id &&
+            lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+
+    override fun showChip(text: String) = onChip(text)
+
+    /** MA3: mic + gear in window coordinates (visible ones only). */
+    override fun floatingChromeRects(): List<android.graphics.Rect> =
+        listOf(binding.micBtn, binding.gearBtn)
+            .filter { it.visibility == View.VISIBLE && it.width > 0 && it.height > 0 }
+            .map { v ->
+                val loc = IntArray(2).also { v.getLocationInWindow(it) }
+                android.graphics.Rect(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+            }
 
     // ── KioskSession.Ui (already on the main thread) ────────
 

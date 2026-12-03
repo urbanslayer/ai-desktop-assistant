@@ -122,9 +122,12 @@ fun timerLabel(t: Timer): String =
  * Where the tile's content (and its transport buttons) come from:
  * SENDSPIN = the in-app Music Assistant player (MA2c, controller role),
  * LOCAL = another app's media session on the Show (MediaWatch),
- * HUB = the hub's Spotify snapshot (POST /api/spotify/control).
+ * HUB = the hub's Spotify snapshot (POST /api/spotify/control),
+ * MA = (MA3) a Music Assistant player the hub reports as this client's
+ * `active` one — typically after the queue moved to another player (TV,
+ * PC); its buttons go through POST /api/music-assistant/control.
  */
-enum class NowSource { SENDSPIN, LOCAL, HUB, NONE }
+enum class NowSource { SENDSPIN, MA, LOCAL, HUB, NONE }
 
 /**
  * One layer of docs/ANDROID.md "Music on the Show": layer 2 is whatever
@@ -150,6 +153,54 @@ data class InAppMedia(
     val connected: Boolean = true,
 )
 
+/**
+ * MA3: the hub's `active` Music Assistant player for this client (from
+ * GET /api/music-assistant/players), minus everything the tile doesn't use.
+ * [own] = it is this Show's in-app player (matched by name), whose richer
+ * in-app snapshot then wins.
+ */
+data class MaNow(
+    val entityId: String,
+    val name: String,
+    val state: String,
+    val title: String,
+    val artist: String = "",
+    val album: String = "",
+    val hasArt: Boolean = false,
+    val own: Boolean = false,
+) {
+    val playing: Boolean get() = state == "playing"
+    val paused: Boolean get() = state == "paused"
+}
+
+/** Case/space-insensitive player-name match (the hub's MA1 rule). */
+fun samePlayerName(a: String, b: String): Boolean {
+    fun norm(s: String) = s.lowercase().filter { !it.isWhitespace() }
+    return a.isNotBlank() && norm(a) == norm(b)
+}
+
+/**
+ * MA3: the tile's MA layer from the players answer: the `active` player
+ * while it is playing or paused (with a title), else null. [ownName] is
+ * this Show's MA player name (Settings > Music).
+ */
+fun maNowOf(players: dev.riko.companion.hub.MaPlayers?, ownName: String): MaNow? {
+    if (players == null || players.active.isBlank()) return null
+    val p = players.byId(players.active) ?: return null
+    if (!(p.playing || p.paused)) return null
+    if (p.title.isBlank() && !p.playing) return null
+    return MaNow(
+        entityId = p.entityId,
+        name = p.name,
+        state = p.state,
+        title = p.title,
+        artist = p.artist,
+        album = p.album,
+        hasArt = p.hasArt,
+        own = samePlayerName(p.name, ownName),
+    )
+}
+
 /** What the tile renders, plus where its control buttons go. */
 data class NowPlaying(
     val source: NowSource,
@@ -162,27 +213,60 @@ data class NowPlaying(
     val idleDevice: String = "",
     /** SENDSPIN: the album, when the server sent one (small line). */
     val album: String = "",
+    /** MA: the Music Assistant player entity the buttons control. */
+    val entityId: String = "",
+    /** MA: that player's name, shown small ("on Living room TV"). */
+    val playerName: String = "",
 ) {
+    val controlsMa: Boolean get() = source == NowSource.MA
     val controlsLocal: Boolean get() = source == NowSource.LOCAL
     val controlsHub: Boolean get() = source == NowSource.HUB
     val controlsInApp: Boolean get() = source == NowSource.SENDSPIN
 }
 
 /**
- * Source preference (docs/ANDROID.md "Music on the Show" + MA2c in
+ * Source preference (docs/ANDROID.md "Music on the Show" + MA2c/MA3 in
  * docs/MUSIC_ASSISTANT.md). Anything PLAYING beats anything paused, and
  * within each band the source nearest the Show wins:
  *
- *   in-app Sendspin playing > local session playing > hub Spotify playing
- *   > in-app paused (with a title) > local paused > hub paused > empty.
+ *   in-app Sendspin playing > hub MA active playing > local session playing
+ *   > hub Spotify playing > MA active paused (another player) > in-app
+ *   paused (with a title) > MA active paused (own) > local paused > hub
+ *   paused > empty.
+ *
+ * MA3: after the queue moved to another player, the in-app player may
+ * still hold the old title, paused — so a paused OTHER active MA player
+ * beats in-app paused (the contract's "in-app isn't playing but the hub
+ * reports an active MA player that is playing or paused → show it"). When
+ * the active MA player IS this Show's own and the in-app player is
+ * connected, the in-app snapshot (bitmap art, controller role) wins.
  *
  * A paused source still owns its controls (so play resumes the right
  * player). The in-app player counts only while connected; paused needs a
  * title (an empty connected player is "nothing playing"). An empty hub
  * snapshot is "nothing playing", never a fabricated title.
  */
-fun chooseNowPlaying(local: LocalMedia?, hub: SpotifyNow?, inApp: InAppMedia? = null): NowPlaying {
+fun chooseNowPlaying(
+    local: LocalMedia?,
+    hub: SpotifyNow?,
+    inApp: InAppMedia? = null,
+    ma: MaNow? = null,
+): NowPlaying {
     val app = inApp?.takeIf { it.connected }
+    // The in-app player already shows its own MA player.
+    val maUse = ma?.takeIf { !(it.own && app != null) }
+    fun maNow(m: MaNow) = NowPlaying(
+        NowSource.MA, m.title, m.artist, m.playing,
+        artUrl = if (m.hasArt) {
+            dev.riko.companion.hub.MaPlayer(m.entityId, m.name, m.state)
+                .artPath(artVersion(m.title, m.artist))
+        } else {
+            ""
+        },
+        album = m.album,
+        entityId = m.entityId,
+        playerName = m.name,
+    )
     val localKnown = local != null && (local.title.isNotBlank() || local.playing)
     val hubKnown = hub != null && hub.track.isNotBlank()
     val appIdle = app != null && !app.playing && app.title.isNotBlank()
@@ -191,12 +275,15 @@ fun chooseNowPlaying(local: LocalMedia?, hub: SpotifyNow?, inApp: InAppMedia? = 
     return when {
         app != null && app.playing ->
             NowPlaying(NowSource.SENDSPIN, app.title, app.artist, true, album = app.album)
+        maUse != null && maUse.playing -> maNow(maUse)
         local != null && local.playing && localKnown ->
             NowPlaying(NowSource.LOCAL, local.title, local.artist, true)
         hub != null && hub.playing && hubKnown ->
             NowPlaying(NowSource.HUB, hub.track, hub.artists, true, hub.artUrl)
+        maUse != null && !maUse.own -> maNow(maUse)
         appIdle ->
             NowPlaying(NowSource.SENDSPIN, app!!.title, app.artist, false, album = app.album)
+        maUse != null -> maNow(maUse)
         localIdle ->
             NowPlaying(NowSource.LOCAL, local!!.title, local.artist, false)
         // A6b device review: an empty hub snapshot (nothing playing, no track,
@@ -207,6 +294,22 @@ fun chooseNowPlaying(local: LocalMedia?, hub: SpotifyNow?, inApp: InAppMedia? = 
         hubKnown -> NowPlaying(NowSource.HUB, hub!!.track, hub.artists, false, hub.artUrl)
         else -> NowPlaying(NowSource.NONE)
     }
+}
+
+/** MA3: art-cache version for a track (the art URL changes with the track). */
+fun artVersion(title: String, artist: String): String =
+    Integer.toHexString("$title\u0000$artist".hashCode())
+
+/**
+ * MA3: hub control action (POST /api/music-assistant/control) for a tile
+ * button on an MA player. play/pause is explicit from what the tile shows,
+ * so a stale tile never toggles the wrong way twice.
+ */
+fun maActionFor(button: String, playing: Boolean): String? = when (button) {
+    "play_pause" -> if (playing) "pause" else "play"
+    "next" -> "next"
+    "prev" -> "previous"
+    else -> null
 }
 
 /** Spotify control action for a transport button press. */

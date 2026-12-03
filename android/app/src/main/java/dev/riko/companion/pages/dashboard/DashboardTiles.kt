@@ -125,6 +125,8 @@ internal class TimersTile(private val context: Context) :
 internal class NowPlayingTile(
     context: Context,
     private val onButton: (String) -> Unit,
+    /** MA3: the output button (null = no button, e.g. older callers). */
+    private val onOutput: ((View) -> Unit)? = null,
 ) : TileCard(context, context.getString(R.string.dash_now_playing)) {
     private val art = ImageView(context).apply {
         setImageResource(R.drawable.ic_tile_music)
@@ -138,7 +140,37 @@ internal class NowPlayingTile(
         maxLines = 1
     }
     private val playPause: AppCompatImageButton
-    private val controls = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+
+    /** MA3: opens the Music Assistant output picker (always enabled). */
+    val outputButton: AppCompatImageButton?
+
+    /** Transport buttons only (enabled/disabled with the source). */
+    private val transport = mutableListOf<View>()
+
+    /**
+     * Transport row (+ the MA3 output button at its far end). Buttons are
+     * 56 dp, shrinking to no less than 48 dp when a narrow (phone) tile
+     * can't fit four — never clipped.
+     */
+    private val controls = object : LinearLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val avail = MeasureSpec.getSize(widthMeasureSpec)
+            if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED && avail > 0) {
+                val buttons = (0 until childCount).map { getChildAt(it) }.filter { it is AppCompatImageButton }
+                val n = buttons.size.coerceAtLeast(1)
+                val gap = context.dp(4)
+                val side = ((avail - gap * n) / n).coerceIn(context.dp(48), context.dp(56))
+                for (b in buttons) {
+                    val lp = b.layoutParams as LayoutParams
+                    if (lp.width != side) {
+                        lp.width = side
+                        lp.height = side
+                    }
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }.apply { orientation = LinearLayout.HORIZONTAL }
 
     var lastArtUrl: String = ""
 
@@ -198,6 +230,22 @@ internal class NowPlayingTile(
             lp.topMargin = context.dp(2)
             lp.marginEnd = context.dp(4)
             controls.addView(b, lp)
+            transport += b
+        }
+        outputButton = onOutput?.let { open ->
+            // MA3: spacer pushes the output button to the row's far end, set
+            // apart from the transport so a slow tap can't hit the wrong one.
+            controls.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+            AppCompatImageButton(context).apply {
+                setImageResource(R.drawable.ic_tile_output)
+                contentDescription = context.getString(R.string.cd_output)
+                setBackgroundResource(R.drawable.bg_chip)
+                setOnClickListener { open(it) }
+                controls.addView(
+                    this,
+                    LinearLayout.LayoutParams(context.dp(56), context.dp(56)).apply { topMargin = context.dp(2) },
+                )
+            }
         }
         body.addView(controls)
     }
@@ -205,10 +253,16 @@ internal class NowPlayingTile(
     fun render(now: NowPlaying) {
         title.text = now.title.ifBlank { "—" }
         // MA2c: the in-app player sends the album too; it rides the small line.
-        artist.text = listOf(now.artist, now.album).filter { it.isNotBlank() }.joinToString(" · ")
+        // MA3: music on ANOTHER Music Assistant player says where it plays.
+        val where = if (now.source == NowSource.MA && now.playerName.isNotBlank()) {
+            root.context.getString(R.string.output_on, now.playerName)
+        } else {
+            ""
+        }
+        artist.text = listOf(now.artist, now.album, where).filter { it.isNotBlank() }.joinToString(" · ")
         playPause.setImageResource(if (now.playing) R.drawable.ic_tile_pause else R.drawable.ic_tile_play)
         val enabled = now.source != NowSource.NONE
-        for (i in 0 until controls.childCount) controls.getChildAt(i).isEnabled = enabled
+        for (b in transport) b.isEnabled = enabled
     }
 
     /**
@@ -220,13 +274,13 @@ internal class NowPlayingTile(
         title.text = root.context.getString(R.string.dash_nothing_playing)
         artist.text = idleDevice
         setArt(null)
-        for (i in 0 until controls.childCount) controls.getChildAt(i).isEnabled = false
+        for (b in transport) b.isEnabled = false
     }
 
     fun renderMessage(text: String) {
         title.text = text
         artist.text = ""
-        for (i in 0 until controls.childCount) controls.getChildAt(i).isEnabled = false
+        for (b in transport) b.isEnabled = false
     }
 
     fun setArt(bitmap: Bitmap?) {
@@ -383,14 +437,22 @@ internal class NoteTile(context: Context, title: String, text: String) : TileCar
     }
 }
 
-/** Downsample decoder so tile artwork never blows the 1 GB RAM budget. */
-internal fun decodeSampled(bytes: ByteArray, maxPx: Int): Bitmap? = try {
+/**
+ * Downsample decoder so tile artwork never blows the 1 GB RAM budget.
+ * [rgb565] (MA3 covers/art: opaque photos) halves the pixels' memory; HA
+ * pictures keep ARGB since entity icons may be transparent PNGs.
+ */
+internal fun decodeSampled(bytes: ByteArray, maxPx: Int, rgb565: Boolean = false): Bitmap? = try {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     var sample = 1
     while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) sample *= 2
     BitmapFactory.decodeByteArray(
-        bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample },
+        bytes, 0, bytes.size,
+        BitmapFactory.Options().apply {
+            inSampleSize = sample
+            if (rgb565) inPreferredConfig = Bitmap.Config.RGB_565
+        },
     )
 } catch (e: Exception) {
     null

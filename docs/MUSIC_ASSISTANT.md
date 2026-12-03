@@ -369,6 +369,25 @@ All routes are behind the hub key. Literal paths are registered before any param
 
 ### MA3 Android (android/**)
 
+> **Status 2026-12-03: on the Show, branch `ma3-android`.** Gate green (563 tests, 0 failures, 7 skipped;
+> assembleDebug + lintDebug; the Robolectric test JVM needs heap 1536m + a fresh fork every 8 classes).
+> Device: the Playlists page showed the owner's 7 favourites with covers; the tile's output popup listed
+> the 4 MA players with a tick on Riko Show (opened and dismissed only); crash-free; TOTAL PSS 338 MB
+> (MA2c/MA2d: 357/341 MB). Not run on device: playlist tap and transfer (owner's queue).
+> **Follow-up fixed 2026-12-03** (gate 569 tests, 0 failures, 7 skipped; assembleDebug + lintDebug):
+> - Quick swipes skipped the Playlists page. Root cause: the content row (a horizontal LinearLayout,
+>   `baselineAligned` by default) measured its 0dp-weighted content column UNSPECIFIED, so the pager's
+>   RecyclerView laid out every page at wrap size in each window measure. The Playlists grid re-bound
+>   cells on those passes (~10 relayouts/s, uiautomator could not even get an idle state), and the
+>   pager re-anchored mid-settle. Fix: `baselineAligned="false"` on the row. Device: 20 quick (120 ms)
+>   swipes around Playlists, every one moved at most one page, no skips (3 moved nothing: two back
+>   swipes on the first visit to the photo frame and one from dashboard 2). The output button opened
+>   its popup 3/3 times with the page unchanged. BACK does not close that non-focusable popup; an
+>   outside touch does.
+> - The second row of covers was cut off. Cells are now sized from the settled grid viewport (whole
+>   rows, at least two when they fit at >= 48 dp). On the Show, 7 favourites show as 2 complete rows
+>   of 4 with names (118 px = 96.8 dp cells, 3 dp margins). Crash-free; TOTAL PSS 352 MB.
+
 - **New `pages/playlists/PlaylistsPage`**, inserted in the pager right after the dashboard.
   - A grid of covers with names, with a minimum 96 dp target. Covers are downsampled RGB_565, only the
     visible ones are kept, and image fetches stay off the main thread.
