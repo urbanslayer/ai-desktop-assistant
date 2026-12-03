@@ -112,11 +112,34 @@ TEMPLATE_PLAYERS = ("{{ integration_entities('music_assistant') "
                     "| tojson }}")
 
 
-def line_offline(name: str) -> str:
+def line_offline(name: str, pc: bool = False) -> str:
     """The plain line for an MA player HA reports `unavailable` (the
-    Show app's Sendspin player is not connected): nothing is sent."""
-    return (f"{name} is offline in Music Assistant right now "
-            f"(the Show app isn't connected).")
+    Show app's Sendspin player — or, round MA4, the PC's Music Assistant
+    companion — is not connected): nothing is sent."""
+    why = ("the Music Assistant companion on the PC isn't connected" if pc
+           else "the Show app isn't connected")
+    return f"{name} is offline in Music Assistant right now ({why})."
+
+
+# ── round MA4: the PC's Music Assistant companion player ────────────────
+# A client whose registration kind is one of these is "the PC": its
+# music_player is the official MA desktop companion's Sendspin player.
+PC_KINDS = ("desktop",)
+# owner phrasing that means "the PC" ('this PC', 'my computer')
+PC_WORDS = frozenset({"pc", "computer", "desktop", "laptop"})
+SNAPSHOT_TTL_S = 1.5        # MA4 client-player state cache (desktop polls)
+ENTITY_TTL_S = 60.0         # player name -> entity_id resolution cache
+
+
+def is_pc(mem) -> bool:
+    """Is this remembered MA client the PC (desktop companion player)?"""
+    return str((mem or {}).get("kind") or "").strip().lower() in PC_KINDS
+
+
+def names_pc(device) -> bool:
+    """Does a device phrase name the PC ('my PC', 'this computer')?"""
+    toks = device_tokens(device)
+    return bool(toks) and all(t in PC_WORDS for t in toks)
 
 
 def parse_entity_list(out) -> list | None:
@@ -381,6 +404,8 @@ class MusicAssistant:
         self._avail = None          # (monotonic, bool)
         self._refreshing = False
         self._mem: dict = {}        # client_id -> remembered player (no store)
+        self._snaps: dict = {}      # MA4: norm(name) -> (monotonic, snapshot)
+        self._eids: dict = {}       # MA4: norm(name) -> (monotonic, entity_id)
 
     # ── config / HTTP ───────────────────────────────────────────────────
     @property
@@ -530,6 +555,77 @@ class MusicAssistant:
             except MaError:
                 players = []
         return {"configured": True, "available": ok, "players": players}
+
+    # ── round MA4: is a named player usable right now? ─────────────────
+    def player_ready(self, name: str) -> dict | None:
+        """The MA player `name` when Music Assistant is available AND HA
+        reports the entity in any state but `unavailable`; None otherwise
+        (HA down, MA missing, no such player, player offline). Never
+        raises — routing uses it to choose MA vs the TIDAL Hi-Fi fallback."""
+        if not name or not self.available():
+            return None
+        try:
+            player = self.find_player(name)
+        except MaError:
+            return None
+        if player is None or player["state"] == UNAVAILABLE:
+            return None
+        return player
+
+    def player_snapshot(self, name: str) -> dict:
+        """Round MA4 (GET /api/music-assistant/client-player): the state of
+        ONE MA player by name, cached SNAPSHOT_TTL_S so a desktop polling
+        every ~2 s costs about one HA call. `known` is True only when HA
+        actually answered for this player; an unknown state must never be
+        read as 'playing' (the desktop's duck/dance rule). Never raises."""
+        key = _norm(name)
+        out = {"player": str(name or ""), "known": False, "available": False,
+               "entity_id": "", "state": "", "playing": False, "title": "",
+               "artist": "", "album": ""}
+        if not key or not self.configured:
+            return out
+        now = time.monotonic()
+        with self._lock:
+            hit = self._snaps.get(key)
+            if hit and now - hit[0] < SNAPSHOT_TTL_S:
+                return dict(hit[1])
+            eid_hit = self._eids.get(key)
+        if self.available():
+            try:
+                eid = (eid_hit[1] if eid_hit and now - eid_hit[0]
+                       < ENTITY_TTL_S else "")
+                item = None
+                if eid:
+                    try:
+                        item = self.state(eid)
+                    except MaError:
+                        item = None     # renamed/removed: resolve again
+                if item is None:
+                    found = self.find_player(name)
+                    eid = found["entity_id"] if found else ""
+                    item = found
+                    with self._lock:
+                        if eid:
+                            self._eids[key] = (time.monotonic(), eid)
+                        else:
+                            self._eids.pop(key, None)
+                if item is not None:
+                    st = item["state"]
+                    out.update({"known": True, "entity_id": item["entity_id"],
+                                "state": st,
+                                "available": st != UNAVAILABLE,
+                                "playing": st == "playing",
+                                "title": item["media_title"],
+                                "artist": item["media_artist"],
+                                "album": item["media_album_name"]})
+                else:
+                    # HA answered: MA has no player of that name
+                    out["known"] = True
+            except MaError:
+                pass
+        with self._lock:
+            self._snaps[key] = (time.monotonic(), dict(out))
+        return out
 
     # ── actions ─────────────────────────────────────────────────────────
     def call(self, domain: str, service: str, data: dict,
@@ -747,7 +843,8 @@ class MusicAssistant:
             return {"playing": False, "player_online": False,
                     "device": player["name"], "player": player["entity_id"],
                     "via": "music_assistant",
-                    "line": line_offline(player["name"])}
+                    "line": line_offline(player["name"],
+                                         pc=bool(target.get("pc")))}
         eid = player["entity_id"]
         row, media_id, source, hits, ma_err = None, "", "", [], None
         if not _TIDAL_ID_RE.match(query.strip()):
@@ -1094,10 +1191,15 @@ def named_client(remembered: dict, device, loose: bool = False):
     toks = device_tokens(device)
     if not toks:
         return None
+    pc_words = all(t in PC_WORDS for t in toks)
     for cid, mem in (remembered or {}).items():
         mem = mem or {}
         if not mem.get("player"):
             continue
+        if pc_words and is_pc(mem):
+            # round MA4: 'my PC' / 'this computer' = the desktop client's
+            # Music Assistant companion player
+            return cid
         hay = _client_hay(cid, mem)
         if strict_words_match(hay, toks) if not loose else any(
                 a in hay for t in toks for a in _NAME_ALIAS.get(t, (t,))):
@@ -1162,7 +1264,10 @@ def pick_target(specs: list, records: dict, remembered: dict,
 
     def done(c, reason):
         return {k: c[k] for k in ("client_id", "spec", "player", "online")} \
-            | {"reason": reason}
+            | {"reason": reason,
+               "pc": is_pc((remembered or {}).get(c["client_id"]) or {})
+               or str((c["rec"] or {}).get("kind") or "").lower()
+               in PC_KINDS}
 
     # an explicitly named device outranks the asking client (owner: "play
     # it on the Show" said at the PC plays on the Show)

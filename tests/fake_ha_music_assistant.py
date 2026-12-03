@@ -73,7 +73,8 @@ Knobs: `installed` (music_assistant in components), `template_ok`
 config_entry_id() template fallback), `plays` (play_media actually starts
 playback), `redirect_to` (every API call answers 302 to that URL — the hub
 must not follow), `catalog` (media_id → what the player then reports),
-`set_unavailable(eid)` (the real unavailable shape). `requests` records
+`set_unavailable(eid)` (the real unavailable shape), `add_player(eid, name)`
+(round MA4: the PC's companion player). `requests` records
 EVERY request with its Authorization header, so tests can prove where a
 token went.
 """
@@ -309,6 +310,14 @@ class FakeHAMusicAssistant:
 
     def remove_player(self, eid):
         self.states = [r for r in self.states if r["entity_id"] != eid]
+
+    def add_player(self, eid, name, state="idle", **attrs):
+        """Round MA4: one more AVAILABLE MA player (e.g. the PC's desktop
+        companion, live shape: mass_player_type 'player', the same
+        supported_features as Riko Show) — tests use a made-up name."""
+        self.states.append(_player(eid, name, state, queue=eid.split(".")[-1],
+                                   **attrs))
+        self.integration.append(eid)
 
 
 def _render_template(fake, tpl: str) -> str:
