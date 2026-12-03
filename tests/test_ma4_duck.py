@@ -6,7 +6,7 @@ in the MprisDuck test style; no session bus, no hub."""
 import pytest
 
 from riko.music import ma_companion as mac
-from riko.music import spotifyd
+from riko.music import mpris_duck
 from riko.music.tidal_hifi import DuckChain
 
 NAME = "org.mpris.MediaPlayer2.io_music_assistant_companion.instance4242"
@@ -197,7 +197,7 @@ def test_generic_mpris_duck_never_lists_the_companion():
     # name is never among them, so a remote-queue mirror can't be ducked
     # through the generic path either
     assert not any(n.startswith("io_music_assistant")
-                   for n in spotifyd.MPRIS_PLAYERS)
+                   for n in mpris_duck.MPRIS_PLAYERS)
 
 
 def test_chained_with_the_spotify_duck():

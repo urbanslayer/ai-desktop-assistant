@@ -23,7 +23,6 @@ from riko.music import dance as music_dance
 ECHO_TAIL_MS_DEFAULT = 200  # VAD stays paused this long after her voice ends
                             # (echo guard); override: desktop.always_listen.echo_tail_ms
 LISTEN_MODES = ("push_to_talk", "always")
-MUSIC_RECONCILE_S = 5.0     # fast-path hub-confirm dedupe window (ticker)
 
 
 class Session:
@@ -94,11 +93,6 @@ class Session:
         self.turn_speech_gate = threading.Event()
         self.turn_speech_gate.set()
         self._events_stop = None     # stop Event of the events follower thread
-        # song ticker fast path (docs/SPOTIFY_NOTES.md): (uri, playing,
-        # wall-clock) of the last snapshot forwarded from the desktop's
-        # local Soloist listener; hub events matching it within the
-        # reconcile window are confirmations, not new states (no flicker).
-        self._music_fast = None
         # dance gate (docs/DANCE.md D1): last 'dance:state' page command, so
         # a re-broadcast of the same music snapshot never re-tells the page
         self._dance_cmd = None      # None = not emitted since boot
@@ -107,22 +101,15 @@ class Session:
         self._verdict_printed = float("-inf")
         self._music_state = None    # latest reconciled snapshot (the dance
                                     # seed answers questions about THIS song)
-        # round MA4 (docs/MUSIC_ASSISTANT.md): the PC's OWN Music Assistant
-        # player (desktop companion) as a second now-playing source, fed by
-        # riko/music/ma_companion.PcPlayerState from the HUB's state only
-        # (never the companion's MPRIS, which mirrors remote queues).
+        # round MA4/MA6a (docs/MUSIC_ASSISTANT.md): the PC's OWN Music
+        # Assistant player (desktop companion) is the ticker/dance source,
+        # fed by riko/music/ma_companion.PcPlayerState from the HUB's state
+        # only (never the companion's MPRIS, which mirrors remote queues).
+        # Spotify snapshots (hub now_playing events) only feed Riko's MPRIS
+        # mirror (on_music_state) since MA6a retired her Spotify player.
         self._spotify_snap = None   # latest Spotify-side snapshot
         self._ma_snap = None        # latest PC-MA snapshot (None = none)
         self.music_ma_player = ""   # the PC's registered MA player name
-        # local Soloist active-device witness (docs/DANCE.md live bug
-        # D1.1-desktop): the hub's now-playing snapshot carries no device
-        # name (Spotify's currently-playing endpoint has no device object),
-        # so an empty-device verdict is decided ONLY by the desktop's local
-        # Soloist feed — the same is_active signal ducking reads. True /
-        # False = the feed's latest report; None = no local feed (never
-        # dance on a deviceless guess). Written from the feed thread.
-        self._local_active: Optional[bool] = None
-        self._local_active_lock = threading.Lock()
         self._timer_lock = threading.Lock()
         self._timer_played = collections.deque(maxlen=512)   # message_ids already queued to speak
         self._timer_noticed = collections.deque(maxlen=512)  # message_ids already sent to the tray
@@ -420,9 +407,9 @@ class Session:
                              daemon=True).start()
 
     def _seed_now_playing(self):
-        """Late-client seed for the song ticker (docs/SPOTIFY_NOTES.md): the
-        page opens mid-song, so ask the hub once what is playing. Best
-        effort: 409 (not connected) or any hub hiccup means no ticker."""
+        """Late-client seed for Riko's MPRIS mirror of Spotify: ask the hub
+        once what Spotify is playing. Best effort: 409 (not connected) or
+        any hub hiccup means nothing to mirror yet."""
         try:
             snap = hub_client.get().spotify_now_playing()
         except Exception:
@@ -431,72 +418,40 @@ class Session:
             self._spotify_in(snap)
 
     def _on_now_playing(self, ev):
-        """now_playing event (follower thread) -> page ticker command.
-        Forwarded even when empty: the idle snapshot (uri '') is exactly
-        what tells the page to hide the ticker now. A hub event that
-        CONFIRMS the fast path's last local Soloist snapshot (same uri +
-        playing, inside MUSIC_RECONCILE_S) is skipped — the page already
-        painted that state; re-sending it would double-paint, and the
-        hub is by definition the slower witness of the same change."""
-        fast = self._music_fast
-        if fast is not None and \
-                time.time() - fast[2] < MUSIC_RECONCILE_S and \
-                str(ev.get("uri") or "") == fast[0] and \
-                bool(ev.get("playing")) == fast[1]:
-            return
+        """now_playing event (follower thread): a SPOTIFY snapshot from the
+        hub. Round MA6a: it never reaches the ticker or the dance (the
+        desktop has no Spotify player of its own any more) — only Riko's
+        MPRIS mirror, where a phone/Echo playing Spotify shows as a
+        remote."""
         self._spotify_in(ev)
 
-    def music_local(self, snap):
-        """FAST PATH (docs/SPOTIFY_NOTES.md): the desktop's Soloist
-        listener saw a local playback change. Forward it to the page at
-        once (sub-second ticker, zero Spotify calls) and nudge the hub's
-        fast poll so its authoritative now_playing event confirms or
-        replaces this snapshot — newer state always wins. Called from the
-        listener thread (never Qt); the nudge is best effort."""
-        self._music_fast = (str(snap.get("uri") or ""),
-                            bool(snap.get("playing")), time.time())
-        self._spotify_in(snap)
-        try:
-            self.hub.spotify_wake()
-        except Exception:
-            pass  # old hub / offline: the idle watch still notices
-
-    # ── round MA4: reconcile Spotify with the PC's own MA player ────────
-    def _ma_wins(self):
-        """The PC's own MA player is the ticker/dance source while it
-        PLAYS, or while it is paused and Spotify isn't playing."""
-        ma = getattr(self, "_ma_snap", None)
-        if not isinstance(ma, dict):
-            return False
-        if ma.get("playing"):
-            return True
-        sp = getattr(self, "_spotify_snap", None)
-        return not (isinstance(sp, dict) and sp.get("playing"))
-
     def _spotify_in(self, snap):
-        """Every Spotify-side snapshot (hub event, Soloist fast path, seed)
-        lands here: remembered always, painted unless the PC's own Music
-        Assistant player is the current source."""
-        if isinstance(snap, dict):
-            self._spotify_snap = snap
-        if self._ma_wins():
+        """Every Spotify-side snapshot (hub event, seed) lands here:
+        remembered and handed to the MPRIS mirror (on_music_state), never
+        painted. Best-effort: a broken hook never breaks the follower."""
+        if not isinstance(snap, dict):
             return
-        self._emit_music_state(snap)
+        self._spotify_snap = snap
+        cb = getattr(self, "on_music_state", None)
+        if cb is not None:
+            try:
+                cb(dict(snap))
+            except Exception as e:  # noqa: BLE001
+                print(f"[music] state hook failed: {e}", flush=True)
 
+    # ── round MA4/MA6a: the PC's own MA player is the ticker's source ───
     def set_music_ma(self, snap):
         """PcPlayerState.on_change: the PC's own MA player's snapshot
         (source 'music_assistant', from the hub's HA state) or None when
-        it is not playing/paused. Re-paints the reconciled source."""
+        it is not playing/paused. Paints it, or hides the ticker (an empty
+        snapshot also stops the groove) when it went away."""
         self._ma_snap = dict(snap) if isinstance(snap, dict) else None
-        if self._ma_wins():
+        if self._ma_snap is not None:
             self._emit_music_state(self._ma_snap)
             return
         cur = getattr(self, "_music_state", None)
         if isinstance(cur, dict) and cur.get("source") == "music_assistant":
-            # the MA song ended/stopped: back to Spotify's last state (an
-            # empty snapshot hides the ticker and stops the groove)
-            sp = getattr(self, "_spotify_snap", None)
-            self._emit_music_state(sp if isinstance(sp, dict) else {})
+            self._emit_music_state({})
 
     def music_ma_source(self):
         """The MA snapshot when it is the ticker's source (the desktop's
@@ -520,8 +475,8 @@ class Session:
             payload, ensure_ascii=False))
         # the groove follows the SAME reconciled snapshot the ticker paints
         # (docs/DANCE.md D1) — ticker and dance can never disagree about
-        # what is playing. Every music:state path lands here: hub events,
-        # the Soloist fast path and the late-client seed.
+        # what is playing. Every music:state path lands here (round MA6a:
+        # only the PC's own Music Assistant player).
         try:
             self._emit_dance_state(snap)
         except Exception as e:  # noqa: BLE001
@@ -547,50 +502,19 @@ class Session:
 
     def _music_dance(self, snap):
         """(on, bpm) for a dance:state command. The player rule (music is
-        actually playing on HER OWN player, never a phone speaker or
-        another app) lives once in riko/music/dance.py; this adds only the
-        owner's toggle and the fixed tempo. The local Soloist feed's
-        active-state rides along as the witness for snapshots whose device
-        the hub could not name (docs/DANCE.md live bug D1.1-desktop)."""
-        m = (self.cfg.get("desktop") or {}).get("music") or {}
+        actually playing on the PC's OWN Music Assistant player, never a
+        phone speaker or another app) lives once in riko/music/dance.py;
+        this adds only the owner's toggle and the fixed tempo."""
         enabled, bpm = self._dance_settings()
         return music_dance.should_dance(
-            snap, enabled, str(m.get("device_name") or "Riko"),
-            local_active=self._local_active,
+            snap, enabled,
             ma_player=getattr(self, "music_ma_player", "")), bpm
-
-    @property
-    def music_local_active(self):
-        """Latest is_active from the desktop's local Soloist feed
-        (None = no local witness). Thread-safe read."""
-        with self._local_active_lock:
-            return self._local_active
-
-    def set_music_local_active(self, active):
-        """The local Soloist feed's answer to 'is Soloist the active
-        Connect device?' (device_changed / playback_state, docs/DANCE.md
-        live bug D1.1-desktop). Called from the feed thread. Every change
-        re-evaluates the dance verdict for the CURRENT song, so moving
-        playback to or from the PC starts/stops the groove without waiting
-        for a hub event (the dedupe in _emit_dance_state keeps this quiet
-        when nothing about the verdict flips)."""
-        active = None if active is None else bool(active)
-        with self._local_active_lock:
-            if active == self._local_active:
-                return
-            self._local_active = active
-        try:
-            if isinstance(self._music_state, dict):
-                self._emit_dance_state(self._music_state)
-        except Exception as e:  # noqa: BLE001
-            print(f"[dance] local-active re-eval failed: {e}", flush=True)
 
     def _dance_log(self, on, snap):
         """Console trail for the owner: WHY the groove started/stopped
-        (docs/DANCE.md D1.1). Device names and a flag only — never keys."""
+        (docs/DANCE.md D1.1). Device names only — never keys."""
         dev = str((snap or {}).get("device") or "")
-        print(f"[dance] {'on' if on else 'off'} (device={dev}, "
-              f"local_active={self.music_local_active})", flush=True)
+        print(f"[dance] {'on' if on else 'off'} (device={dev})", flush=True)
 
     def _emit_dance_state(self, snap):
         """'dance:state {"on":bool,"bpm":int}' whenever the verdict for
@@ -606,8 +530,7 @@ class Session:
         # heartbeat (startup and every music:state, rate-limited on change)
         viewer.record_dance_state(verdict={
             "on": bool(on), "bpm": int(bpm),
-            "device": str((snap or {}).get("device") or ""),
-            "local_active": self.music_local_active})
+            "device": str((snap or {}).get("device") or "")})
         self._verdict_beat()
 
     def _verdict_beat(self, force=False):
@@ -619,13 +542,11 @@ class Session:
         snap = self._music_state if isinstance(self._music_state, dict) else {}
         on, bpm = self._music_dance(snap)
         # the CHANGE that bypasses the 30 s window is the VERDICT itself
-        # (on/bpm); device and local_active are context printed alongside —
-        # a witness flag flipping under an unchanged verdict stays quiet,
-        # exactly like the page-command dedupe above.
+        # (on/bpm); the device is context printed alongside, exactly like
+        # the page-command dedupe above.
         key = (bool(on), int(bpm))
         line = (f"on={1 if on else 0} bpm={bpm} "
-                f"device={snap.get('device') or '-'} "
-                f"local_active={self.music_local_active}")
+                f"device={snap.get('device') or '-'}")
         now = time.monotonic()
         if key != self._verdict_line:
             self._verdict_line = key
@@ -652,22 +573,8 @@ class Session:
         viewer.emit("command", cmd=cmd)
         viewer.record_dance_state(verdict={
             "on": bool(on), "bpm": int(bpm),
-            "device": str((snap or {}).get("device") or ""),
-            "local_active": self.music_local_active})
+            "device": str((snap or {}).get("device") or "")})
         self._verdict_beat(force=True)   # the page just asked: fresh line
-        # MPRIS export (riko/music/mpris.py): the SAME reconciled state goes
-        # to the session-bus player. Best-effort like viewer.emit — a broken
-        # hook must never break the ticker path.
-        cb = getattr(self, "on_music_state", None)
-        if isinstance(snap, dict) and snap.get("source") == "music_assistant":
-            # Riko's own MPRIS mirrors Spotify only (round MA4): the
-            # companion publishes its own MPRIS for the MA player
-            snap = getattr(self, "_spotify_snap", None)
-        if cb is not None and isinstance(snap, dict):
-            try:
-                cb(dict(snap))
-            except Exception as e:
-                print(f"[music] state hook failed: {e}", flush=True)
 
     def _on_action_preview(self, ev):
         """'action' event = the web Animations tab's Preview button

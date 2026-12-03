@@ -272,38 +272,36 @@ def test_show_turn_without_a_device_goes_to_ma(ha, spot, spotify_hub):
     assert out["device"] == "Riko Show" and len(plays(ha)) == 1
 
 
-def test_show_turn_that_names_spotify_stays_on_spotify(ha, spot,
+def test_show_turn_that_names_spotify_plays_through_ma(ha, spot,
                                                        spotify_hub):
+    # round MA6a: the Show's MA player plays Spotify too (Spotify items
+    # preferred; ranking pinned in tests/test_ma6_provider_preference.py)
     ma = make_ma(ha)
     out = specs(spotify_hub, ma)["spotify_play"].run(
-        {"query": "bohemian rhapsody"},
-        ctx("android", "Play Bohemian Rhapsody on Spotify"))
-    assert isinstance(out, str) and "Spotify device “Riko”" in out
-    # no user text (older callers): the query itself / a Spotify link
-    out = specs(spotify_hub, ma)["spotify_play"].run(
-        {"query": "spotify:track:AAA"},
-        {"clients": Channel(), "source": "android"})
-    assert isinstance(out, str) and "Spotify device" in out
-    assert plays(ha) == []
+        {"query": "chill buster"},
+        ctx("android", "Play Chill Buster on Spotify"))
+    assert isinstance(out, dict) and out["device"] == "Riko Show"
+    assert len(plays(ha)) == 1 and spotify_hits(spot) == []
 
 
-def test_other_clients_and_prefs_keep_spotify(ha, spot, spotify_hub):
+def test_other_clients_and_prefs(ha, spot, spotify_hub):
     ma = make_ma(ha)
-    # the desktop's turn
+    # the desktop's turn (no MA player registered for it here): Spotify
     out = specs(spotify_hub, ma)["spotify_play"].run(
         {"query": "bohemian rhapsody"}, ctx("desktop", "play queen"))
-    assert isinstance(out, str)
-    # a Show whose default is NOT TIDAL
-    show_spotify = dict(SHOW_REC, prefs={"music_default": "spotify"})
-    out = specs(spotify_hub, ma)["spotify_play"].run(
-        {"query": "bohemian rhapsody"},
-        ctx("android", "play queen", records=(show_spotify,)))
     assert isinstance(out, str)
     # web chat (no device): Spotify as before
     out = specs(spotify_hub, ma)["spotify_play"].run(
         {"query": "bohemian rhapsody"}, ctx("web", "play queen"))
     assert isinstance(out, str)
     assert plays(ha) == []
+    # a Show whose default says 'spotify' (MA6a: collapses to Music
+    # Assistant) plays on its own MA player
+    show_spotify = dict(SHOW_REC, prefs={"music_default": "spotify"})
+    out = specs(spotify_hub, ma)["spotify_play"].run(
+        {"query": "chill buster"},
+        ctx("android", "play chill buster", records=(show_spotify,)))
+    assert isinstance(out, dict) and out["device"] == "Riko Show"
 
 
 # ── control / transfer ────────────────────────────────────────────────────

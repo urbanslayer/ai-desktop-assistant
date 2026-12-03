@@ -3,8 +3,9 @@ player (docs/MUSIC_ASSISTANT.md "Round MA4", docs/DANCE.md "MA4 source").
 
 The source is the hub's view of the PC's MA player (PcPlayerState →
 Session.set_music_ma), never the companion's MPRIS, which mirrors remote
-queues (the Show's) too. Spotify stays the other source; the MA player
-wins while it plays (or is paused and Spotify isn't playing)."""
+queues (the Show's) too. Round MA6a: the desktop's own Spotify player is
+retired, so the PC's MA player is the ONLY ticker/dance source — Spotify
+snapshots only feed Riko's MPRIS mirror."""
 import json
 
 import pytest
@@ -40,18 +41,19 @@ def test_ticker_snapshot_from_hub_state():
 
 def test_should_dance_ma_source():
     snap = mac.ticker_snapshot(ma_state())
-    assert should_dance(snap, True, "Riko", ma_player=PC) is True
-    assert should_dance(snap, True, "Riko", ma_player="desk pc") is True
-    assert should_dance(snap, False, "Riko", ma_player=PC) is False
-    assert should_dance(snap, True, "Riko", ma_player="") is False
-    assert should_dance(snap, True, "Riko", ma_player="Riko Show") is False
+    assert should_dance(snap, True, ma_player=PC) is True
+    assert should_dance(snap, True, ma_player="desk pc") is True
+    assert should_dance(snap, False, ma_player=PC) is False
+    assert should_dance(snap, True, ma_player="") is False
+    assert should_dance(snap, True, ma_player="Riko Show") is False
     paused = mac.ticker_snapshot(ma_state("paused"))
-    assert should_dance(paused, True, "Riko", ma_player=PC) is False
-    # an MA snapshot never borrows the Spotify device rule
-    assert should_dance(dict(snap, device="Riko"), True, "Riko",
-                        local_active=True, ma_player=PC) is False
-    # Spotify rule unchanged
-    assert should_dance(SPOTIFY, True, "Riko") is True
+    assert should_dance(paused, True, ma_player=PC) is False
+    # an MA snapshot never borrows a Spotify device name
+    assert should_dance(dict(snap, device="Riko"), True,
+                        ma_player=PC) is False
+    # round MA6a: a Spotify snapshot never dances (no desktop Spotify
+    # player any more), even one naming the old "Riko" device
+    assert should_dance(SPOTIFY, True, ma_player=PC) is False
 
 
 # ── PcPlayerState → on_change ─────────────────────────────────────────────
@@ -95,10 +97,8 @@ def sess(monkeypatch):
     monkeypatch.setattr(session_mod.viewer, "record_dance_state",
                         lambda **kw: verdicts.append(kw))
     s = object.__new__(session_mod.Session)
-    import threading
-    s.cfg = {"desktop": {"music": {"dance": True, "device_name": "Riko"}}}
+    s.cfg = {"desktop": {"music": {"dance": True}}}
     s.on_music_state = None
-    s._music_fast = None
     s._dance_cmd = None
     s._verdict_line = None
     s._verdict_printed = float("-inf")
@@ -106,8 +106,6 @@ def sess(monkeypatch):
     s._spotify_snap = None
     s._ma_snap = None
     s.music_ma_player = PC
-    s._local_active = None
-    s._local_active_lock = threading.Lock()
 
     class _Hub:
         def spotify_wake(self):
@@ -129,19 +127,20 @@ def test_ma_playing_paints_the_ticker_and_dances(sess):
     assert sess.music_ma_source()["entity_id"] == "media_player.desk_pc"
 
 
-def test_ma_wins_over_spotify_while_playing_then_hands_back(sess):
-    sess._on_now_playing(dict(SPOTIFY, device="Kitchen Echo"))
-    assert last(sess, "music:state ")["track"] == "Diesel Power"
+def test_spotify_never_reaches_the_ticker_or_the_dance(sess):
+    # round MA6a: hub Spotify events (a phone, an Echo, an old "Riko"
+    # device) are remembered for MPRIS only — never painted, never danced
+    sess._on_now_playing(dict(SPOTIFY))
+    assert last(sess, "music:state ") is None
+    assert last(sess, "dance:state ") is None
     sess.set_music_ma(mac.ticker_snapshot(ma_state()))
     assert last(sess, "music:state ")["track"] == "Halo"
-    # a Spotify event meanwhile is remembered, not painted
-    sess._on_now_playing(dict(SPOTIFY, track="Breathe",
-                              device="Kitchen Echo"))
+    sess._on_now_playing(dict(SPOTIFY, track="Breathe"))
     assert last(sess, "music:state ")["track"] == "Halo"
-    # the PC's MA player stops: back to Spotify's latest state
+    # the PC's MA player stops: the ticker hides (no Spotify hand-back)
     sess.set_music_ma(None)
-    assert last(sess, "music:state ")["track"] == "Breathe"
-    assert last(sess, "dance:state ")["on"] is False   # Kitchen Echo
+    assert last(sess, "music:state ") == {}
+    assert last(sess, "dance:state ")["on"] is False
     assert sess.music_ma_source() is None
 
 
@@ -152,13 +151,13 @@ def test_ma_stops_with_no_spotify_hides_the_ticker(sess):
     assert last(sess, "dance:state ")["on"] is False
 
 
-def test_paused_ma_yields_to_playing_spotify(sess):
+def test_paused_ma_still_shows_and_never_dances(sess):
     sess.set_music_ma(mac.ticker_snapshot(ma_state("paused")))
-    assert last(sess, "music:state ")["track"] == "Halo"   # nothing else
+    assert last(sess, "music:state ")["track"] == "Halo"
     assert last(sess, "dance:state ")["on"] is False
-    sess._on_now_playing(dict(SPOTIFY))                    # Riko plays
-    assert last(sess, "music:state ")["track"] == "Diesel Power"
-    assert last(sess, "dance:state ")["on"] is True
+    sess._on_now_playing(dict(SPOTIFY))                    # Spotify elsewhere
+    assert last(sess, "music:state ")["track"] == "Halo"
+    assert last(sess, "dance:state ")["on"] is False
 
 
 def test_remote_queue_never_reaches_the_ticker(sess):
@@ -173,14 +172,15 @@ def test_remote_queue_never_reaches_the_ticker(sess):
     assert sess._music_state is None
 
 
-def test_dance_seed_keeps_riko_mpris_on_spotify(sess):
+def test_riko_mpris_mirrors_spotify_only(sess):
     fed = []
     sess.on_music_state = fed.append
     sess._on_now_playing(dict(SPOTIFY))
+    assert fed and fed[-1]["track"] == "Diesel Power"   # straight from events
     sess.set_music_ma(mac.ticker_snapshot(ma_state()))
     sess.dance_seed()
     assert last(sess, "dance:state ")["on"] is True
-    assert fed and fed[-1]["track"] == "Diesel Power"   # never the MA song
+    assert all(f["track"] == "Diesel Power" for f in fed)  # never the MA song
 
 
 # ── the ticker button controls the MA player while it is the source ──────
@@ -229,12 +229,17 @@ def test_ticker_button_controls_the_pc_ma_player(monkeypatch):
     assert seed["now_playing"]["track"] == "Halo"
 
 
-def test_ticker_button_without_ma_source_is_spotify(monkeypatch):
+def test_ticker_button_without_ma_source_never_calls_spotify(monkeypatch):
+    # round MA6a: no MA source = nothing on the PC's player; the button
+    # answers not-ok (the page reverts its flip) and Spotify is untouched
     hub = CtlHub()
     desktop = _desktop(monkeypatch, hub)
     desktop.set_ma_source_hook(lambda: None)
-    desktop.music_control_cmd("music-control", {"action": "pause"})
-    assert hub.spotify == ["pause"] and hub.ma == []
+    out = desktop.music_control_cmd("music-control", {"action": "pause"})
+    assert out["ok"] is False and out["status"] == 409
+    assert hub.spotify == [] and hub.ma == []
+    seed = desktop.music_control_cmd("music-state", {})
+    assert seed == {"ok": True, "now_playing": {}}
 
 
 def test_desktop_wires_ma4():

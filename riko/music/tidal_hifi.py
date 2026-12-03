@@ -41,7 +41,7 @@ org.mpris.MediaPlayer2.tidal-hifi, and in its 9.0.1 source the MPRIS Volume
 is READ-WRITE and forwarded to the web player (MprisService handles the
 `volume` event → globalEvents.volume; updateMetadata mirrors the web volume
 back every poll). So the existing MprisDuck ducks it like any local ACTIVE
-player once `tidal-hifi` is in its player list (riko/music/spotifyd.py).
+player once `tidal-hifi` is in its player list (riko/music/mpris_duck.py).
 `TidalHifiDuck` here is the API fallback (PUT /player/volume, restoring the
 exact prior level from /current) for setups whose MPRIS Volume turns out
 read-only or absent — desktop.py wires ONE of the two, never both (a double

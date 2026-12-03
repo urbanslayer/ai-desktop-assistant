@@ -2356,12 +2356,15 @@ def create_app(data_dir, api_key: str | None = None,
         # the cached stable prefix (docs/API.md "Prompt cache layout").
         # MA1: a client whose TIDAL plays through its Music Assistant
         # player (no tidal_play_local) counts as a TIDAL player here too
+        # MA6a: with an MA player, music_default ('tidal' or 'spotify')
+        # collapses to Music Assistant (one line naming both services)
         _md_names = list(offered_names or [])
-        if music_assistant.source_has_player(str(source or "")) \
-                and music_assistant.available_cached():
+        _md_ma = bool(music_assistant.source_has_player(str(source or ""))
+                      and music_assistant.available_cached())
+        if _md_ma:
             _md_names.append("music_assistant__tidal_play_local")
         _md = music_default_prompt(clients_hub.client_prefs(str(source or "")),
-                                   _md_names)
+                                   _md_names, music_assistant=_md_ma)
         if _md:
             volatile.append(_md)
         # docs/BODY.md: the body block only when an embodied client is online

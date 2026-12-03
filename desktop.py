@@ -54,8 +54,8 @@ from riko.config import load_config
 from riko.music import oauth_local as music_oauth
 from riko.music import ma_companion as music_ma
 from riko.music import mpris as music_mpris
-from riko.music import soloist as music_soloist
-from riko.music import spotifyd as music_spotifyd
+from riko.music import mpris_duck as music_mpris_duck
+from riko.music import retired as music_retired
 from riko.music import tidal_hifi as music_tidal
 from riko.session import Session
 
@@ -1150,13 +1150,13 @@ def _ma_ticker_cmd(cmd: str, action: str, ma_snap: dict) -> dict:
 def music_control_cmd(cmd: str, args: dict) -> dict:
     """The /control/music-control + /control/music-state branch (song
     ticker, docs/SPOTIFY_NOTES.md). The page's transport button (toggle/
-    play/pause/next/previous) or a late-open seed (music-state). One Spotify
-    round trip waits on THIS viewer HTTP thread — never Qt — and the page
-    flipped its icon optimistically, so a slow hub only delays the
-    reconcile, never the click. 409 not connected / 429 quota back-off come
-    back as {ok: false, status}: the page reverts its flip and hides the
-    ticker until the next now_playing proves otherwise.
-    """
+    play/pause/next/previous) or a late-open seed (music-state). Round MA6a:
+    the ticker's only source is the PC's OWN Music Assistant player (MA4),
+    so its buttons go to POST /api/music-assistant/control; with nothing
+    on that player a seed answers an empty snapshot (ticker hidden) and a
+    button answers {ok: false, status: 409}, so the page reverts its
+    optimistic flip. The hub round trip waits on THIS viewer HTTP thread —
+    never Qt."""
     if cmd == "music-state":
         action = ""
     else:
@@ -1172,26 +1172,18 @@ def music_control_cmd(cmd: str, args: dict) -> dict:
             ma_snap = None
     if isinstance(ma_snap, dict) and ma_snap.get("entity_id"):
         return _ma_ticker_cmd(cmd, action, ma_snap)
-    try:
-        hc = hub_client.get()
-        out = (hc.spotify_now_playing() if cmd == "music-state"
-               else hc.spotify_control(action))
-    except hub_client.HubError as e:
-        return {"ok": False, "error": str(e), "status": e.status}
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     if cmd == "music-state":
         # the groove state rides along with the song seed (D1): this fetch
         # is the page reporting ready. Best-effort — a dance hiccup must
         # never break the ticker's seed.
         if _music_seed_hook is not None:
             try:
-                _music_seed_hook(out if isinstance(out, dict) else None)
+                _music_seed_hook(None)
             except Exception:  # noqa: BLE001
                 pass
-        return {"ok": True, "now_playing": out}
-    return {"ok": True, "action": out.get("action"),
-            "now_playing": out.get("now_playing")}
+        return {"ok": True, "now_playing": {}}
+    return {"ok": False, "status": 409,
+            "error": "nothing is playing on this PC's Music Assistant player"}
 
 
 _dance_state_prev = None  # last page-summary line printed (D3 dedupe)
@@ -1529,26 +1521,39 @@ def build_stop_typing_action(menu, typing_svc, command_pack=None):
     return action
 
 
-def build_music_menu(menu, player, listener=None, notify=None,
+def music_setup(music_cfg, tidal_pack=None, log=print):
+    """Round MA6a: the desktop's music duck before MA4 chains the
+    companion's. The desktop's own Spotify player (Soloist/spotifyd) is
+    retired — old `desktop.music` keys for it are ignored with ONE log line
+    (riko/music/retired.py) and nothing is started. TIDAL Hi-Fi under her
+    voice: MPRIS when the app exports one — its Volume is READ-WRITE and
+    bridged to the web player (9.0.1 source) — else the API duck (PUT
+    /player/volume, exact restore). One player, one duck owner, always.
+    Returns the duck or None (no TIDAL Hi-Fi)."""
+    music_cfg = music_cfg if isinstance(music_cfg, dict) else {}
+    music_retired.note_retired(music_cfg, log=log)
+    if tidal_pack is None:
+        return None
+    if tidal_pack.app_cfg.get("mpris"):
+        return music_mpris_duck.MprisDuck(music_cfg.get(
+            "duck_volume", music_mpris_duck.DEFAULT_DUCK_FRACTION))
+    return tidal_pack.duck
+
+
+def build_music_menu(menu, listener=None, notify=None,
                      ticker=None, push_cmd=None, mpris=None,
                      dance=None, on_dance=None):
-    """Music submenu (music phase 1 + docs/SOLOIST.md): Start/Stop the
-    desktop player (Soloist by default, spotifyd on legacy configs), its
-    status, Connect Spotify (the local loopback OAuth listener catches the
-    redirect and hands the code to the hub), and the 'Show song ticker'
+    """Music submenu: 'Connect Spotify…' (the local loopback OAuth listener
+    catches the redirect and hands the code to the hub — the HUB's Spotify
+    connection still controls the Echos/phone), the 'Show song ticker'
     checkbox (docs/SPOTIFY_NOTES.md — persisted like the other tray
-    toggles; live changes ride the command bridge through push_cmd). With
-    desktop.music.player: off the whole submenu is omitted. Soloist gets
-    two extra items: the status line 'Soloist <ver>, expires <date>' (warn
-    when < 7 days) and 'Update Soloist now'; a missing key file shows its
-    fix-it text instead of pretending the player can start. `mpris`
-    (riko/music/mpris.py publisher) adds the persisted 'Media players
-    (MPRIS)' checkbox. Messages land as tray notifications (no modal boxes
-    from the tray)."""
-    if player is None or player.mode == "off":
-        return None
+    toggles; live changes ride the command bridge through push_cmd), the
+    persisted 'Media players (MPRIS)' checkbox when `mpris` (riko/music/
+    mpris.py publisher) is given, and 'Dance to music'. Round MA6a: the
+    desktop's own Spotify player is retired, so its Start/Stop/status/
+    self-update items are gone. Messages land as tray
+    notifications (no modal boxes from the tray)."""
     music_menu = QMenu("Music", menu)
-    is_soloist = getattr(player, "kind", "") == "soloist"
 
     def _notify(title, body):
         if notify is not None:
@@ -1559,66 +1564,15 @@ def build_music_menu(menu, player, listener=None, notify=None,
                 pass
         print(f"[music] {title}: {body}", flush=True)
 
-    status_action = QAction("player: …", music_menu)
-    status_action.setEnabled(False)
-    music_menu.addAction(status_action)
-
-    start_action = QAction("Start player", music_menu)
-
-    def _start(checked=None):
-        # off the Qt thread: the first Start installs Soloist from the CDN
-        # (a 14 MB download), and the contract wants a fresh update check at
-        # every player Start when auto-update is on.
-        def worker():
-            result = player.start()
-            _notify("Music", result.get("message", ""))
-            if not result.get("ok"):
-                print(f"[music] start: {result.get('message', '')}", flush=True)
-            elif is_soloist and getattr(player, "auto_update", False):
-                try:
-                    up = player.check_update()
-                    if up.get("updated"):
-                        _notify("Soloist updated",
-                                f"installed {up.get('version', '?')}")
-                except Exception as exc:                   # noqa: BLE001
-                    print(f"[music] update check: {exc}", flush=True)
-        threading.Thread(target=worker, daemon=True).start()
-    start_action.triggered.connect(_start)
-
-    stop_action = QAction("Stop player", music_menu)
-
-    def _stop(checked=None):
-        result = player.stop()
-        _notify("Music", result.get("message", ""))
-    stop_action.triggered.connect(_stop)
-
-    music_menu.addAction(start_action)
-    music_menu.addAction(stop_action)
-
-    if is_soloist:
-        # manual update: same idle-restart rule as the periodic check;
-        # downloads run off the Qt thread (tray + avatar must not freeze)
-        update_action = QAction("Update Soloist now", music_menu)
-
-        def _update(checked=None):
-            def worker():
-                try:
-                    res = player.update_now()
-                except Exception as e:
-                    res = {"ok": False, "message": f"update crashed: {e}"}
-                _notify("Music", res.get("message") or res.get("reason") or "")
-            threading.Thread(target=worker, daemon=True,
-                             name="soloist-update-now").start()
-        update_action.triggered.connect(_update)
-        music_menu.addAction(update_action)
-
     connect_action = QAction("Connect Spotify…", music_menu)
+    connect_action.setToolTip(
+        "Connect the hub's Spotify account (it controls Spotify on the\n"
+        "Echos and the phone; this PC plays through Music Assistant)")
 
     def _connect(checked=None):
         if listener is None:
-            _notify("Music", "no local OAuth listener — set "
-                             "desktop.music.player to soloist/spotifyd/"
-                             "external")
+            _notify("Music", "no local OAuth listener (port busy?) — paste "
+                             "the redirect URL in the hub's Spotify card")
             return
         try:
             listener.connect()
@@ -1675,55 +1629,13 @@ def build_music_menu(menu, player, listener=None, notify=None,
         dance_action.setCheckable(True)
         dance_action.setChecked(bool(dance))
         dance_action.setToolTip(
-            "Groove while a track plays on her own player\n"
+            "Groove while the PC's Music Assistant player plays\n"
             "(desktop.music.dance; tempo: desktop.music.dance_bpm)")
         dance_action.toggled.connect(
             lambda _checked=False, _a=dance_action, cb=on_dance:
             cb is not None and cb(bool(_a.isChecked())))
         music_menu.addAction(dance_action)
 
-    def _refresh():
-        st = player.status()
-        start_action.setEnabled(not st.get("running"))
-        stop_action.setEnabled(bool(st.get("running")))
-        if st.get("kind") == "soloist":
-            if st.get("key_error"):
-                # exact fix-it text is one Start click away (the click
-                # notifies it); the menu line stays readable
-                status_action.setText("player: Soloist key missing — "
-                                      "Start player shows how to create it")
-            elif not st.get("binary"):
-                status_action.setText("player: Soloist not installed yet "
-                                      "(Start installs it from Spotify's CDN)")
-            elif st.get("version"):
-                line = (f"Soloist {st['version']}, "
-                        f"expires {st.get('expiry') or '?'}")
-                dl = st.get("days_left")
-                if isinstance(dl, int) and dl < 7:
-                    line += f" ⚠ {dl}d left"
-                if st.get("update_pending"):
-                    line += " · update staged, restart pending"
-                status_action.setText(line + (" · stopped"
-                                              if not st.get("running")
-                                              else ""))
-            elif st.get("running"):
-                status_action.setText(f"player: running (pid {st.get('pid')})")
-            else:
-                status_action.setText("player: stopped")
-            return
-        if st.get("setup_needed"):
-            status_action.setText("player: spotifyd not installed")
-        elif st.get("login_needed"):
-            status_action.setText("player: no login yet — Start player "
-                                  "prints the authenticate command")
-        elif st.get("running"):
-            status_action.setText(f"player: running (pid {st.get('pid')})")
-        elif st.get("mode") == "external":
-            status_action.setText("player: external (you manage spotifyd)")
-        else:
-            status_action.setText("player: stopped")
-    music_menu.aboutToShow.connect(lambda: _refresh())
-    _refresh()
     menu.addMenu(music_menu)
     return music_menu
 
@@ -2599,53 +2511,21 @@ def main():
         bridge.command.emit(f"touch-mode:{mode if mode in touch_actions else 'quiet'}")
     threading.Thread(target=touch_sync, daemon=True).start()
 
-    # ── Music phase 1 + Soloist (docs/SPOTIFY_NOTES.md, docs/SOLOIST.md) ──
-    # The Connect device keeps the fixed name "Riko" (never the persona —
-    # persona-named players confused the LLM live 2026-11-11). Default
-    # player: Spotify's official headless Soloist (librespot players lost
-    # audio keys 2026-11-11); `player: spotifyd` keeps the legacy path and
-    # legacy `spotifyd: managed|external|off` still works when `player` is
-    # absent. spotifyd and Soloist are never both managed. While she speaks
-    # the player's volume dips (Soloist over its loopback WebSocket, else
-    # MPRIS — both silent no-ops when unavailable). The OAuth listener on
-    # 127.0.0.1:8911 catches Spotify's redirect for the hub (loopback is
-    # the only plain-HTTP redirect Spotify allows).
+    # ── Music (docs/MUSIC_ASSISTANT.md MA4/MA6) ──────────────────────────
+    # Round MA6a: the desktop's own Spotify player (Soloist/spotifyd, the
+    # "Riko" Connect device) is retired — the PC plays through the Music
+    # Assistant desktop companion (MA4 below; Spotify plays there through
+    # MA too) with TIDAL Hi-Fi as the fallback. Old keys for that player
+    # are ignored with ONE log line. While she speaks, TIDAL Hi-Fi dips
+    # (its MPRIS Volume when the app exports MPRIS, else the API duck) and
+    # the companion's player dips (MaCompanionDuck, chained below). The
+    # OAuth listener on 127.0.0.1:8911 stays: it catches Spotify's redirect
+    # for the HUB's Spotify connection (Echo/phone control keeps the Web
+    # API; loopback is the only plain-HTTP redirect Spotify allows).
     music_cfg = (cfg.get("desktop") or {}).get("music") or {}
-    # The Connect name must match what the hub's prompt and Settings teach
-    # ("the device named Riko is the desktop player").
-    music_device = str(music_cfg.get("device_name") or "Riko")
-    music_kind = music_soloist.select_player(music_cfg)
-    if music_kind == "spotifyd":
-        # legacy path: SpotifydPlayer reads desktop.music.spotifyd, so
-        # hand it the mode this selection implies
-        music_player = music_spotifyd.SpotifydPlayer(
-            {**music_cfg, "spotifyd": "managed"}, music_device)
-        music_duck = music_spotifyd.MprisDuck(
-            music_cfg.get("duck_volume", music_spotifyd.DEFAULT_DUCK_FRACTION))
-    else:
-        music_player = music_soloist.SoloistPlayer(music_cfg, music_device)
-        _duck_fraction = music_cfg.get(
-            "duck_volume", music_soloist.DEFAULT_DUCK_FRACTION)
-        music_duck = music_soloist.CompositeDuck(
-            music_soloist.SoloistDuck(_duck_fraction, ws=music_player.ws),
-            music_spotifyd.MprisDuck(_duck_fraction))
-    if music_player.mode == "off" and tidal_pack is not None:
-        # TIDAL Hi-Fi under her voice with desktop.music off (nothing was
-        # wired above): MPRIS when the app exports one — its Volume is
-        # READ-WRITE and bridged to the web player (9.0.1 source) — else
-        # the API duck (PUT /player/volume, exact restore). One player, one
-        # duck owner, always.
-        music_duck = (music_spotifyd.MprisDuck(music_cfg.get(
-            "duck_volume", music_spotifyd.DEFAULT_DUCK_FRACTION))
-            if tidal_pack.app_cfg.get("mpris") else tidal_pack.duck)
-    elif music_player.mode != "off" and tidal_pack is not None \
-            and not tidal_pack.app_cfg.get("mpris"):
-        # the app's MPRIS is off in its OWN settings: the MprisDuck above
-        # cannot see it — chain the API duck next to the music duck
-        # (different players; MprisDuck already covers tidal-hifi when
-        # the app exports MPRIS — never a second duck for it)
-        music_duck = music_tidal.DuckChain(music_duck, tidal_pack.duck)
-    music_hooked = music_player.mode != "off" or tidal_pack is not None
+    music_duck = music_setup(music_cfg, tidal_pack,
+                             log=lambda line: print(line, flush=True))
+    music_hooked = music_duck is not None
     # ── round MA4 (docs/MUSIC_ASSISTANT.md): the PC as a Music Assistant
     # player. The official MA desktop companion hosts a Sendspin player;
     # while it runs with that player on, the client registers it as
@@ -2695,28 +2575,25 @@ def main():
         # restore before the player dies, else the dip is baked into the
         # Connect session and the next playback starts quiet.
         app.aboutToQuit.connect(music_duck.restore_now)
-    if music_player.mode != "off":
+    try:
         music_listener = music_oauth.OAuthListener(
             hub_client.get(), port=music_cfg.get("oauth_port",
                                                  music_oauth.DEFAULT_PORT))
         music_listener.start()   # port busy = another instance owns it, fine
-    else:
+    except Exception as e:  # noqa: BLE001 — Connect Spotify is optional
         music_listener = None
+        print(f"[music] Spotify OAuth listener unavailable ({e})", flush=True)
     # MPRIS2 export (riko/music/mpris.py): dux-shell-style bars (Quickshell
-    # media widgets, playerctl) discover players on the session bus, and
-    # Soloist has no MPRIS — so Riko publishes org.mpris.MediaPlayer2.riko
-    # from the SAME reconciled now-playing state that paints the ticker
-    # (session.on_music_state; docs/SOLOIST.md 'Desktop media controls').
-    # desktop.music.mpris riko|any|off + the tray checkbox (persisted);
-    # legacy spotifyd never publishes (it ships its own MPRIS name).
+    # media widgets, playerctl) discover players on the session bus. Riko
+    # publishes org.mpris.MediaPlayer2.riko mirroring the hub's SPOTIFY
+    # now-playing (session.on_music_state; mode `any` = a phone/Echo playing
+    # Spotify shows in the bar as a remote). Kept after MA6a for that
+    # remote view; the MA companion publishes its own MPRIS for the PC's
+    # player. desktop.music.mpris riko|any|off + the tray checkbox.
     mpris_mode = music_mpris.resolve_mode(music_cfg)
-    if music_mpris.should_publish(mpris_mode, music_kind):
+    if music_mpris.should_publish(mpris_mode, ""):
         mpris_export = music_mpris.RikoMprisPublisher(
-            mode=mpris_mode, device_name=music_device,
-            ws=(music_player.ws
-                if isinstance(music_player, music_soloist.SoloistPlayer)
-                else None),
-            log=lambda line: print(line, flush=True))
+            mode=mpris_mode, log=lambda line: print(line, flush=True))
         try:                        # seed from the hub before the bar can ask
             mpris_export.update(session.hub.spotify_now_playing())
         except Exception:           # hub down: dark until the first event
@@ -2751,79 +2628,15 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"[dance] toggle re-push failed: {e}", flush=True)
     set_music_seed_hook(session.dance_seed)  # dance:state with the seed (D1)
-    build_music_menu(menu, music_player, music_listener,
+    build_music_menu(menu, music_listener,
                      notify=lambda title, body: tray.showMessage(title, body),
                      ticker=ticker_on,
                      mpris=mpris_export,
                      dance=dance_on, on_dance=_dance_toggle,
                      push_cmd=lambda cmd: bridge.command.emit(cmd))
     bridge.command.emit(f"music:ticker:{1 if ticker_on else 0}")
-    app.aboutToQuit.connect(music_player.stop)
-    # song ticker fast path (docs/SPOTIFY_NOTES.md): when WE manage the
-    # player and it is Soloist, its local WS pushes playback events —
-    # treat one as a beat: nudge the hub's fast poll, then paint from the
-    # hub's OWN now-playing answer (single source of truth for ticker
-    # fields; the WS envelope only proves "something changed"). Hub
-    # unreachable: paint the local snapshot, better than staying dark.
-    music_feed = None
-    if isinstance(music_player, music_soloist.SoloistPlayer):
-        def playback_beat(local_snap):
-            try:
-                snap = session.hub.spotify_now_playing()
-            except Exception:
-                snap = local_snap
-            session.music_local(snap)   # emits music:state + nudges the hub
-
-        def local_active_changed(active):
-            # live bug D1.1-desktop (docs/DANCE.md): the hub's now-playing
-            # snapshot carries NO device name, so the dance verdict and the
-            # MPRIS "riko" gate need this local witness — Soloist's own
-            # is_active, the same signal ducking reads. Feed thread, never
-            # Qt; both sinks re-evaluate the CURRENT song on a real change.
-            try:
-                session.set_music_local_active(active)
-            except Exception as e:  # noqa: BLE001
-                print(f"[dance] local-active update failed: {e}", flush=True)
-            if mpris_export is not None:
-                try:
-                    mpris_export.set_local_active(active)
-                except Exception as e:  # noqa: BLE001
-                    print(f"[music] mpris local-active failed: {e}",
-                          flush=True)
-        music_feed = music_soloist.SoloistFeed(
-            music_player.ws, playback_beat, log=print,
-            on_active=local_active_changed)
-        music_feed.start()
-        app.aboutToQuit.connect(music_feed.stop)
     if reading_svc is not None:  # flush the bookmark + stop narration cleanly
         app.aboutToQuit.connect(reading_svc.shutdown)
-
-    # Soloist builds expire 90 days after their build date: check at start
-    # and every 6 h, ALWAYS off the Qt thread (downloads + version probes).
-    # The restart decision (idle-only unless < 3 days to expiry) lives in
-    # SoloistPlayer.check_update; failures log once and never touch audio.
-    if isinstance(music_player, music_soloist.SoloistPlayer) \
-            and music_player.mode == "managed" and music_player.auto_update:
-        def music_update_check():
-            try:
-                res = music_player.check_update()
-                if res.get("updated"):
-                    line = (f"Soloist updated to {res.get('version')}"
-                            + (" (restarted)" if res.get("restarted") else
-                               " (restart deferred while playing)"
-                               if res.get("deferred") else ""))
-                    print(f"[music] {line}", flush=True)
-            except Exception as e:
-                print(f"[music] soloist update check failed: {e}", flush=True)
-        threading.Thread(target=music_update_check, daemon=True,
-                         name="soloist-update-check").start()
-        music_update_timer = QTimer(menu)
-        music_update_timer.setInterval(music_soloist.CHECK_INTERVAL_S * 1000)
-        music_update_timer.timeout.connect(
-            lambda: threading.Thread(target=music_update_check, daemon=True,
-                                     name="soloist-update-check").start()
-            if music_player.due() else None)
-        music_update_timer.start()
 
     for label, fn in ((f"Type to her{hint('type')}", lambda: on_command("type")),
                       (f"Talk / stop talking{hint('talk', 'hold ')}", session.talk_toggle)):

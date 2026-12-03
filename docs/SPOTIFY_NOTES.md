@@ -1,5 +1,15 @@
 # Spotify: verified constraints (checked 2026-11-10 against developer.spotify.com)
 
+> **Round MA6a (docs/MUSIC_ASSISTANT.md "MA6", 2026-12-03):** the desktop's
+> own Spotify player (spotifyd, then Soloist, Connect name "Riko") is
+> retired. The hub's Web API now steers only real Spotify Connect devices
+> (the Echos, a phone); a Spotify request for a Music Assistant player (the
+> Show, the PC companion, other MA players) plays through MA's Spotify
+> provider. The song ticker shows the PC's own MA player only (its button →
+> `POST /api/music-assistant/control`); Riko's MPRIS export keeps mirroring
+> the hub's Spotify now-playing (a phone/Echo shows in the bar as a remote).
+> Sections below about spotifyd/Soloist and the WS fast path are history.
+
 Owner decisions (2026-11-10): has **Premium**; will create the Developer Dashboard app when given
 steps; desktop playback via **spotifyd managed by Riko** (device name "Riko"); **Spotify first**,
 Tidal later once developer access is approved.

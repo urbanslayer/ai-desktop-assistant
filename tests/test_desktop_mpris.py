@@ -330,7 +330,7 @@ def test_transport_failures_log_once_not_raise():
 # ── duck exclusion (MprisDuck must never duck our own name) ─────────────────
 
 def test_duck_skips_our_own_mpris_name():
-    from riko.music.spotifyd import MprisDuck
+    from riko.music.mpris_duck import MprisDuck
 
     class Props:
         def __init__(self):
@@ -346,7 +346,7 @@ def test_duck_skips_our_own_mpris_name():
 
     ours, theirs = Props(), Props()
     duck = MprisDuck(0.15, bus={mpris.MPRIS_SERVICE.split(".")[-1]: ours,
-                                "spotifyd": theirs})
+                                "tidal-hifi": theirs})
     duck.duck()
     assert ours.sets == [] and theirs.sets          # only the foreign player
     duck.restore()
@@ -358,7 +358,7 @@ def test_duck_covers_tidal_hifi_and_respects_playing_gate():
     and bridged to the web player (9.0.1 mprisService.ts), so the shared
     MprisDuck ducks it like the others — but ONLY while it plays locally;
     a TIDAL Connect session held by a phone must stay unducked (bug B)."""
-    from riko.music.spotifyd import MPRIS_PLAYERS, MprisDuck
+    from riko.music.mpris_duck import MPRIS_PLAYERS, MprisDuck
 
     assert "tidal-hifi" in MPRIS_PLAYERS   # the app's own mpris-service name
 
@@ -404,23 +404,12 @@ def test_hub_snapshot_picks_largest_https_art():
     assert track_snapshot(bare)["art_url"] == ""
 
 
-def test_soloist_local_snapshot_has_empty_art_url():
-    from riko.music.soloist import soloist_snapshot
-    assert soloist_snapshot({"status": "idle"})["art_url"] == ""
-
-
 # ── tray checkbox ─────────────────────────────────────────────────────────────
 
 def test_music_menu_mpris_checkbox(qapp, tmp_path, monkeypatch):
     monkeypatch.setenv("RIKO_APP_STATE_DIR", str(tmp_path / "state"))
     from PySide6.QtWidgets import QMenu
     import desktop
-
-    class MenuPlayer:
-        kind, mode = "soloist", "managed"
-
-        def status(self):
-            return {"mode": "managed", "running": True, "kind": "soloist"}
 
     class StubMpris:
         running = True
@@ -434,8 +423,8 @@ def test_music_menu_mpris_checkbox(qapp, tmp_path, monkeypatch):
 
     stub = StubMpris()
     parent = QMenu()                              # keep a ref (shiboken)
-    menu = desktop.build_music_menu(parent, MenuPlayer(),
-                                    notify=lambda *a: None, mpris=stub)
+    menu = desktop.build_music_menu(parent, notify=lambda *a: None,
+                                    mpris=stub)
     acts = {a.text(): a for a in menu.actions()}
     box = next(a for t, a in acts.items() if "MPRIS" in t)
     assert box.isChecked()

@@ -219,67 +219,42 @@ desktop:
   # writes its own config to ~/.config/riko/spotifyd.conf and copies an
   # existing login into the Riko cache when one is found.
   music:
-    player: soloist      # off | soloist (default, docs/SOLOIST.md) | spotifyd
-                         # (legacy librespot path) | external (you run the
-                         # player yourself; Riko only uses it)
-                         # Legacy `spotifyd: managed|external|off` below
-                         # still works when `player` is absent.
-    ticker: true         # song ticker at the bottom of her window
-                         # (docs/SPOTIFY_NOTES.md); the tray's Music ▸
-                         # "Show song ticker" checkbox overrides this once
-                         # clicked (persisted in the appstate like the
+    # Round MA6a (docs/MUSIC_ASSISTANT.md "MA6"): the desktop's own Spotify
+    # player (Soloist/spotifyd, Connect name "Riko") is retired — the PC
+    # plays through the Music Assistant desktop companion (music_assistant
+    # below; Spotify plays there through Music Assistant too) with TIDAL
+    # Hi-Fi as the fallback. Old keys (player, soloist, spotifyd, backend,
+    # device_name, ...) are ignored with one log line.
+    ticker: true         # song ticker at the bottom of her window: shows
+                         # what the PC's own Music Assistant player plays;
+                         # its button controls that player. The tray's
+                         # Music ▸ "Show song ticker" checkbox overrides this
+                         # once clicked (persisted in the appstate like the
                          # other tray toggles)
-    mpris: any           # advertise the song to Linux media widgets over
-                         # MPRIS2 (org.mpris.MediaPlayer2.riko) so MPRIS
-                         # consumers — dux-shell-style bars, GNOME's media
-                         # section, playerctl — show and control it while
-                         # Soloist plays (docs/SOLOIST.md).
-                         # any = mirror any device as a remote (default:
-                         # phone playback shows in the bar too); riko = only
-                         # while Riko's own device holds playback; off =
-                         # never. Tray Music ▸ "Media players
-                         # (MPRIS)" overrides this once clicked. Never
-                         # published for player: spotifyd (it ships its
-                         # own MPRIS name).
-    # device_name: ""    # Spotify Connect name; default "Riko" — the SAME
-                         # name the hub's Settings > Spotify and her prompt
-                         # use (persona names confuse which device is hers)
+    mpris: any           # mirror the hub's SPOTIFY now-playing to Linux
+                         # media widgets over MPRIS2
+                         # (org.mpris.MediaPlayer2.riko) — a phone or Echo
+                         # playing Spotify shows in the bar as a remote.
+                         # any = mirror any device (default); riko = only
+                         # Riko's own Connect device (retired, so: nothing);
+                         # off = never. Tray Music ▸ "Media players (MPRIS)"
+                         # overrides this once clicked.
     dance: true          # dance to music (docs/DANCE.md round D1): she
-                         # grooves ONLY while a track plays on the device
-                         # above — a phone or another app never starts it.
-                         # The tray's Music ▸ "Dance to music" checkbox
-                         # overrides this once clicked (persisted in the
-                         # appstate like the other tray toggles).
+                         # grooves ONLY while the PC's own Music Assistant
+                         # player plays — a phone or another app never
+                         # starts it. The tray's Music ▸ "Dance to music"
+                         # checkbox overrides this once clicked (persisted
+                         # in the appstate like the other tray toggles).
     dance_bpm: 112       # fixed groove tempo: the moves are timing
                          # templates, not beat detection, and until a real
                          # BPM source exists this is the tempo's one and
                          # only source (clamped to 70..160)
-    soloist:             # Spotify's official headless Connect player
-      cache_size_mb: 500 # download cache cap (-z; 0 = unlimited, else >= 100)
-      auto_update: true  # check Spotify's official CDN at start + every 6 h
-                         # (builds expire 90 days after their build date;
-                         # tray: Music > Update Soloist now for a manual one)
-      # initial_volume: 60    # -i 0..100 (omit = the audio system's default)
-      # pipewire_device: ""   # -d PipeWire node name/ID (omit = default out)
-      # API key (a secret, owner-written, never logged or sent to the hub):
-      #   ~/.config/riko/soloist.key, mode 0600 — see docs/SOLOIST.md
-    backend: pulseaudio  # spotifyd audio backend (legacy player: spotifyd).
-                         # spotifyd knows ONLY
-                         # rodio|alsa|pulseaudio|pipe|subprocess — there is
-                         # no 'pipewire' backend (clap rejects it, exit 2).
-                         # PipeWire serves the PulseAudio protocol, so
-                         # pulseaudio is right on PipeWire desktops too;
-                         # a leftover 'pipewire' here is mapped to
-                         # pulseaudio with a log note.
-    # spotifyd_cache: ~/.cache/riko/spotifyd  # legacy spotifyd cache/login
-                         # dir override; managed mode runs spotifyd with
-                         # cwd = this dir
-    spotifyd: managed    # LEGACY key, back-compat only (used when `player`
-                         # is absent); `player: soloist` above wins today
     oauth_port: 8911     # 127.0.0.1 OAuth listener for Spotify's redirect
+                         # (tray Music ▸ Connect Spotify: the HUB's Spotify
+                         # connection, which still controls Echos/phone)
     duck_volume: 0.15    # player volume multiplier while she speaks
-                         # (Soloist: loopback WebSocket; spotifyd: D-Bus/
-                         # MPRIS; both silent no-ops when unavailable)
+                         # (TIDAL Hi-Fi: MPRIS or its API; the MA companion:
+                         # its MPRIS Volume; silent no-ops when unavailable)
     music_assistant: true  # the PC as a Music Assistant player
                          # (docs/MUSIC_ASSISTANT.md round MA4): while the
                          # official MA desktop companion runs with its
