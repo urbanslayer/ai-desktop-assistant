@@ -364,6 +364,13 @@ All routes are behind the hub key. Literal paths are registered before any param
 
 ### MA3 Android (android/**)
 
+> **Status 2026-12-03: on the Show, branch `ma3-android`.** Gate green (563 tests, 0 failures, 7 skipped;
+> assembleDebug + lintDebug; the Robolectric test JVM needs heap 1536m + a fresh fork every 8 classes).
+> Device: the Playlists page showed the owner's 7 favourites with covers; the tile's output popup listed
+> the 4 MA players with a tick on Riko Show (opened and dismissed only); crash-free; TOTAL PSS 338 MB
+> (MA2c/MA2d: 357/341 MB). Not run on device: playlist tap and transfer (owner's queue). Open item: an adb
+> fling once skipped past the Playlists page and a tile tap briefly showed it; slow drags land correctly.
+
 - **New `pages/playlists/PlaylistsPage`**, inserted in the pager right after the dashboard.
   - A grid of covers with names, with a minimum 96 dp target. Covers are downsampled RGB_565, only the
     visible ones are kept, and image fetches stay off the main thread.
