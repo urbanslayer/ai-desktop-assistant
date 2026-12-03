@@ -1,6 +1,5 @@
 package dev.riko.companion.pages.dashboard
 
-import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
@@ -32,8 +31,14 @@ import dev.riko.companion.hub.Timer
  *    countdown or the ticker's position never changes a measured size — no
  *    requestLayout per lyric swap or per animation frame (the MA3 pager
  *    relayout trap);
- *  - the marquee is ONE TextView moved with an ObjectAnimator on
- *    translationX (a RenderNode property; no per-frame layout or text work);
+ *  - the marquee is ONE TextView ([TickerText]) moved by ONE ValueAnimator,
+ *    stepped at [MARQUEE_FPS] so it redraws at most 30 times a second; the
+ *    step is a draw-time canvas offset, not translationX (device finding:
+ *    View.setTranslationX notifies accessibility on every change, so a
+ *    translationX marquee kept `uiautomator dump` from ever reaching idle —
+ *    "could not get idle state" — and would cost an a11y event per step
+ *    with any accessibility service on). Like translationX it never
+ *    measures or lays out anything;
  *  - lyric lines swap from ONE postDelayed scheduled to the next timestamp
  *    (re-synced when a new position arrives, nothing scheduled while paused);
  *  - [setRunning] false (page hidden / detached) cancels the animator and
@@ -79,7 +84,7 @@ internal class InfoStrip(
         addView(lyricNext, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, nextTextH))
     }
 
-    internal val ticker = TextView(context).apply {
+    internal val ticker = TickerText(context).apply {
         setTextColor(Color.WHITE)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
         setSingleLine(true)
@@ -151,10 +156,10 @@ internal class InfoStrip(
     private var tickerSource = ""
     private var emptyText = ""
 
-    internal var marquee: ObjectAnimator? = null
+    internal var marquee: ValueAnimator? = null
         private set
 
-    /** The marquee's translationX from → to (tests). */
+    /** The marquee's offset from → to (tests). */
     internal var marqueeRange: Pair<Float, Float>? = null
         private set
 
@@ -314,23 +319,62 @@ internal class InfoStrip(
         if (!ValueAnimator.areAnimatorsEnabled()) {
             // Animations switched off system-wide (developer/accessibility
             // setting): show the start of the line, still.
-            ticker.translationX = 0f
+            ticker.offsetX = 0f
             return
         }
         val distance = (laneW + textW).toFloat()
         val pxPerSec = sp(MARQUEE_SP_PER_S)
-        marqueeRange = laneW.toFloat() to -textW.toFloat()
-        marquee = ObjectAnimator.ofFloat(ticker, View.TRANSLATION_X, laneW.toFloat(), -textW.toFloat()).apply {
-            duration = (distance / pxPerSec * 1000f).toLong().coerceAtLeast(2_000L)
+        val from = laneW.toFloat()
+        val to = -textW.toFloat()
+        marqueeRange = from to to
+        val durationMs = (distance / pxPerSec * 1000f).toLong().coerceAtLeast(2_000L)
+        // Stepped at MARQUEE_FPS, not every vsync: the offset only changes
+        // (and the RenderThread only redraws the strip) on a step boundary.
+        // Device A/B (DB1): a per-vsync marquee cost the RenderThread ~20 %
+        // of a core on the Show, 30 steps/s ~12 %; an unchanged offset is a
+        // no-op, so skipped frames draw nothing.
+        val steps = (durationMs * MARQUEE_FPS / 1000L).coerceAtLeast(1L)
+        var lastStep = -1L
+        ticker.offsetX = from
+        marquee = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = durationMs
             interpolator = LinearInterpolator()
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.RESTART
+            addUpdateListener { a ->
+                val step = (a.animatedFraction * steps).toLong()
+                if (step != lastStep) {
+                    lastStep = step
+                    ticker.offsetX = from + (to - from) * (step.toFloat() / steps)
+                }
+            }
             start()
         }
     }
 
     fun release() {
         setRunning(false)
+    }
+
+    /**
+     * The ticker's one line, drawn shifted by [offsetX] (an invalidate, never
+     * a layout and never an accessibility event).
+     */
+    internal class TickerText(context: Context) : TextView(context) {
+        var offsetX = 0f
+            set(v) {
+                if (v != field) {
+                    field = v
+                    invalidate()
+                }
+            }
+
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            canvas.save()
+            canvas.translate(offsetX, 0f)
+            super.onDraw(canvas)
+            canvas.restore()
+        }
     }
 
     /**
@@ -363,6 +407,9 @@ internal class InfoStrip(
 
         /** Ticker speed: ~60 sp of text per second (readable at arm's length). */
         const val MARQUEE_SP_PER_S = 60f
+
+        /** Marquee steps per second (the avatar page itself runs at 15–30). */
+        const val MARQUEE_FPS = 30L
 
         /** Land just after the timestamp, never just before it. */
         const val LYRIC_LATE_MS = 15L

@@ -238,7 +238,7 @@ class DashboardStripTest {
     }
 
     @Test
-    fun `headlines run a translationX marquee that stops while hidden`() {
+    fun `headlines run a stepped marquee that stops while hidden`() {
         val host = FakeHost()
         val f = Fake().apply {
             headlines = Headlines(listOf(Headline("Example News", "First story"), Headline("Atom", "Second")), true, 900)
@@ -250,13 +250,14 @@ class DashboardStripTest {
         assertEquals("Example News · First story     Atom · Second", s.ticker.text.toString())
         assertEquals(View.VISIBLE, s.ticker.visibility)
         assertNotNull("marquee must run while visible", s.marquee)
-        // ONE animator on the ticker's translationX: lane right edge → past
-        // its own width to the left, endless (Robolectric caps INFINITE
+        // ONE animator stepping the ticker's translationX: lane right edge →
+        // past its own width to the left, endless (Robolectric caps INFINITE
         // repeats and ends animators early, so the device check measures
         // the real loop; here the wiring is asserted).
         val m = s.marquee!!
-        assertTrue(m.target === s.ticker)
-        assertEquals("translationX", m.propertyName)
+        assertTrue(m.isStarted || m.isRunning || s.ticker.offsetX != 0f)
+        // a draw-time offset, never translationX (which notifies a11y)
+        assertEquals(0f, s.ticker.translationX)
         // the ticker is measured at its FULL text width inside the lane
         assertTrue(s.ticker.width > 0)
         assertEquals(s.lane.width.toFloat() to -s.ticker.width.toFloat(), s.marqueeRange)
@@ -413,7 +414,7 @@ class DashboardStripTest {
         var x = s.lane.width.toFloat()
         repeat(180) {
             x -= 4f
-            s.ticker.translationX = x
+            s.ticker.offsetX = x
             idle(16)
         }
         val marqueeLayouts = layouts
