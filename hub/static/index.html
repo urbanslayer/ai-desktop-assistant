@@ -623,8 +623,10 @@
            no secret). The desktop app's 127.0.0.1:8911 listener finishes the
            login; from a remote browser use the paste-back box below. -->
       <h2>Spotify <span class="chip" id="sp-status">…</span></h2>
-      <p class="hint">Music over the Spotify Web API — Riko plays on the Spotify
-        Connect device named below (the desktop player). Needs Spotify Premium
+      <p class="hint">Music over the Spotify Web API — Riko controls Spotify
+        Connect devices (Echos, phone; with none named, the device below if
+        online, else the active one). The Show and the PC are Music Assistant
+        players: Spotify plays there through Music Assistant. Needs Spotify Premium
         and one Spotify Developer Dashboard app: add redirect URI
         <code>http://127.0.0.1:8911/callback</code>, then paste its Client ID
         here. Tokens live on the hub and are never shown.</p>
@@ -633,7 +635,7 @@
       <div class="row">
         <div><label>Client ID <span class="hint" id="sp-idstate"></span></label>
           <input id="sp-clientid" placeholder="not set" autocomplete="off"></div>
-        <div><label>Desktop player device name</label>
+        <div><label>Default Spotify device name</label>
           <input id="sp-devicename" placeholder="Riko"></div>
       </div>
       <div style="margin-top:8px; display:flex; gap:8px; flex-wrap:wrap">
@@ -2290,7 +2292,7 @@ $("spdevices").onclick = async () => {
   try {
     const d = await api("/api/spotify/devices");
     if (!d.devices.length) {
-      $("sp-devices").textContent = "no Spotify Connect device online — start the desktop player (tray: Music ▸ Start player) or open Spotify somewhere";
+      $("sp-devices").textContent = "no Spotify Connect device online — open Spotify on a phone or wake an Echo";
       return;
     }
     $("sp-devices").innerHTML = d.devices.map((x) => "<div>" + esc(x.name)
