@@ -57,6 +57,13 @@ interface ViewerHost {
      *  [readAudio] stays the fallback. */
     fun audioFile(name: String): File? = null
 
+    /**
+     * GET /dance-state — MA6b live readout (docs/DANCE.md D3 shape):
+     * `{updated, page, verdict}` = the page's last dance summary + the app's
+     * "her player is playing" verdict. `{}` when the host has none.
+     */
+    fun danceStateJson(): JSONObject = JSONObject()
+
     /** The page's chat input box: POST /say {text}. */
     fun onSay(text: String)
 
@@ -329,7 +336,7 @@ class ViewerServer(private val host: ViewerHost) {
                     // inline animations still play (registered from the say).
                     send(out, 200, "application/json", """{"animations":[]}""".toByteArray(), cookie)
                 path == "/dance-state" ->
-                    send(out, 200, "application/json", "{}".toByteArray(), cookie)
+                    send(out, 200, "application/json", host.danceStateJson().toString().toByteArray(), cookie)
                 path.startsWith("/custom-vrma/") ->
                     send(out, 404, "application/json", "{}".toByteArray(), cookie)
                 path.startsWith("/audio/") -> {

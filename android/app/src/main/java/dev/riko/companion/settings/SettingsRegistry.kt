@@ -46,7 +46,7 @@ object SettingsRegistry {
             { DashboardFragment() },
         ),
         SectionSpec(
-            "music", R.string.cat_music, R.string.pref_music_default_title,
+            "music", R.string.cat_music, R.string.pref_music_section_summary,
             { MusicFragment() },
         ),
         SectionSpec(

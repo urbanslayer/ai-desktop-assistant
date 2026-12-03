@@ -98,16 +98,6 @@
     <string-array name="ma_codec_values">
         <item>flac</item><item>opus</item>
     </string-array>
-    <!-- MA2: Music Assistant (the hub's TIDAL catalogue played through MA on
-         this Show; wire value "tidal") or Spotify. -->
-    <string-array name="music_default_entries">
-        <item>@string/music_default_ma</item>
-        <item>@string/music_default_spotify</item>
-    </string-array>
-    <string-array name="music_default_values">
-        <item>tidal</item><item>spotify</item>
-    </string-array>
-
     <string-array name="dash_pages_entries">
         <item>1</item><item>2</item><item>3</item>
     </string-array>

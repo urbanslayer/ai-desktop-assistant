@@ -127,18 +127,23 @@ class MusicAssistantPlayerTest {
     }
 
     @Test
-    fun `music_default - Music Assistant (wire tidal) while the player is on, else Spotify`() {
+    fun `music_default - always Music Assistant (wire tidal), player on or off`() {
         val s = AppSettings(KeyValueStore.MapStore())
         assertEquals("tidal", AndroidClientTools.prefs(s).getString("music_default"))
         s.maPlayerOn = false
-        assertEquals("spotify", AndroidClientTools.prefs(s).getString("music_default"))
-        s.musicDefault = "tidal"
-        assertEquals("explicit choice wins", "tidal", AndroidClientTools.prefs(s).getString("music_default"))
-        s.musicDefault = "spotify"
-        s.maPlayerOn = true
-        assertEquals("spotify", AndroidClientTools.prefs(s).getString("music_default"))
-        s.musicDefault = "bogus"
-        assertEquals("", s.musicDefault)
+        assertEquals("MA6b: no Spotify fallback", "tidal", AndroidClientTools.prefs(s).getString("music_default"))
+    }
+
+    @Test
+    fun `music_default migration - a stored spotify choice is dropped silently`() {
+        val store = KeyValueStore.MapStore()
+        store.putString(AppSettings.KEY_MUSIC_DEFAULT, "spotify")
+        val s = AppSettings(store)
+        s.migrateMusicDefault()
+        assertEquals("", store.getString(AppSettings.KEY_MUSIC_DEFAULT, ""))
+        assertEquals("tidal", AndroidClientTools.prefs(s).getString("music_default"))
+        s.migrateMusicDefault() // idempotent, nothing stored
+        assertEquals("", store.getString(AppSettings.KEY_MUSIC_DEFAULT, ""))
     }
 
     @Test

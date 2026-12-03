@@ -20,25 +20,14 @@ object AndroidClientTools {
     fun tools(): List<JSONObject> = emptyList()
 
     /**
-     * The registration prefs object. `music_default` is the owner's choice
-     * from Settings > Music: "tidal" = Music Assistant (the hub's TIDAL
-     * catalogue played through MA on this Show), "spotify" = Spotify. With
-     * no explicit choice it is Music Assistant while the MA player is on,
-     * else Spotify.
+     * The registration prefs object. MA6b (docs/MUSIC_ASSISTANT.md "MA6"):
+     * `music_default` is always Music Assistant (wire value "tidal") — every
+     * play on this Show goes to its own MA player, and the hub plays "on
+     * Spotify" through MA's Spotify provider. The Show no longer has a
+     * Spotify playback branch.
      */
     fun prefs(settings: AppSettings): JSONObject =
-        JSONObject().put(
-            "music_default",
-            effectiveMusicDefault(settings.musicDefault, settings.maPlayerOn),
-        )
-
-    /** Pure default resolution (JVM-tested): explicit choice always wins. */
-    fun effectiveMusicDefault(pref: String, maPlayerOn: Boolean): String =
-        when (pref.trim().lowercase()) {
-            AppSettings.MUSIC_TIDAL -> AppSettings.MUSIC_TIDAL
-            AppSettings.MUSIC_SPOTIFY -> AppSettings.MUSIC_SPOTIFY
-            else -> if (maPlayerOn) AppSettings.MUSIC_TIDAL else AppSettings.MUSIC_SPOTIFY
-        }
+        JSONObject().put("music_default", settings.musicDefault)
 
     /**
      * MA2 registration field `music_player: {"kind":"sendspin","name":…}`

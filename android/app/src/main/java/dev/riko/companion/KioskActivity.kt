@@ -95,6 +95,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     var avatarView: AvatarPane? = null
         internal set // tests inject a scripted pane (BubbleRoutingTest)
 
+    /** MA6b: "her own MA player is playing" → the page dances (docs/DANCE.md). */
+    private var showDance: dev.riko.companion.music.ShowDance? = null
+
     @Volatile
     private var connection = ""
 
@@ -168,6 +171,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         // (also picks up a Settings > Kiosk change made while we were away).
         dev.riko.companion.core.ScreenOrientation.applyTo(this)
         applyAvatarPane()
+        showDance?.evaluate()  // MA6b: Settings > Music dance switch/BPM may have changed
         applyListenMode()   // (re)build the A2 controller for the current mode
         // T2 mic revive: Android 11's while-in-use mic rule feeds the frozen
         // AudioRecord pure digital zeros once another app came to the front
@@ -202,6 +206,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         session.stop()
         listen?.stop()
         listen = null
+        showDance?.detach()
+        showDance = null
         avatarView?.release()
         avatarView = null
         Riko.player.stop()
@@ -456,6 +462,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             },
         )
         avatarView?.setPersona(personaId, personaVersion, personaName)
+        // MA6b: the in-app MA player's state drives the dance verdict; the
+        // pane forwards it to the page (and re-sends it on every page load).
+        showDance?.detach()
+        showDance = dev.riko.companion.music.ShowDance(
+            dev.riko.companion.music.InAppNowPlaying.shared,
+            enabled = { Riko.settings.danceOn },
+            bpm = { Riko.settings.danceBpm },
+            sink = { v -> avatarView?.setDance(v) },
+        ).also { it.attach() }
     }
 
     private fun applyAvatarPane() {
@@ -1299,6 +1314,25 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
      * verdict path (accept → persona switch, reject → log only) can be
      * exercised on device while PSS is sampled. No audio, no ASR call.
      */
+    /**
+     * MA6b debug entry (debug builds only — src/debug's DebugDanceReceiver):
+     * force the dance verdict on/off for an on-device perf measurement
+     * WITHOUT playing music (the Show's MA volume is the owner's); null =
+     * back to the real "her MA player is playing" verdict. The next player
+     * state change also restores the real verdict.
+     */
+    fun debugForceDance(on: Boolean?) {
+        runOnUiThread {
+            if (on == null) {
+                showDance?.evaluate(force = true)
+            } else {
+                avatarView?.setDance(
+                    dev.riko.companion.music.ShowDance.Verdict(on, Riko.settings.danceBpm, "debug"),
+                )
+            }
+        }
+    }
+
     fun debugInjectWake(personaId: String, transcript: String?) {
         runOnUiThread {
             session.onWakeAddressed(personaId, 0.90f)

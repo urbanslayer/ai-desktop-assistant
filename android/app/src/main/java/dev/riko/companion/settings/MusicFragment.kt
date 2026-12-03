@@ -9,14 +9,14 @@ import androidx.preference.SwitchPreference
 import dev.riko.companion.R
 import dev.riko.companion.Riko
 import dev.riko.companion.media.MediaWatch
-import dev.riko.companion.music.AndroidClientTools
 
 /**
  * Settings > Music. MA2 (docs/MUSIC_ASSISTANT.md): the in-app Music
  * Assistant player (on/off with its live status, player name, optional
- * server URL fallback, codec), then the default music service the hub hears
- * as registration prefs `music_default` (Music Assistant / Spotify), idle
- * music-app eviction (MEM1) and the media-listener status. Every summary is
+ * server URL fallback, codec), then MA6b's "Dance to music" switch + tempo
+ * (she dances while that player plays, docs/DANCE.md), idle music-app
+ * eviction (MEM1) and the media-listener status. MA6b: no default-service
+ * choice any more — every play on the Show goes to its MA player. Every summary is
  * the STORED value (docs/ANDROID.md UI rule), never a static hint.
  */
 class MusicFragment : PreferenceFragmentCompat() {
@@ -32,7 +32,6 @@ class MusicFragment : PreferenceFragmentCompat() {
                 s.maPlayerOn = value as Boolean
                 Riko.applyMusicPlayer()
                 p.summary = playerSummary()
-                refreshMusicDefault()
                 true
             }
         }
@@ -73,11 +72,27 @@ class MusicFragment : PreferenceFragmentCompat() {
             }
         }
 
-        refreshMusicDefault()
-        findPreference<ListPreference>("music_default")?.setOnPreferenceChangeListener { _, value ->
-            s.musicDefault = value as String
-            refreshMusicDefault()
-            false
+        // MA6b dance: switch (default on) + fixed tempo, rows show stored values
+        findPreference<SwitchPreference>("dance_on")?.apply {
+            isChecked = s.danceOn
+            summary = danceSummary()
+            setOnPreferenceChangeListener { p, value ->
+                s.danceOn = value as Boolean
+                p.summary = danceSummary()
+                true
+            }
+        }
+        findPreference<EditTextPreference>("dance_bpm")?.apply {
+            setOnBindEditTextListener { it.inputType = android.text.InputType.TYPE_CLASS_NUMBER }
+            text = s.danceBpm.toString()
+            summary = getString(R.string.pref_dance_bpm_fmt, s.danceBpm)
+            setOnPreferenceChangeListener { p, value ->
+                // clamped 70–160 by AppSettings; junk keeps the stored value
+                (value as String).trim().toIntOrNull()?.let { s.danceBpm = it }
+                (p as EditTextPreference).text = s.danceBpm.toString()
+                p.summary = getString(R.string.pref_dance_bpm_fmt, s.danceBpm)
+                false // the stored (clamped) value is already set above
+            }
         }
 
         // MEM1: idle music app eviction (default ON, see music.IdlePlayerReaper)
@@ -120,14 +135,9 @@ class MusicFragment : PreferenceFragmentCompat() {
         super.onPause()
     }
 
-    /** The shown default is the EFFECTIVE one (what the hub receives). */
-    private fun refreshMusicDefault() {
-        val s = Riko.settings
-        findPreference<ListPreference>("music_default")?.apply {
-            value = AndroidClientTools.effectiveMusicDefault(s.musicDefault, s.maPlayerOn)
-            summary = entry
-        }
-    }
+    private fun danceSummary(): String = getString(
+        if (Riko.settings.danceOn) R.string.pref_dance_on else R.string.pref_dance_off,
+    )
 
     private fun playerSummary(): String {
         val s = Riko.settings
