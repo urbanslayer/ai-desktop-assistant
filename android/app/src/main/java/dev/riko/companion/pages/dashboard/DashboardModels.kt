@@ -7,7 +7,8 @@ import dev.riko.companion.hub.Timer
 /**
  * Pure A6 dashboard logic (docs/ANDROID.md "Dashboard widgets"): which tile
  * sits on which page, timer remaining-time text, the now-playing source
- * preference (local media session vs the hub's Spotify snapshot) and the
+ * preference (in-app Music Assistant player vs local media session vs the
+ * hub's Spotify snapshot) and the
  * Home Assistant state → tile mapping. No Android imports on purpose, so the
  * whole mapping table runs on the plain JVM against the real hub fixture
  * shapes (tests/fixtures/ha_states_dashboard.json via the W1 whitelist).
@@ -117,7 +118,13 @@ fun timerLabel(t: Timer): String =
 
 // ── now playing ─────────────────────────────────────────────
 
-enum class NowSource { LOCAL, HUB, NONE }
+/**
+ * Where the tile's content (and its transport buttons) come from:
+ * SENDSPIN = the in-app Music Assistant player (MA2c, controller role),
+ * LOCAL = another app's media session on the Show (MediaWatch),
+ * HUB = the hub's Spotify snapshot (POST /api/spotify/control).
+ */
+enum class NowSource { SENDSPIN, LOCAL, HUB, NONE }
 
 /**
  * One layer of docs/ANDROID.md "Music on the Show": layer 2 is whatever
@@ -130,37 +137,66 @@ data class LocalMedia(
     val packageName: String,
 )
 
+/**
+ * MA2c: the in-app Sendspin player's track (music.InAppNowPlaying, minus
+ * the bitmap so this file stays Android-free). [playing] is the server's
+ * group playback state; [connected] false = no Music Assistant connection.
+ */
+data class InAppMedia(
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val playing: Boolean,
+    val connected: Boolean = true,
+)
+
 /** What the tile renders, plus where its control buttons go. */
 data class NowPlaying(
     val source: NowSource,
     val title: String = "",
     val artist: String = "",
     val playing: Boolean = false,
-    /** LOCAL: MediaWatch transport; HUB: POST /api/spotify/control. */
+    /** HUB art (hub/external URL); SENDSPIN art is a bitmap, never a URL. */
     val artUrl: String = "",
     /** For the idle state: the hub's last device name, shown small (may be blank). */
     val idleDevice: String = "",
+    /** SENDSPIN: the album, when the server sent one (small line). */
+    val album: String = "",
 ) {
     val controlsLocal: Boolean get() = source == NowSource.LOCAL
     val controlsHub: Boolean get() = source == NowSource.HUB
+    val controlsInApp: Boolean get() = source == NowSource.SENDSPIN
 }
 
 /**
- * Source preference (docs/ANDROID.md: "the tile prefers the local session
- * when one is playing, else the hub's Spotify snapshot", refined for pause
- * states so a paused local session still owns its controls):
- * local playing > hub playing > local paused > hub paused > empty.
+ * Source preference (docs/ANDROID.md "Music on the Show" + MA2c in
+ * docs/MUSIC_ASSISTANT.md). Anything PLAYING beats anything paused, and
+ * within each band the source nearest the Show wins:
+ *
+ *   in-app Sendspin playing > local session playing > hub Spotify playing
+ *   > in-app paused (with a title) > local paused > hub paused > empty.
+ *
+ * A paused source still owns its controls (so play resumes the right
+ * player). The in-app player counts only while connected; paused needs a
+ * title (an empty connected player is "nothing playing"). An empty hub
+ * snapshot is "nothing playing", never a fabricated title.
  */
-fun chooseNowPlaying(local: LocalMedia?, hub: SpotifyNow?): NowPlaying {
+fun chooseNowPlaying(local: LocalMedia?, hub: SpotifyNow?, inApp: InAppMedia? = null): NowPlaying {
+    val app = inApp?.takeIf { it.connected }
     val localKnown = local != null && (local.title.isNotBlank() || local.playing)
     val hubKnown = hub != null && hub.track.isNotBlank()
+    val appIdle = app != null && !app.playing && app.title.isNotBlank()
     val localIdle = local != null && !local.playing && local.title.isNotBlank()
     val hubIdle = hub != null && !hub.playing && hub.track.isBlank()
     return when {
+        app != null && app.playing ->
+            NowPlaying(NowSource.SENDSPIN, app.title, app.artist, true, album = app.album)
         local != null && local.playing && localKnown ->
             NowPlaying(NowSource.LOCAL, local.title, local.artist, true)
         hub != null && hub.playing && hubKnown ->
             NowPlaying(NowSource.HUB, hub.track, hub.artists, true, hub.artUrl)
+        appIdle ->
+            NowPlaying(NowSource.SENDSPIN, app!!.title, app.artist, false, album = app.album)
         localIdle ->
             NowPlaying(NowSource.LOCAL, local!!.title, local.artist, false)
         // A6b device review: an empty hub snapshot (nothing playing, no track,

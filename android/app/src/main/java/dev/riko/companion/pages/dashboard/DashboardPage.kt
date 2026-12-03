@@ -10,6 +10,7 @@ import dev.riko.companion.R
 import dev.riko.companion.Riko
 import dev.riko.companion.databinding.PageDashboardBinding
 import dev.riko.companion.hub.HubException
+import dev.riko.companion.hub.SpotifyNow
 import dev.riko.companion.hub.Timer
 import dev.riko.companion.pages.PageHost
 import kotlinx.coroutines.CoroutineScope
@@ -78,6 +79,13 @@ class DashboardPage internal constructor(
     private var lastFetchMs = -1L
     private var artFetching = ""
 
+    /** MA2c: the last polled local/hub layers, so an in-app change (track
+     *  skip, pause, new art) re-picks the source at once without a fetch. */
+    private var lastLocal: LocalMedia? = null
+    private var lastHub: SpotifyNow? = null
+    private var lastNowFail: Throwable? = null
+    private var inAppUnwatch: (() -> Unit)? = null
+
     private val needsTimers get() = TileLayout.TIMERS in tiles
     private val needsNow get() = TileLayout.NOW_PLAYING in tiles
     private val needsHa get() = TileLayout.HA in tiles
@@ -86,11 +94,14 @@ class DashboardPage internal constructor(
         buildLayout()
         binding.root.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: android.view.View) {
+                if (needsNow && inAppUnwatch == null) inAppUnwatch = fetcher.watchInApp(::onInAppChanged)
                 startLoop()
                 renderDynamic() // clock/date correct the moment the page shows
             }
 
             override fun onViewDetachedFromWindow(v: android.view.View) {
+                inAppUnwatch?.invoke()
+                inAppUnwatch = null
                 loopScope?.cancel()
                 loopScope = null
             }
@@ -104,11 +115,16 @@ class DashboardPage internal constructor(
     }
 
     fun stop() {
+        inAppUnwatch?.invoke()
+        inAppUnwatch = null
         loopScope?.cancel()
         scope.cancel()
     }
 
     companion object {
+        /** lastArtUrl marker: the tile shows the in-app player's bitmap. */
+        private const val IN_APP_ART = "\u0000sendspin"
+
         fun create(host: PageHost, parent: ViewGroup, pageNumber: Int): View {
             val ctx = parent.context
             val binding = PageDashboardBinding.inflate(LayoutInflater.from(ctx), parent, false)
@@ -216,18 +232,50 @@ class DashboardPage internal constructor(
     private suspend fun refreshAll() {
         lastFetchMs = SystemClock.elapsedRealtime()
         val t = if (needsTimers) runCatching { withContext(Dispatchers.IO) { fetcher.timers() } } else null
-        val n = if (needsNow) runCatching {
-            withContext(Dispatchers.IO) { chooseNowPlaying(fetcher.localMedia(), fetcher.spotifyNow()) }
+        // MA2c: the two polled layers fail independently, and a playing
+        // in-app player wins even while the hub is down.
+        val n = if (needsNow) {
+            withContext(Dispatchers.IO) {
+                runCatching { fetcher.localMedia() } to runCatching { fetcher.spotifyNow() }
+            }
         } else {
             null
         }
         val h = if (needsHa) runCatching { withContext(Dispatchers.IO) { fetcher.haTiles() } } else null
         t?.onSuccess { timersData = it; timersError = null }
             ?.onFailure { timersError = shortError(it) }
-        n?.onSuccess { nowData = it; nowError = null }
-            ?.onFailure { nowError = shortError(it) }
+        if (n != null) {
+            val (local, hub) = n
+            lastLocal = local.getOrNull()
+            lastHub = hub.getOrNull()
+            lastNowFail = local.exceptionOrNull() ?: hub.exceptionOrNull()
+            recomputeNow()
+        }
         h?.onSuccess { haData = it; haError = null }
             ?.onFailure { haError = shortError(it) }
+    }
+
+    /**
+     * Pick the tile's source from the in-app snapshot (read now) and the
+     * last polled local/hub layers. A poll failure shows its error unless
+     * the in-app player owns the tile.
+     */
+    private fun recomputeNow() {
+        val choice = chooseNowPlaying(lastLocal, lastHub, fetcher.inAppMedia())
+        val fail = lastNowFail
+        if (fail != null && choice.source != NowSource.SENDSPIN) {
+            nowError = shortError(fail)
+        } else {
+            nowData = choice
+            nowError = null
+        }
+    }
+
+    /** MA2c: in-app player changed (main thread, once per real change). */
+    private fun onInAppChanged() {
+        if (!needsNow || !visibility()) return // the next visible poll picks it up
+        recomputeNow()
+        renderNow()
     }
 
     private fun shortError(e: Throwable): String = when (e) {
@@ -280,11 +328,30 @@ class DashboardPage internal constructor(
                 tile.renderIdle(data.idleDevice)
             }
 
+            data.source == NowSource.SENDSPIN -> {
+                tile.render(data)
+                showInAppArt()
+            }
+
             else -> {
                 tile.render(data)
                 loadArt(data.artUrl)
             }
         }
+    }
+
+    /**
+     * MA2c: the in-app player's art is a decoded bitmap (no URL, no fetch).
+     * Set it only when it changed; the marker in lastArtUrl makes a later
+     * switch to a URL source reload its own art.
+     */
+    private fun showInAppArt() {
+        val tile = nowTile ?: return
+        val bmp = fetcher.inAppArt()
+        if (tile.lastArtUrl == IN_APP_ART && tile.shownBitmap === bmp) return
+        artFetching = ""
+        tile.lastArtUrl = IN_APP_ART
+        tile.setArt(bmp)
     }
 
     private fun loadArt(url: String) {
@@ -395,11 +462,14 @@ class DashboardPage internal constructor(
 
     private fun onNowButton(button: String) {
         val data = nowData ?: return
-        val local = data.controlsLocal
         scope.launch {
-            val r = withContext(Dispatchers.IO) { runCatching { fetcher.controlNowPlaying(button, local) } }
+            val r = withContext(Dispatchers.IO) {
+                runCatching { fetcher.controlNowPlaying(button, data.source, data.playing) }
+            }
             r.onFailure { nowError = shortError(it) }
-            if (r.isSuccess && button == "play_pause") {
+            // In-app: no optimistic flip — the server's own state update
+            // reaches the tile through watchInApp within a moment (truthful).
+            if (r.isSuccess && button == "play_pause" && !data.controlsInApp) {
                 nowData = data.copy(playing = !data.playing) // optimistic until the next poll
             }
             lastFetchMs = 0L // pull the truth on the next tick

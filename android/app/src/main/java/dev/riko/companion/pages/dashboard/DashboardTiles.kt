@@ -142,12 +142,35 @@ internal class NowPlayingTile(
 
     var lastArtUrl: String = ""
 
+    /** The bitmap the art view shows now (null = placeholder). */
+    var shownBitmap: Bitmap? = null
+        private set
+
     init {
-        val top = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         // A6c: the grid reaches the dots row now, so the art/controls scale
         // up into the freed height (was 48 dp on the half-height A6b tile).
-        val artLp = LinearLayout.LayoutParams(context.dp(72), context.dp(72))
-        artLp.marginEnd = context.dp(12)
+        val artMax = context.dp(72)
+        val gapMax = context.dp(12)
+        val artLp = LinearLayout.LayoutParams(artMax, artMax)
+        artLp.marginEnd = gapMax
+        // MA2c (phone portrait review): a narrow tile (half of a ~250 dp
+        // column) left the 72 dp art + gap no width at all for the title.
+        // The art takes at most 40 % of the row, so the text always shows.
+        val top = object : LinearLayout(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val avail = MeasureSpec.getSize(widthMeasureSpec)
+                if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED && avail > 0) {
+                    val side = minOf(artMax, (avail * 0.4f).toInt())
+                    val gap = minOf(gapMax, avail / 20)
+                    if (artLp.width != side || artLp.marginEnd != gap) {
+                        artLp.width = side
+                        artLp.height = side
+                        artLp.marginEnd = gap
+                    }
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply { orientation = LinearLayout.HORIZONTAL }
         top.addView(art, artLp)
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -181,7 +204,8 @@ internal class NowPlayingTile(
 
     fun render(now: NowPlaying) {
         title.text = now.title.ifBlank { "—" }
-        artist.text = now.artist
+        // MA2c: the in-app player sends the album too; it rides the small line.
+        artist.text = listOf(now.artist, now.album).filter { it.isNotBlank() }.joinToString(" · ")
         playPause.setImageResource(if (now.playing) R.drawable.ic_tile_pause else R.drawable.ic_tile_play)
         val enabled = now.source != NowSource.NONE
         for (i in 0 until controls.childCount) controls.getChildAt(i).isEnabled = enabled
@@ -206,6 +230,7 @@ internal class NowPlayingTile(
     }
 
     fun setArt(bitmap: Bitmap?) {
+        shownBitmap = bitmap
         if (bitmap != null) art.setImageBitmap(bitmap) else art.setImageResource(R.drawable.ic_tile_music)
     }
 }

@@ -11,7 +11,8 @@ import org.junit.Test
 
 /**
  * A6 mapping table (docs/ANDROID.md "Dashboard widgets"): tile layout rules,
- * timer remaining-time text, the now-playing source preference and the
+ * timer remaining-time text, the now-playing source preference (MA2c:
+ * in-app player first) and the
  * Home Assistant state → tile mapping, driven with the exact hub item
  * shapes GET /api/dashboard/ha/states returns (tests/fake_ha_dashboard.py
  * feeds hub/dashboard.py, whose whitelist defines these attrs).
@@ -134,6 +135,71 @@ class DashboardModelsTest {
         val now = chooseNowPlaying(null, idle)
         assertEquals(NowSource.NONE, now.source)
         assertEquals("Living Room Speaker", now.idleDevice)
+    }
+
+    // ── MA2c: the in-app Music Assistant (Sendspin) player ──
+
+    private fun app(playing: Boolean, title: String = "Lion", connected: Boolean = true) =
+        InAppMedia(title, "May'n", "Lion EP", playing, connected)
+
+    /** Every rung of the KDoc ladder, top to bottom (MA2c order). */
+    @Test
+    fun `full priority order - in-app, local, hub playing, then in-app, local, hub paused, then empty`() {
+        data class Case(val inApp: InAppMedia?, val local: LocalMedia?, val hub: SpotifyNow?, val want: NowSource, val playing: Boolean)
+        val cases = listOf(
+            // 1. in-app playing beats everything else playing
+            Case(app(true), local(true), hub(true), NowSource.SENDSPIN, true),
+            // 2. local playing beats hub playing and a paused in-app player
+            Case(app(false), local(true), hub(true), NowSource.LOCAL, true),
+            // 3. hub playing beats every paused source
+            Case(app(false), local(false), hub(true), NowSource.HUB, true),
+            // 4. paused in-app (with a title) beats paused local + hub
+            Case(app(false), local(false), hub(false), NowSource.SENDSPIN, false),
+            // 5. paused local beats paused hub (in-app has no title)
+            Case(app(false, title = ""), local(false), hub(false), NowSource.LOCAL, false),
+            // 6. paused hub
+            Case(app(false, title = ""), null, hub(false), NowSource.HUB, false),
+            // 7. empty
+            Case(app(false, title = ""), null, null, NowSource.NONE, false),
+        )
+        for ((i, c) in cases.withIndex()) {
+            val now = chooseNowPlaying(c.local, c.hub, c.inApp)
+            assertEquals("rung ${i + 1}: source", c.want, now.source)
+            assertEquals("rung ${i + 1}: playing", c.playing, now.playing)
+        }
+    }
+
+    @Test
+    fun `in-app playing carries title artist album and owns the controls`() {
+        val now = chooseNowPlaying(null, hub(true), app(true))
+        assertEquals(NowSource.SENDSPIN, now.source)
+        assertEquals("Lion", now.title)
+        assertEquals("May'n", now.artist)
+        assertEquals("Lion EP", now.album)
+        assertEquals("in-app art is a bitmap, never the hub's URL", "", now.artUrl)
+        assertTrue(now.controlsInApp)
+        assertFalse(now.controlsLocal)
+        assertFalse(now.controlsHub)
+    }
+
+    @Test
+    fun `a disconnected in-app player is ignored even if it still has a title`() {
+        val now = chooseNowPlaying(null, hub(false), app(true, connected = false))
+        assertEquals(NowSource.HUB, now.source)
+    }
+
+    @Test
+    fun `connected in-app player with no title and paused is not a source`() {
+        val idle = SpotifyNow(false, "", "", "", "")
+        val now = chooseNowPlaying(null, idle, app(false, title = ""))
+        assertEquals(NowSource.NONE, now.source)
+    }
+
+    @Test
+    fun `playing in-app player without metadata yet still owns the tile`() {
+        val now = chooseNowPlaying(local(true), null, app(true, title = ""))
+        assertEquals(NowSource.SENDSPIN, now.source)
+        assertTrue(now.playing)
     }
 
     // ── no-scroll grid plan (A6b) ───────────────────────────

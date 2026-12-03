@@ -57,9 +57,13 @@ class DashboardPageTest {
         var haResult: List<HaTile>? = null,
         var haFail: Throwable? = null,
         var haFresh: HaTile? = null,
+        var inApp: InAppMedia? = null,
+        var inAppBitmap: android.graphics.Bitmap? = null,
     ) : DashboardFetcher {
         val calls = mutableListOf<String>()
         val controls = mutableListOf<Pair<String, Boolean>>()
+        val sourcedControls = mutableListOf<Triple<String, NowSource, Boolean>>()
+        val inAppListeners = mutableListOf<() -> Unit>()
         val haActions = mutableListOf<Pair<String, String>>()
 
         override fun timers(): List<Timer> {
@@ -93,8 +97,25 @@ class DashboardPageTest {
             return haFresh ?: HaTile.Toggle(entityId, "x", on = true, stateText = "on")
         }
 
-        override fun controlNowPlaying(button: String, local: Boolean) {
-            controls += button to local
+        override fun inAppMedia(): InAppMedia? = inApp
+
+        override fun inAppArt(): android.graphics.Bitmap? = inAppBitmap
+
+        override fun watchInApp(listener: () -> Unit): () -> Unit {
+            inAppListeners += listener
+            return { inAppListeners -= listener }
+        }
+
+        /** Like the real store: a change notifies watchers on main. */
+        fun changeInApp(media: InAppMedia?, art: android.graphics.Bitmap? = inAppBitmap) {
+            inApp = media
+            inAppBitmap = art
+            inAppListeners.toList().forEach { it() }
+        }
+
+        override fun controlNowPlaying(button: String, source: NowSource, playing: Boolean) {
+            controls += button to (source == NowSource.LOCAL)
+            sourcedControls += Triple(button, source, playing)
         }
 
         override fun fetchPicture(pathOrUrl: String): ByteArray? = null
@@ -116,12 +137,12 @@ class DashboardPageTest {
         dev.riko.companion.Riko.settings.dashboardTilePages = ""
     }
 
-    private fun buildPage(pageNumber: Int, host: FakeHost, fetcher: FakeFetcher): DashboardPage {
+    private fun buildPage(pageNumber: Int, host: FakeHost, fetcher: FakeFetcher, pollMs: Long = 50L): DashboardPage {
         activity = Robolectric.buildActivity(Activity::class.java).setup().visible().get()
         val root = FrameLayout(ctx)
         activity!!.setContentView(root)
         val binding = PageDashboardBinding.inflate(android.view.LayoutInflater.from(ctx), root, false)
-        val p = DashboardPage(binding, pageNumber, host, fetcher, { host.visible }, { 50L })
+        val p = DashboardPage(binding, pageNumber, host, fetcher, { host.visible }, { pollMs })
         root.addView(p.binding.root)
         page = p
         return p
@@ -318,6 +339,113 @@ class DashboardPageTest {
         buildPage(1, FakeHost(), fetcher)
         advance(200)
         assertTrue(texts().any { it == "Hub key is wrong" })
+    }
+
+    // ── MA2c: in-app Music Assistant (Sendspin) player ──────
+
+    private fun artView(p: DashboardPage): android.widget.ImageView {
+        var art: android.widget.ImageView? = null
+        fun walk(v: android.view.View) {
+            if (v is android.widget.ImageView && v.scaleType == android.widget.ImageView.ScaleType.CENTER_CROP) art = v
+            if (v is android.view.ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+        walk(p.binding.root)
+        return art!!
+    }
+
+    private fun tinyBitmap() = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.RGB_565)
+
+    @Test
+    fun `in-app player playing owns the tile with its bitmap art and controller buttons`() {
+        val bmp = tinyBitmap()
+        val fetcher = FakeFetcher(
+            localResult = LocalMedia("Other App Song", "X", playing = true, "fm.player"),
+            hubResult = SpotifyNow(true, "Hub Song", "Hub Artist", "https://art.example/a.jpg", "Kitchen"),
+            inApp = InAppMedia("Lion -May'n Ver.-", "May'n", "", playing = true),
+            inAppBitmap = bmp,
+        )
+        val p = buildPage(1, FakeHost(), fetcher)
+        advance(200)
+        assertTrue("in-app title expected in ${texts()}", texts().any { it == "Lion -May'n Ver.-" })
+        assertTrue(texts().any { it == "May'n" })
+        assertTrue("other sources must not show", texts().none { it == "Hub Song" || it == "Other App Song" })
+        val d = artView(p).drawable as android.graphics.drawable.BitmapDrawable
+        org.junit.Assert.assertSame("tile shows the in-app bitmap", bmp, d.bitmap)
+
+        assertEquals("playing shows the pause icon", dev.riko.companion.R.drawable.ic_tile_pause, iconOf(findPlayPause(p)))
+        pressPlayPause(p)
+        advance(100)
+        assertEquals(listOf(Triple("play_pause", NowSource.SENDSPIN, true)), fetcher.sourcedControls)
+        // truthful state: no optimistic flip, the server's update decides
+        assertEquals(dev.riko.companion.R.drawable.ic_tile_pause, iconOf(findPlayPause(p)))
+        // (other sources stop, else a playing one would outrank a paused in-app)
+        fetcher.localResult = null
+        fetcher.hubResult = null
+        advance(150)
+        fetcher.changeInApp(InAppMedia("Lion -May'n Ver.-", "May'n", "", playing = false))
+        advance(50)
+        assertEquals("server paused → play icon", dev.riko.companion.R.drawable.ic_tile_play, iconOf(findPlayPause(p)))
+        assertTrue("paused in-app keeps its title", texts().any { it == "Lion -May'n Ver.-" })
+    }
+
+    private fun iconOf(b: ImageButton): Int = shadowOf(b.drawable).createdFromResId
+
+    @Test
+    fun `a playing in-app player wins even while the hub is down`() {
+        val fetcher = FakeFetcher(
+            nowFail = HubException(HubErrorKind.NETWORK, 0, "down"),
+            inApp = InAppMedia("Lion", "May'n", "", playing = true),
+        )
+        buildPage(1, FakeHost(), fetcher)
+        advance(200)
+        assertTrue("got ${texts()}", texts().any { it == "Lion" })
+        assertTrue(texts().none { it == "hub unreachable" })
+    }
+
+    @Test
+    fun `track skip on the in-app player shows at once without waiting for a poll`() {
+        val fetcher = FakeFetcher(inApp = InAppMedia("Track One", "May'n", "", playing = true))
+        val p = buildPage(1, FakeHost(), fetcher, pollMs = 600_000L)
+        advance(200)
+        assertTrue(texts().any { it == "Track One" })
+        val polls = fetcher.calls.count { it == "spotify" }
+        val newArt = tinyBitmap()
+        fetcher.changeInApp(InAppMedia("Track Two", "May'n", "Album", playing = true), newArt)
+        advance(60)
+        assertTrue("skip must show at once: ${texts()}", texts().any { it == "Track Two" })
+        assertTrue("album rides the small line: ${texts()}", texts().any { it == "May'n · Album" })
+        org.junit.Assert.assertSame(newArt, (artView(p).drawable as android.graphics.drawable.BitmapDrawable).bitmap)
+        assertEquals("no extra hub poll for a skip", polls, fetcher.calls.count { it == "spotify" })
+
+        // player disconnects → falls back to the polled layers (nothing)
+        fetcher.changeInApp(null, null)
+        advance(60)
+        assertTrue(texts().any { it == "Nothing playing" })
+    }
+
+    @Test
+    fun `hidden or stopped page ignores in-app changes and unsubscribes`() {
+        val host = FakeHost(visible = true)
+        val fetcher = FakeFetcher(inApp = InAppMedia("A", "B", "", playing = true))
+        val p = buildPage(1, host, fetcher)
+        advance(200)
+        assertEquals(1, fetcher.inAppListeners.size)
+        host.visible = false
+        fetcher.changeInApp(InAppMedia("Hidden change", "B", "", playing = true))
+        advance(60)
+        assertTrue(texts().none { it == "Hidden change" })
+        p.stop()
+        assertEquals("stop() must unsubscribe", 0, fetcher.inAppListeners.size)
+    }
+
+    private fun findPlayPause(p: DashboardPage): ImageButton {
+        var found: ImageButton? = null
+        fun walk(v: android.view.View) {
+            if (v is ImageButton && v.contentDescription?.toString() == "Play or pause") found = v
+            if (v is android.view.ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+        walk(p.binding.root)
+        return found!!
     }
 
     private fun pressPlayPause(p: DashboardPage) {
