@@ -329,6 +329,11 @@ Verified live (reviewer, 2026-12-03):
 
 ### MA3 hub (hub/**, tests, docs/API.md)
 
+Status (2026-12-03, branch `ma3-hub`): implemented in `hub/music_assistant_panel.py` + routes in
+`hub/server.py`, tests `tests/test_hub_music_assistant_ma3.py`; not deployed. Route shapes as below
+(docs/API.md "Music Assistant panel"); absolute MA `entity_picture` URLs are not fetched (MA's origin is
+not in HA's REST config entry), `entity_picture_local` is used.
+
 All routes are behind the hub key. Literal paths are registered before any parameterised sibling.
 
 - `GET /api/music-assistant/playlists?favorite=1` → `{playlists: [{id, uri, name, has_image}]}`.
