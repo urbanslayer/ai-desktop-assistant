@@ -2028,6 +2028,27 @@ client falls through to the asking client. When the chosen client has a
   with `200 []` and plays nothing) and the line is "Riko Show is offline
   in Music Assistant right now (the Show app isn't connected)." with
   `playing:false, player_online:false`.
+- **Round MA1d: Music Assistant searches FIRST** (docs/MUSIC_ASSISTANT.md
+  "Round MA1d"). A playlist request (`kind=playlist` or the word
+  "playlist") → `music_assistant.get_library` `?return_response` with
+  `{config_entry_id, media_type: "playlist", search: <name>, limit: 5}`
+  (answer `service_response.items`; exact normalised name first) and its
+  `library://playlist/<n>` uri verbatim (line: "your playlist “Anime”",
+  `library: true`, `search: "ma_library"`); else MA's catalogue search for
+  playlists. Tracks/albums/artists → `music_assistant.search` `{…, limit:
+  5}` + `artist` when the query reads "X by Y" (or `artist` was given),
+  best match by title + artist (`search: "ma_search"`). No confident
+  match → the TIDAL catalogue below (`search: "tidal"`); exact TIDAL ids
+  go straight there. Catalogue unavailable after that → MA's top hit.
+- `tidal_play` optional `shuffle` (bool), `repeat` (`off|all|one`),
+  `artist`. For an MA target: `media_player.shuffle_set {entity_id,
+  shuffle: true}` / `media_player.repeat_set {entity_id, repeat}` BEFORE
+  `play_media`; the result's `shuffle` (bool) / `repeat` come from the
+  entity's attributes after the settle and the line says ", shuffled" /
+  ", repeat <mode>" only when verified ("(shuffle not confirmed)"
+  otherwise). The owner's own words asking for shuffle (`user_text`:
+  shuffle/shuffled/"on random", not negated) apply it even when the model
+  didn't pass `shuffle`.
 - TIDAL catalogue unavailable (not configured / upstream / quota) → the
   fallback is `music_assistant.search` (`?return_response`, body
   `{config_entry_id, name, media_type: [<kind>], limit}`) and its first
@@ -2050,6 +2071,15 @@ unchanged, and with no `music_player` client registered at all the hub
 makes no Home Assistant call. `tidal_play` is also offered when TIDAL has
 no credentials but an MA player client exists and MA was last seen
 available.
+
+**Shuffle / repeat (round MA1d).** `spotify_control` `action: "shuffle"`
+(value true/false, missing = on) and `action: "repeat"` (value
+off/all/one, missing = all) on the same MA target as below — a NAMED Show
+in any available state, or the asking client's playing/paused player —
+go to `media_player.shuffle_set` / `repeat_set` and are verified from the
+re-read `shuffle`/`repeat` attributes ("Shuffle is on on Riko Show.",
+"Repeat this track is on for Riko Show."). `repeat` with no MA target
+answers a plain line (no Spotify repeat action).
 
 **Pause / resume / next / previous / volume.** `spotify_control` takes
 an optional `device` (the same device words as `tidal_play`). The target
@@ -2094,8 +2124,8 @@ Spotify anyway:
   word; the looser match only when no online Spotify device has that
   name). A named MA player never falls through to Spotify: nothing to act
   on → "Nothing to pause on Riko Show right now (Music Assistant player is
-  idle)."; `volume` also works on an idle player; seek/shuffle say they
-  aren't available there.
+  idle)."; `volume`, `shuffle` and `repeat` also work on an idle player;
+  seek says it isn't available there.
 - `spotify_transfer` to such a device can't move a Spotify stream: the hub
   plays Spotify's current track (title + artists) from TIDAL on that
   player and pauses Spotify only once the player confirms it ("… on Riko

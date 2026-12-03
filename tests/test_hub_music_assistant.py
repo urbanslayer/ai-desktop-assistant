@@ -247,7 +247,7 @@ def test_ma_search_fallback_when_tidal_search_is_unavailable(ha):
     assert len(search) == 1 and search[0]["query"] == "return_response"
     assert search[0]["data"] == {"config_entry_id": ENTRY_ID,
                                  "name": "search hit",
-                                 "media_type": ["track"], "limit": 3}
+                                 "media_type": ["track"], "limit": 5}
     # the entry comes from the config-entries route (real shape)
     assert any(r["path"] == "/api/config/config_entries/entry"
                             "?domain=music_assistant" for r in ha.requests)
@@ -282,7 +282,9 @@ def test_tidal_found_nothing_is_not_a_fallback(ha):
     with pytest.raises(TidalError):
         run_play(ma, StubTidal(error=TidalError("TIDAL found nothing")),
                  FakeChannel(records=[SHOW]), source="show-1")
-    assert not ha.services
+    # round MA1d: MA searched first (no real match for 'halo' there),
+    # then the catalogue said nothing — nothing is played
+    assert [s["service"] for s in ha.services] == ["search"]
 
 
 # ── routing ───────────────────────────────────────────────────────────────

@@ -16,7 +16,8 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from fake_ha_music_assistant import FAKE_TOKEN, FakeHAMusicAssistant
+from fake_ha_music_assistant import (FAKE_TOKEN, TRACK_URI,
+                                     FakeHAMusicAssistant)
 from fake_spotify import DEVICE_ECHO, DEVICE_RIKO, FakeSpotify, \
     playing_snapshot
 from hub import music_assistant as mam
@@ -31,7 +32,11 @@ LIVE_QUERY = "Chill Buster lofi hip hop mix DJ Cutman"
 CHILL = {"kind": "track", "id": "102094077",
          "url": "https://tidal.com/tracks/102094077",
          "title": "Chill Buster", "artists": "DJ Cutman"}
-CHILL_URI = "tidal://track/102094077"
+# round MA1d: Music Assistant searches first and matches the real hit, so
+# its own instance URI is what plays (the TIDAL catalogue isn't asked)
+CHILL_URI = TRACK_URI
+CHILL_MA_LINE = ('Playing “Chill Buster [From "Deltarune"]” by DJ Cutman '
+                 'on Riko Show (TIDAL via Music Assistant).')
 LIVING_ECHO = dict(DEVICE_ECHO, id="dev-living", name="Living Room Echo",
                    is_active=False)
 FULL_SCOPES = ("user-read-playback-state user-modify-playback-state "
@@ -165,11 +170,10 @@ def test_live_call_spotify_play_the_show_plays_through_ma(
                              "media_id": CHILL_URI, "media_type": "track",
                              "enqueue": "replace"})]
     assert out["playing"] is True
-    assert out["line"] == ("Playing “Chill Buster” by DJ Cutman on Riko "
-                           "Show (TIDAL via Music Assistant).")
+    assert out["line"] == CHILL_MA_LINE
     assert out["device"] == "Riko Show" and out["via"] == "music_assistant"
     assert out["redirected_from"] == "spotify"
-    assert tidal.calls == [(LIVE_QUERY, "")]
+    assert tidal.calls == [] and out["search"] == "ma_search"
     # the redirect happens BEFORE any Spotify device lookup or play
     assert spotify_hits(spot) == []
 
@@ -344,10 +348,8 @@ def test_transfer_to_the_show_plays_the_track_from_tidal(ha, spot,
     assert sp["spotify_transfer"].needs_ctx is True
     out = sp["spotify_transfer"].run({"device": "the Show"}, ctx())
     assert out["playing"] is True
-    assert out["line"] == ("Playing “Chill Buster” by DJ Cutman on Riko "
-                           "Show (TIDAL via Music Assistant). Spotify "
-                           "paused.")
-    assert tidal.calls == [("Chill Buster DJ Cutman", "track")]
+    assert out["line"] == CHILL_MA_LINE + " Spotify paused."
+    assert tidal.calls == []
     assert spot.hits("PUT", "/v1/me/player/pause") == 1
     assert not any(r["method"] == "PUT" and r["path"] == "/v1/me/player"
                    for r in spot.log)

@@ -56,10 +56,11 @@ DESCRIPTIONS = {
         "starts right after you finish speaking — announce it; do not claim "
         "it is playing yet."),
     "spotify_control": (
-        "Control Spotify playback: pause | resume | next | prev | seek | "
-        "volume | shuffle. value: seconds from track start (seek), 0-100 "
-        "(volume), true/false (shuffle). device: only when the owner names "
-        "where ('pause the music on the Show'), pass those words."),
+        "Control playback: pause, resume, next, prev, shuffle, repeat, "
+        "volume, seek — on Spotify or the Show's Music Assistant player. "
+        "value: seconds from track start (seek), 0-100 (volume), "
+        "true/false (shuffle), off/all/one (repeat). device: only when the "
+        "owner names where ('shuffle on the Show'), pass those words."),
     "spotify_now_playing": (
         "What Spotify is playing right now (track, artists, device, "
         "position) — the only honest answer to 'what is this song'."),
@@ -101,9 +102,10 @@ SPECS = (
         "properties": {
             "action": {"type": "string",
                        "enum": ["pause", "resume", "next", "prev", "seek",
-                                "volume", "shuffle"]},
+                                "volume", "shuffle", "repeat"]},
             "value": {"description": "seconds (seek), 0-100 (volume), "
-                                     "true/false (shuffle)"},
+                                     "true/false (shuffle), off/all/one "
+                                     "(repeat)"},
             "device": {"type": "string",
                        "description": "the device the owner named, e.g. "
                                       "'the Show'; empty = automatic"},
@@ -279,11 +281,13 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
             return None
         return cid
 
-    def _ma_play(a: dict, player: str) -> dict:
+    def _ma_play(a: dict, player: str, user_text: str = "") -> dict:
         out = ma.play_tidal(
             tidal_hub, {"query_or_id": str(a.get("query") or ""),
-                        "kind": str(a.get("kind") or "")},
-            {"player": player}, _row_line, _play_payload, note=MA_NOTE)
+                        "kind": str(a.get("kind") or ""),
+                        "shuffle": bool(a.get("shuffle"))},
+            {"player": player}, _row_line, _play_payload, note=MA_NOTE,
+            user_text=user_text)
         out["redirected_from"] = "spotify"
         return out
 
@@ -298,7 +302,8 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
                 None if _said_spotify(a, turn_ctx)
                 else _implicit_cid(turn_ctx))
             if cid:
-                return _ma_play(a, _player_for(cid))
+                return _ma_play(a, _player_for(cid),
+                                str(turn_ctx.get("user_text") or ""))
         try:
             return _spotify_play(a, turn_ctx)
         except SpotifyNoDevice:
@@ -306,7 +311,7 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
                 else ""
             if not player:
                 raise
-            return _ma_play(a, player)
+            return _ma_play(a, player, str(turn_ctx.get("user_text") or ""))
 
     def _spotify_play(args: dict, ctx: dict | None = None):
         """resolve → start NOW, or DEFER when this turn's reply will be
@@ -369,6 +374,11 @@ def build_spotify_specs(hub, tools_cfg: dict | None = None,
                     named_cid=named)
                 if ma_line:
                     return ma_line
+        if str(a.get("action") or "").strip().lower() == "repeat":
+            # round MA1d: repeat is a Music Assistant (Show) action; the
+            # Spotify path has no repeat control
+            return ("Repeat works on the Show's Music Assistant player; "
+                    "Spotify repeat isn't available here.")
         r = hub.control(str(a.get("action") or ""), a.get("value"))
         act = r.get("action")
         if act == "pause":
