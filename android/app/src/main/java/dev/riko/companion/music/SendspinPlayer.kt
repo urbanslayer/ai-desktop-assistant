@@ -328,7 +328,9 @@ class SendspinPlayer(
         engine?.endStream()
         engine?.releasePlayer()
         nowPlaying = ""
-        nowStore.clear()
+        // MA2d: a dropped connection keeps the track + cover (a reconnect
+        // within the same track shows them again); stop() clears them.
+        nowStore.setDisconnected()
     }
 
     /**
@@ -379,8 +381,10 @@ class SendspinPlayer(
 
         private fun applyServer(state: PlaybackStateType) {
             if (client !== current) return
+            if ((state == PlaybackStateType.PLAYING) != nowStore.snapshot.playing) Log.i(TAG, "server playback $state")
             engine?.applyServerPlayback(state)
-            nowStore.setPlaying(state == PlaybackStateType.PLAYING)
+            if (state == PlaybackStateType.STOPPED) nowStore.setStopped()
+            else nowStore.setPlaying(state == PlaybackStateType.PLAYING)
             if (state == PlaybackStateType.PLAYING) applyGain()
         }
 
@@ -394,6 +398,7 @@ class SendspinPlayer(
             val album = metadata.album.orEmpty()
             main.post {
                 if (client !== current) return@post
+                if (line != nowPlaying) Log.i(TAG, "track: $line")
                 nowPlaying = line
                 nowStore.setTrack(title, artist, album)
             }
@@ -404,11 +409,14 @@ class SendspinPlayer(
             // tile-sized RGB_565 bitmap; only the bitmap crosses to main, the
             // raw bytes die with this call (MA2c memory rule).
             val bmp = InAppNowPlaying.decodeArtwork(imageData)
+            Log.i(TAG, "artwork ${imageData.size} B -> ${if (bmp == null) "undecodable" else "${bmp.width}x${bmp.height}"}")
             main.post { if (client === current) nowStore.setArt(bmp) }
         }
 
         override fun onArtworkCleared() {
-            main.post { if (client === current) nowStore.setArt(null) }
+            // MA2d: keep the cover for the same track (see InAppNowPlaying).
+            Log.i(TAG, "artwork cleared by server")
+            main.post { if (client === current) nowStore.artworkCleared() }
         }
 
         override fun onStreamStart(codec: String, sampleRate: Int, channels: Int, bitDepth: Int, codecHeader: ByteArray?) {
@@ -421,8 +429,11 @@ class SendspinPlayer(
         }
 
         override fun onStreamEnd() {
+            // MA2d: no cover change here. MA ends the player stream on every
+            // pause and resumes with a new stream/start without re-sending
+            // the image, so the cover follows the track, not the stream.
+            Log.i(TAG, "stream end")
             engine?.onStreamEnd()
-            main.post { if (client === current) nowStore.setArt(null) }
         }
 
         override fun onAudioChunk(serverTimeMicros: Long, audioData: ByteArray) {
