@@ -417,3 +417,31 @@ All routes are behind the hub key. Literal paths are registered before any param
   flip it.)
 - **Ducking:** MprisDuck ducks the companion only while the PC's own MA player is playing (hub/HA
   state), never because its MPRIS mirrors a remote player. Restore the exact volume in a `finally`.
+
+## MA5: TIDAL on the Amazon Echos via MA's Alexa provider (trial; owner approved 2026-12-03)
+
+Goal: if it is reliable, Echos get TIDAL through MA and Riko drops Spotify Connect + Soloist/spotifyd.
+If it is not, Spotify stays only for the Echos (owner then adds Spotify as an MA provider for
+playlists).
+
+What the provider needs (MA docs `player-support/alexa.md`, provider stage experimental + "expert"):
+- A self-hosted skill service (github alams154/music-assistant-alexa-skill-prototype, docker
+  compose, port 5000, basic-auth secrets files, env `SKILL_HOSTNAME` (public) + `MA_HOSTNAME`).
+  Candidate host: eve (next free port after the hub's), via its own compose project.
+- A reverse proxy with a valid public HTTPS certificate for the skill endpoint. Amazon's cloud calls
+  it. MA's stream port 8097 must also be reachable over HTTPS for Echos WITHOUT a screen; APL/screen
+  devices can skip this.
+- An Amazon developer account and a Custom "Music & Audio" skill (invocation "music assistant",
+  intent PlayAudio, Audio Player + APL interfaces, Development testing). The skill's /setup page
+  automates most of it.
+- MA provider config: amazon.co.uk, the Amazon e-mail, password and OTP secret (entered by the owner
+  in MA only, never in chat or the repo), the API URL plus basic-auth, and locale en-GB.
+- Known limits: commands can fail if sent too often; state/volume reporting is unreliable; no
+  shuffle/repeat/crossfade on Alexa players; no multi-room.
+
+Trial acceptance (one Echo first):
+- Start time; skip; pause/resume; does a full album play through unattended.
+- Does HA state reflect reality closely enough for Riko's verified result lines.
+- Riko's routing must not claim "shuffled" on an Alexa player, since shuffle is unsupported there.
+- Ask the owner about the public HTTPS setup (existing reverse proxy, domain, router port forward)
+  before planning hosting.
