@@ -52,6 +52,21 @@ GET /api/states/<id> (404 unknown), POST /api/services/<d>/<s> →
 [changed states]; media_player.media_pause / media_play /
 media_next_track / media_previous_track / volume_set.
 
+Round MA3 (REAL captures, 2026-12-03, same HA/MA):
+  * get_library {config_entry_id, media_type: 'playlist', favorite: true,
+    limit: 50} → 7 items, each {media_type 'playlist', uri
+    'library://playlist/<n>', name, version '', image
+    'https://resources.tidal.com/images/<a>/<b>/<c>/<d>/<e>/1080x1080.jpg',
+    favorite true, explicit null}; `favourite_playlists(cdn)` rebuilds
+    that list on a test CDN origin.
+  * a PLAYING MA player carries entity_picture_local
+    '/api/media_player_proxy/<eid>?token=…&cache=…' (relative, served by
+    HA) and entity_picture 'http://<MA host>:8095/imageproxy/<hash>?…'
+    (MA's own host — tests use 192.0.2.x / a loopback stand-in).
+  * music_assistant.transfer_queue {entity_id: <target>, source_player:
+    <source entity>} moves the queue (the fake copies the media attributes
+    and starts the target, the source goes idle).
+
 Knobs: `installed` (music_assistant in components), `template_ok`
 (POST /api/template answers 400 when False — the attribute fallback),
 `entries_ok` (the config-entries route answers 404 when False — the
@@ -172,6 +187,28 @@ def anime_playlist():
             "favorite": False, "explicit": None}
 
 
+FAVOURITE_NAMES = ("Anime", "Chill", "Focus", "Gym", "K-Pop", "Road Trip",
+                   "Sleep")
+
+
+def favourite_playlists(cdn: str = "https://resources.tidal.com") -> list:
+    """The real favourites shape (7 items, 2026-12-03) with covers on
+    `cdn` (a loopback stand-in for the TIDAL CDN in tests)."""
+    out = []
+    for i, name in enumerate(FAVOURITE_NAMES):
+        n = 13 if name == "Anime" else 20 + i
+        out.append({"media_type": "playlist",
+                    "uri": f"library://playlist/{n}", "name": name,
+                    "version": "",
+                    "image": f"{cdn}/images/15f9bc95/d839/4598/9921/"
+                             f"3f52424cdd{i:02d}/1080x1080.jpg",
+                    "favorite": True, "explicit": None})
+    return out
+
+
+JPEG = b"\xff\xd8\xff\xe0" + b"fakejpeg" * 16
+
+
 class FakeHAMusicAssistant:
     def __init__(self, token: str = FAKE_TOKEN):
         self.token = token
@@ -239,6 +276,8 @@ class FakeHAMusicAssistant:
             "media_player.streaming_stick_2",
             "button.riko_show_favourite_current_song",
             "media_player.riko_show"]
+        self.art: dict = {}      # entity_id -> artwork bytes (MA3)
+        self.tick = 0
         self.requests: list[dict] = []
         self.services: list[dict] = []
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -352,6 +391,18 @@ class _Handler(BaseHTTPRequestHandler):
                                      if not domain or r["domain"] == domain])
         if path == "/api/states":
             return self._reply(200, f.states)
+        if path.startswith("/api/media_player_proxy/"):
+            # HA's own artwork proxy (entity_picture_local)
+            eid = path[len("/api/media_player_proxy/"):]
+            if f.find(eid) is None:
+                return self._reply(404, {"message": "not found"})
+            body = f.art.get(eid, JPEG)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return None
         if path.startswith("/api/states/"):
             row = f.find(path[len("/api/states/"):])
             if row is None:
@@ -411,7 +462,9 @@ class _Handler(BaseHTTPRequestHandler):
             want = str(data.get("search") or "").lower()
             limit = int(data.get("limit") or 25)
             items = [it for it in f.library.get(mt, [])
-                     if not want or want in it["name"].lower()]
+                     if (not want or want in it["name"].lower())
+                     and (data.get("favorite") is not True
+                          or it.get("favorite") is True)]
             items.sort(key=lambda it: it["name"].lower())
             return self._reply(200, {"changed_states": [],
                                      "service_response": {
@@ -426,18 +479,38 @@ class _Handler(BaseHTTPRequestHandler):
         if row is None:
             return self._reply(400, {"message": "entity not found"})
         attrs = row["attributes"]
+        if domain == "music_assistant" and service == "transfer_queue":
+            src = f.find(str(data.get("source_player") or ""))
+            if src is None or row["state"] == "unavailable":
+                return self._reply(400, {"message": "invalid player"})
+            for k in ("media_title", "media_artist", "media_album_name",
+                      "entity_picture", "entity_picture_local", "shuffle",
+                      "repeat"):
+                if k in src["attributes"]:
+                    attrs[k] = src["attributes"][k]
+            if f.plays:
+                row["state"] = "playing"
+            src["state"] = "idle"
+            return self._reply(200, [row, src])
         if domain == "music_assistant" and service == "play_media":
             if row["state"] == "unavailable":
                 return self._reply(200, [])     # real: 200 [], plays nothing
             if f.plays:
                 row["state"] = "playing"
                 attrs.update(f.catalog.get(str(data.get("media_id")), {}))
+                f.tick += 1     # real: a (re)started queue moves this
+                attrs["media_position"] = 0
+                attrs["media_position_updated_at"] = (
+                    f"2026-12-03T10:00:{f.tick % 60:02d}+00:00")
             return self._reply(200, [row])
         if domain == "media_player":
             if service == "media_pause":
                 row["state"] = "paused"
             elif service == "media_play":
                 row["state"] = "playing"
+            elif service == "media_play_pause":
+                row["state"] = ("paused" if row["state"] == "playing"
+                                else "playing")
             elif service in ("media_next_track", "media_previous_track"):
                 attrs["media_title"] = ("Next Song" if service ==
                                         "media_next_track" else "Prev Song")
@@ -475,6 +548,51 @@ class ForeignHost:
                 self.end_headers()
                 self.wfile.write(b"[]")
             do_GET = do_POST = _any
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        host, port = self.srv.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class FakeImageHost:
+    """A loopback stand-in for an image host (the TIDAL CDN, MA's own
+    imageproxy). `responses[path] = (status, content_type, body, headers)`;
+    unknown paths answer a small JPEG. Every request is recorded with its
+    Authorization header — a CDN must never see one."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.responses: dict = {}
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.requests.append({
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization", ""),
+                    "cookie": self.headers.get("Cookie", "")})
+                status, ctype, body, extra = outer.responses.get(
+                    urlsplit(self.path).path,
+                    (200, "image/jpeg", JPEG, {}))
+                self.send_response(status)
+                if ctype:
+                    self.send_header("Content-Type", ctype)
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()

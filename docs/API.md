@@ -2161,6 +2161,120 @@ an error status: an unreachable HA reads `available: false`. The web
 TIDAL card shows it as one line ("Music Assistant: not installed" /
 "Music Assistant: ready — players: …").
 
+### Music Assistant panel (docs/MUSIC_ASSISTANT.md round MA3)
+
+The Show's Playlists page and output picker. Every route is behind the hub
+key; errors are `{"detail": <line>, "line": <line>}` (same text), with
+`409` = HA/MA not configured/installed, the client has no MA player, or
+the player is offline; `404` = not in the allowlist (unlisted playlist,
+non-MA entity, no artwork); `502` = HA/MA or the image host failed.
+
+**Allowlists (data AND proxy routes).** A playlist id/uri must be in the
+current favourites or library listing; an entity must be one of MA's
+`media_player` entities (`GET /api/music-assistant/status` list). The HA
+token goes only to `RIKO_HA_URL`'s origin with relative `/api/...` paths;
+the TIDAL CDN (`https://resources.tidal.com/`) is fetched with NO token,
+cookies or env proxies; any other host is never contacted. No redirects
+are followed, image answers are capped at 2 MB and must be
+`image/jpeg|png|webp|gif` (SVG refused).
+
+#### GET /api/music-assistant/playlists?favorite=1
+
+`music_assistant.get_library {config_entry_id, media_type: "playlist",
+favorite: true, limit: 50}`, cached ~2 min (`favorite=0`: the whole
+library, limit 100). `id` is the library number of
+`library://playlist/<n>` (else `h` + 10 hex of the uri). `has_image` is
+true only for a TIDAL-CDN or relative-HA cover.
+
+```json
+{"playlists": [{"id": "13", "uri": "library://playlist/13",
+                "name": "Anime", "has_image": true}]}
+```
+
+#### GET /api/music-assistant/playlists/{id}/image
+
+The cover of a playlist in the CURRENT cached list (else `404`). The CDN
+is asked for `/320x320.jpg` instead of `/1080x1080.jpg` (falls back to the
+original on 404). `200` image bytes, `Cache-Control: private,
+max-age=600`; the hub caches covers ~10 min.
+
+#### POST /api/music-assistant/play
+
+`{"playlist_id": "13" | "uri": "library://playlist/13", "shuffle": true,
+"client_id": "show-1"}`. Target = the client's remembered MA player
+(`client_id` may be omitted only when exactly one client registered an MA
+player). `shuffle` true/false → `media_player.shuffle_set` BEFORE
+`music_assistant.play_media {entity_id, media_id: <uri>, media_type:
+"playlist", enqueue: "replace"}`; omitted = the player's shuffle is left
+alone. Verified ~2 s later. `200`:
+
+```json
+{"ok": true, "playing": true,
+ "line": "Playing your playlist “Anime” on Riko Show, shuffled.",
+ "entity_id": "media_player.riko_show", "player": "Riko Show",
+ "playlist_id": "13", "uri": "library://playlist/13", "shuffle": true}
+```
+
+`shuffle` = verified from the entity (`null` when not sent); unconfirmed →
+`ok: false`, "Sent to Music Assistant, not confirmed playing yet (your
+playlist “Anime” on Riko Show)." Unlisted uri/id → `404` "That playlist is
+not in your Music Assistant favourites or library." (nothing sent).
+
+#### GET /api/music-assistant/players?client_id=show-1
+
+```json
+{"players": [{"entity_id": "media_player.riko_show", "name": "Riko Show",
+              "state": "playing", "title": "Gurenge", "artist": "LiSA",
+              "album": "Gurenge", "has_art": true, "shuffle": true,
+              "repeat": "off", "volume": 12}],
+ "active": "media_player.riko_show"}
+```
+
+`volume` 0–100 (`null` when HA has none). `active` = the MA player this
+client last started a playlist on or moved the queue to (persisted;
+`null` when none or no longer an MA player).
+
+#### GET /api/music-assistant/players/{entity_id}/art
+
+Now-playing art of an MA player only. Source order:
+`entity_picture_local` (relative `/api/media_player_proxy/...`, fetched
+from HA with the token), a relative `entity_picture`, then an absolute
+`entity_picture` only when it is on MA's own advertised origin (fetched
+WITHOUT the token; unknown by default, so such URLs are not fetched).
+`200` image bytes (`max-age=60`), else `404`.
+
+#### POST /api/music-assistant/transfer
+
+`{"to_entity_id": "media_player.tv", "from_entity_id"?: …, "client_id"?:
+"show-1"}` → `music_assistant.transfer_queue {entity_id: <to>,
+source_player: <from>}`. Default source: the client's `active` player,
+then its own registered player (when playing/paused), then the first MA
+player that is playing (`409` "Nothing is playing in Music Assistant to
+move." if none). `200`:
+
+```json
+{"ok": true, "line": "Moved the music from Riko Show to TV.",
+ "entity_id": "media_player.tv", "from_entity_id": "media_player.riko_show"}
+```
+
+`ok` = the target reads `playing` ~2 s later. The client's `active`
+becomes the target.
+
+#### POST /api/music-assistant/control
+
+`{"entity_id": "media_player.riko_show", "action": "play|pause|toggle|next|
+previous|shuffle|repeat|volume", "value"?: …}` on MA players only.
+`shuffle`: true/false, omitted = toggle; `repeat`: off/all/one, omitted =
+cycle off→all→one; `volume`: 0–100 (required). `200`:
+
+```json
+{"ok": true, "line": "Paused Riko Show.",
+ "player": {"entity_id": "media_player.riko_show", "name": "Riko Show",
+            "state": "paused", "...": "same shape as /players"}}
+```
+
+`ok` is the verified effect (state/attribute re-read ~1 s later).
+
 ### `tidal_play_local` — client tool contract (round T2, the Android Show; round T3, the desktop's TIDAL Hi-Fi)
 
 An app that CAN play TIDAL registers, over the *Client tool channel*

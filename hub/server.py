@@ -41,6 +41,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import model_caps as _model_caps
     from . import dashboard as _dashboard
     from . import music_assistant as _music_assistant
+    from . import music_assistant_panel as _ma_panel
     from . import emotion as _emotion
     from . import ha_meta as _ha_meta
     from . import homelab as _homelab
@@ -86,6 +87,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import model_caps as _model_caps  # type: ignore[no-redef]
     import dashboard as _dashboard  # type: ignore[no-redef]
     import music_assistant as _music_assistant  # type: ignore[no-redef]
+    import music_assistant_panel as _ma_panel  # type: ignore[no-redef]
     import emotion as _emotion  # type: ignore[no-redef]
     import ha_meta as _ha_meta  # type: ignore[no-redef]
     import homelab as _homelab  # type: ignore[no-redef]
@@ -6583,6 +6585,102 @@ def create_app(data_dir, api_key: str | None = None,
         """{configured, available, players:[{entity_id, name, state}]}."""
         return music_assistant.status()
 
+    # ── Music Assistant panel (docs/MUSIC_ASSISTANT.md round MA3): the
+    # Show's favourite-playlists page + output picker. Literal paths
+    # first; the image/art proxies apply the SAME allowlist as the data
+    # routes (current playlist list / MA player list) — see
+    # hub/music_assistant_panel.py for the token rules.
+    ma_panel = _ma_panel.MaPanel(music_assistant, store=store)
+
+    def ma_fail(e: "_ma_panel.PanelError") -> JSONResponse:
+        return JSONResponse({"detail": e.line, "line": e.line},
+                            status_code=e.status)
+
+    async def ma_body(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return None
+        return body if isinstance(body, dict) else None
+
+    @app.get("/api/music-assistant/playlists")
+    def get_ma_playlists(favorite: str = "1"):
+        """{playlists: [{id, uri, name, has_image}]} (cached ~2 min);
+        favorite=0 lists the whole MA playlist library."""
+        fav = str(favorite).strip().lower() not in ("0", "false", "no")
+        try:
+            return ma_panel.playlists(fav)
+        except _ma_panel.PanelError as e:
+            return ma_fail(e)
+
+    @app.get("/api/music-assistant/players")
+    def get_ma_players(client_id: str = ""):
+        """{players: [{entity_id, name, state, title, artist, album,
+        has_art, shuffle, repeat, volume}], active}."""
+        try:
+            return ma_panel.players(client_id)
+        except _ma_panel.PanelError as e:
+            return ma_fail(e)
+
+    @app.post("/api/music-assistant/play")
+    async def post_ma_play(request: Request):
+        body = await ma_body(request)
+        if body is None:
+            return err(400, "body must be a JSON object")
+        try:
+            return await run_in_threadpool(
+                ma_panel.play, str(body.get("playlist_id") or ""),
+                str(body.get("uri") or ""), body.get("shuffle"),
+                str(body.get("client_id") or ""))
+        except _ma_panel.PanelError as e:
+            return ma_fail(e)
+
+    @app.post("/api/music-assistant/transfer")
+    async def post_ma_transfer(request: Request):
+        body = await ma_body(request)
+        if body is None:
+            return err(400, "body must be a JSON object")
+        try:
+            return await run_in_threadpool(
+                ma_panel.transfer, str(body.get("to_entity_id") or ""),
+                str(body.get("from_entity_id") or ""),
+                str(body.get("client_id") or ""))
+        except _ma_panel.PanelError as e:
+            return ma_fail(e)
+
+    @app.post("/api/music-assistant/control")
+    async def post_ma_control(request: Request):
+        body = await ma_body(request)
+        if body is None:
+            return err(400, "body must be a JSON object")
+        try:
+            return await run_in_threadpool(
+                ma_panel.control, str(body.get("entity_id") or ""),
+                str(body.get("action") or ""), body.get("value"))
+        except _ma_panel.PanelError as e:
+            return ma_fail(e)
+
+    @app.get("/api/music-assistant/playlists/{playlist_id}/image")
+    def get_ma_playlist_image(playlist_id: str):
+        """Cover of a playlist in the CURRENT cached list only (TIDAL CDN
+        without a token, or a relative HA path with it)."""
+        try:
+            data, ctype = ma_panel.playlist_image(playlist_id)
+        except _ma_panel.PanelError as e:
+            return ma_fail(e)
+        return Response(content=data, media_type=ctype,
+                        headers={"Cache-Control": "private, max-age=600"})
+
+    @app.get("/api/music-assistant/players/{entity_id}/art")
+    def get_ma_player_art(entity_id: str):
+        """Now-playing art of an MA player in the current list only."""
+        try:
+            data, ctype = ma_panel.player_art(entity_id)
+        except _ma_panel.PanelError as e:
+            return ma_fail(e)
+        return Response(content=data, media_type=ctype,
+                        headers={"Cache-Control": "private, max-age=60"})
+
     @app.get("/api/dashboard/ha/status")
     def get_dashboard_ha_status():
         """{configured, reachable}; reachable = HA GET /api/ answered
@@ -6771,6 +6869,7 @@ def create_app(data_dir, api_key: str | None = None,
     app.state.motion = motion          # tests: swap the motion service
     app.state.tidal_hub = tidal_hub    # tests: drive TIDAL directly (T1)
     app.state.music_assistant = music_assistant   # tests: MA1 (settle_s)
+    app.state.ma_panel = ma_panel                 # tests: MA3 (cdn_origin)
     app.state.brain = brain
     app.state.mcp = mcp_manager
     app.state.pack_gate = pack_gate  # tests: poke the sticky window directly
