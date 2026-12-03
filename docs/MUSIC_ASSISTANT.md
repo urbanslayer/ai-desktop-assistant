@@ -388,3 +388,14 @@ All routes are behind the hub key. Literal paths are registered before any param
   - Open the output popup and confirm it lists the players. Don't transfer to the TV unless the owner
     is told first.
   - Screenshots go in `$TMPDIR/android/ma3/`, taken after `uiautomator dump` confirms the page.
+
+### The PC as a playback target (owner, 2026-12-03)
+
+- The owner installs the **Music Assistant desktop companion** (github music-assistant/desktop-app,
+  Apache-2.0, 0.8.0; AUR `music-assistant-desktop-bin`).
+- It has its own Sendspin player, a tray icon and Linux MPRIS, so the PC appears as one more MA player
+  and in the Show's output picker with no Riko code.
+- Follow-up round (MA4, after the install):
+  - "play X on my PC" routes to that MA player instead of, or as well as, TIDAL Hi-Fi.
+  - Her voice ducks it through the desktop's MprisDuck, if its MPRIS Volume is writable. Check this
+    live.
