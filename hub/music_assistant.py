@@ -479,9 +479,9 @@ class MusicAssistant:
             return None
         return [i for i in ids if i.startswith("media_player.")]
 
-    def players(self) -> list:
-        """[{entity_id, name, state, media_title, media_artist}] for MA's
-        media players (raises MaError on HA failures)."""
+    def player_rows(self) -> list:
+        """The RAW HA state rows of MA's media players (round MA3 needs
+        volume/picture attributes); raises MaError on HA failures."""
         ids = self._ma_entity_ids()
         rows = self._request("GET", "/api/states")
         if not isinstance(rows, list):
@@ -499,8 +499,13 @@ class MusicAssistant:
                     continue
             elif "mass_player_type" not in attrs:
                 continue
-            out.append(_player_item(row))
+            out.append(row)
         return out
+
+    def players(self) -> list:
+        """[{entity_id, name, state, media_title, media_artist}] for MA's
+        media players (raises MaError on HA failures)."""
+        return [_player_item(row) for row in self.player_rows()]
 
     def find_player(self, name: str) -> dict | None:
         for p in self.players():
