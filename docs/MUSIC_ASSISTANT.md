@@ -556,3 +556,24 @@ Android (MA6b):
   away.
 - Today ViewerServer `/dance-state` answers `{}`. Measure page fps and app PSS before and after; if
   the Show can't hold it, ship a lighter dance mode and report.
+
+> **MA6b status 2026-12-03 (branch `ma6b`, on the Show, not merged):**
+> - `music/ShowDance.kt`: verdict = Settings > Music "Dance to music" on AND the in-app player connected
+>   AND server state PLAYING (pause, stop, disconnect, player off or moved away = off). It sends the
+>   page the desktop's own command `dance:state {"on","bpm"}` on change, and again whenever a page
+>   comes up. The page (dance.js) keeps the desktop rules: gentle while she listens/thinks/speaks
+>   (status events), yields to gestures, ~1 s fade out (seen on device: w 1 → 0 in ~1 s).
+> - `GET /dance-state` on the viewer answers `{updated, page, verdict}`. Logcat shows
+>   `Riko.avatar [dance] verdict …` per change plus the page's `[dance] page:` lines.
+> - Settings > Music: dance switch (default on) + tempo (default 112, clamped 70–160). Rows show
+>   stored values. The default-service picker is gone.
+> - Registration `music_default` is always Music Assistant (wire `tidal`); a stored `spotify` is
+>   removed at start. The dashboard tile still DISPLAYS the hub's Spotify now-playing layer.
+> - Budget: no new assets (procedural pose math in dance.js). The page's 15 fps idle cap stays, so
+>   no lighter mode was needed. Same-process A/B on the Show (no music; MA volume above 15 %, so
+>   none was started), with the dance forced by the debug-only `DebugDanceReceiver`:
+>   - not dancing: fps 14–15, TOTAL PSS ~361 MB, renderer ~86 MB, CPU app 68 % / renderer 35 %;
+>   - dancing: fps 14–15, PSS ~359 MB (Δ −1 MB), renderer ~87 MB, CPU app 67 % / renderer 55 %.
+>   - CPU is of one core (the Show has 4). No lmkd kills, crash log empty.
+>   - With the owner's music playing (a fresh process after install, dancing): fps 14–15, PSS
+>     ~352–361 MB, renderer 71–80 MB, CPU app 84 % / renderer 55 %.
