@@ -46,6 +46,18 @@ class RikoSendspinHost(
 
     override val serverColors: Boolean get() = false
 
+    /**
+     * MA2c: the dashboard tile shows the album cover, so claim `artwork@v1`
+     * even in low-memory mode (upstream drops it there), at the tile's size
+     * ([InAppNowPlaying.ART_MAX_PX], ~10 KB JPEG instead of 500 px), and
+     * skip the artist-image channel the tile never shows.
+     */
+    override val artworkRole: Boolean get() = true
+
+    override val artworkSizePx: Int get() = InAppNowPlaying.ART_MAX_PX
+
+    override val artistArtwork: Boolean get() = false
+
     override fun preferredCodec(): String = codec()
 
     override fun outputDelayMs(): Int = delayStore?.getInt(KEY_DELAY, 0) ?: memDelay

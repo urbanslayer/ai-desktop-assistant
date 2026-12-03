@@ -134,5 +134,34 @@ class InAppNowPlayingTest {
         assertNull(SendspinPlayer.controllerCommand("seek", playing = true))
     }
 
+    @Test
+    fun `hello claims artwork in low-memory mode and state asks one tile-sized album channel`() {
+        val hello = com.sendspindroid.sendspin.protocol.message.MessageBuilder.buildClientHello(
+            deviceName = "Riko Show",
+            bufferCapacity = 1000,
+            manufacturer = "x",
+            supportedFormats = emptyList(),
+            lowMemoryMode = true,
+            artworkRole = true,
+        )
+        assertTrue("artwork@v1 must be claimed: $hello", hello.contains("\"artwork@v1\""))
+        val upstream = com.sendspindroid.sendspin.protocol.message.MessageBuilder.buildClientHello(
+            deviceName = "Riko Show", bufferCapacity = 1000, manufacturer = "x",
+            supportedFormats = emptyList(), lowMemoryMode = true,
+        )
+        assertFalse("upstream default unchanged", upstream.contains("\"artwork@v1\""))
+
+        val state = org.json.JSONObject(
+            com.sendspindroid.sendspin.protocol.message.MessageBuilder.buildPlayerState(
+                volume = 50, muted = false, available = true,
+                artworkRoleActive = true, artworkSizePx = InAppNowPlaying.ART_MAX_PX, artistArtwork = false,
+            ),
+        )
+        val channels = state.getJSONObject("payload").getJSONObject("artwork").getJSONArray("channels")
+        assertEquals(1, channels.length())
+        assertEquals("album", channels.getJSONObject(0).getString("source"))
+        assertEquals(InAppNowPlaying.ART_MAX_PX, channels.getJSONObject(0).getInt("width"))
+    }
+
     private fun shadowIdle() = org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
 }

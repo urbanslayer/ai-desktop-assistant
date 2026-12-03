@@ -17,7 +17,7 @@ Not taken: upstream `:app` (UI, MediaSession, PlaybackService), `:conformance-cl
 
 ## Local changes
 
-Source files are byte-identical to the pinned commit except the logging shim below. The build
+Source files are byte-identical to the pinned commit except the logging shim and the artwork knobs below. The build
 scripts differ too:
 
 - **Quiet debug logging** (kiosk rule: no per-message logging on hot loops; the Show's logcat
@@ -25,6 +25,12 @@ scripts differ too:
   imported `android.util.Log` now import `com.sendspindroid.logging.QuietLog as Log` (an import line
   only). `shared/src/androidMain/.../shared/log/Log.android.kt` drops DEBUG/VERBOSE the same way.
   INFO and above are unchanged; set `QuietLog.debug` / `Log.debug` to `true` to get the full trace.
+- **Artwork role knobs** (Riko MA2c, dashboard now-playing cover): `SendSpinHost` gains three
+  members with upstream-equivalent defaults — `artworkRole` (default `!lowMemoryMode`, upstream's
+  rule), `artworkSizePx` (default `Artwork.REQUEST_SIZE`) and `artistArtwork` (default true) —
+  read through matching open hooks in `SendSpinProtocolHandler`/`SendSpin` and passed to
+  `MessageBuilder.buildClientHello(artworkRole=)` / `buildPlayerState(artworkSizePx=, artistArtwork=)`.
+  Riko's host claims artwork in low-memory mode at a tile-sized request, album channel only.
 - Three KDoc examples (`WebSocketUrlBuilder.kt`, `BaseWebSocketTransport.kt`,
   `WebSocketTransport.kt`) use `192.0.2.x` documentation addresses instead of private-LAN ones
   (this repo is a public fork that tracks only example hosts). Comments only.

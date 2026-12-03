@@ -25,6 +25,15 @@ interface SendSpinHost {
     /** List `color@v1` in `client/hello`, for the server's colors for the current audio. */
     val serverColors: Boolean
 
+    /** Riko MA2c: list `artwork@v1` in `client/hello` (upstream ties it to !lowMemoryMode). */
+    val artworkRole: Boolean get() = !lowMemoryMode
+
+    /** Riko MA2c: album-art width/height requested from the server. */
+    val artworkSizePx: Int get() = com.sendspindroid.sendspin.protocol.SendSpinProtocol.Artwork.REQUEST_SIZE
+
+    /** Riko MA2c: also request the artist image (artwork channel 1). */
+    val artistArtwork: Boolean get() = true
+
     /** The codec to list first in `client/hello`. */
     fun preferredCodec(): String
 
