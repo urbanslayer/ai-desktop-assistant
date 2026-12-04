@@ -239,8 +239,9 @@ Layout (Open WebUI-like, responsive; sidebar collapses to a drawer under 800 px)
 
 ## WC4: document attachments (owner ask 2026-12-04)
 
-Status: WC4 merged + deployed to eve 2026-12-04 (live-verified pdf, docx, doc, odt, rtf, epub, xlsx, xls,
-ods, pptx). `.ppt` follow-up running: catppt returns no text on real files → native OLE parser.
+Status: WC4 + `.ppt` follow-up merged + deployed to eve 2026-12-04 (live-verified pdf, docx, doc, odt,
+rtf, epub, xlsx, xls, ods, pptx; `.ppt` native OLE2 parser deployed & verified in container/tests,
+live HTTP upload check skipped after approval timeout).
 
 Owner: "it doesn't support xls or xlsx files for import; add that along with other common document
 types such as doc, docx, pdf, epub". Engineering choices below are the reviewer's.
@@ -258,7 +259,7 @@ types such as doc, docx, pdf, epub". Engineering choices below are the reviewer'
   | epub | stdlib zip: OPF spine order, XHTML → text, chapter headings |
   | rtf | stdlib RTF→text (port of `riko/reading/extractors/rtf.py` logic; hub may not import `riko/`) |
   | doc | `antiword` subprocess (fallback `catdoc`), argv list, timeout 20 s; installed in the hub image (Debian trixie: antiword 0.37, catdoc 0.95); missing converter → 415 "needs antiword on the hub" |
-  | ppt | `catppt` (from catdoc), same rules |
+  | ppt | native OLE2 `[MS-PPT]` record reader (`olefile`, `## Slide N` + text + notes), `catppt` fallback |
   | tsv | plain text kind (add to TEXT_EXTS) |
 - Limits: documents ≤ 20 MiB upload; zip members: total uncompressed ≤ 100 MiB and ratio guard
   (zip-bomb), member count ≤ 5,000; spreadsheets ≤ 50 sheets / 20,000 rows / 200 cols per sheet;
