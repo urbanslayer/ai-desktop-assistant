@@ -22,8 +22,16 @@ import org.robolectric.annotation.Config
  * (960x480 px at 195 dpi = 788x394 dp), the A6c test density
  * (w960dp-h480dp at 195 dpi), mdpi, a 1280x800 tablet and a phone in
  * portrait. Each case prints its rects (evidence in the test XML).
+ *
+ * Round DB2: the now-playing tile's thin progress bar lies inside the
+ * tile's inner rect, below the transport row, across the full inner width,
+ * without clipping the cover or the controls (same cases).
  */
 @RunWith(RobolectricTestRunner::class)
+// DB2: real (native) font metrics — the legacy shadows measured the tile
+// title at 41 px against 20 px on the Show, which made row 1 overflow here
+// although it fits on the device.
+@org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class DashboardStripLayoutTest {
 
     private fun ownRect(v: View): Rect {
@@ -101,9 +109,58 @@ class DashboardStripLayoutTest {
             assertTrue("$tag: strip $strip off screen", strip.bottom <= dm.heightPixels && strip.left >= 0 && strip.right <= dm.widthPixels)
             val expectH = (dev.riko.companion.pages.dashboard.TileLayout.STRIP_DP * dm.density).toInt()
             assertTrue("$tag: strip height ${strip.height()} != $expectH", kotlin.math.abs(strip.height() - expectH) <= 1)
+            // DB2: the now-playing tile's progress bar (NATIVE graphics: real
+            // font metrics, so row 1 here matches the device's uiautomator
+            // bounds — tile 15..221 px on the Show).
+            checkProgressBar(tag, row1.getChildAt(row1.childCount - 1) as ViewGroup, dm.density)
         } finally {
             activity.finish()
         }
+    }
+
+    private fun findAll(v: View, pred: (View) -> Boolean, out: MutableList<View> = mutableListOf()): List<View> {
+        if (pred(v)) out += v
+        if (v is ViewGroup) for (i in 0 until v.childCount) findAll(v.getChildAt(i), pred, out)
+        return out
+    }
+
+    /**
+     * DB2: the now-playing tile's thin song progress bar sits INSIDE the
+     * tile (within its padding), BELOW the transport row, spans the tile's
+     * full inner width, has its fixed ~3 dp height, and neither it nor the
+     * cover/controls are clipped by the tile's bottom edge.
+     */
+    private fun checkProgressBar(tag: String, tileRoot: ViewGroup, density: Float) {
+        val bars = findAll(tileRoot, { it is dev.riko.companion.pages.dashboard.SongProgressBar })
+        assertTrue("$tag: one progress bar in the now-playing tile, got ${bars.size}", bars.size == 1)
+        val barView = bars[0]
+        val bar = ownRect(barView)
+        val tile = ownRect(tileRoot)
+        val inner = Rect(
+            tile.left + tileRoot.paddingLeft, tile.top + tileRoot.paddingTop,
+            tile.right - tileRoot.paddingRight, tile.bottom - tileRoot.paddingBottom,
+        )
+        val body = barView.parent as ViewGroup
+        val controlsView = body.getChildAt(body.indexOfChild(barView) - 1) as ViewGroup
+        val controls = ownRect(controlsView)
+        val buttons = findAll(controlsView, { it is androidx.appcompat.widget.AppCompatImageButton }).map { ownRect(it) }
+        val art = ownRect(findAll(tileRoot, { it is android.widget.ImageView && it !is android.widget.ImageButton })[0])
+        println("DB2 rects $tag: tile=$tile inner=$inner art=$art controls=$controls bar=$bar")
+        val expectH = (3 * density).toInt().coerceAtLeast(2)
+        assertTrue("$tag: bar height ${bar.height()} != $expectH", kotlin.math.abs(bar.height() - expectH) <= 1)
+        assertTrue("$tag: bar $bar not inside the tile $tile", tile.contains(bar))
+        assertTrue("$tag: bar $bar must sit below the controls row $controls", bar.top >= controls.bottom)
+        assertTrue("$tag: bar $bar not inside the tile's inner rect $inner", inner.contains(bar))
+        assertTrue("$tag: bar $bar must span the inner width $inner", bar.left == inner.left && bar.right == inner.right)
+        assertTrue("$tag: bar $bar must sit below the controls $controls", bar.top >= controls.bottom)
+        for (b in buttons) {
+            // vertical fit (a phone's narrow half-width tile overflows its
+            // four 48 dp buttons sideways — pre-existing, not DB2's)
+            assertTrue("$tag: button $b clipped by the tile $inner", b.top >= inner.top && b.bottom <= inner.bottom)
+            assertTrue("$tag: button $b below 48 dp", b.height() >= (48 * density).toInt() - 1)
+        }
+        assertTrue("$tag: art $art clipped by the tile $inner", inner.contains(art) && art.height() > 0)
+        assertTrue("$tag: art $art overlaps bar $bar", !overlap(art, bar))
     }
 
     // Echo Show 5: the REAL screen (960x480 px at 195 dpi).

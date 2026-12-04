@@ -58,7 +58,9 @@ class DashboardPage internal constructor(
     /** DB1: the full-width info strip (replaced the Timers tile). */
     internal var strip: InfoStrip? = null
         private set
-    private var nowTile: NowPlayingTile? = null
+    /** The now-playing tile (DB2 tests read its progress bar). */
+    internal var nowTile: NowPlayingTile? = null
+        private set
     private var haContainer: LinearLayout? = null
 
     /**
@@ -82,6 +84,11 @@ class DashboardPage internal constructor(
     private var lyricsFetching = ""
     private var inAppProgressUnwatch: (() -> Unit)? = null
     private var tickerFor: dev.riko.companion.hub.Headlines? = null
+
+    /** DB2: first time a paused source with no known pause time was seen
+     *  (keyed by track), for the 5-minute lyric hold. */
+    private var idleSeenKey = ""
+    private var idleSeenMs = -1L
     private var tickerLine = ""
     private var nowData: NowPlaying? = null
     private var nowError: String? = null
@@ -124,7 +131,7 @@ class DashboardPage internal constructor(
         binding.root.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: android.view.View) {
                 if (needsNow && inAppUnwatch == null) inAppUnwatch = fetcher.watchInApp(::onInAppChanged)
-                if (needsStrip && inAppProgressUnwatch == null) {
+                if (needsNow && inAppProgressUnwatch == null) {
                     inAppProgressUnwatch = fetcher.watchInAppProgress(::onInAppProgress)
                 }
                 startLoop()
@@ -138,6 +145,7 @@ class DashboardPage internal constructor(
                 inAppProgressUnwatch?.invoke()
                 inAppProgressUnwatch = null
                 strip?.setRunning(false) // nothing animates off-screen
+                nowTile?.setProgressRunning(false)
                 loopScope?.cancel()
                 loopScope = null
             }
@@ -157,6 +165,7 @@ class DashboardPage internal constructor(
         inAppProgressUnwatch?.invoke()
         inAppProgressUnwatch = null
         strip?.release()
+        nowTile?.setProgressRunning(false)
         loopScope?.cancel()
         scope.cancel()
     }
@@ -277,6 +286,7 @@ class DashboardPage internal constructor(
                 if (!wasVisible && needsNow && lastFetchMs >= 0) recomputeNow()
                 wasVisible = true
                 strip?.setRunning(true)
+                nowTile?.setProgressRunning(true)
                 val nowMs = SystemClock.elapsedRealtime()
                 if (lastFetchMs < 0 || nowMs - lastFetchMs >= pollMs()) refreshAll()
                 // A poll that started visible can finish after the page hid
@@ -286,11 +296,13 @@ class DashboardPage internal constructor(
                 } else {
                     wasVisible = false
                     strip?.setRunning(false)
+                    nowTile?.setProgressRunning(false)
                 }
                 delay(min(1_000L, pollMs().coerceAtLeast(50L)))
             } else {
                 wasVisible = false
                 strip?.setRunning(false) // hidden: no marquee, no lyric schedule
+                nowTile?.setProgressRunning(false)
                 delay(500L)
             }
         }
@@ -301,10 +313,13 @@ class DashboardPage internal constructor(
         val t = if (needsStrip) runCatching { withContext(Dispatchers.IO) { fetcher.timers() } } else null
         // DB1: headlines at most once per the hub's own refresh interval
         // (refresh_s, floor 60 s) — the hub re-reads feeds no faster.
+        // DB2: while the last answer was unconfigured/empty/missing, retry
+        // every 60 s instead, so feeds added on the hub show within a minute
+        // (owner bug: the Show had seen configured:false and then waited a
+        // full refresh_s before asking again).
         val hlDue = needsStrip && (
             lastHeadlinesMs < 0 ||
-                SystemClock.elapsedRealtime() - lastHeadlinesMs >=
-                (headlinesData?.refreshS ?: 300).coerceAtLeast(60) * 1000L
+                SystemClock.elapsedRealtime() - lastHeadlinesMs >= headlinesIntervalMs(headlinesData)
             )
         if (hlDue) {
             lastHeadlinesMs = SystemClock.elapsedRealtime()
@@ -383,8 +398,10 @@ class DashboardPage internal constructor(
 
     /** DB1: a fresh in-app position anchor → re-sync the lyric schedule. */
     private fun onInAppProgress() {
-        if (!needsStrip || !visibility()) return
-        if (nowData?.source == NowSource.SENDSPIN) renderStrip()
+        if (!visibility()) return
+        if (nowData?.source != NowSource.SENDSPIN) return
+        if (needsStrip) renderStrip()
+        renderNowProgress() // DB2: the tile's progress bar follows the same anchor
     }
 
     private fun shortError(e: Throwable): String = when (e) {
@@ -436,19 +453,8 @@ class DashboardPage internal constructor(
         }
         // Lyrics: which track, which clock.
         val d = nowData
-        var clock: LyricClock? = null
-        var durationS = 0.0
-        when (d?.source) {
-            NowSource.SENDSPIN -> {
-                clock = fetcher.inAppLyricClock()
-                durationS = 0.0
-            }
-            NowSource.MA -> lastMaPlayers?.byId(d.entityId)?.let { p ->
-                clock = maLyricClock(p, System.currentTimeMillis(), SystemClock.elapsedRealtime())
-                durationS = p.durationS ?: 0.0
-            }
-            else -> {}
-        }
+        val (clock, ended) = sourceClock(d)
+        val durationS = if (d?.source == NowSource.MA) lastMaPlayers?.byId(d.entityId)?.durationS ?: 0.0 else 0.0
         val key = if (d != null && d.title.isNotBlank() && (d.source == NowSource.SENDSPIN || d.source == NowSource.MA)) {
             "${d.title}\u0000${d.artist}"
         } else {
@@ -460,7 +466,68 @@ class DashboardPage internal constructor(
             if (key.isNotEmpty() && d != null) fetchLyrics(key, d.title, d.artist, d.album, durationS)
         }
         val lines = lyricsLines?.takeIf { key.isNotEmpty() }
-        s.setLyrics(lines, if (lines.isNullOrEmpty()) null else clock)
+        // DB2 (owner bug: the last lyric stayed after the queue ended): lyrics
+        // only while the source PLAYS; a pause holds the line for at most
+        // LYRIC_PAUSE_HOLD_MS, and an ended source (own MA player idle,
+        // disconnected, moved away) drops to headlines at once.
+        val c = clock
+        val allowed = c != null && lyricsAllowed(c.playing, ended, idleSince(key, c), SystemClock.elapsedRealtime())
+        s.setLyrics(lines, if (lines.isNullOrEmpty() || !allowed) null else c)
+    }
+
+    /**
+     * DB2: the now-playing source's position clock (null = no position)
+     * and whether that source has ENDED: in-app = this Show's own MA player
+     * reported idle/off (MA keeps the metadata after a queue ends); remote
+     * MA = its state is no longer playing/paused.
+     */
+    private fun sourceClock(d: NowPlaying?): Pair<LyricClock?, Boolean> = when (d?.source) {
+        NowSource.SENDSPIN -> fetcher.inAppLyricClock() to ownMaPlayerEnded(lastMaPlayers, fetcher.maOwnName())
+        NowSource.MA -> {
+            val p = lastMaPlayers?.byId(d.entityId)
+            if (p == null) {
+                null to false
+            } else {
+                maLyricClock(p, System.currentTimeMillis(), SystemClock.elapsedRealtime()) to !(p.playing || p.paused)
+            }
+        }
+        else -> null to false
+    }
+
+    /** DB2: when the paused source stopped (clock's own stamp, else first seen). */
+    private fun idleSince(key: String, c: LyricClock): Long {
+        if (c.playing) {
+            idleSeenKey = ""
+            idleSeenMs = -1L
+            return -1L
+        }
+        if (c.idleSinceMs >= 0) return c.idleSinceMs
+        if (idleSeenKey != key || idleSeenMs < 0) {
+            idleSeenKey = key
+            idleSeenMs = SystemClock.elapsedRealtime()
+        }
+        return idleSeenMs
+    }
+
+    /**
+     * DB2: the tile's song progress bar — in-app Sendspin (the DB1 progress
+     * anchor) or a remote MA player (players route position/duration).
+     * Hidden for sources without a position/duration (hub Spotify, local
+     * sessions), when nothing plays, and once the source has ended.
+     */
+    private fun renderNowProgress() {
+        val tile = nowTile ?: return
+        StripDebug.fakeProgress?.let {
+            tile.setProgressClock(it)
+            return
+        }
+        val d = nowData
+        if (nowError != null || d == null || d.source == NowSource.NONE) {
+            tile.setProgressClock(null)
+            return
+        }
+        val (clock, ended) = sourceClock(d)
+        tile.setProgressClock(if (ended && clock?.playing != true) null else clock)
     }
 
     private fun fetchLyrics(key: String, title: String, artist: String, album: String, durationS: Double) {
@@ -518,6 +585,7 @@ class DashboardPage internal constructor(
                 loadArt(data.artUrl)
             }
         }
+        renderNowProgress()
     }
 
     /**

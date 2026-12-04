@@ -1,3 +1,50 @@
+## Round DB2: strip stuck on the last lyric + song progress bar (owner 2026-12-04)
+
+**Status:** implemented on branch `db2` (Android only, no hub change). Device check on the Show 2026-12-04 (own MA player
+`idle` with BONVOYAGE kept, i.e. the owner's bug state; before install the old APK still showed the
+stuck lyric "♪" + last line): after `install -r` crash log empty, dashboard strip shows the live
+headlines ticker (uiautomator dump taken while the marquee ran), tile bounds unchanged (transport
+buttons 136–200 px), debug-only progress fake (`DebugStripReceiver -e progress 60/214`) drew the bar
+under the controls unclipped, then removed; TOTAL PSS 351 MB. Real in-app/MA progress is unit-tested
+only (no music was playing).
+
+Owner: "music was playing, but the playlist had finished. the last lyric is still on screen and no news
+ticker has come up." Live facts then: hub headlines answered 5 items (configured:true, one feed added
+recently while the Show had last seen configured:false), the MA players route showed the Show's own
+player `idle` with the last title kept (position 0.0, duration 214), and the Show did fetch the
+headlines. The hub was fine; the strip never left lyrics mode.
+
+**Root causes (each has a failing-without-fix regression test in `DashboardStripTest`):**
+1. Lyrics mode was keyed on "this track has synced lines + a position clock", not on PLAYING. Music
+   Assistant keeps the metadata after a queue ends and sends the in-app player the same `stopped`
+   state it uses for a pause, so the in-app snapshot stayed "paused with a title" forever and the
+   held line never expired.
+2. After a `configured:false` (or empty / missing) headlines answer the next fetch waited the full
+   `refresh_s` (15 min default), so newly added feeds took up to 15 min to reach the ticker.
+   (The marquee restart after leaving lyrics mode was checked and works; a test pins it.)
+
+**Behaviour now:**
+- Lyrics only while the source plays. A pause holds the line for at most 5 min after it stopped
+  (in-app: the store stamps when playback stopped; remote MA: `position_updated_at`; else the page's
+  first sight of the pause).
+- The source counts as ENDED — headlines (or "No timers") at once — when the hub's MA players answer
+  reports this Show's own player (matched by name) `idle`/`off`/`standby`, when the in-app player
+  disconnects, or when the queue moved to another player.
+- Headlines are re-asked every 60 s while the last answer was unconfigured, empty or missing; the
+  feeds hint goes as soon as an answer says configured.
+
+**Progress bar (owner: "just below the playing controls on the now playing widget, a thin progress
+bar for the song"):** 3 dp, accent on a muted track, full inner width of the now-playing tile, under
+the transport row. Position/duration from the in-app player's DB1 progress anchor (extrapolated while
+playing) or the MA players route (`position_s`/`position_updated_at`/`duration_s`); hidden when the
+duration is unknown (hub Spotify, local sessions), nothing plays, or the source ended; held while
+paused; a new track brings a new anchor. Cost: one pending 1 s `postDelayed` only while the page is
+visible and the source plays; invalidate only when the filled pixel width changes; fixed height, no
+requestLayout (the strip's no-relayout test now covers it). The cover gives way in height (85 instead
+of 87 px on the Show) so the controls and the bar fit the Show's 206 px tile; layout cases at the
+Show's real qualifiers (both sides), tablet and phone run with native Robolectric graphics so text
+metrics match the device.
+
 
 ## Round DB1: the full-width info strip (owner request 2026-12-03)
 
