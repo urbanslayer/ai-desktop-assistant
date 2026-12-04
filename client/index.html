@@ -194,6 +194,7 @@ import { solveHopLegs } from './js/legs.js';
              pixelsPerMetre } from './js/scale.js';
     import { createAudioClockWatch, audioPlaybackReady } from './js/voice_gate.js';
     import { makeVoiceDoneReporter, stopVoicePlayback } from './js/voice_done.js';
+    import { refineSpeechSeconds } from './js/voice_duration.js';
 
     // Arm BEFORE any fetch: every POST response body the page never reads
     // is cancelled right after, so Chromium doesn't pin one in-flight
@@ -4751,11 +4752,16 @@ import { solveHopLegs } from './js/legs.js';
     }
     voice.onended = () => { armAndroidVoiceBubbleHide(); reportVoiceDone('ended', voiceClipId); };
     voice.onerror = () => { armAndroidVoiceBubbleHide(); reportVoiceDone('error', voiceClipId); };
-    // the REAL spoken audio duration of the reply being streamed: refine
-    // the bubble scroll pace so the last line lands when she stops talking
+    // the REAL spoken audio duration of the reply: refine the bubble
+    // scroll pace so the last line lands when she stops talking. Guarded
+    // (docs/VOICE_STREAM.md VS2, js/voice_duration.js): a streamed reply's
+    // max-length WAV header reports ~hours and a lengthless stream reports
+    // Infinity, so only a finite duration within 3x of the say's ESTIMATE
+    // (estS) replaces it; until then pacing keeps the estimate.
     voice.addEventListener('durationchange', () => {
-      const d = voice.duration;
-      if (bubbleScroll && Number.isFinite(d) && d > 0) bubbleScroll.speechS = d;
+      if (!bubbleScroll) return;
+      bubbleScroll.speechS = refineSpeechSeconds(bubbleScroll.speechS, voice.duration,
+                                                 bubbleScroll.estS);
     });
 
     function handle(ev, hasAudio = true) {
@@ -4775,7 +4781,8 @@ import { solveHopLegs } from './js/legs.js';
         // stands down for the line. Desktop timing is unchanged.
         const showText = !ANDROID || sayShowsText(ev);
         if (showText) {
-          bubblePace = { at: T(), speechS: speechSeconds(ev.seconds, ev.text) };
+          const estS = speechSeconds(ev.seconds, ev.text);
+          bubblePace = { at: T(), speechS: estS, estS };
           flash(bubble, ev.text,
             ANDROID ? androidSayFlashSeconds(ev, ANDROID_BUBBLE)
                     : (ev.seconds || 0) + BUBBLE_SECONDS);

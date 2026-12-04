@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from riko import appstate, asr, client_tools, hub_client, name_gate, tts, viewer
+from riko import appstate, asr, client_tools, hub_client, name_gate, tts, viewer, voice_stream
 from riko.music import dance as music_dance
 
 ECHO_TAIL_MS_DEFAULT = 200  # VAD stays paused this long after her voice ends
@@ -38,6 +38,7 @@ class Session:
         self.recorder = asr.Recorder()
         self._turns = queue.Queue()
         self._hub_audio_down = False  # hub voice trouble: print once, not per turn
+        self._hub_stream_down = False  # same, for the streamed voice path (VOICE_STREAM.md)
         self._start_greet_done = False  # the app-start hello happens exactly once
         # ── listening mode (push_to_talk | always) ───────────────────
         # The runtime choice is persisted (~/.config/riko/listen_mode.json);
@@ -780,6 +781,7 @@ class Session:
             # same contract as the chat path: the reply arrived in this event
             deferred = self._arm_deferred_music(payload.get("music_after_speech"))
             self._speak(reply, audio_url=payload.get("audio_url"),
+                        audio_stream_url=payload.get("audio_stream_url"),
                         emotion=payload.get("emotion") or "neutral",
                         actions=payload.get("actions") or [],
                         speech=payload.get("speech"),
@@ -890,6 +892,7 @@ class Session:
         # starts when the reply ARRIVES, not when she starts talking.
         deferred = self._arm_deferred_music(result.get("music_after_speech"))
         self._speak(result["reply"], audio_url=result.get("audio_url"),
+                    audio_stream_url=result.get("audio_stream_url"),
                     emotion=result.get("emotion") or "neutral",
                     actions=result.get("actions") or [],
                     speech=result.get("speech"),
@@ -921,20 +924,29 @@ class Session:
                 print(f"[animations] page did not confirm '{name}' in time")
 
     def _speak(self, answer, audio_url=None, emotion="neutral", actions=None,
-               speech=None, after_speech=None):
+               speech=None, after_speech=None, audio_stream_url=None):
         """Bubble + voice for one reply. The bubble always shows the full
         `answer`; the voice gets the hub's cleaned `speech` (ChatResult.speech)
         or, on an older hub, our own cleaned copy (riko/tts.py → riko/speech.py).
         `after_speech` (if not None) is a once-callable that runs when this
         speech run is OVER — clip ended, speech skipped, TTS failed, viewer
-        error or page timeout (docs/SOLOIST.md deferred music start)."""
+        error or page timeout (docs/SOLOIST.md deferred music start).
+
+        `audio_stream_url` (docs/VOICE_STREAM.md VS2, tts: hub): with the
+        avatar page open, her voice is streamed to the page while Breeze is
+        still generating it. No field (older hub), no page (speakers) or ANY
+        failure before the first byte → today's blocking `audio_url` path,
+        unchanged. A failure AFTER the first byte is the viewer's 'failed'
+        — never a second playback from /audio."""
         if actions:
             self._hold_for_vrma(actions)
         persona = hub_client.active_persona() or {}
         print(f"{persona.get('name', 'Riko')}: {answer}")
+        stream = None
         try:
             if self.cfg["tts"] == "hub":
-                wav = self._hub_audio(audio_url)
+                stream = self._hub_stream(audio_stream_url)
+                wav = None if stream is not None else self._hub_audio(audio_url)
             else:
                 wav = tts.speak(answer, self.cfg, voice=persona.get("tts_voice") or None,
                                 speech=speech)
@@ -949,7 +961,8 @@ class Session:
                     pass
             raise
         viewer.emit("status", state="speaking")
-        self._spoke_last_turn = wav is not None
+        spoke = wav is not None or stream is not None
+        self._spoke_last_turn = spoke
         # duck the desktop music player while she talks (best-effort; the
         # hook itself never raises, but a dumb desktop hook shouldn't kill
         # the reply either)
@@ -959,7 +972,10 @@ class Session:
             except Exception:
                 pass
         try:
-            viewer.play(wav, answer, emotion=emotion, actions=actions or [])
+            if stream is not None:
+                viewer.play_stream(stream, answer, emotion=emotion, actions=actions or [])
+            else:
+                viewer.play(wav, answer, emotion=emotion, actions=actions or [])
         finally:
             # EVERY way out of a speech run restores the duck (clip ended,
             # error, page timeout / carry-on, viewer raise): a stuck page
@@ -974,7 +990,7 @@ class Session:
                     after_speech()
                 except Exception:
                     pass
-        if self._vad is not None and wav is not None:
+        if self._vad is not None and spoke:
             # Her voice is really over NOW (the page reported it): audio from
             # here on is echo-era and may pre-roll the next VAD segment.
             self._vad.tail()
@@ -1027,6 +1043,24 @@ class Session:
             fire("speech done")
         return finish
 
+    def _hub_stream(self, audio_stream_url):
+        """Open the hub's progressive reply audio (docs/VOICE_STREAM.md) up to
+        its first byte. None = use the blocking path: no field (older hub),
+        no avatar page (the speakers path wants a whole file), or any error
+        before the first byte (printed once, like _hub_audio)."""
+        if not audio_stream_url or not viewer.page_open():
+            return None
+        try:
+            stream = voice_stream.open_hub_stream(self.hub, audio_stream_url)
+            self._hub_stream_down = False
+            return stream
+        except Exception as e:  # noqa: BLE001 — 404 old route, 503, timeout...
+            if not getattr(self, "_hub_stream_down", False):
+                print(f"[tts] hub audio stream failed ({type(e).__name__}: {e}); "
+                      "using the blocking audio path")
+                self._hub_stream_down = True
+            return None
+
     def _hub_audio(self, audio_url):
         """Fetch reply/greeting audio the hub made. None = speech bubble only;
         a hub voice failure is printed once (not every turn) and never fatal."""
@@ -1055,6 +1089,7 @@ class Session:
             return
         try:
             self._speak(text, audio_url=reply.get("audio_url"),
+                        audio_stream_url=reply.get("audio_stream_url"),
                         emotion=reply.get("emotion") or "neutral",
                         actions=reply.get("actions") or [])
         except Exception as e:  # a torn-down hub must not kill the touch path

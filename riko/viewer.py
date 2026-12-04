@@ -19,7 +19,9 @@ No page open? The clip plays on your speakers instead.
 """
 import json
 import os
+import io
 import queue
+import secrets
 import shutil
 import sys
 import threading
@@ -29,7 +31,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from riko import appstate, hub_client, roam, shortcuts
+from riko import appstate, hub_client, roam, shortcuts, voice_stream
 from riko.config import ROOT
 from riko.lazy import lazy_module
 
@@ -50,6 +52,7 @@ _page_last_seen = float("-inf")  # when the page last asked /next (time.monotoni
 _page_ready_seen = float("-inf")  # when the page last asked /next?r=1 (audio can play); never yet
 _settings = {}                  # the desktop: section of the config, for the page
 _handlers = {"say": None, "control": None}  # set by on_say() / on_control()
+_streams = {}                   # one-time token -> voice_stream.StreamClip (play_stream)
 
 # ── dance-state diagnostic (docs/DANCE.md Round D3) ──────────────────────
 # The page POSTs a compact dance summary to /control/dance-state every time
@@ -207,6 +210,9 @@ class _Handler(SimpleHTTPRequestHandler):
         if path == "/dance-state":
             # loopback diagnostic (D3): latest page summary + desktop verdict
             return self._send(json.dumps(get_dance_state()).encode(), "application/json")
+        if path.startswith("/stream/"):
+            # docs/VOICE_STREAM.md VS2: her voice while Breeze still makes it
+            return self._serve_stream(path[len("/stream/"):])
         if path != "/next":
             return super().do_GET()  # the page and the voice clip, from client/
         _page_last_seen = time.monotonic()
@@ -264,6 +270,46 @@ class _Handler(SimpleHTTPRequestHandler):
             return self._send(json.dumps({"error": f"{type(e).__name__}: {e}"}).encode(),
                               "application/json", 500)
         self._send(b'{"error": "not found"}', "application/json", 404)
+
+    def _serve_stream(self, token):
+        """Pipe a streamed reply (play_stream) to the page AS IT ARRIVES.
+
+        The token is the only key: random, registered for one play and
+        dropped after it, so the hub key never reaches the page. Every
+        request replays from byte 0 then follows live (the media element
+        may re-request). Chunked framing keeps the keep-alive connection
+        sound; a hub stream that ended badly closes the connection WITHOUT
+        the terminating chunk, so the browser sees a failed load, never a
+        clean (truncated) end."""
+        clip = _streams.get(token)
+        if clip is None:
+            return self._send(b'{"error": "no such stream"}', "application/json", 404)
+        self.send_response(200)
+        self.send_header("Content-Type", clip.content_type)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        offset = 0
+        try:
+            while True:
+                data, finished, failed = clip.read_from(offset, timeout=0.5)
+                if data:
+                    self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                    self.wfile.flush()
+                    clip.note_page_bytes(len(data))
+                    offset += len(data)
+                if failed:
+                    self.close_connection = True   # truncated: no terminator
+                    return
+                if finished:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                if _streams.get(token) is not clip and not data and not clip.done:
+                    self.close_connection = True   # play is over, stream isn't
+                    return
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True           # the page dropped it
 
     def _read_body(self):
         """Read exactly Content-Length bytes, or until a chunked body ends."""
@@ -462,3 +508,101 @@ def play(wav_path, text=None, emotion="neutral", actions=None):
             sd.play(data, sample_rate)
             sd.wait()
             return "ended"
+
+
+def _stream_tee_path(content_type):
+    """Where a streamed clip is teed: client/audio/stream-<ms>-<pid>-<n>.<ext>,
+    pruned like _stage_clip (newest 12 kept). None if the dir can't be made."""
+    audio_dir = ROOT / "client" / "audio"
+    try:
+        audio_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    ext = "mp3" if ("mpeg" in content_type or "mp3" in content_type) else "wav"
+    path = audio_dir / f"stream-{int(time.time() * 1000)}-{os.getpid()}-{secrets.token_hex(3)}.{ext}"
+    try:
+        olds = sorted(audio_dir.glob("stream-*-*-*"),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in olds[11:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return path
+
+
+def play_stream(stream, text=None, emotion="neutral", actions=None):
+    """play() for a streamed hub reply (docs/VOICE_STREAM.md VS2).
+
+    `stream` is a voice_stream.HubAudioStream whose first byte already
+    arrived. Same lock, same 'say' emit (seconds = the hub's estimate, else
+    ~15 chars/s), same return values: "ended" / "failed" (the page could not
+    play it, or the hub stream broke after its first byte — never replayed
+    from another source) / "stopped" / "timeout". The page-ended wait is
+    estimate + 10 s, extended while bytes are still arriving.
+    With no page open, the stream is drained and played on the speakers.
+    """
+    global _current_clip
+    emotion = emotion or "neutral"
+    actions = actions or []
+    estimate = stream.estimate_s or voice_stream.text_estimate(text)
+    token = secrets.token_urlsafe(18)
+    clip = voice_stream.StreamClip(stream, _stream_tee_path(stream.content_type), token)
+    _streams[token] = clip
+    clip.start()   # pump now: the tee grows even while play_lock is busy
+    try:
+        with play_lock:
+            if not page_open():
+                return _play_stream_on_speakers(clip)
+            if text:
+                emit("say", text=text, seconds=estimate, emotion=emotion, actions=actions)
+            _finished.clear()
+            _clip_failed.clear()
+            _clip_stopped.clear()
+            started = time.monotonic()
+            _current_clip = f"stream/{token}?v={time.time()}"
+            _clips.put(_current_clip)
+            while True:
+                remaining = clip.deadline(estimate, started=started) - time.monotonic()
+                if remaining <= 0:
+                    print("[viewer] the page never said the streamed clip ended; carrying on",
+                          flush=True)
+                    _current_clip = ""
+                    return "timeout"
+                if _finished.wait(timeout=min(remaining, 0.25)):
+                    break
+            _current_clip = ""
+            if _clip_stopped.is_set():
+                return "stopped"
+            if clip.done and clip.error:
+                print(f"[viewer] her streamed voice broke off: {clip.error}", flush=True)
+                return "failed"
+            if _clip_failed.is_set():
+                return "failed"
+            secs = clip.audio_seconds()
+            if secs:
+                print(f"[viewer] streamed {secs:.1f}s of audio (estimate {estimate:.1f}s)",
+                      flush=True)
+            return "ended"
+    finally:
+        _streams.pop(token, None)
+        clip.cancel()   # no-op once the hub stream is done
+
+
+def _play_stream_on_speakers(clip):
+    """No page: wait for the whole stream, then play it like play() does."""
+    print("[viewer] no avatar page open, playing on speakers")
+    clip.wait_done()
+    if clip.error:
+        print(f"[viewer] her streamed voice broke off: {clip.error}", flush=True)
+        return "failed"
+    try:
+        data, sample_rate = sf.read(io.BytesIO(bytes(clip.buf)))
+    except Exception as e:  # noqa: BLE001 — undecodable (e.g. no mp3 support)
+        print(f"[viewer] streamed clip unreadable: {type(e).__name__}: {e}", flush=True)
+        return "failed"
+    sd.play(data, sample_rate)
+    sd.wait()
+    return "ended"
