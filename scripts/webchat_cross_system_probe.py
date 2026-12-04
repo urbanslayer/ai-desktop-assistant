@@ -16,8 +16,10 @@ THROUGH THE CHAT PORT:
   /api/conversations/main-<pid>/messages, a streamed tool call, regenerate,
   edit (+ 409 on a non-last message), text + image attachments (image parts
   on that turn only, placeholder afterwards), image attach rejected (422)
-  when capabilities say no images, auto title, search hit, export, health
-  chat_port = RIKO_CHAT_PUBLIC_PORT.
+  when capabilities say no images, WC4 document attachments (xlsx + docx:
+  kind document + chars, the sheet's Markdown table and the docx heading in
+  that turn's prompt, GET original bytes/mime and ?as=text), auto title,
+  search hit, export, health chat_port = RIKO_CHAT_PUBLIC_PORT.
 
 Usage:
     uv run python scripts/webchat_cross_system_probe.py            # run all checks
@@ -87,6 +89,35 @@ def tiny_png(rgb=(255, 0, 0), w=16, h=16) -> bytes:
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def tiny_xlsx() -> bytes:
+    """WC4: a one-sheet workbook (openpyxl writer)."""
+    import io
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Fruit"
+    for row in (["Fruit", "Kilos"], ["Mango", 4242], ["Kiwi", 7]):
+        ws.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def tiny_docx() -> bytes:
+    """WC4: a minimal Word document (zip + XML strings)."""
+    import io
+    import zipfile
+    doc = ('<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.'
+           'openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+           '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Probe memo</w:t></w:r></w:p>'
+           '<w:p><w:r><w:t>The secret word is papaya.</w:t></w:r></w:p></w:body></w:document>')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", doc)
+    return buf.getvalue()
 
 
 def message_text(m: dict) -> str:
@@ -558,6 +589,30 @@ def run_probe(verbose=True) -> list[str]:
               "attachment GET serves the image")
         st, _h, _b = api.req("GET", f"/api/conversations/{d['id']}/attachments/..%2F..%2Fhub.db")
         check(st == 404, f"hostile attachment id -> {st}")
+        # 10b. WC4 documents: xlsx + docx -> kind document, text in THAT turn
+        xlsx, docx = tiny_xlsx(), tiny_docx()
+        st, xa = api.upload(d["id"], "fruit.xlsx", xlsx)
+        st2, da = api.upload(d["id"], "memo.docx", docx)
+        check(st == 201 and xa["kind"] == "document" and xa.get("chars", 0) > 0
+              and st2 == 201 and da["kind"] == "document" and da.get("chars", 0) > 0,
+              f"document uploads -> {st} {xa} / {st2} {da}")
+        check((hub.data / "attachments" / d["id"] / (xa["id"] + ".txt")).is_file(),
+              "document text sidecar written")
+        st, evs, _ = api.sse(f"/api/conversations/{d['id']}/chat",
+                             {"text": "summarise these", "attachments": [xa["id"], da["id"]]})
+        utext = message_text(llm.turns[-1]["messages"][-1])
+        check(st == 200 and '<attachment name="fruit.xlsx" type="xlsx">' in utext
+              and "## Sheet: Fruit" in utext and "| Mango | 4242 |" in utext
+              and "# Probe memo" in utext and "papaya" in utext,
+              "xlsx table + docx text inlined in that turn's prompt")
+        st, h, body = api.req("GET", f"/api/conversations/{d['id']}/attachments/{xa['id']}")
+        ctype = h.get("content-type", h.get("Content-Type", ""))
+        check(st == 200 and body == xlsx and ctype == xa["mime"],
+              f"document GET serves the original ({st}, {ctype})")
+        st, h, body = api.req("GET", f"/api/conversations/{d['id']}/attachments/{da['id']}?as=text")
+        check(st == 200 and body.decode().startswith("# Probe memo"), f"?as=text -> {st}")
+        st, bad = api.upload(d["id"], "fake.xlsx", docx)
+        check(st == 422, f"a .xlsx name with Word content is rejected ({st})")
         # images off -> 422 before the LLM
         llm.set_images(False)
         api.json("PUT", "/api/settings", {"llm": {"temperature": 0.7}})   # invalidates the caps cache

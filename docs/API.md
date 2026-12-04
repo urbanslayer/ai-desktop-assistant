@@ -1499,33 +1499,59 @@ deleted, then the turn reruns with the new text as a NEW user message
 ### Attachments (WC3)
 
 `POST /api/conversations/{id}/attachments` — multipart field `file` →
-`201 {id, name, kind: "text"|"image", mime, size}`.
+`201 {id, name, kind: "text"|"image"|"document", mime, size}` (documents add
+`chars`, WC4).
 
 - **Images** png / jpeg / webp / gif, ≤ 8 MiB, recognised by their MAGIC
   BYTES (a picture named `.txt` is still an image; a `.png` that is text →
   `422`). `mime` is the sniffed type.
 - **Text** ≤ 256 KiB, utf-8 without NUL bytes, extension one of
-  `txt md csv json log py js ts yaml yml toml html xml ini sh` (else `415`;
+  `txt md csv tsv json log py js ts yaml yml toml html xml ini sh` (else `415`;
   not utf-8 → `422`; too large → `413`).
+- **Documents (WC4)** ≤ 20 MiB, by extension, each verified by CONTENT (zip /
+  OLE / PDF / RTF magic + the container's own structure; a mismatch → `422`):
+  `pdf` (text layer, `--- page N ---` markers; encrypted without an empty
+  password → `422`; no text at all → `422` "no text layer (scanned PDF?)"),
+  `docx docm` (headings as `#`, tables as Markdown), `xlsx xlsm xls ods`
+  (one `## Sheet: <name>` block + Markdown table per sheet, cached formula
+  values, dates ISO, trailing empty rows/cols trimmed), `odt odp pptx`
+  (`## Slide N` + text + notes), `epub` (spine order), `rtf`, `doc`
+  (antiword, fallback catdoc) and `ppt` (catppt) — a missing converter on
+  the hub → `415`. Text is extracted at upload (off the event loop, 30 s
+  budget → `422` on timeout) into a sidecar `<id>.txt`; `chars` is its
+  length. Limits: zip members ≤ 5,000 and ≤ 100 MiB unpacked with a
+  compression-ratio guard (zip bomb → `422`/`413`), XML with a
+  `<!DOCTYPE`/`<!ENTITY` declaration → `422`, ≤ 50 sheets / 20,000 rows /
+  200 columns per sheet and ≤ 500 PDF pages (the rest is cut with a note),
+  ≤ 400,000 extracted characters (cut with a note).
 - `id` is server-generated (`^[A-Za-z0-9_-]{1,40}$`); the file is stored as
   `<data>/attachments/<conversation_id>/<id>`. The client's file name is
   only the display `name` (last path segment, control chars dropped).
 - Uploads not sent with a message within 24 h are swept (at start and on
-  later uploads). Deleting the chat deletes its files.
+  later uploads). Deleting the chat deletes its files (a document's `<id>.txt`
+  sidecar goes with it).
 
 `GET /api/conversations/{id}/attachments/{att_id}` → the bytes: images with
 their sniffed `Content-Type` and `Content-Disposition: inline`, text as
-`text/plain; charset=utf-8` with `Content-Disposition: attachment`; always
+`text/plain; charset=utf-8` with `Content-Disposition: attachment`,
+documents as the ORIGINAL file with their real `mime` and
+`Content-Disposition: attachment` (WC4); always
 `X-Content-Type-Options: nosniff`. Another chat's id or a malformed id →
-`404`.
+`404`. `?as=text` (WC4) → the extracted text of a document (or a text
+file's own text) as `text/plain; charset=utf-8`, file name `<stem>.txt`;
+images have no text (`404`); any other `as` value → `422`.
 
 In the turn the message is sent with, text attachments are inlined into
 the user message for the LLM as `<attachment name="…">…</attachment>`
 (24,000 characters per message in total, cut with a `[… truncated …]`
-note) and images go as OpenAI `image_url` content parts with a
+note). Documents (WC4) are inlined the same way from their extracted text
+as `<attachment name="…" type="<ext>">…</attachment>`, sharing that cap; a
+cut document says how much was shown (`[truncated: showed 24,000 of
+183,402 chars]`). Images go as OpenAI `image_url` content parts with a
 `data:<mime>;base64,…` URL — on THAT turn only. Every later turn's history,
 prewarm and the memory worker see `[attached: <name>]` instead (a text
-attachment keeps its first 2,000 characters after the line).
+attachment or a document's extracted text keeps its first 2,000 characters
+after the line).
 
 ### GET /api/conversations/capabilities → `{images, model}` (WC3)
 
