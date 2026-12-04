@@ -237,6 +237,53 @@ Layout (Open WebUI-like, responsive; sidebar collapses to a drawer under 800 px)
 - Light/dark following `prefers-color-scheme`, plus a toggle.
 - SSE is read with `fetch()` + `ReadableStream` (EventSource can't send the auth header).
 
+## WC4: document attachments (owner ask 2026-12-04)
+
+Owner: "it doesn't support xls or xlsx files for import; add that along with other common document
+types such as doc, docx, pdf, epub". Engineering choices below are the reviewer's.
+
+- New attachment kind **`document`** (additive; `attachments.kind` has no CHECK constraint, no schema
+  bump). Formats, by extension, each verified by CONTENT (zip/OLE/PDF magic) — a mismatch is 422:
+  | ext | extractor |
+  |---|---|
+  | pdf | `pypdf` text layer, page markers `--- page N ---`; encrypted with no empty password → 422; no text at all → 422 "no text layer (scanned PDF?)" |
+  | docx, docm | stdlib zip + XML: paragraphs, headings as `#`, tables as Markdown tables |
+  | xlsx, xlsm | `openpyxl` (read_only, data_only = cached values): one `## Sheet: <name>` block per sheet, Markdown table, trailing empty rows/cols trimmed |
+  | xls | `xlrd` (dates rendered ISO) same layout as xlsx |
+  | ods, odt, odp | stdlib zip + XML (content.xml) |
+  | pptx | stdlib zip + XML: `## Slide N` + text frames (+ notes) |
+  | epub | stdlib zip: OPF spine order, XHTML → text, chapter headings |
+  | rtf | stdlib RTF→text (port of `riko/reading/extractors/rtf.py` logic; hub may not import `riko/`) |
+  | doc | `antiword` subprocess (fallback `catdoc`), argv list, timeout 20 s; installed in the hub image (Debian trixie: antiword 0.37, catdoc 0.95); missing converter → 415 "needs antiword on the hub" |
+  | ppt | `catppt` (from catdoc), same rules |
+  | tsv | plain text kind (add to TEXT_EXTS) |
+- Limits: documents ≤ 20 MiB upload; zip members: total uncompressed ≤ 100 MiB and ratio guard
+  (zip-bomb), member count ≤ 5,000; spreadsheets ≤ 50 sheets / 20,000 rows / 200 cols per sheet;
+  PDF ≤ 500 pages; extraction stops at 400,000 chars of text (noted in the text). Extraction runs off
+  the event loop (threadpool) and has a wall-clock budget (30 s) → 422 on timeout. Never
+  `eval`/macros; XML parsed with stdlib `xml.etree` with DTDs/entities refused (`defusedxml`-style
+  guard: reject documents containing `<!DOCTYPE`/`<!ENTITY`).
+- Storage: the ORIGINAL bytes stay at `<data>/attachments/<conv>/<id>`; the extracted text is a
+  sidecar `<id>.txt` written at upload. Upload response `{id, name, kind: "document", mime, size,
+  chars}` (`chars` = extracted length; additive field). Sweeping/deleting removes both files.
+- In the turn: a document is inlined exactly like text (`<attachment name="…" type="xlsx">…`),
+  sharing the 24,000-char per-message cap; when truncated the note says how much was shown
+  ("[truncated: showed 24,000 of 183,402 chars]"). Later turns/memory: `[attached: name]` + first
+  2,000 chars, same as text.
+- `GET …/attachments/{att_id}` → the original file with its real mime and
+  `Content-Disposition: attachment`; `?as=text` → the extracted text (text/plain).
+- Page (`hub/webchat/**`): `policy.attachmentKind` returns `"document"` for those extensions,
+  `LIMITS.document = 20 MiB`, the file input gets an `accept` list (images + text + document exts),
+  attach tooltip says "text, documents (PDF, Word, Excel, …) or images", document chips show 📄/📊
+  and download the original. Node tests for the new classification.
+- Acceptance: unit tests per format on small fixtures BUILT IN THE TEST (zipfile/openpyxl writers,
+  hand-made minimal PDF bytes) plus a committed tiny `.xls` fixture (created once, e.g. with xlwt in
+  a throwaway `uvx`); zip-bomb, DOCTYPE, encrypted/scanned PDF, ext/content mismatch, oversize cases;
+  `antiword` path with a fake runner + one real run skipped when the binary is absent; route test
+  upload → turn prompt contains the sheet table → GET original/`?as=text`; packaging test that the
+  Dockerfile installs antiword + catdoc and hub/pyproject lists openpyxl/xlrd/pypdf; cross-system
+  probe gains an xlsx + docx attach step.
+
 ## Acceptance (reviewer runs these after merging)
 
 - Full gates (`uv run pytest -q`, client `node --test js/`, `node --test browser-ext/test/`).
@@ -261,6 +308,7 @@ Layout (Open WebUI-like, responsive; sidebar collapses to a drawer under 800 px)
 |---|---|---|
 | WC1 hub core | child A | `hub/store.py`, `hub/server.py`, `hub/brain.py`, `hub/toolloop.py`, `hub/memory_worker.py`, `hub/episodes.py`, `hub/recall.py`, new `hub/conversations.py`, new `hub/chat_listener.py`, `hub/compose.yaml`, `hub/.env.example`, `hub/static/index.html` (Chat link only), `docs/API.md`, `tests/test_hub_*` (new files `tests/test_hub_conversations*.py`), `tests/test_hub_packaging.py` |
 | WC2 chat page | child B (parallel with WC1) | `hub/webchat/**` (new), `tests/test_webchat_*.py`, `tests/webchat/**` (node tests) |
+| WC4 documents | one child | `hub/attachments.py`, new `hub/doc_extract.py`, `hub/server.py` (attachment routes only), `hub/pyproject.toml`, `hub/uv.lock`, `hub/Dockerfile`, root `pyproject.toml`/`uv.lock`, `hub/webchat/**`, `tests/test_hub_*`, `tests/test_webchat_*`, `tests/webchat/**`, `tests/fixtures/docs/**`, `scripts/webchat_cross_system_probe.py`, `docs/API.md` |
 | WC3 hub extras | child C (after WC1 merges, may run beside a WC2 finisher) | `hub/**` except `hub/webchat/**`, `tests/test_hub_*`, `scripts/webchat_cross_system_probe.py`, `docs/API.md` |
 
 Children never edit this contract's status line, `docs/BACKLOG.md` or the skill; they report
