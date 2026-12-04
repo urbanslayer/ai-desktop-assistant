@@ -17,6 +17,13 @@ owns the `attachments` rows (schema v15):
   the memory worker see instead: `[attached: name]` (text keeps its first
   2,000 chars), so the prompt never grows with old uploads.
 
+WC4 (docs/WEBCHAT.md "WC4: document attachments") adds kind `document`
+(pdf, docx, xlsx, xls, odf, pptx, epub, rtf, doc, ppt): `classify` decides it
+by extension (the content is verified by hub/doc_extract.py, which the
+upload route runs off the event loop), the ORIGINAL bytes stay at `<id>` and
+the extracted text is a sidecar `<id>.txt` that turns, history and
+`?as=text` read.
+
 Stdlib only; no imports from server/store.
 """
 from __future__ import annotations
@@ -29,10 +36,12 @@ import shutil
 from pathlib import Path
 
 TEXT_EXTS = frozenset({"txt", "md", "csv", "json", "log", "py", "js", "ts",
-                       "yaml", "yml", "toml", "html", "xml", "ini", "sh"})
+                       "yaml", "yml", "toml", "html", "xml", "ini", "sh", "tsv"})
 IMAGE_EXTS = frozenset({"png", "jpg", "jpeg", "webp", "gif"})
 TEXT_MAX = 256 * 1024
 IMAGE_MAX = 8 * 1024 * 1024
+DOC_MAX = 20 * 1024 * 1024    # WC4 documents (= doc_extract.DOC_MAX)
+UPLOAD_MAX = DOC_MAX          # the largest any kind may be
 TURN_TEXT_CAP = 24_000        # inlined text per user message, all attachments
 HISTORY_TEXT_CHARS = 2_000    # what later turns / transcripts keep of a text
 SWEEP_AGE_S = 24 * 3600       # unclaimed uploads older than this are swept
@@ -42,7 +51,27 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _SAFE_DIR = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 _TEXT_MIME = {"md": "text/markdown", "csv": "text/csv", "json": "application/json",
-              "html": "text/html", "xml": "text/xml"}
+              "html": "text/html", "xml": "text/xml",
+              "tsv": "text/tab-separated-values"}
+
+# WC4 documents: ext -> real mime (kept in step with doc_extract.MIME)
+DOC_MIME = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "docm": "application/vnd.ms-word.document.macroEnabled.12",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+    "xls": "application/vnd.ms-excel",
+    "ods": "application/vnd.oasis.opendocument.spreadsheet",
+    "odt": "application/vnd.oasis.opendocument.text",
+    "odp": "application/vnd.oasis.opendocument.presentation",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "epub": "application/epub+zip",
+    "rtf": "application/rtf",
+    "doc": "application/msword",
+    "ppt": "application/vnd.ms-powerpoint",
+}
+DOC_EXTS = frozenset(DOC_MIME)
 
 
 class AttachmentError(ValueError):
@@ -74,6 +103,10 @@ def display_name(raw) -> str:
     return name[:NAME_MAX]
 
 
+def ext_of(name: str) -> str:
+    return _ext(name)
+
+
 def _ext(name: str) -> str:
     return name.rsplit(".", 1)[-1].lower() if "." in name else ""
 
@@ -103,9 +136,15 @@ def classify(data: bytes, name: str) -> dict:
     if ext in IMAGE_EXTS:
         raise AttachmentError(422, f"'{name}' is not a png/jpeg/webp/gif image "
                                    "(checked by content, not by name)")
+    if ext in DOC_EXTS:
+        # WC4: the content check + extraction is doc_extract.extract()
+        if len(data) > DOC_MAX:
+            raise AttachmentError(413, "documents are limited to 20 MiB")
+        return {"kind": "document", "mime": DOC_MIME[ext]}
     if ext not in TEXT_EXTS:
         raise AttachmentError(415, "unsupported file type; text files (" +
                               ", ".join(sorted(TEXT_EXTS)) +
+                              "), documents (" + ", ".join(sorted(DOC_EXTS)) +
                               ") or png/jpeg/webp/gif images")
     if len(data) > TEXT_MAX:
         raise AttachmentError(413, "text files are limited to 256 KiB")
@@ -156,6 +195,19 @@ class AttachmentFiles:
         tmp.replace(p)
         return p
 
+    def sidecar(self, conversation_id: str, att_id: str) -> Path:
+        """WC4: `<id>.txt`, the extracted text of a document."""
+        p = self.path(conversation_id, att_id)
+        return p.with_name(p.name + ".txt")
+
+    def write_text(self, conversation_id: str, att_id: str, text: str) -> Path:
+        p = self.sidecar(conversation_id, att_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".part")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(p)
+        return p
+
     def read(self, conversation_id: str, att_id: str) -> bytes | None:
         try:
             return self.path(conversation_id, att_id).read_bytes()
@@ -163,8 +215,10 @@ class AttachmentFiles:
             return None
 
     def remove(self, conversation_id: str, att_id: str) -> None:
+        """The upload and (WC4) its `<id>.txt` sidecar."""
         try:
             self.path(conversation_id, att_id).unlink(missing_ok=True)
+            self.sidecar(conversation_id, att_id).unlink(missing_ok=True)
         except (OSError, AttachmentError):
             pass
 
@@ -174,6 +228,14 @@ class AttachmentFiles:
             shutil.rmtree(d, ignore_errors=True)
 
     def text(self, conversation_id: str, att_id: str) -> str | None:
+        """The text an LLM sees: a document's sidecar when there is one
+        (WC4), else the upload itself decoded as utf-8."""
+        try:
+            side = self.sidecar(conversation_id, att_id)
+            if side.is_file():
+                return side.read_text(encoding="utf-8", errors="replace")
+        except (OSError, AttachmentError):
+            return None
         data = self.read(conversation_id, att_id)
         if data is None:
             return None
@@ -220,13 +282,20 @@ def turn_user_content(text: str, atts: list, files: AttachmentFiles,
             blocks.append(f"[attached: {a['name']} — the file is gone]")
             continue
         if len(body) > budget:
-            cut = len(body) - budget
-            body = body[:budget] + (f"\n[… truncated: {cut} more characters "
-                                    "not shown — attachment limit reached]")
+            if a["kind"] == "document":   # WC4 note: how much was shown
+                body = body[:budget] + (f"\n[truncated: showed {budget:,} of "
+                                        f"{len(body):,} chars]")
+            else:
+                cut = len(body) - budget
+                body = body[:budget] + (f"\n[… truncated: {cut} more characters "
+                                        "not shown — attachment limit reached]")
             budget = 0
         else:
             budget -= len(body)
-        blocks.append(f'<attachment name="{_attr(a["name"])}">\n{body}\n</attachment>')
+        type_attr = (f' type="{_attr(_ext(a["name"]) or "document")}"'
+                     if a["kind"] == "document" else "")
+        blocks.append(f'<attachment name="{_attr(a["name"])}"{type_attr}>\n'
+                      f'{body}\n</attachment>')
     joined = "\n\n".join(p for p in [str(text or "")] + blocks if p)
     if not images:
         return joined
@@ -267,7 +336,8 @@ def view_message(m: dict, files: AttachmentFiles | None) -> dict:
 
 
 def content_disposition(kind: str, name: str) -> str:
-    """inline for images, attachment for text; ascii fallback + RFC 5987."""
+    """inline for images, attachment for text/documents; ascii fallback +
+    RFC 5987."""
     from urllib.parse import quote
     ascii_name = re.sub(r'[^A-Za-z0-9._ -]', "_", name)[:NAME_MAX] or "attachment"
     disp = "inline" if kind == "image" else "attachment"

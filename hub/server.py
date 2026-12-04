@@ -25,7 +25,7 @@ if str(_HERE) not in sys.path:  # `python server.py` inside hub/ must find its s
 
 import threading
 
-from fastapi import (BackgroundTasks, FastAPI, File, Form, Request,  # noqa: E402
+from fastapi import (BackgroundTasks, FastAPI, File, Form, Query, Request,  # noqa: E402
                      UploadFile)
 from fastapi.concurrency import run_in_threadpool  # noqa: E402
 from fastapi.responses import (FileResponse, JSONResponse, Response,  # noqa: E402
@@ -37,6 +37,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import brain as _brain
     from . import clients as _clients
     from . import attachments as _att
+    from . import doc_extract as _doc
     from . import conversations as _conv
     from . import model_caps as _model_caps
     from . import dashboard as _dashboard
@@ -84,6 +85,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import brain as _brain  # type: ignore[no-redef]
     import clients as _clients  # type: ignore[no-redef]
     import attachments as _att  # type: ignore[no-redef]
+    import doc_extract as _doc  # type: ignore[no-redef]
     import conversations as _conv  # type: ignore[no-redef]
     import model_caps as _model_caps  # type: ignore[no-redef]
     import dashboard as _dashboard  # type: ignore[no-redef]
@@ -4342,42 +4344,74 @@ def create_app(data_dir, api_key: str | None = None,
                                            file: UploadFile = File(...)):
         """WC3 upload: multipart `file` -> 201 {id, name, kind, mime, size}.
         Kind by magic bytes (images) / extension + utf-8 (text); the id is
-        ours, the client's file name is display-only."""
+        ours, the client's file name is display-only. WC4 documents: the
+        text is extracted HERE (threadpool, 30 s budget) into an `<id>.txt`
+        sidecar and the response adds `chars`."""
         conv = store.get_conversation(conversation_id)
         if conv is None:
             return err(404, f"no conversation '{conversation_id}'")
-        data = await file.read(_att.IMAGE_MAX + 1)
+        data = await file.read(_att.UPLOAD_MAX + 1)
         await file.close()
         name = _att.display_name(file.filename)
         if not data:
             return err(422, "empty file")
-        if len(data) > _att.IMAGE_MAX:
-            return err(413, "attachments are limited to 8 MiB (images) / "
-                            "256 KiB (text)")
+        if len(data) > _att.UPLOAD_MAX:
+            return err(413, "attachments are limited to 20 MiB (documents) / "
+                            "8 MiB (images) / 256 KiB (text)")
         try:
             info = _att.classify(data, name)
+            text = None
+            if info["kind"] == "document":   # WC4 hook: hub/doc_extract.py
+                text = await asyncio.wait_for(
+                    run_in_threadpool(_doc.extract, data, _att.ext_of(name)),
+                    timeout=_doc.BUDGET_S + 5)
         except _att.AttachmentError as e:
             return err(e.status, e.detail)
+        except asyncio.TimeoutError:
+            return err(422, "the document took too long to read")
         att_id = _att.new_id()
         att_files.write(conversation_id, att_id, data)
+        if text is not None:
+            att_files.write_text(conversation_id, att_id, text)
         row = store.add_attachment(att_id, conversation_id, name,
                                    info["kind"], info["mime"], len(data))
         try:
             sweep_attachments()
         except Exception:   # housekeeping must never fail an upload
             log.exception("[webchat] attachment sweep failed")
-        return JSONResponse(_att.meta(row), status_code=201)
+        out = _att.meta(row)
+        if text is not None:
+            out["chars"] = len(text)
+        return JSONResponse(out, status_code=201)
 
     @app.get("/api/conversations/{conversation_id}/attachments/{att_id}")
-    def get_conversation_attachment(conversation_id: str, att_id: str):
+    def get_conversation_attachment(conversation_id: str, att_id: str,
+                                    as_: str = Query("", alias="as")):
+        """The upload (images inline, text/documents as a download with the
+        real mime). WC4: `?as=text` -> the extracted text (text/plain)."""
         if not _att.valid_id(att_id):
             return err(404, "unknown attachment")
         row = store.get_attachment(conversation_id, att_id)
         data = att_files.read(conversation_id, att_id) if row else None
         if row is None or data is None:
             return err(404, "unknown attachment")
+        if as_ == "text":
+            body = att_files.text(conversation_id, att_id) \
+                if row["kind"] != "image" else None
+            if body is None:
+                return err(404, "this attachment has no text")
+            stem = row["name"].rsplit(".", 1)[0] if "." in row["name"] else row["name"]
+            return Response(content=body.encode("utf-8"),
+                            media_type="text/plain; charset=utf-8", headers={
+                "Content-Disposition": _att.content_disposition("text", stem + ".txt"),
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=3600"})
+        if as_:
+            return err(422, "as must be 'text'")
         if row["kind"] == "image":
             ctype = _att.sniff_image(data) or "application/octet-stream"
+        elif row["kind"] == "document":
+            ctype = row["mime"] or "application/octet-stream"
         else:
             ctype = "text/plain; charset=utf-8"
         return Response(content=data, media_type=ctype, headers={
