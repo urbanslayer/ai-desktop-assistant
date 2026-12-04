@@ -15,6 +15,7 @@ import { createRenderer } from "./markdown.js";
 import {
   composerKey, canSend, createPrewarmLimiter, personaPickAction, eventTouchesChat,
   eventTouchesList, splitStopped, lastIndexOfRole, personaHue, attachmentKind, LIMITS, isMainId,
+  LIMIT_LABELS, acceptList, attachmentIcon,
 } from "./policy.js";
 import { initialStream, reduceStream, toolChipText, toolChipModel, toolChipNode } from "./stream_state.js";
 import { el, $, copyText, toast, downloadBlob, debounce } from "./dom.js";
@@ -174,13 +175,13 @@ async function loadCaps() {
 
 function updateAttachUi() {
   const b = $("attach");
+  // WC4: documents (PDF, Word, Excel, …) are read as text by the hub
   b.title = S.caps.images
-    ? "Attach text files or images"
-    : "Attach text files (images: the current model can't see images)";
-  $("file").accept = S.caps.images
-    ? ".txt,.md,.csv,.json,.log,.py,.js,.ts,.yaml,.yml,.toml,.html,.xml,.ini,.sh,image/png,image/jpeg,image/webp,image/gif"
-    : ".txt,.md,.csv,.json,.log,.py,.js,.ts,.yaml,.yml,.toml,.html,.xml,.ini,.sh";
+    ? "Attach text, documents (PDF, Word, Excel, …) or images"
+    : "Attach text or documents (PDF, Word, Excel, …) — images: the current model can't see images";
+  $("file").accept = acceptList(!!S.caps.images);
 }
+
 
 /* ── sidebar ──────────────────────────────────────────────────────── */
 async function loadList() {
@@ -517,7 +518,7 @@ function attachmentNodes(m) {
           downloadBlob(r.blob, att.name || r.filename || "attachment.txt");
         } catch (err) { toast(err.message, "error"); }
       },
-    }, "📄 ", att.name || "attachment");
+    }, attachmentIcon(att) + " ", att.name || "attachment");
   }));
 }
 
@@ -817,7 +818,7 @@ function clearPending() {
 
 function renderPending() {
   $("pending").replaceChildren(...S.pending.map((p, i) => el("span", { class: "pend " + p.kind, title: p.name },
-    p.kind === "image" && p.url ? el("img", { src: p.url, alt: "" }) : el("span", { class: "ico" }, "📄"),
+    p.kind === "image" && p.url ? el("img", { src: p.url, alt: "" }) : el("span", { class: "ico" }, attachmentIcon(p)),
     el("span", { class: "pend-name" }, p.name),
     el("button", { class: "x", type: "button", "aria-label": "Remove " + p.name, onclick: () => {
       const [gone] = S.pending.splice(i, 1);
@@ -832,7 +833,7 @@ async function addFiles(files) {
     const kind = attachmentKind(f);
     if (!kind) { toast(`${f.name}: unsupported file type`, "error"); continue; }
     if (kind === "image" && !S.caps.images) { toast("The current model can't see images.", "error"); continue; }
-    if (f.size > LIMITS[kind]) { toast(`${f.name}: too large (max ${kind === "image" ? "8 MiB" : "256 KiB"})`, "error"); continue; }
+    if (f.size > LIMITS[kind]) { toast(`${f.name}: too large (max ${LIMIT_LABELS[kind]})`, "error"); continue; }
     let conv;
     try { conv = await ensureConversation(); } catch (err) { toast(err.message, "error"); return; }
     const fd = new FormData();

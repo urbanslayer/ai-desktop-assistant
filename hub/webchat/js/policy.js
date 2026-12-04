@@ -99,15 +99,37 @@ export function personaHue(id) {
   return h;
 }
 
-/** Classify a File for upload: "image" | "text" | null (unsupported). */
-const TEXT_EXT = ["txt", "md", "csv", "json", "log", "py", "js", "ts", "yaml", "yml", "toml",
-  "html", "xml", "ini", "sh"];
+/** Classify a File for upload: "image" | "text" | "document" | null (unsupported). */
+const TEXT_EXT = ["txt", "md", "csv", "tsv", "json", "log", "py", "js", "ts", "yaml", "yml",
+  "toml", "html", "xml", "ini", "sh"];
+// WC4 (docs/WEBCHAT.md "WC4: document attachments"): the hub extracts their text
+export const DOCUMENT_EXT = ["pdf", "docx", "docm", "xlsx", "xlsm", "xls", "ods", "odt", "odp",
+  "pptx", "epub", "rtf", "doc", "ppt"];
+const SPREADSHEET_EXT = ["xlsx", "xlsm", "xls", "ods", "csv", "tsv"];
 const IMAGE_MIME = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const extOf = (name) => {
+  const n = String(name || "").toLowerCase();
+  return n.includes(".") ? n.split(".").pop() : "";
+};
 export function attachmentKind(file) {
   const type = String(file.type || "").toLowerCase();
   if (IMAGE_MIME.includes(type)) return "image";
-  const ext = String(file.name || "").toLowerCase().split(".").pop();
+  const ext = extOf(file.name);
+  if (DOCUMENT_EXT.includes(ext)) return "document";
   if (TEXT_EXT.includes(ext) || type.startsWith("text/")) return "text";
   return null;
 }
-export const LIMITS = { text: 256 * 1024, image: 8 * 1024 * 1024 };
+export const LIMITS = { text: 256 * 1024, image: 8 * 1024 * 1024, document: 20 * 1024 * 1024 };
+export const LIMIT_LABELS = { text: "256 KiB", image: "8 MiB", document: "20 MiB" };
+
+/** The file input's `accept` list: (images +) text + document extensions. */
+export function acceptList(images = true) {
+  return [...[...TEXT_EXT, ...DOCUMENT_EXT].map((e) => "." + e), ...(images ? IMAGE_MIME : [])].join(",");
+}
+export const ACCEPT = acceptList(true);
+
+/** Chip icon for an attachment {name, kind}: 📊 spreadsheets, 📄 other documents/text. */
+export function attachmentIcon(att) {
+  if (att && att.kind === "image") return "🖼️";
+  return SPREADSHEET_EXT.includes(extOf(att && att.name)) ? "📊" : "📄";
+}

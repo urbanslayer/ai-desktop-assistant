@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   composerKey, canSend, createPrewarmLimiter, personaPickAction, eventTouchesChat,
   eventTouchesList, splitStopped, lastIndexOfRole, attachmentKind, isMainId,
+  LIMITS, LIMIT_LABELS, ACCEPT, acceptList, attachmentIcon, DOCUMENT_EXT,
 } from "../../hub/webchat/js/policy.js";
+import { readFileSync } from "node:fs";
 
 const k = (key, mods = {}) => ({ key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, ...mods });
 
@@ -76,4 +78,54 @@ test("lastIndexOfRole and attachmentKind", () => {
   assert.equal(attachmentKind({ name: "notes.md", type: "" }), "text");
   assert.equal(attachmentKind({ name: "x.bin", type: "application/octet-stream" }), null);
   assert.equal(attachmentKind({ name: "x.svg", type: "image/svg+xml" }), null);
+});
+
+test("WC4: documents classify by extension, case-insensitive, whatever the browser mime", () => {
+  const docs = ["pdf", "docx", "docm", "xlsx", "xlsm", "xls", "ods", "odt", "odp", "pptx", "epub",
+    "rtf", "doc", "ppt"];
+  assert.deepEqual([...DOCUMENT_EXT].sort(), [...docs].sort());
+  for (const ext of docs) {
+    assert.equal(attachmentKind({ name: "report." + ext, type: "application/octet-stream" }), "document", ext);
+    assert.equal(attachmentKind({ name: "REPORT." + ext.toUpperCase(), type: "" }), "document", ext);
+  }
+  // browsers report text/rtf or text/csv-ish types for some documents: the extension wins
+  assert.equal(attachmentKind({ name: "memo.rtf", type: "text/rtf" }), "document");
+  assert.equal(attachmentKind({ name: "data.tsv", type: "" }), "text");
+  assert.equal(attachmentKind({ name: "data.csv", type: "text/csv" }), "text");
+  assert.equal(attachmentKind({ name: "pdf", type: "" }), null);       // no extension
+  assert.equal(attachmentKind({ name: "x.pages", type: "" }), null);
+  assert.equal(attachmentKind({ name: "scan.pdf", type: "image/png" }), "image"); // real image mime first
+});
+
+test("WC4: limits and labels per kind", () => {
+  assert.equal(LIMITS.document, 20 * 1024 * 1024);
+  assert.equal(LIMITS.image, 8 * 1024 * 1024);
+  assert.equal(LIMITS.text, 256 * 1024);
+  assert.deepEqual(LIMIT_LABELS, { text: "256 KiB", image: "8 MiB", document: "20 MiB" });
+});
+
+test("WC4: accept list has text + documents, images only when the model sees them", () => {
+  for (const ext of [".pdf", ".docx", ".xlsx", ".xls", ".epub", ".doc", ".ppt", ".md", ".tsv"]) {
+    assert.ok(ACCEPT.split(",").includes(ext), ext);
+    assert.ok(acceptList(false).split(",").includes(ext), ext);
+  }
+  assert.ok(ACCEPT.includes("image/png"));
+  assert.ok(!acceptList(false).includes("image/"));
+  // the static attribute in index.html matches the policy's list
+  const html = readFileSync(new URL("../../hub/webchat/index.html", import.meta.url), "utf8");
+  const m = html.match(/<input type="file" id="file"[^>]*accept="([^"]*)"/);
+  assert.ok(m, "file input has an accept attribute");
+  assert.equal(m[1], ACCEPT);
+  assert.match(html, /title="Attach text, documents \(PDF, Word, Excel, …\) or images"/);
+});
+
+test("WC4: chip icons — 📊 spreadsheets, 📄 other documents and text", () => {
+  for (const n of ["a.xlsx", "a.XLS", "a.ods", "a.xlsm", "a.csv", "a.tsv"]) {
+    assert.equal(attachmentIcon({ name: n, kind: "document" }), "📊", n);
+  }
+  for (const n of ["a.pdf", "a.docx", "a.epub", "a.pptx", "a.md", "noext"]) {
+    assert.equal(attachmentIcon({ name: n, kind: n.endsWith(".md") ? "text" : "document" }), "📄", n);
+  }
+  assert.equal(attachmentIcon({ name: "x.png", kind: "image" }), "🖼️");
+  assert.equal(attachmentIcon(null), "📄");
 });
