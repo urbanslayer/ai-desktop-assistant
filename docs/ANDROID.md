@@ -799,6 +799,54 @@ playing audio.
 - A7 openWakeWord (above). A8 embedded Tailscale (BACKLOG Planned 1, needs the owner's tailnet answers)
   and phone ↔ PC hand-off (BACKLOG Planned 10).
 
+## Round DIM1: dim the screen after 10 minutes without interaction (owner 2026-12-04)
+
+Owner report: the Show's screen stays at full brightness forever when nobody uses it. On the owner's
+device the camera presence is OFF (`presence_camera_on=false`), so the A5 away/idle-screen path never
+runs, and `keep_screen_on` + STAY_ON hold the backlight at the system level (102/255, manual mode).
+
+Rules:
+- **Inactivity = no touch and no voice command for `dim_after_minutes` (default 10).** It is a
+  separate, camera-independent timer (pure Kotlin state machine with an injected clock, e.g.
+  `kiosk/ScreenDimmer.kt`), not the presence state machine; presence keeps working as before.
+- **Music does NOT keep the screen bright.** Playing music (in-app Sendspin, MediaWatch players,
+  Spotify) never resets or pauses the timer. Her replies don't reset it either, except as part of an
+  interaction the owner started (the command itself already woke the screen).
+- **Dimmed = window brightness override to a low level** (`WindowManager.LayoutParams.screenBrightness`,
+  default 3 % of full, checked on the Show: visible but dim, not black). Nothing else changes: pages,
+  avatar, ticker, music and listening keep running, no overlay.
+- **Wake:** any touch (ACTION_DOWN) restores `BRIGHTNESS_OVERRIDE_NONE` at once; the touch that wakes a
+  dimmed screen is CONSUMED (it must not press a tile or the avatar). A voice command also wakes:
+  wake-word fire, push-to-talk/hold-to-talk start, a VAD speech segment submitted, and a timer turn
+  that she voices (`origin: "timer"`), so the owner sees what rings. Each of these restarts the timer.
+- **Night blank wins:** while the A4/A5 night blank holds `screenBrightness = 0`, the dimmer never
+  overrides it; when the blank ends the dimmer's own state is re-applied. One owner of the window
+  brightness attribute (a single apply function combining blank + dim), never two writers.
+- **Settings > Kiosk:** "Dim screen after" (Off, 1, 2, 5, 10, 15, 30 min; default 10) and "Dim
+  brightness" (1-30 %, default 3 %); summaries show the stored value; applied without a restart.
+- Live readout: one logcat line under tag `Riko.dim` per change (`dim on after 600 s idle`,
+  `dim off: touch|wake|ptt|vad|timer`).
+
+## Round DB3: headlines ticker frozen after opening and closing Settings (owner 2026-12-04)
+
+Owner report: after opening Settings on the Show and closing it again, the dashboard's headlines
+ticker stops moving. Settings on top = KioskActivity `onStop` -> `updateDashboardVisibility()` ->
+the `DashboardPage` loop calls `strip.setRunning(false)` (marquee cancelled); on return `onStart` ->
+`refreshPagesIfNeeded()` (may rebuild the pager) + the loop's `setRunning(true)` -> `restartMarquee()`,
+which bails out when the lane/ticker width is 0 and relies on a layout listener that only retries on
+a WIDTH CHANGE. Leads, unproven: a restart while widths are 0/unchanged, a rebuilt page whose strip
+never gets `running=true`, or an animator started while stopped. Reproduce in a failing test first.
+
+Rule: after ANY stop/start of the activity (Settings, another app, screen off/on) and any pager
+rebuild, a visible dashboard in HEADLINES mode has a running marquee whose offset advances.
+
+## Round DIM1/DB3 ownership (parallel pair)
+
+| Child | Owns | Must not touch |
+|---|---|---|
+| DIM1 | new `kiosk/ScreenDimmer.kt` (+ tests), `KioskActivity.kt` except the bodies of `refreshPagesIfNeeded()`/`updateDashboardVisibility()`, `settings/KioskAboutFragments.kt`, `res/xml/preferences_kiosk.xml`, `res/values/strings.xml` (append only), `core/AppSettings.kt` (append only), `app/build.gradle.kts` (version bump) | `pages/dashboard/**` |
+| DB3 | `pages/dashboard/**` (+ tests); in `KioskActivity.kt` ONLY the bodies of `refreshPagesIfNeeded()`/`updateDashboardVisibility()` if the root cause lies there | everything DIM1 owns |
+
 ## Rounds
 
 | Round | Scope | Status |
@@ -828,6 +876,8 @@ playing audio.
 | DB1 | Dashboard info strip replaces the Timers tile (full width of row 1, fixed 76 dp): timer chips (ringing highlighted, tap = hub cancel), synced lyrics for the in-app/MA track, headlines marquee, "No timers" + feeds hint; layouts with `timers=` migrate (docs/DASHBOARD.md) | on the Show 2026-12-03, branch `db1`, hub NOT redeployed: "No timers" state captured, crash-free, device rects (uiautomator, pane 32 %): Clock 322–627, Now playing 639–945, strip 322–945 × 233–325, gear top 340, mic 833–950 × 353–470 — edges equal, all disjoint; debug ticker A/B fps 15/15, PSS ±3 MB, RenderThread +12 pts of a core. Lyrics/headlines live check pending the hub deploy |
 | DB2 | Strip fix + now-playing progress bar (docs/DASHBOARD.md "Round DB2"): lyrics only while the source plays (pause holds ≤ 5 min; own MA player idle / disconnect / moved away = headlines at once), headlines re-asked every 60 s while unconfigured/empty; thin 3 dp accent bar under the transport row (in-app anchor or MA players position, 1 s tick, hidden without a duration) | branch `db2`; on the Show 2026-12-04 (player idle = the bug state): crash-free, live headlines ticker replaced the stuck lyric, debug progress fake drew the bar unclipped, TOTAL PSS 351 MB |
 | HOME1 | Home page removed: dashboard 1 is page 1 (start/wake/rebuild page); clock tile drops its "Clock" heading, shows the date with the year and a `● hub: online · <persona>` status line (listeners removed on detach), and owns the 1.5 s long-press → Settings (docs/DASHBOARD.md "Round HOME1") | branch `home1`; on the Show 2026-12-04 (own MA player idle, so install was safe): crash log empty, app starts on dashboard 1 (5 dots), uiautomator: clock tile 322–627 × 15–221 (row 1 unchanged), no heading, time / "Friday, 4 December 2026" / "● hub: online · Jahoda" single lines unclipped; one swipe pass = dashboard 1 → dashboard 2 (HA) → Playlists → Photo frame → More, no Home page; long-press → Settings unit-tested only (PIN screen); TOTAL PSS 343 MB |
+| DIM1 | Dim after `dim_after_minutes` (default 10) without touch/voice, music doesn't count; touch (consumed) or voice wakes; Settings > Kiosk rows (section above) | dispatched 2026-12-04 |
+| DB3 | Headlines ticker frozen after Settings open/close (section above) | dispatched 2026-12-04 |
 
 ### Round A1 scope (basic functionality)
 
