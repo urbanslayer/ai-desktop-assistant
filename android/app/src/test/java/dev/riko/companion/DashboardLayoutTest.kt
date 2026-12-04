@@ -148,8 +148,12 @@ class DashboardLayoutTest {
         val activity = controller.get()
         try {
             val pager = activity.findViewById<ViewPager2>(R.id.pager)
-            // home, dashboard 1-2, playlists (MA3), frame, more
-            assertEquals(6, pager.adapter!!.itemCount)
+            // dashboard 1-2, playlists (MA3), frame, more (HOME1: no home page)
+            assertEquals(5, pager.adapter!!.itemCount)
+            assertEquals(
+                listOf("dashboard1", "dashboard2", "playlists", "frame", "more"),
+                activity.pagerPages.map { it.id },
+            )
             val pane = activity.findViewById<View>(R.id.avatarPane)
             val mic = activity.findViewById<View>(R.id.micBtn)
             val gear = activity.findViewById<View>(R.id.gearBtn)
@@ -159,7 +163,7 @@ class DashboardLayoutTest {
 
             assertMicAndGearInContentColumn(activity, side)
 
-            for (pageIdx in 0..5) {
+            for (pageIdx in 0..4) {
                 pager.setCurrentItem(pageIdx, false)
                 layout()
                 layout() // a side re-order only settles after the first pass
@@ -255,7 +259,7 @@ class DashboardLayoutTest {
                     }
                     // 4) Touch targets: every clickable page control >= 48 dp.
                     if ((leaf is ImageButton || leaf is Switch || leaf.isClickable) &&
-                        (pageIdx in 1..2 || pageId == "playlists")
+                        (pageId?.startsWith("dashboard") == true || pageId == "playlists")
                     ) {
                         val min = (48 * dp).toInt()
                         assertTrue(
@@ -266,7 +270,7 @@ class DashboardLayoutTest {
                     }
                 }
 
-                if (pageIdx !in 1..2) continue // dashboard pages get the grid rules
+                if (pageId?.startsWith("dashboard") != true) continue // dashboard pages get the grid rules
 
                 val column = page.findViewById<ViewGroup>(R.id.tileColumn)
                 assertTrue("dashboard page $pageIdx renders content", column.childCount > 0)

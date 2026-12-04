@@ -27,11 +27,9 @@
     <string name="conn_online">hub: online</string>
     <string name="conn_offline">hub: offline</string>
     <string name="conn_unauthorized">@string/hub_key_wrong</string>
-    <string name="persona_unknown">—</string>
     <string name="coming_next_update">coming in the next update</string>
 
     <!-- Pages -->
-    <string name="page_home">Home</string>
     <string name="page_more">More</string>
     <string name="page_more_body">More pages coming.\n\nWeather and more widgets arrive in later rounds (docs/ANDROID.md).</string>
     <string name="avatar_frame_hint">avatar</string>

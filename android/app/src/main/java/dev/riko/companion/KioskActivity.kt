@@ -1033,6 +1033,18 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         connectionListeners += listener
     }
 
+    override fun removePersonaListener(listener: (String) -> Unit) {
+        personaListeners -= listener
+    }
+
+    override fun removeConnectionListener(listener: (String) -> Unit) {
+        connectionListeners -= listener
+    }
+
+    /** HOME1 tests: listeners currently registered (leak check). */
+    internal val statusListenerCount: Int
+        get() = personaListeners.size + connectionListeners.size
+
     override fun currentConnection() = connection
     override fun currentPersonaName() = personaName
 

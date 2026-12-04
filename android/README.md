@@ -109,7 +109,7 @@ adb install -r ~/Applications/riko-android/riko-android-0.1-debug.apk
    Without device owner, Settings → Kiosk → *Screen pin* still works
    (plain screen pinning), it just re-prompts each session.
 
-4. First run: long-press the clock (≈1.5 s) or tap the corner gear to open
+4. First run: long-press the dashboard clock tile (≈1.5 s) or tap the corner gear to open
    Settings, set **Hub URL** (e.g. `http://192.0.2.51:8002`) and **Hub key**,
    press *Test connection*. ASR URL/key are only needed for voice (push to
    talk); leave ASR URL blank to reuse the hub's built-in `/v1` ASR endpoint.

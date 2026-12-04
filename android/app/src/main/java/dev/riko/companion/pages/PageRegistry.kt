@@ -1,27 +1,26 @@
 package dev.riko.companion.pages
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import dev.riko.companion.R
-import dev.riko.companion.databinding.PageHomeBinding
 import dev.riko.companion.databinding.PageMoreBinding
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * Anything a page may ask of the shell. KioskActivity implements it.
  */
 interface PageHost {
-    /** Long-press (1.5 s) on the clock → Settings (PIN gate first). */
+    /** Long-press (1.5 s) on the dashboard clock tile, or the gear →
+     *  Settings (PIN gate first). */
     fun openSettingsFromLongPress()
 
     fun addPersonaListener(listener: (String) -> Unit)
     fun addConnectionListener(listener: (String) -> Unit)
+
+    /** HOME1: pages subscribe on attach and MUST unsubscribe on detach
+     *  (ViewPager2 recycles and Settings rebuilds pages) — no leaks. */
+    fun removePersonaListener(listener: (String) -> Unit) {}
+    fun removeConnectionListener(listener: (String) -> Unit) {}
 
     /** Last-known hub connection verdict: "online" | "offline" | "unauthorized" | "". */
     fun currentConnection(): String
@@ -82,8 +81,10 @@ object PageRegistry {
     const val PLAYLISTS = "playlists"
 
     /**
-     * home, then [Settings] dashboard pages 1..N (A6, 1–3 — more dashboard
-     * pages = more swipes), then Playlists (MA3: right after the dashboard
+     * [Settings] dashboard pages 1..N first (A6, 1–3 — more dashboard
+     * pages = more swipes; HOME1: dashboard 1 IS the start page — the old
+     * Home page is gone, its clock long-press and hub/persona status live
+     * in the dashboard clock tile), then Playlists (MA3: right after the dashboard
      * block, so the dashboard pages stay contiguous), then the photo frame,
      * then More. Reads live
      * settings so KioskLayoutTest and the shell see the same list; the shell
@@ -99,7 +100,6 @@ object PageRegistry {
         )
 
     fun pagesFor(dashboardPages: Int): List<PageSpec> = buildList {
-        add(PageSpec("home", "Home") { ctx, host, parent -> HomePage.create(ctx, host, parent) })
         for (p in 1..dashboardPages.coerceIn(1, dev.riko.companion.core.AppSettings.MAX_DASHBOARD_PAGES)) {
             add(
                 PageSpec(
@@ -116,94 +116,6 @@ object PageRegistry {
         })
         add(PageSpec("more", "More") { ctx, _, parent -> MorePage.create(ctx, parent) })
     }
-}
-
-/** Home: big clock + date, the persona's name, the hub connection state. */
-object HomePage {
-    fun create(context: Context, host: PageHost, parent: ViewGroup): View {
-        val b = PageHomeBinding.inflate(LayoutInflater.from(context), parent, false)
-        tickClock(b)
-
-        // Long-press 1.5 s on the clock (docs/ANDROID.md: a slow touch panel
-        // shouldn't open Settings on an accidental hold).
-        installLongPress(b.clock) { host.openSettingsFromLongPress() }
-
-        b.personaName.text = host.currentPersonaName().ifEmpty {
-            context.getString(R.string.persona_unknown)
-        }
-        b.hubState.text = connectionLabel(context, host.currentConnection())
-        host.addPersonaListener { name ->
-            b.personaName.text = name.ifEmpty { context.getString(R.string.persona_unknown) }
-        }
-        host.addConnectionListener { state ->
-            b.hubState.text = connectionLabel(context, state)
-        }
-        return b.root
-    }
-
-    private fun connectionLabel(context: Context, state: String) = when (state) {
-        "online" -> context.getString(R.string.conn_online)
-        "offline" -> context.getString(R.string.conn_offline)
-        "unauthorized" -> context.getString(R.string.conn_unauthorized)
-        else -> context.getString(R.string.conn_unknown)
-    }
-
-    private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-    private val dateFmt = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault())
-
-    private fun tickClock(b: PageHomeBinding) {
-        val handler = Handler(Looper.getMainLooper())
-        val runnable = object : Runnable {
-            override fun run() {
-                val now = Date()
-                b.clock.text = timeFmt.format(now)
-                b.dateLine.text = dateFmt.format(now)
-                if (b.root.isAttachedToWindow) {
-                    // wake at the next whole minute (+ a little slack)
-                    handler.postDelayed(this, 60_000L - System.currentTimeMillis() % 60_000L + 50)
-                }
-            }
-        }
-        b.root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) = runnable.run()
-            override fun onViewDetachedFromWindow(v: View) = handler.removeCallbacks(runnable)
-        })
-    }
-
-    /**
-     * A press that survives 1500 ms fires [action] (and swallows the click);
-     * anything shorter is not a long-press at all.
-     */
-    internal fun installLongPress(view: View, action: () -> Unit) {
-        val handler = Handler(Looper.getMainLooper())
-        var fired = false
-        val fire = Runnable {
-            fired = true
-            action()
-        }
-        view.isLongClickable = true
-        view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    fired = false
-                    handler.postDelayed(fire, LONG_PRESS_MS)
-                    v.performClick() // accessibility: announce the long-press
-                    false
-                }
-
-                android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL,
-                -> {
-                    handler.removeCallbacks(fire)
-                    fired // a completed long-press consumes the gesture
-                }
-
-                else -> false
-            }
-        }
-    }
-
-    private const val LONG_PRESS_MS = 1_500L
 }
 
 /** A1 placeholder page: proves swiping + the dots work. */

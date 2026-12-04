@@ -59,9 +59,33 @@ class TranscriptFilterTest {
 class PageRegistryTest {
 
     @Test
-    fun `home is first and ids are unique`() {
-        assertEquals("home", dev.riko.companion.pages.PageRegistry.pages.first().id)
+    fun `dashboard 1 is first and ids are unique`() {
+        assertEquals("dashboard1", dev.riko.companion.pages.PageRegistry.pages.first().id)
         val ids = dev.riko.companion.pages.PageRegistry.pages.map { it.id }
         assertEquals(ids.size, ids.toSet().size)
+    }
+
+    // HOME1 (owner): the Home page is gone; the clock/now-playing/strip
+    // dashboard is page 1 (index 0 = start page, wake and Settings return).
+    @Test
+    fun `page order is dashboards then playlists frame more with no home page`() {
+        val reg = dev.riko.companion.pages.PageRegistry
+        assertEquals(
+            listOf("dashboard1", "playlists", "frame", "more"),
+            reg.pagesFor(1).map { it.id },
+        )
+        assertEquals(
+            listOf("dashboard1", "dashboard2", "playlists", "frame", "more"),
+            reg.pagesFor(2).map { it.id },
+        )
+        assertEquals(
+            listOf("dashboard1", "dashboard2", "dashboard3", "playlists", "frame", "more"),
+            reg.pagesFor(3).map { it.id },
+        )
+        for (n in 0..5) {
+            val ids = reg.pagesFor(n).map { it.id }
+            assertEquals("start page for $n dashboard pages", "dashboard1", ids[0])
+            org.junit.Assert.assertFalse("no home page ($n)", "home" in ids)
+        }
     }
 }

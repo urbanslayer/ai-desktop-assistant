@@ -259,19 +259,19 @@ class SettingsSummaryTest {
     }
 
     @Test
-    fun hub401_saysHubKeyIsWrongOnHomePageChipAndConnectionTest() {
+    fun hub401_saysHubKeyIsWrongOnClockTileChipAndConnectionTest() {
         assertEquals("Hub key is wrong", HubException(HubErrorKind.UNAUTHORIZED, 401, "Unauthorized").chipText())
 
-        // Home page status line.
+        // HOME1: the clock tile's status line (was the Home page's).
         Riko.settings.hubUrl = ""
         ActivityScenario.launch(KioskActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 forceLayout(activity)
                 activity.onConnection("unauthorized")
-                assertEquals(
-                    "home page must say it plainly",
-                    "Hub key is wrong",
-                    activity.findViewById<TextView>(R.id.hubState).text.toString(),
+                val status = activity.findViewById<TextView>(R.id.clockStatus).text.toString()
+                assertTrue(
+                    "clock tile must say it plainly: $status",
+                    status.startsWith("\u25CF Hub key is wrong"),
                 )
             }
         }

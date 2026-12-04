@@ -113,6 +113,9 @@ class DashboardStripLayoutTest {
             // font metrics, so row 1 here matches the device's uiautomator
             // bounds — tile 15..221 px on the Show).
             checkProgressBar(tag, row1.getChildAt(row1.childCount - 1) as ViewGroup, dm.density)
+            // HOME1: the clock tile (no heading) fits time + date-with-year +
+            // status line inside its row-1 slot, worst-case texts included.
+            checkClockTile(tag, activity, row1.getChildAt(0) as ViewGroup, layout, cfg.screenWidthDp > cfg.screenHeightDp)
         } finally {
             activity.finish()
         }
@@ -161,6 +164,48 @@ class DashboardStripLayoutTest {
         }
         assertTrue("$tag: art $art clipped by the tile $inner", inner.contains(art) && art.height() > 0)
         assertTrue("$tag: art $art overlaps bar $bar", !overlap(art, bar))
+    }
+
+    /**
+     * HOME1: the clock tile shows no heading; its time, date (with year) and
+     * hub/persona status line are single-line, inside the tile's inner rect
+     * and not clipped, with the longest English date and a long status in
+     * place. Landscape (the Show, tablet) must show them whole (no
+     * ellipsis); a phone's half-width portrait tile may ellipsize the end.
+     * Row 1 keeps the same height as the Now playing tile beside it.
+     */
+    private fun checkClockTile(tag: String, activity: KioskActivity, tileRoot: ViewGroup, layout: () -> Unit, landscape: Boolean) {
+        assertTrue("$tag: clock tile id", tileRoot.id == R.id.clockTile)
+        val time = tileRoot.findViewById<android.widget.TextView>(R.id.clockTime)
+        val date = tileRoot.findViewById<android.widget.TextView>(R.id.clockDate)
+        val status = tileRoot.findViewById<android.widget.TextView>(R.id.clockStatus)
+        val heights = ownRect(tileRoot).height()
+        time.text = "23:59"
+        date.text = "Wednesday 30 September 2026"
+        status.text = "\u25CF Hub key is wrong \u00B7 Riko"
+        layout()
+        layout()
+        assertTrue("$tag: tile height changed ${ownRect(tileRoot).height()} vs $heights", ownRect(tileRoot).height() == heights)
+        val texts = findAll(tileRoot, { it is android.widget.TextView }).map { (it as android.widget.TextView).text.toString() }
+        assertTrue("$tag: no Clock heading in $texts", texts.none { it == "Clock" })
+        val tile = ownRect(tileRoot)
+        val inner = Rect(
+            tile.left + tileRoot.paddingLeft, tile.top + tileRoot.paddingTop,
+            tile.right - tileRoot.paddingRight, tile.bottom - tileRoot.paddingBottom,
+        )
+        println("HOME1 clock $tag: tile=$tile time=${ownRect(time)} date=${ownRect(date)} status=${ownRect(status)}")
+        for ((name, tv) in listOf("time" to time, "date" to date, "status" to status)) {
+            val r = ownRect(tv)
+            assertTrue("$tag: $name $r has no size", r.width() > 0 && r.height() > 0)
+            assertTrue("$tag: $name $r clipped by the tile's inner rect $inner", inner.contains(r))
+            val l = tv.layout
+            assertTrue("$tag: $name must be one line", l != null && l.lineCount == 1)
+            assertTrue("$tag: $name text taller than its view", l.height <= tv.height - tv.compoundPaddingTop - tv.compoundPaddingBottom + 1)
+            if (landscape) {
+                assertTrue("$tag: $name '${tv.text}' ellipsized", l.getEllipsisCount(0) == 0)
+            }
+        }
+        assertTrue("$tag: time above date above status", ownRect(time).bottom <= ownRect(date).top + 1 && ownRect(date).bottom <= ownRect(status).top + 1)
     }
 
     // Echo Show 5: the REAL screen (960x480 px at 195 dpi).

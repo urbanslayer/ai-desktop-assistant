@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HOME1: the dashboard clock tile's lines (tests + uiautomator). -->
+    <item name="clockTile" type="id" />
+    <item name="clockTime" type="id" />
+    <item name="clockDate" type="id" />
+    <item name="clockStatus" type="id" />
+</resources>
