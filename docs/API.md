@@ -516,6 +516,7 @@ ChatResult gains `conversation_id` on every turn.
                   "due_at_local": "2026-11-05T12:30:00+00:00", "asked": false}],
   "message_ids": [41, 42],
   "audio_url": "/api/messages/42/audio",
+  "audio_stream_url": "/api/messages/42/audio/stream",
   "state_version": 17
 }
 ```
@@ -527,7 +528,8 @@ Two outcomes:
    is stored** and the target becomes active (which bumps `state.version`).
    `speech` is that greeting's spoken text (see below).
    `audio_url` points at the greeting WAV:
-   `/api/personas/<id>/greeting/audio?v=<voice_version>`.
+   `/api/personas/<id>/greeting/audio?v=<voice_version>`; a switch result
+   has **no** `audio_stream_url` key (greetings are not streamed).
    `actions` is `[{"name": "wave", "at": 0.0}]` when the target persona is
    `embodied` and the online body set has `wave` (see *Body actions*), else
    `[]`.
@@ -541,7 +543,9 @@ Two outcomes:
    tag and action tags, then stores your message and the clean reply (both
    with your `source`, the assistant one with `emotion` + `actions` +
    `tools_used`) and returns both ids. `audio_url` is
-   `/api/messages/<assistant_id>/audio`.
+   `/api/messages/<assistant_id>/audio` and `audio_stream_url` is
+   `/api/messages/<assistant_id>/audio/stream` (see *GET
+   /api/messages/{id}/audio/stream*).
 
 `emotion` is the parsed emotion id (`neutral` when the persona has `emotes`
 off or the model gave no/unknown tag) — drive your VRM expression from it,
@@ -593,7 +597,9 @@ the direction; a direct audio GET of such a message answers `409`.
 
 `audio_url` is `null` when `speak: false`, when TTS is off/unconfigured,
 when that persona's `voice.mode` is `off`, or when the reply speaks
-nothing (emote-only, as above). **The chat never waits for
+nothing (emote-only, as above). `audio_stream_url` is `null` exactly when
+`audio_url` is `null` (older hubs omit it: treat a missing key as null).
+**The chat never waits for
 speech** — synthesis happens lazily on the first audio fetch (see *Voice &
 audio*), so fetch it only if you actually play it.
 
@@ -2489,7 +2495,7 @@ everything else.
 ```json
 {"ok": true, "reacted": true, "spoke": true, "text": "Senpai! Careful with the hair!",
  "emotion": "happy", "actions": [], "audio_url": "/api/messages/77/audio",
- "reason": "llm", "detail": "llm", "state_version": 42}
+ "audio_stream_url": "/api/messages/77/audio/stream", "reason": "llm", "detail": "llm", "state_version": 42}
 ```
 
 - **Fast, no LLM** (`reacted: false`, < 50 ms) whenever she stays silent:
@@ -2501,7 +2507,8 @@ everything else.
   sentence from the persona prompt + a single touch-context line — no tools
   offered, small `max_tokens`; emotion tags (`hub/emotion.py`) and action
   tags (`hub/body.py`) parse as in chat, TTS like any reply
-  (`audio_url` when hub TTS is on).
+  (`audio_url` + `audio_stream_url` when hub TTS is on; both `null` on
+  every silent/fast path).
 - **History, always:** the trigger is stored as a grey **system note**
   (`source: "touch"`, `meta.touch.note: true`, e.g. `owner touched: patted
   her head (quiet)`) — never a fake user message — followed by her spoken
@@ -2808,6 +2815,47 @@ speech-rules version)`: editing the persona voice — or the hub upgrading its
 speech rules — re-synthesises on the next fetch; old replies keep their old
 audio until asked again. The stored emotion adds a matching delivery hint to
 the synthesis (see *Emotion tags*) — the tag itself is never spoken.
+
+### GET /api/messages/{id}/audio/stream
+
+The same audio as `GET /api/messages/{id}/audio`, **forwarded while Breeze
+is still generating it** (docs/VOICE_STREAM.md, round VS1) — this is what a
+result's `audio_stream_url` points at. Same hub-key auth, same cache key,
+spoken text and emotion hint, same errors: `404` unknown id / user message /
+persona gone, `409` voice `off` or nothing speakable, `503` TTS off /
+unconfigured / Breeze unreachable or busy, `502` any other Breeze failure
+before the first audio byte. Breeze `409` (busy) is retried with backoff
+and a clone `404` re-registers the voice once, exactly as for `/audio`.
+
+- **Cache hit** → the cached WAV as a normal file response
+  (`X-Riko-Audio-Source: cache`, `Content-Length` set,
+  `X-Riko-Audio-Estimate-S` = the file's EXACT duration).
+- **Cache miss** → `200`, `Content-Type: audio/wav`, chunked transfer (no
+  `Content-Length`), `X-Riko-Audio-Source: stream`, `Cache-Control:
+  no-store`, `X-Riko-Audio-Estimate-S: <float seconds>` (spoken chars ÷
+  16.5, min 0.5 — calibrated on a 253-char reply that played 15.0–15.6 s).
+  The body is Breeze's own progressive WAV, byte for byte: a 44-byte RIFF
+  header whose RIFF and `data` size fields are `0xFFFFFFFF` (unknown
+  length), then **s16le mono 24 kHz PCM** as it is generated (a tiny first
+  chunk, then roughly every 2 s of audio). Do not trust the header sizes;
+  the real duration is (body bytes − 44) ÷ 48000 s once the body ends.
+- **Truncated body = error.** When Breeze fails after audio has started,
+  the hub aborts the connection without the terminating chunk; clients must
+  treat a body that does not end cleanly as a failed clip, never as a short
+  one. Nothing is cached in that case.
+- **Tee + cache:** on a clean end the hub re-encodes the streamed bytes
+  exactly as `/audio` does and writes the same cache file, so a later
+  `/audio` (Show, web page, replays, a desktop fallback) is a cache hit and
+  is never synthesised twice. A client that disconnects mid-stream does not
+  stop the hub: it keeps reading Breeze to the end and still writes the
+  cache.
+- **Single flight per cache key:** one Breeze request per clip. A
+  `GET …/audio` arriving while a stream (or another `/audio`) is making the
+  same clip waits for it (bounded by the TTS timeout, then `503`) and serves
+  the finished file; a second `GET …/audio/stream` JOINS the in-flight one
+  (gets the buffered bytes from the header on, then live); a stream request
+  arriving while a plain `/audio` synthesises waits and gets the file
+  (`X-Riko-Audio-Source: cache`).
 
 ### GET /api/personas/{id}/greeting/audio
 
@@ -3492,7 +3540,7 @@ curl -s -H "$AUTH" "$HUB/api/events?after=0&wait=25"
 #   {"seq":18,"time":"…","type":"history_changed","persona":"riko","ids":[40,41],"op":"deleted"},
 #   {"seq":19,"time":"…","type":"timer_set","id":3,"label":"tea","persona_id":"riko","due_at":"2026-11-05T12:30:00Z","due_at_local":"2026-11-05T12:30:00+00:00","cancel_on":[],"asked":false},
 #   {"seq":20,"time":"…","type":"timer_fired","id":3,"label":"tea","persona_id":"riko","message_id":42},
-#   {"seq":21,"time":"…","type":"turn_finished","persona":"riko","origin":"timer","persona_id":"riko","timer":{"id":3,"label":"tea"},"message_id":42,"reply":"Your tea is ready!","speech":"Your tea is ready!","emotion":"happy","actions":[],"audio_url":"/api/messages/42/audio"},
+#   {"seq":21,"time":"…","type":"turn_finished","persona":"riko","origin":"timer","persona_id":"riko","timer":{"id":3,"label":"tea"},"message_id":42,"reply":"Your tea is ready!","speech":"Your tea is ready!","emotion":"happy","actions":[],"audio_url":"/api/messages/42/audio","audio_stream_url":"/api/messages/42/audio/stream"},
 #   {"seq":22,"time":"…","type":"state_changed","version":22},
 #   {"seq":23,"time":"…","type":"animations_changed","persona_id":"riko","model_sha256":"9f2c…"},
 #   {"seq":24,"time":"…","type":"now_playing","playing":true,"uri":"spotify:track:…","track":"Bohemian Rhapsody","artists":"Queen","album":"A Night at the Opera","duration_ms":354000,"position_ms":12345,"device":"Riko","context_uri":"spotify:album:…","art_url":"https://i.scdn.co/image/…"}
@@ -3522,7 +3570,8 @@ a fire turn hits the LLM once more before giving up. When the fire turn
 finishes, `turn_finished` carries the FULL speak payload so you can play
 the proactive reply without another round-trip: `origin: "timer"`,
 `persona_id`, `timer: {id, label}`, `reply`, `speech`, `emotion`, `actions`,
-`audio_url` (and the usual `persona`, `message_id`, `emotion`). Desktop
+`audio_url`, `audio_stream_url` (null with `audio_url`; `timer_fired` carries
+both too) (and the usual `persona`, `message_id`, `emotion`). Desktop
 clients: play origin-timer turns like normal replies; queue them if busy.
 Web chat (docs/WEBCHAT.md, *Conversations*): `turn_started` and
 `turn_finished` carry `conversation_id` (`main-<persona>` for Main-chat

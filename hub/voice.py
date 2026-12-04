@@ -151,6 +151,26 @@ class Breeze:
         `seed` keeps it near-stable); with `voice`, `instructions` is the
         delivery direction for that cloned voice. 409 retries BUSY_RETRIES
         times; 404 raises TtsNotFound (caller may re-register and retry)."""
+        response = self._open_speech(
+            self._speech_body(text, voice, instructions, seed, cfg_scale), stream=False)
+        return reencode_wav(response.content)
+
+    def speech_stream(self, text: str, *, voice: str | None = None,
+                      instructions: str = "", seed: int | None = None,
+                      cfg_scale: float | None = None) -> requests.Response:
+        """Same request as speech(), but returns the OPEN 200 response
+        (requests `stream=True`) so the caller can forward breeze's chunked
+        WAV as it is generated (docs/VOICE_STREAM.md VS1). The body is
+        breeze's raw max-length-header WAV — NOT re-encoded; the caller must
+        treat a body cut short (urllib3 ProtocolError / requests
+        ChunkedEncodingError) as a failure and close the response. 409 /
+        404 behave exactly as in speech() (they arrive before any audio).
+        The timeout is per read, not for the whole clip."""
+        return self._open_speech(
+            self._speech_body(text, voice, instructions, seed, cfg_scale), stream=True)
+
+    @staticmethod
+    def _speech_body(text, voice, instructions, seed, cfg_scale) -> dict:
         body: dict = {"input": text, "instructions": instructions or "",
                       "response_format": "wav"}
         if voice:
@@ -159,11 +179,17 @@ class Breeze:
             body["seed"] = int(seed)
         if cfg_scale is not None:
             body["cfg_scale"] = float(cfg_scale)
+        return body
+
+    def _open_speech(self, body: dict, *, stream: bool) -> requests.Response:
         attempt = 0
         while True:
-            response = self._request("POST", "/v1/audio/speech", json=body)
+            response = self._request("POST", "/v1/audio/speech", json=body, stream=stream)
             if response.status_code == 200:
-                return reencode_wav(response.content)
+                return response
+            if stream:
+                response.content  # noqa: B018 — read the (small) error body, free the socket
+                response.close()
             if response.status_code != 409 or attempt >= BUSY_RETRIES:
                 self._raise_for(response)
             attempt += 1
