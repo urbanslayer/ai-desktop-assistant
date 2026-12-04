@@ -418,9 +418,21 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     /** A6: the same rule for the dashboard poll (hidden page → no polling). */
     private fun updateDashboardVisibility() {
-        dashboardPageCurrent = if (lifecycle.currentState
-                .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-        ) {
+        // DB3 device finding (screen off/on on the Show): the androidx
+        // lifecycle registry is advanced by ReportFragment's fragment
+        // callbacks and LAGS the framework during wake-up — onStart() ran
+        // while it still read CREATED, this computed -1, nothing called it
+        // again after the registry caught up, and the dashboard gate (ticker
+        // + poll) stayed shut forever. A -1 from a stale-low registry only
+        // ever sticks (a false 1 is harmless here: dashboardVisible() ANDs
+        // the registry at use time, so a hidden page never polls), so a call
+        // that arrives while the gate is already closed treats "we are in a
+        // start path" as true — every real caller during STARTED/RESUMED or
+        // the lagged wake-up computes the page id.
+        val started = lifecycle.currentState
+            .isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) ||
+            (dashboardPageCurrent < 0 && !isFinishing && !isDestroyed)
+        dashboardPageCurrent = if (started) {
             pagerPages.getOrNull(binding.pager.currentItem)?.id
                 ?.removePrefix("dashboard")?.toIntOrNull() ?: -1
         } else {

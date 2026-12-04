@@ -141,6 +141,9 @@ class DashboardPage internal constructor(
     private val needsHa get() = TileLayout.HA in tiles
 
     init {
+        // DB3 test seam: the pager's page view reaches its controller
+        // (nothing reads view tags in this app).
+        binding.root.tag = this
         buildLayout()
         binding.root.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: android.view.View) {

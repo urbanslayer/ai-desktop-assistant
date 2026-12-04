@@ -121,11 +121,14 @@ internal class InfoStrip(
         lyricsBox.visibility = View.GONE
         ticker.visibility = View.GONE
         // A new ticker text = a new width: restart the marquee once laid out.
+        // DB3: while a start is pending (bailed on zero widths), retry on ANY
+        // layout pass — a resume path that re-uses the same widths has no
+        // width change for the listener to catch.
         ticker.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or_, _ ->
-            if (r - l != or_ - ol) restartMarquee()
+            if (r - l != or_ - ol) restartMarquee() else if (restartPending) restartMarquee(force = false)
         }
         lane.addOnLayoutChangeListener { _, l, _, r, _, ol, _, or_, _ ->
-            if (r - l != or_ - ol) restartMarquee()
+            if (r - l != or_ - ol) restartMarquee() else if (restartPending) restartMarquee(force = false)
         }
     }
 
@@ -270,13 +273,27 @@ internal class InfoStrip(
     // ── running gate (page visible + attached) ──────────────
 
     fun setRunning(on: Boolean) {
-        if (on == running) return
+        val was = running
         running = on
         if (on) {
-            if (mode == StripMode.HEADLINES) restartMarquee()
-            if (mode == StripMode.LYRICS) syncLyrics()
-        } else {
+            // DB3 (owner freeze after Settings on the Show): NO `on == running`
+            // short-circuit on the start path. The page loop re-arms on every
+            // visible tick, but a Settings round trip that lands while the
+            // loop is parked in a hub fetch never runs the hidden branch, so
+            // `running` stayed true across the stop — and Android does not
+            // resume an animator whose frames were dropped while the window
+            // was not visible. Re-arming here (a no-op while the animator is
+            // alive and matches the current sizes) makes "visible HEADLINES ⇒
+            // live marquee" hold again after every stop/start.
+            if (mode == StripMode.HEADLINES) restartMarquee(force = false)
+            if (mode == StripMode.LYRICS && !was) syncLyrics()
+        } else if (was) {
+            if (StripDebug.log && marquee != null) {
+                android.util.Log.i("Riko.strip", "marquee stop reason=hidden")
+            }
             stopMarquee()
+            restartPending = false
+            lane.removeCallbacks(restartRetry)
             handler.removeCallbacks(lyricTick)
         }
     }
@@ -305,17 +322,74 @@ internal class InfoStrip(
 
     // ── marquee ─────────────────────────────────────────────
 
+    /** DB3: a start that bailed on zero widths; retried at 20 Hz (see
+     *  [restartRetry]), on every layout pass (see the init listeners) and on
+     *  every visible [setRunning] tick — not only on a width CHANGE. */
+    private var restartPending = false
+
+    // Self-sustaining until a start succeeds: the zero-width bail has no
+    // guaranteed later trigger when a resume re-uses the same widths (no
+    // layout CHANGE ever comes). A 20 Hz delayed post (not per-frame), and
+    // while HEADLINES+running the next visible setRunning(true) tick re-arms
+    // it anyway. Cleared by any stop.
+    private val restartRetry = Runnable { retryPendingStart() }
+
+    private fun retryPendingStart() {
+        if (restartPending && running && mode == StripMode.HEADLINES) {
+            restartMarquee(force = false)
+            if (restartPending) lane.postDelayed(restartRetry, 50L)
+        }
+    }
+
+    /** When the running marquee last produced a step (DB3 stall check). */
+    private var marqueeStepMs = 0L
+
+    /**
+     * DB3: true only while the animator is provably scrolling the CURRENT
+     * text: started, running, and stepped within [MARQUEE_STALL_MS]. Android
+     * drops an animator's frame callbacks while its window is not visible and
+     * does not re-arm them, so "animator object exists" is not liveness — the
+     * step gap is (a healthy marquee steps at [MARQUEE_FPS]/s).
+     */
+    private fun marqueeAlive(): Boolean {
+        val m = marquee ?: return false
+        return m.isStarted && m.isRunning && elapsed() - marqueeStepMs <= MARQUEE_STALL_MS
+    }
+
     private fun stopMarquee() {
         marquee?.cancel()
         marquee = null
     }
 
-    private fun restartMarquee() {
+    private fun restartMarquee(force: Boolean = true) {
+        if (!running || mode != StripMode.HEADLINES) {
+            stopMarquee()
+            restartPending = false
+            return
+        }
+        if (!force && marqueeAlive()) return // still scrolling: don't reset the offset
+        if (!force && StripDebug.log && marquee != null) {
+            android.util.Log.i(
+                "Riko.strip",
+                "marquee stalled — re-arming started=${marquee?.isStarted} " +
+                    "running=${marquee?.isRunning} last_step_gap=${elapsed() - marqueeStepMs}ms",
+            )
+        }
         stopMarquee()
-        if (!running || mode != StripMode.HEADLINES) return
         val laneW = lane.width
         val textW = ticker.width
-        if (laneW <= 0 || textW <= 0) return // the layout listener retries
+        if (laneW <= 0 || textW <= 0) {
+            // DB3: the layout listener only retries on a width CHANGE — on a
+            // resume/rebuild path that re-uses the same widths nothing ever
+            // changes again. Carry the start as pending and retry it on the
+            // next frame (below), on any layout pass, and on every visible
+            // setRunning(true) tick.
+            restartPending = true
+            lane.postDelayed(restartRetry, 50L)
+            return
+        }
+        restartPending = false
+        lane.removeCallbacks(restartRetry)
         if (!ValueAnimator.areAnimatorsEnabled()) {
             // Animations switched off system-wide (developer/accessibility
             // setting): show the start of the line, still.
@@ -336,6 +410,10 @@ internal class InfoStrip(
         val steps = (durationMs * MARQUEE_FPS / 1000L).coerceAtLeast(1L)
         var lastStep = -1L
         ticker.offsetX = from
+        marqueeStepMs = elapsed()
+        if (StripDebug.log) {
+            android.util.Log.i("Riko.strip", "marquee start lane=$laneW text=$textW dur=${durationMs}ms")
+        }
         marquee = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = durationMs
             interpolator = LinearInterpolator()
@@ -345,6 +423,7 @@ internal class InfoStrip(
                 val step = (a.animatedFraction * steps).toLong()
                 if (step != lastStep) {
                     lastStep = step
+                    marqueeStepMs = elapsed()
                     ticker.offsetX = from + (to - from) * (step.toFloat() / steps)
                 }
             }
@@ -411,6 +490,10 @@ internal class InfoStrip(
         /** Marquee steps per second (the avatar page itself runs at 15–30). */
         const val MARQUEE_FPS = 30L
 
+        /** DB3: no step within this gap ⇒ the animator is not moving any
+         *  more (a healthy one steps at MARQUEE_FPS/s) — re-arm it. */
+        const val MARQUEE_STALL_MS = 2_500L
+
         /** Land just after the timestamp, never just before it. */
         const val LYRIC_LATE_MS = 15L
     }
@@ -426,6 +509,11 @@ internal class InfoStrip(
 object StripDebug {
     const val EMPTY = "empty"
     const val HEADLINES = "headlines"
+
+    /** DB3 device check: a few logcat lines when the marquee (re)starts,
+     *  stops, stalls or bails — never per frame. Debug builds only. */
+    @Volatile
+    var log: Boolean = dev.riko.companion.BuildConfig.DEBUG
 
     @Volatile
     var force: String? = null
