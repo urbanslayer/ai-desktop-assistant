@@ -1,6 +1,12 @@
 ## Round DB2: strip stuck on the last lyric + song progress bar (owner 2026-12-04)
 
-**Status:** implemented on branch `db2` (Android only, no hub change). Device check: DEVICE_STATUS
+**Status:** implemented on branch `db2` (Android only, no hub change). Device check on the Show 2026-12-04 (own MA player
+`idle` with BONVOYAGE kept, i.e. the owner's bug state; before install the old APK still showed the
+stuck lyric "♪" + last line): after `install -r` crash log empty, dashboard strip shows the live
+headlines ticker (uiautomator dump taken while the marquee ran), tile bounds unchanged (transport
+buttons 136–200 px), debug-only progress fake (`DebugStripReceiver -e progress 60/214`) drew the bar
+under the controls unclipped, then removed; TOTAL PSS 351 MB. Real in-app/MA progress is unit-tested
+only (no music was playing).
 
 Owner: "music was playing, but the playlist had finished. the last lyric is still on screen and no news
 ticker has come up." Live facts then: hub headlines answered 5 items (configured:true, one feed added
