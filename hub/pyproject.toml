@@ -22,10 +22,12 @@ dependencies = [
     "mcp",
     # web chat document attachments (docs/WEBCHAT.md WC4, hub/doc_extract.py):
     # xlsx/xlsm via openpyxl, legacy xls via xlrd, PDF text layer via pypdf.
-    # doc/ppt go through antiword/catdoc (apt, hub/Dockerfile).
+    # .doc goes through antiword/catdoc (apt, hub/Dockerfile); .ppt is read
+    # natively from its OLE2 container with olefile (BSD), catppt as fallback.
     "openpyxl",
     "xlrd",
     "pypdf",
+    "olefile>=0.47",
 ]
 
 [tool.uv]

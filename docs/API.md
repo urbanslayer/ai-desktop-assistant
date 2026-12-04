@@ -1516,8 +1516,10 @@ deleted, then the turn reruns with the new text as a NEW user message
   (one `## Sheet: <name>` block + Markdown table per sheet, cached formula
   values, dates ISO, trailing empty rows/cols trimmed), `odt odp pptx`
   (`## Slide N` + text + notes), `epub` (spine order), `rtf`, `doc`
-  (antiword, fallback catdoc) and `ppt` (catppt) — a missing converter on
-  the hub → `415`. Text is extracted at upload (off the event loop, 30 s
+  (antiword, fallback catdoc; missing on the hub → `415`) and `ppt` (read
+  natively from the OLE2 file: `## Slide N` + text + notes in presentation
+  order, master/placeholder boilerplate dropped; catppt only as a fallback
+  when that finds no text; damaged or truncated → `422`). Text is extracted at upload (off the event loop, 30 s
   budget → `422` on timeout) into a sidecar `<id>.txt`; `chars` is its
   length. Limits: zip members ≤ 5,000 and ≤ 100 MiB unpacked with a
   compression-ratio guard (zip bomb → `422`/`413`), XML with a

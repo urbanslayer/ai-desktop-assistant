@@ -36,6 +36,8 @@ dependencies = [
     "openpyxl",
     "xlrd",
     "striprtf>=0.0.35",
+    # native .ppt text (hub/doc_extract.py, OLE2 container); same as hub/pyproject
+    "olefile>=0.47",
 ]
 
 [dependency-groups]
