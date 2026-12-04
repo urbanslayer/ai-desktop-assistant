@@ -27,6 +27,8 @@ CHAT_TIMEOUT = 300     # a turn may run tools for minutes (docs/API.md Tools)
 DEFAULT_TIMEOUT = 15
 AVATAR_TIMEOUT = 120   # a .vrm can be tens of MB
 AUDIO_TIMEOUT = 120    # the hub may still be synthesising when we ask
+AUDIO_STREAM_CONNECT_TIMEOUT = 5   # docs/VOICE_STREAM.md: connect fast or fall back
+AUDIO_STREAM_READ_TIMEOUT = 30     # per socket read (Breeze busy-retry before byte 1)
 LONGPOLL_TIMEOUT = 70  # GET /api/events or /clients/{id}/requests: wait + slack
 
 
@@ -295,6 +297,18 @@ class HubClient:
         """WAV bytes for a ChatResult's audio_url (a hub path like
         /api/messages/42/audio or /api/personas/<id>/greeting/audio?v=3)."""
         return self._call("GET", audio_url, timeout=AUDIO_TIMEOUT).content
+
+    def open_audio_stream(self, audio_stream_url):
+        """A ChatResult's audio_stream_url (docs/VOICE_STREAM.md) as an OPEN
+        streaming response (requests stream=True): a cached WAV file or a
+        progressive WAV/MP3 that grows while Breeze synthesises. The connect
+        timeout is short; the read timeout bounds each socket read (gap
+        between chunks), never the whole clip. HTTP errors raise HubError
+        here, before any body byte — the caller falls back to get_audio.
+        The caller must close() the response."""
+        return self._call("GET", audio_stream_url, stream=True,
+                          timeout=(AUDIO_STREAM_CONNECT_TIMEOUT,
+                                   AUDIO_STREAM_READ_TIMEOUT))
 
     # ── Spotify transport (song ticker, docs/SPOTIFY_NOTES.md) ──────────
     def spotify_now_playing(self):
