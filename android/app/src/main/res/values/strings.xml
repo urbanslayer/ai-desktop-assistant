@@ -283,4 +283,27 @@
     <string name="smb_browser_error">Can\'t list this share: %1$s</string>
     <string name="smb_browser_up">.. (parent)</string>
     <string name="smb_browser_empty">No subfolders here</string>
+    <!-- DIM1 inactivity dim (docs/ANDROID.md "Round DIM1"): rows in
+         Settings > Kiosk. Summaries bind to the STORED values. -->
+    <string name="pref_dim_after_title">Dim screen after</string>
+    <string name="pref_dim_level_title">Dim brightness</string>
+    <string-array name="dim_after_entries">
+        <item>Off</item><item>1 minute</item><item>2 minutes</item>
+        <item>5 minutes</item><item>10 minutes</item><item>15 minutes</item>
+        <item>30 minutes</item>
+    </string-array>
+    <string-array name="dim_after_values">
+        <item>0</item><item>1</item><item>2</item><item>5</item>
+        <item>10</item><item>15</item><item>30</item>
+    </string-array>
+    <string-array name="dim_level_entries">
+        <item>1 %</item> <item>2 %</item> <item>3 %</item> <item>4 %</item> <item>5 %</item> <item>6 %</item> <item>7 %</item> <item>8 %</item> <item>9 %</item> <item>10 %</item>
+        <item>11 %</item> <item>12 %</item> <item>13 %</item> <item>14 %</item> <item>15 %</item> <item>16 %</item> <item>17 %</item> <item>18 %</item> <item>19 %</item> <item>20 %</item>
+        <item>21 %</item> <item>22 %</item> <item>23 %</item> <item>24 %</item> <item>25 %</item> <item>26 %</item> <item>27 %</item> <item>28 %</item> <item>29 %</item> <item>30 %</item>
+    </string-array>
+    <string-array name="dim_level_values">
+        <item>1</item> <item>2</item> <item>3</item> <item>4</item> <item>5</item> <item>6</item> <item>7</item> <item>8</item> <item>9</item> <item>10</item>
+        <item>11</item> <item>12</item> <item>13</item> <item>14</item> <item>15</item> <item>16</item> <item>17</item> <item>18</item> <item>19</item> <item>20</item>
+        <item>21</item> <item>22</item> <item>23</item> <item>24</item> <item>25</item> <item>26</item> <item>27</item> <item>28</item> <item>29</item> <item>30</item>
+    </string-array>
 </resources>

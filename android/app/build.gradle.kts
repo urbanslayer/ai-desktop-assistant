@@ -14,8 +14,8 @@ android {
         // Deliberately 30: the Echo Show 5 runs LineageOS 18.1 (Android 11),
         // like PhotoFrame. Targeting higher buys us nothing but new constraints.
         targetSdk = 30
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
         // APK named riko-android-<versionName> (AGP appends -<buildType>).
         setProperty("archivesBaseName", "riko-android-$versionName")
         // A2: on-device Silero VAD ships ONNX Runtime natives. The target
