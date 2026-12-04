@@ -239,6 +239,9 @@ Layout (Open WebUI-like, responsive; sidebar collapses to a drawer under 800 px)
 
 ## WC4: document attachments (owner ask 2026-12-04)
 
+Status: WC4 merged + deployed to eve 2026-12-04 (live-verified pdf, docx, doc, odt, rtf, epub, xlsx, xls,
+ods, pptx). `.ppt` follow-up running: catppt returns no text on real files → native OLE parser.
+
 Owner: "it doesn't support xls or xlsx files for import; add that along with other common document
 types such as doc, docx, pdf, epub". Engineering choices below are the reviewer's.
 
