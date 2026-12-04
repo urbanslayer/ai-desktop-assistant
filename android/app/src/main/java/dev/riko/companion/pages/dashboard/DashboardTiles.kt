@@ -20,8 +20,9 @@ internal fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).to
 private val MUTED = Color.parseColor("#99FFFFFF")
 private val ACCENT = Color.parseColor("#FFB6C1FF")
 
-/** One rounded card with a title line and a free body — every tile is one. */
-internal open class TileCard(context: Context, title: String) {
+/** One rounded card with a title line and a free body — every tile is one.
+ *  HOME1: a null [title] = no heading at all (the clock tile). */
+internal open class TileCard(context: Context, title: String?) {
     private val density = context.resources.displayMetrics.density
 
     val root = LinearLayout(context).apply {
@@ -31,7 +32,7 @@ internal open class TileCard(context: Context, title: String) {
     }
 
     private fun dp(v: Int): Int = (v * density).toInt()
-    val titleView = textView(context, 12f, MUTED).apply { text = title }
+    val titleView: TextView? = title?.let { t -> textView(context, 12f, MUTED).apply { text = t } }
     val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
 
     init {
@@ -41,7 +42,7 @@ internal open class TileCard(context: Context, title: String) {
         lp.bottomMargin = context.dp(10)
         lp.topMargin = context.dp(10)
         root.layoutParams = lp
-        root.addView(titleView)
+        titleView?.let { root.addView(it) }
         root.addView(body)
     }
 
@@ -65,26 +66,79 @@ internal open class TileCard(context: Context, title: String) {
     }
 }
 
-/** Big clock + date line; [render] is called from the page loop (1 s tick). */
+/**
+ * Big clock + date line (with the year) + the HOME1 status line
+ * ("● hub: online · Riko"); [render] is called from the page loop (1 s
+ * tick), [renderStatus] from the host's connection/persona listeners.
+ * HOME1 (owner): no "Clock" heading — the face is obvious — and the old
+ * Home page's hub/persona line lives here. Every line is single-line,
+ * MATCH_PARENT wide and ellipsized; the status line also has a FIXED
+ * height, so a status/persona change only invalidates (never relayouts
+ * the pager — the MA3 ViewPager2 relayout trap).
+ */
 internal class ClockTile(
     private val context: Context,
     /** A6b: half-width grid tiles use a smaller face than a full-width one. */
     timeSizeSp: Float = 46f,
-) : TileCard(context, context.getString(R.string.dash_clock)) {
-    private val time = textView(context, timeSizeSp, Color.WHITE, bold = true)
-    private val date = textView(context, 14f, MUTED)
+) : TileCard(context, null) {
+    internal val time = textView(context, timeSizeSp, Color.WHITE, bold = true)
+    internal val date = textView(context, 14f, MUTED)
+    internal val status = textView(context, 12f, MUTED)
 
     init {
-        time.maxLines = 1
-        date.maxLines = 1
-        body.addView(time)
-        body.addView(date)
+        root.id = R.id.clockTile
+        // HOME1: no heading any more — centre the face in the row-1 slot
+        // instead of leaving the old title's gap at the top.
+        root.gravity = Gravity.CENTER_VERTICAL
+        time.id = R.id.clockTime
+        date.id = R.id.clockDate
+        status.id = R.id.clockStatus
+        for (tv in listOf(time, date, status)) {
+            tv.isSingleLine = true
+            tv.maxLines = 1
+            tv.ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val full = { LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT) }
+        body.addView(time, full())
+        body.addView(date, full())
+        // Fixed height = one measured line of the real glyph set (the dot
+        // may come from a fallback font), so text swaps never relayout.
+        status.text = SAMPLE_STATUS
+        status.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val statusLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, status.measuredHeight)
+        statusLp.topMargin = context.dp(4)
+        body.addView(status, statusLp)
+        status.text = ""
     }
 
     /** 24-h clock per the device setting (DateFormat honours it). */
     fun render(timeText: CharSequence, dateText: CharSequence) {
-        if (time.text != timeText) time.text = timeText
-        if (date.text != dateText) date.text = dateText
+        if (time.text.toString() != timeText.toString()) time.text = timeText
+        if (date.text.toString() != dateText.toString()) date.text = dateText
+    }
+
+    /** HOME1: "● hub: online · Riko" — the persona name in the accent colour
+     *  (as on the old Home page), the hub state muted. */
+    fun renderStatus(line: String, persona: String) {
+        val text: CharSequence = if (persona.isNotBlank() && line.endsWith(persona)) {
+            android.text.SpannableString(line).apply {
+                setSpan(
+                    android.text.style.ForegroundColorSpan(ACCENT),
+                    line.length - persona.length, line.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        } else {
+            line
+        }
+        if (status.text.toString() != line) status.text = text
+    }
+
+    private companion object {
+        const val SAMPLE_STATUS = "\u25CF hub: online \u00B7 Riko Xg"
     }
 }
 

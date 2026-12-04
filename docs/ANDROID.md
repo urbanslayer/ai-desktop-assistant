@@ -328,7 +328,8 @@ APK. Device-side checks (memory, frame rate, mic) wait for the owner's go-ahead 
   HOME, `setKeyguardDisabled(true)` (API 28+), `setStatusBarDisabled(true)`, and stay-awake while
   plugged in (`setGlobalSetting(STAY_ON_WHILE_PLUGGED_IN)`). Unlocking needs the Settings PIN. Not device
   owner → the setting explains the adb command and offers plain screen pinning instead.
-- **Getting into Settings:** a long-press (1.5 s) on the clock or a small gear in a corner; when a PIN is
+- **Getting into Settings:** a long-press (1.5 s) on the dashboard clock tile (HOME1; it was the Home
+  page's clock) or the small gear beside the page dots; when a PIN is
   set, it asks for it first. The PIN is stored as a salted hash.
 - **"Screen off" is a black overlay + lowest backlight** (as PhotoFrame's night mode does), not a real
   screen-off: the activity stays resumed, so the camera and mic keep working (Android 11 blocks camera
@@ -826,6 +827,7 @@ playing audio.
 | MA6b | Show avatar dances while its own MA player plays (`music/ShowDance.kt` → page `dance:state`, Settings > Music dance switch + BPM 112 clamped 70–160, live `GET /dance-state`); Spotify playback choice removed (`music_default` always Music Assistant, stored `spotify` migrated) | on the Show 2026-12-03, branch `ma6b`: dance followed real MA play/stop; same-process A/B: fps 14–15 both, PSS Δ −1 MB, renderer CPU +20 points of one core; no lmkd kills (numbers in docs/MUSIC_ASSISTANT.md MA6b) |
 | DB1 | Dashboard info strip replaces the Timers tile (full width of row 1, fixed 76 dp): timer chips (ringing highlighted, tap = hub cancel), synced lyrics for the in-app/MA track, headlines marquee, "No timers" + feeds hint; layouts with `timers=` migrate (docs/DASHBOARD.md) | on the Show 2026-12-03, branch `db1`, hub NOT redeployed: "No timers" state captured, crash-free, device rects (uiautomator, pane 32 %): Clock 322–627, Now playing 639–945, strip 322–945 × 233–325, gear top 340, mic 833–950 × 353–470 — edges equal, all disjoint; debug ticker A/B fps 15/15, PSS ±3 MB, RenderThread +12 pts of a core. Lyrics/headlines live check pending the hub deploy |
 | DB2 | Strip fix + now-playing progress bar (docs/DASHBOARD.md "Round DB2"): lyrics only while the source plays (pause holds ≤ 5 min; own MA player idle / disconnect / moved away = headlines at once), headlines re-asked every 60 s while unconfigured/empty; thin 3 dp accent bar under the transport row (in-app anchor or MA players position, 1 s tick, hidden without a duration) | branch `db2`; on the Show 2026-12-04 (player idle = the bug state): crash-free, live headlines ticker replaced the stuck lyric, debug progress fake drew the bar unclipped, TOTAL PSS 351 MB |
+| HOME1 | Home page removed: dashboard 1 is page 1 (start/wake/rebuild page); clock tile drops its "Clock" heading, shows the date with the year and a `● hub: online · <persona>` status line (listeners removed on detach), and owns the 1.5 s long-press → Settings (docs/DASHBOARD.md "Round HOME1") | branch `home1`; on the Show 2026-12-04 (own MA player idle, so install was safe): crash log empty, app starts on dashboard 1 (5 dots), uiautomator: clock tile 322–627 × 15–221 (row 1 unchanged), no heading, time / "Friday, 4 December 2026" / "● hub: online · Jahoda" single lines unclipped; one swipe pass = dashboard 1 → dashboard 2 (HA) → Playlists → Photo frame → More, no Home page; long-press → Settings unit-tested only (PIN screen); TOTAL PSS 343 MB |
 
 ### Round A1 scope (basic functionality)
 
@@ -833,7 +835,8 @@ playing audio.
    device owner, logcat tag `Riko`).
 2. `KioskActivity` + kiosk mechanics (*Kiosk / lock screen*), device-owner lockdown toggle, PIN.
 3. `PageRegistry` with two pages: **Home** (big clock + date, the persona's name, the hub connection
-   state) and a **placeholder** page proving swiping works ("More pages coming"). Page dots.
+   state; removed in HOME1 — its status line and long-press live in the dashboard clock tile) and a
+   **placeholder** page proving swiping works ("More pages coming"). Page dots.
 4. Avatar pane placeholder (the persona's name in a framed panel) on the left/right/gone per Settings;
    A3 replaces its content without changing the layout contract (pane width = `avatar_width_pct` of the
    screen, default 32).

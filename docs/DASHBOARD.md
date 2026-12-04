@@ -1,3 +1,33 @@
+## Round HOME1: the dashboard is page 1; the clock tile takes the Home page's status (owner 2026-12-04)
+
+**Status:** implemented on branch `home1` (Android only, no hub change); device-checked on the Show 2026-12-04 (see the
+ANDROID.md rounds table row HOME1).
+
+Owner: "the main page of the show is a bit redundant. the 2nd page, with the clock, now playing and
+ticker should be the front / main page. the small extra bit of info showing that the hub is online and
+which persona is loaded can go in the clock widget … the date in the clock widget should have the year
+as well. it also probably doesnt need the text saying Clock."
+
+- **Page order:** dashboard 1…N, Playlists, Photo frame, More. The Home page (big clock, persona name,
+  hub state) and its layout are removed. Index 0 = dashboard 1 = the start page, the page wake/presence
+  returns to and the page a Settings rebuild (page count / pane side) resets to; the dots follow.
+- **Clock tile:** no "Clock" heading (the face is centred in the row-1 slot, paired face 44 sp); the
+  date carries the year, locale-aware from the `EEEEdMMMMy` skeleton (`DateFormat.getBestDateTimePattern`,
+  en-GB "Friday 4 December 2026"); a small muted status line `● hub: online · Riko` (old Home wording:
+  hub: online / hub: offline / Hub key is wrong / hub: —; persona name in the accent colour, left out
+  while unknown). Time, date and status are single-line, MATCH_PARENT and ellipsized; the status line
+  has a fixed measured height, so connection/persona changes only invalidate (no pager relayout).
+  Row 1 keeps its size (Show 960x480: tile 15–221 px, as in DB2).
+- **Status wiring:** the page subscribes to the shell's connection + persona listeners on attach and
+  removes them on detach/stop (`PageHost.removeConnectionListener/removePersonaListener`; the old Home
+  page never unsubscribed). A page whose layout has no clock tile never subscribes.
+- **Settings entry:** the Home page's 1.5 s long-press → Settings (PIN gate in the shell) moved to the
+  clock tile (only that tile; a swipe cancels it; accessibility long-click is named "Open settings").
+  The gear beside the dots stays, so Settings is reachable even when the clock tile sits on page 2.
+- **Migration:** nothing persisted pointed at the Home page (no stored page index, start page or
+  page-order setting; tile page choices are 1-based dashboard numbers), so no data changes; index 0
+  simply means dashboard 1 now. Activity recreation restores ViewPager2's own index within the new list.
+
 ## Round DB2: strip stuck on the last lyric + song progress bar (owner 2026-12-04)
 
 **Status:** implemented on branch `db2` (Android only, no hub change). Device check on the Show 2026-12-04 (own MA player

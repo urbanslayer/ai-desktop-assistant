@@ -12,6 +12,8 @@ import dev.riko.companion.databinding.PageDashboardBinding
 import dev.riko.companion.hub.HubException
 import dev.riko.companion.hub.SpotifyNow
 import dev.riko.companion.hub.Timer
+import dev.riko.companion.pages.HubStatus
+import dev.riko.companion.pages.LongPress
 import dev.riko.companion.pages.PageHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,7 +55,19 @@ class DashboardPage internal constructor(
     var tiles: List<String> = emptyList()
         private set
 
-    private var clockTile: ClockTile? = null
+    /** The clock tile on THIS page (null when Settings put it elsewhere). */
+    internal var clockTile: ClockTile? = null
+        private set
+
+    /**
+     * HOME1: the clock tile's hub/persona status follows the host's
+     * listeners while the page is attached. Kept as fields (one stable
+     * reference each) so detach removes exactly what attach added — pages
+     * are recycled by ViewPager2 and rebuilt by Settings.
+     */
+    private val connectionListener: (String) -> Unit = { renderStatus() }
+    private val personaListener: (String) -> Unit = { renderStatus() }
+    private var statusSubscribed = false
 
     /** DB1: the full-width info strip (replaced the Timers tile). */
     internal var strip: InfoStrip? = null
@@ -134,11 +148,13 @@ class DashboardPage internal constructor(
                 if (needsNow && inAppProgressUnwatch == null) {
                     inAppProgressUnwatch = fetcher.watchInAppProgress(::onInAppProgress)
                 }
+                subscribeStatus()
                 startLoop()
                 renderDynamic() // clock/date correct the moment the page shows
             }
 
             override fun onViewDetachedFromWindow(v: android.view.View) {
+                unsubscribeStatus()
                 outputPicker?.dismiss()
                 inAppUnwatch?.invoke()
                 inAppUnwatch = null
@@ -158,7 +174,31 @@ class DashboardPage internal constructor(
             .also { it.launch { loop() } }
     }
 
+    /** HOME1: listen to the shell only while attached and only with a clock. */
+    private fun subscribeStatus() {
+        if (clockTile == null || statusSubscribed) return
+        host.addConnectionListener(connectionListener)
+        host.addPersonaListener(personaListener)
+        statusSubscribed = true
+        renderStatus() // catch up on anything that changed while detached
+    }
+
+    private fun unsubscribeStatus() {
+        if (!statusSubscribed) return
+        host.removeConnectionListener(connectionListener)
+        host.removePersonaListener(personaListener)
+        statusSubscribed = false
+    }
+
+    /** HOME1: "● hub: online · Riko" from the host's last-known state. */
+    private fun renderStatus() {
+        val tile = clockTile ?: return
+        val persona = host.currentPersonaName()
+        tile.renderStatus(HubStatus.line(ctx, host.currentConnection(), persona), persona)
+    }
+
     fun stop() {
+        unsubscribeStatus()
         outputPicker?.dismiss()
         inAppUnwatch?.invoke()
         inAppUnwatch = null
@@ -171,6 +211,14 @@ class DashboardPage internal constructor(
     }
 
     companion object {
+        /**
+         * HOME1: the clock tile's date WITH the year, locale-aware
+         * ("Thursday 4 December 2026" in en-GB, "Thursday, December 4, 2026"
+         * in en-US) from the full-date skeleton.
+         */
+        internal fun dateLine(date: Date, locale: Locale = Locale.getDefault()): String =
+            SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, "EEEEdMMMMy"), locale).format(date)
+
         /** lastArtUrl marker: the tile shows the in-app player's bitmap. */
         private const val IN_APP_ART = "\u0000sendspin"
 
@@ -256,8 +304,15 @@ class DashboardPage internal constructor(
         if (micRight) lp.apply { marginEnd = micInset } else lp.apply { marginStart = micInset }
 
     private fun tileView(kind: String, paired: Boolean): View = when (kind) {
-        TileLayout.CLOCK -> ClockTile(ctx, if (paired) 40f else 52f)
-            .also { clockTile = it }.root
+        TileLayout.CLOCK -> ClockTile(ctx, if (paired) 44f else 52f) // HOME1: +4 sp into the freed heading space
+            .also { tile ->
+                clockTile = tile
+                // HOME1: the old Home page's 1.5 s long-press → Settings
+                // (PIN gate in the host) lives on the clock tile now. Only
+                // this tile gets the listener; other tiles' taps are untouched.
+                LongPress.install(tile.root) { host.openSettingsFromLongPress() }
+                renderStatus()
+            }.root
 
         TileLayout.NOW_PLAYING -> NowPlayingTile(ctx, { button -> onNowButton(button) }, { openOutputPicker() })
             .also { nowTile = it }.root
@@ -413,10 +468,8 @@ class DashboardPage internal constructor(
     // ── rendering ───────────────────────────────────────────
 
     private fun renderDynamic() {
-        clockTile?.render(
-            DateFormat.getTimeFormat(ctx).format(Date()),
-            SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(Date()),
-        )
+        val now = Date()
+        clockTile?.render(DateFormat.getTimeFormat(ctx).format(now), dateLine(now))
         renderStrip()
         renderNow()
         renderHa()

@@ -362,8 +362,8 @@ class FrameAndroidTest {
         }
         val pager = activity.findViewById<androidx.viewpager2.widget.ViewPager2>(R.id.pager)
         layout()
-        // home page (0): the frame must not decode
-        assertFalse("frame hidden on home page", FrameController.decodingAllowed())
+        // start page (0) = dashboard 1 (HOME1): the frame must not decode
+        assertFalse("frame hidden on the start page", FrameController.decodingAllowed())
 
         val frameIdx = activity.pagerPages.indexOfFirst { it.id == "frame" }
         pager.setCurrentItem(frameIdx, false) // the frame page
