@@ -175,12 +175,14 @@ def contract_reason(reason: str, mode: str = "quiet") -> str:
 
 def touch_reply(reason: str, state_version, *, spoke=False, text="",
                 emotion="neutral", actions=None, audio_url=None,
-                mode="quiet") -> dict:
+                audio_stream_url=None, mode="quiet") -> dict:
     """Response body for BOTH paths (docs/TOUCH.md shape + extras the
     desktop replay needs). `reason` carries the contract name; `detail`
     our finer internal reason."""
     return {"ok": True, "reacted": spoke, "spoke": spoke, "text": text,
             "emotion": emotion, "actions": actions or [],
             "audio_url": audio_url,
+            # docs/VOICE_STREAM.md VS1: null exactly when audio_url is null
+            "audio_stream_url": audio_stream_url if audio_url else None,
             "reason": contract_reason(reason, mode), "detail": reason,
             "state_version": state_version}

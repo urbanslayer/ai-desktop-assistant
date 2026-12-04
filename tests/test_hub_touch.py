@@ -98,6 +98,7 @@ def test_mode_off_is_fast_and_silent(client, fake_llm):
         r = touch(client, kind, **kw).json()
         assert r == {"ok": True, "reacted": False, "spoke": False, "text": "",
                      "emotion": "neutral", "actions": [], "audio_url": None,
+                     "audio_stream_url": None,
                      "reason": "off", "detail": "mode_off",
                      "state_version": r["state_version"]}
     assert fake_llm.chat_requests == []

@@ -57,6 +57,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import speech as _speech
     from . import touch as _touch
     from . import voice as _voice
+    from . import voice_stream as _vstream
     from .clients import ClientHub
     from .events import EventBus
     from .mcpmanager import (MCPManager, public_servers as public_mcp_servers,
@@ -105,6 +106,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import speech as _speech  # type: ignore[no-redef]
     import touch as _touch  # type: ignore[no-redef]
     import voice as _voice  # type: ignore[no-redef]
+    import voice_stream as _vstream  # type: ignore[no-redef]
     from clients import ClientHub  # type: ignore[no-redef]
     from events import EventBus  # type: ignore[no-redef]
     from mcpmanager import (MCPManager,  # type: ignore[no-redef]
@@ -1272,12 +1274,12 @@ def create_app(data_dir, api_key: str | None = None,
         any edit forces a fresh registration/synthesis."""
         return f"riko-{persona['id']}-v{persona.get('voice_version', 1)}"
 
-    def synth(persona: dict, text: str, emotion: str | None = None) -> bytes:
-        """Blocking: one breeze utterance in this persona's voice. Returns
-        proper WAV bytes. Raises _voice.TtsError subclasses (caller maps to
-        HTTP); TtsNotFound on clone is recovered once by re-registering the
-        stored clip (breeze may have been reset). `emotion` adds a delivery
-        hint (docs/ROUNDS.md R1-B) — the emotion tag itself is never spoken."""
+    def breeze_call(persona: dict, emotion: str | None, call):
+        """Run `call(breeze, **voice_kwargs)` in this persona's voice — the
+        shared body of synth() and synth_stream_open(). TtsNotFound on clone
+        is recovered once by re-registering the stored clip (breeze may have
+        been reset). `emotion` adds a delivery hint (docs/ROUNDS.md R1-B) —
+        the emotion tag itself is never spoken."""
         breezy = _voice.Breeze(tts_settings())
         voice = dict(persona.get("voice") or {})
         mode = voice.get("mode", "design")
@@ -1290,21 +1292,35 @@ def create_app(data_dir, api_key: str | None = None,
         if mode == "clone":
             vid = voice_id_for(persona)
             try:
-                return breezy.speech(text, voice=vid, instructions=style,
-                                     seed=seed, cfg_scale=cfg)
+                return call(breezy, voice=vid, instructions=style,
+                            seed=seed, cfg_scale=cfg)
             except _voice.TtsNotFound:
                 clip = reference_path(persona["id"])
                 if not clip.exists():
                     raise
                 breezy.register_voice(vid, clip.read_bytes(),
                                       str(voice.get("ref_text") or ""))
-                return breezy.speech(text, voice=vid, instructions=style,
-                                     seed=seed, cfg_scale=cfg)
+                return call(breezy, voice=vid, instructions=style,
+                            seed=seed, cfg_scale=cfg)
         # design (and 'off', for previews): describe the voice, fix the seed
         instructions = str(voice.get("description") or "")
         if style:
             instructions = (instructions + " " + style).strip()
-        return breezy.speech(text, instructions=instructions, seed=seed, cfg_scale=cfg)
+        return call(breezy, instructions=instructions, seed=seed, cfg_scale=cfg)
+
+    def synth(persona: dict, text: str, emotion: str | None = None) -> bytes:
+        """Blocking: one breeze utterance in this persona's voice. Returns
+        proper WAV bytes. Raises _voice.TtsError subclasses (caller maps to
+        HTTP)."""
+        return breeze_call(persona, emotion,
+                           lambda b, **kw: b.speech(text, **kw))
+
+    def synth_stream_open(persona: dict, text: str, emotion: str | None = None):
+        """Blocking until breeze answers 200: the OPEN streaming response of
+        the same request synth() makes (docs/VOICE_STREAM.md VS1). Same
+        409-retry and clone-404 re-register behaviour, before any audio."""
+        return breeze_call(persona, emotion,
+                           lambda b, **kw: b.speech_stream(text, **kw))
 
     def tts_gate(persona: dict | None) -> JSONResponse | None:
         """503/409 gate shared by every audio-producing route, or None to go on."""
@@ -1329,8 +1345,19 @@ def create_app(data_dir, api_key: str | None = None,
     def wav_response(wav: bytes) -> Response:
         return Response(wav, media_type="audio/wav")
 
+    def stream_url_for(audio_url: str | None) -> str | None:
+        """`audio_stream_url` for a /api/messages/{id}/audio url
+        (docs/VOICE_STREAM.md VS1); null exactly when audio_url is null."""
+        return f"{audio_url}/stream" if audio_url else None
+
     def audio_cache_path(name: str) -> Path:
         return audio_dir / name
+
+    # single flight per audio cache name (docs/VOICE_STREAM.md VS1): one
+    # lock-guarded dict per app (per data dir), so two hubs in one process
+    # (tests) never share keys.
+    audio_flights = _vstream.Flights()
+    app.state.audio_flights = audio_flights
 
     def write_audio_cache(path: Path, wav: bytes) -> None:
         tmp = path.with_name(path.name + ".tmp")
@@ -1368,15 +1395,28 @@ def create_app(data_dir, api_key: str | None = None,
         return str(persona.get("greeting") or "").strip() or PREVIEW_LINE
 
     # ── auth ────────────────────────────────────────────────────────────
-    @app.middleware("http")
-    async def bearer_auth(request: Request, call_next):
-        path = request.url.path
-        if api_key and path.startswith("/api/") and path != "/api/health":
-            header = request.headers.get("authorization", "")
-            token = header[7:] if header.lower().startswith("bearer ") else ""
-            if not hmac.compare_digest(token, api_key):
-                return err(401, "invalid api key")
-        return await call_next(request)
+    # A pure ASGI middleware, not @app.middleware("http"): Starlette's
+    # BaseHTTPMiddleware turns an exception raised mid-body into a CLEAN
+    # end of the chunked response, and /audio/stream (docs/VOICE_STREAM.md
+    # VS1) must abort the connection on a truncated breeze stream so the
+    # client never mistakes a partial clip for a whole one.
+    class BearerAuth:
+        def __init__(self, inner):
+            self.inner = inner
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http" and api_key:
+                request = Request(scope)
+                path = request.url.path
+                if path.startswith("/api/") and path != "/api/health":
+                    header = request.headers.get("authorization", "")
+                    token = header[7:] if header.lower().startswith("bearer ") else ""
+                    if not hmac.compare_digest(token, api_key):
+                        await err(401, "invalid api key")(scope, receive, send)
+                        return
+            await self.inner(scope, receive, send)
+
+    app.add_middleware(BearerAuth)
 
     # ── routes ──────────────────────────────────────────────────────────
     @app.get("/api/health")
@@ -2206,7 +2246,8 @@ def create_app(data_dir, api_key: str | None = None,
         data = rest[0]
         return {"message_id": data["message_ids"][-1], "reply": data["reply"],
                 "speech": data["speech"], "emotion": data["emotion"],
-                "actions": data["actions"], "audio_url": data["audio_url"]}
+                "actions": data["actions"], "audio_url": data["audio_url"],
+                "audio_stream_url": data.get("audio_stream_url")}
 
     def run_chat_turn(pid: str, text: str, source: str, speak: bool,
                       voice_flag: bool, timer: dict | None = None,
@@ -3335,6 +3376,8 @@ def create_app(data_dir, api_key: str | None = None,
         if (speak and spoken.strip() and tts_on()
                 and (persona.get("voice") or {}).get("mode") != "off"):
             audio_url = f"/api/messages/{assistant_id}/audio"
+        # docs/VOICE_STREAM.md VS1: the streamed twin, null with audio_url
+        audio_stream_url = stream_url_for(audio_url)
         # music-after-speech (docs/SOLOIST.md): if this turn's reply
         # deferred a spotify_play start, only the LAST token survives and
         # the hub safety net re-arms fallback_s + 10 s from NOW (the reply
@@ -3361,7 +3404,8 @@ def create_app(data_dir, api_key: str | None = None,
             finish.update(origin="timer" if conv_main else "timer_webchat",
                           persona_id=pid,
                           timer={"id": timer["id"], "label": timer["label"]},
-                          reply=answer, speech=spoken, audio_url=audio_url)
+                          reply=answer, speech=spoken, audio_url=audio_url,
+                          audio_stream_url=audio_stream_url)
         events.publish("turn_finished", **finish)
         data = {"reply": answer, "persona": pid, "switched": False,
                 "emotion": emotion, "tools_used": tools_used,
@@ -3371,6 +3415,7 @@ def create_app(data_dir, api_key: str | None = None,
                 "message_ids": [user_id, assistant_id],
                 "state_version": store.version(),
                 "audio_url": audio_url,
+                "audio_stream_url": audio_stream_url,
                 "conversation_id": cid}
         if stopped:
             data["stopped"] = True
@@ -4567,7 +4612,7 @@ def create_app(data_dir, api_key: str | None = None,
                 return ("ok", _touch.touch_reply(
                     "llm", store.version(), spoke=True, text=answer,
                     emotion=emotion, actions=actions, audio_url=audio_url,
-                    mode=mode))
+                    audio_stream_url=stream_url_for(audio_url), mode=mode))
             finally:
                 if have_lock:
                     lock.release()
@@ -5292,11 +5337,8 @@ def create_app(data_dir, api_key: str | None = None,
         return out
 
     # ── voice: audio routes (docs/VOICE.md) ────────────────────────────
-    def serve_cached_audio(name: str, persona: dict, text: str,
-                           emotion: str | None = None):
-        """Shared body of the two cached audio routes: cached WAV if we have
-        it, else one blocking breeze synthesis (made once, then cached).
-        The emotion is part of the cache key (different delivery per mood)."""
+    def audio_precheck(persona: dict, text: str) -> JSONResponse | None:
+        """503/409 gates shared by the plain and the streamed audio routes."""
         blocked = tts_gate(persona)
         if blocked is not None:
             return blocked
@@ -5304,17 +5346,49 @@ def create_app(data_dir, api_key: str | None = None,
             # emote-only message (docs/VOICE.md "Stage directions"): nothing
             # to say, and breeze would reject the empty input with a 400.
             return err(409, "nothing speakable in that text")
+        return None
+
+    def tts_wait_s() -> float:
+        return float(tts_settings().get("timeout") or 120)
+
+    def serve_cached_audio(name: str, persona: dict, text: str,
+                           emotion: str | None = None):
+        """Shared body of the two cached audio routes: cached WAV if we have
+        it, else one blocking breeze synthesis (made once, then cached).
+        The emotion is part of the cache key (different delivery per mood).
+        Single flight (docs/VOICE_STREAM.md VS1): while another request
+        (a /audio/stream tee or a plain synth) is making this very file,
+        wait for it (bounded by the TTS timeout) instead of asking breeze
+        again, then serve its file."""
+        blocked = audio_precheck(persona, text)
+        if blocked is not None:
+            return blocked
         path = audio_cache_path(name)
-        if not path.exists():
-            try:
-                wav = synth(persona, text, emotion)
-            except Exception as e:
-                return tts_error_response(e)
-            write_audio_cache(path, wav)
+        while not path.exists():
+            flight, owner = audio_flights.claim(name, "plain")
+            if owner:
+                error: Exception | None = None
+                try:
+                    if not path.exists():   # finished just before our claim
+                        write_audio_cache(path, synth(persona, text, emotion))
+                except Exception as e:
+                    error = e
+                    return tts_error_response(e)
+                finally:
+                    audio_flights.release(flight)
+                    flight.finish(error)
+                break
+            if not flight.wait_done(tts_wait_s()):
+                return err(503, "timed out waiting for the in-flight synthesis "
+                                "of this audio")
+            if flight.error is not None and not path.exists():
+                return tts_error_response(flight.error)
         return FileResponse(path, media_type="audio/wav")
 
-    @app.get("/api/messages/{message_id}/audio")
-    def get_message_audio(message_id: int):
+    def message_audio_spec(message_id: int):
+        """(cache name, persona, spoken text, emotion) of one assistant
+        message's audio, or an error response — the ONE computation both
+        /audio and /audio/stream use (same cleaner, same cache name)."""
         message = store.get_message(message_id)
         if not message or message["role"] != "assistant":
             return err(404, "no assistant message with that id")
@@ -5328,11 +5402,93 @@ def create_app(data_dir, api_key: str | None = None,
         # paragraph, details blocks dropped — hub/speech.py); always
         # recomputed so rule upgrades beat stale rows.
         # -r<N> in the name is the rules version: old clips never survive it.
-        return serve_cached_audio(
-            f"{message_id}-v{persona['voice_version']}"
-            f"-r{_speech.SPEECH_RULES_VERSION}{suffix}.wav",
-            persona, _speech.speech_text(message["content"]),
-            None if not emotion or emotion == "neutral" else emotion)
+        return (f"{message_id}-v{persona['voice_version']}"
+                f"-r{_speech.SPEECH_RULES_VERSION}{suffix}.wav",
+                persona, _speech.speech_text(message["content"]),
+                None if not emotion or emotion == "neutral" else emotion)
+
+    @app.get("/api/messages/{message_id}/audio")
+    def get_message_audio(message_id: int):
+        spec = message_audio_spec(message_id)
+        if isinstance(spec, Response):
+            return spec
+        return serve_cached_audio(*spec)
+
+    @app.get("/api/messages/{message_id}/audio/stream")
+    async def get_message_audio_stream(message_id: int):
+        """docs/VOICE_STREAM.md VS1: the same audio as /audio, forwarded
+        while breeze generates it. Cache hit -> the cached WAV (FileResponse).
+        Miss -> breeze's own progressive WAV (RIFF/data sizes 0xFFFFFFFF,
+        then s16le mono 24 kHz PCM), chunked, teed into the same cache file
+        /audio writes. A body cut short = failure (no clean end, no cache)."""
+        spec = await run_in_threadpool(message_audio_spec, message_id)
+        if isinstance(spec, Response):
+            return spec
+        name, persona, text, emotion = spec
+        blocked = audio_precheck(persona, text)
+        if blocked is not None:
+            return blocked
+        path = audio_cache_path(name)
+
+        def cached() -> Response:
+            secs = _vstream.wav_seconds(path)
+            headers = {"X-Riko-Audio-Source": "cache"}
+            if secs is not None:
+                headers["X-Riko-Audio-Estimate-S"] = f"{secs:g}"
+            return FileResponse(path, media_type="audio/wav", headers=headers)
+
+        if path.exists():
+            return cached()
+        flight, owner = audio_flights.claim(name, "stream")
+        if owner:
+            if path.exists():   # a flight finished between our two checks
+                audio_flights.release(flight)
+                flight.finish()
+                return cached()
+
+            def on_complete(raw: bytes) -> None:
+                write_audio_cache(path, _voice.reencode_wav(raw))
+
+            _vstream.start_producer(
+                audio_flights, flight,
+                lambda: synth_stream_open(persona, text, emotion), on_complete)
+        elif flight.kind == "plain":
+            # a plain /audio is synthesising this file: wait, then serve it
+            await run_in_threadpool(flight.wait_done, tts_wait_s())
+            if path.exists():
+                return cached()
+            if flight.error is not None:
+                return tts_error_response(flight.error)
+            return err(503, "timed out waiting for the in-flight synthesis of this audio")
+        # owner or joiner of a stream flight: wait for the first audio byte
+        # so breeze errors before any audio still map to 404/409/502/503 JSON
+        if not await run_in_threadpool(flight.wait_first, tts_wait_s()):
+            if path.exists():
+                return cached()
+            if flight.error is not None:
+                return tts_error_response(flight.error)
+            return err(503, "timed out waiting for the first audio from breeze-tts")
+
+        async def body():
+            offset = 0
+            while True:
+                data, finished, error = await run_in_threadpool(
+                    flight.read_from, offset, 1.0)
+                if data:
+                    offset += len(data)
+                    yield data
+                elif finished:
+                    if error is not None:
+                        # abort the response: the client must see a body
+                        # cut short, never a clean end of a partial clip
+                        raise _vstream.StreamTruncated(str(error))
+                    return
+
+        return StreamingResponse(
+            body(), media_type="audio/wav",
+            headers={"X-Riko-Audio-Estimate-S": f"{_vstream.estimate_seconds(text):g}",
+                     "X-Riko-Audio-Source": "stream",
+                     "Cache-Control": "no-store"})
 
     @app.get("/api/personas/{persona_id}/greeting/audio")
     def get_greeting_audio(persona_id: str, request: Request):

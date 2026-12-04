@@ -132,7 +132,8 @@ class TimerScheduler:
                 speech=result.get("speech", ""),
                 emotion=result.get("emotion"),
                 actions=result.get("actions") or [],
-                audio_url=result.get("audio_url"))
+                audio_url=result.get("audio_url"),
+                audio_stream_url=result.get("audio_stream_url"))
             if self.on_change:
                 self.on_change()
 
