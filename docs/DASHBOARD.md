@@ -1,7 +1,7 @@
 ## Round HOME1: the dashboard is page 1; the clock tile takes the Home page's status (owner 2026-12-04)
 
 **Status:** implemented on branch `home1` (Android only, no hub change); device-checked on the Show 2026-12-04 (see the
-ANDROID.md rounds table row HOME1.
+ANDROID.md rounds table row HOME1).
 
 Owner: "the main page of the show is a bit redundant. the 2nd page, with the clock, now playing and
 ticker should be the front / main page. the small extra bit of info showing that the hub is online and
