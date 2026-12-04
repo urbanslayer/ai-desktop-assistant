@@ -293,6 +293,7 @@ internal class InfoStrip(
             }
             stopMarquee()
             restartPending = false
+            lane.removeCallbacks(restartRetry)
             handler.removeCallbacks(lyricTick)
         }
     }
@@ -321,13 +322,23 @@ internal class InfoStrip(
 
     // ── marquee ─────────────────────────────────────────────
 
-    /** DB3: a start that bailed on zero widths; retried on the next frame,
-     *  on every layout pass (see the init listeners) and on every visible
-     *  [setRunning] tick — not only on a width CHANGE. */
+    /** DB3: a start that bailed on zero widths; retried at 20 Hz (see
+     *  [restartRetry]), on every layout pass (see the init listeners) and on
+     *  every visible [setRunning] tick — not only on a width CHANGE. */
     private var restartPending = false
 
-    private val restartRetry = Runnable {
-        if (restartPending) restartMarquee(force = false)
+    // Self-sustaining until a start succeeds: the zero-width bail has no
+    // guaranteed later trigger when a resume re-uses the same widths (no
+    // layout CHANGE ever comes). A 20 Hz delayed post (not per-frame), and
+    // while HEADLINES+running the next visible setRunning(true) tick re-arms
+    // it anyway. Cleared by any stop.
+    private val restartRetry = Runnable { retryPendingStart() }
+
+    private fun retryPendingStart() {
+        if (restartPending && running && mode == StripMode.HEADLINES) {
+            restartMarquee(force = false)
+            if (restartPending) lane.postDelayed(restartRetry, 50L)
+        }
     }
 
     /** When the running marquee last produced a step (DB3 stall check). */
@@ -374,7 +385,7 @@ internal class InfoStrip(
             // next frame (below), on any layout pass, and on every visible
             // setRunning(true) tick.
             restartPending = true
-            lane.postOnAnimation(restartRetry)
+            lane.postDelayed(restartRetry, 50L)
             return
         }
         restartPending = false
