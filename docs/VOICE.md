@@ -69,6 +69,17 @@ Breeze voice id for a clone persona: `riko-<persona_id>-v<voice_version>` (hub r
 when the reference is uploaded; on a 404 from breeze it re-registers from the stored clip
 and retries once — breeze may have been reset).
 
+## Streaming (docs/VOICE_STREAM.md)
+
+Message audio can also be fetched while Breeze is still generating it:
+`GET /api/messages/{id}/audio/stream` (the `audio_stream_url` field next to
+`audio_url` on chat, timer and touch results) forwards Breeze's
+progressive WAV (max-length header, then s16le mono 24 kHz PCM) as it
+arrives, tees it into the very cache file `/audio` writes, and shares one
+Breeze request per clip with `/audio` (single flight). Greetings, previews
+and `POST /api/tts` are not streamed. Contract, measurements and the
+desktop side: docs/VOICE_STREAM.md; wire details: docs/API.md.
+
 ## Hub settings
 
 `GET/PUT /api/settings` gains a `tts` object (same "blank = server default" semantics as `llm`):
