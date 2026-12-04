@@ -22,6 +22,8 @@ import dev.riko.companion.core.PinHash
 import dev.riko.companion.databinding.ActivityKioskBinding
 import dev.riko.companion.hub.HubClient
 import dev.riko.companion.kiosk.KioskLockdown
+import dev.riko.companion.kiosk.ScreenDimmer
+import dev.riko.companion.kiosk.ScreenDimmer.WakeReason
 import dev.riko.companion.listen.AlwaysListenController
 import dev.riko.companion.presence.Camera2Presence
 import dev.riko.companion.presence.PresenceAnalyzer
@@ -109,11 +111,95 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     private val presenceTicker = object : Runnable {
         override fun run() {
             presence?.onTick()
+            // DIM1: the same 1 s pump drives the inactivity dimmer.
+            applyKioskBrightness(dimmer.tick())
             presenceHandler.postDelayed(this, 1_000L)
         }
     }
 
     private var micGranted = false
+
+    // ── DIM1 inactivity dimmer (docs/ANDROID.md "Round DIM1") ──
+    /**
+     * Pure state machine (kiosk.ScreenDimmer) with the wall clock; the 1 s
+     * [presenceTicker] pumps its [ScreenDimmer.tick]. Music playing is NOT
+     * an input — only touch, wake/ptt/vad clips, a voiced timer turn and
+     * Settings change it. [applyKioskBrightness] is the ONE writer of
+     * `window.attributes.screenBrightness` (night blank > dim > system).
+     */
+    private val dimmer = dev.riko.companion.kiosk.ScreenDimmer {
+        android.os.SystemClock.elapsedRealtime()
+    }
+
+    /** Apply one dimmer change: log it under `Riko.dim` + own the brightness. */
+    private fun applyKioskBrightness(
+        change: dev.riko.companion.kiosk.ScreenDimmer.Change? = null,
+    ) {
+        when (change) {
+            is dev.riko.companion.kiosk.ScreenDimmer.Change.DimOn ->
+                android.util.Log.i("Riko.dim", "dim on after ${change.idleMs / 1000} s idle")
+            is dev.riko.companion.kiosk.ScreenDimmer.Change.Undim ->
+                android.util.Log.i("Riko.dim", "dim off: ${change.reason}")
+            dev.riko.companion.kiosk.ScreenDimmer.Change.Reapply ->
+                android.util.Log.i("Riko.dim", "re-apply: settings/blank change while dimmed")
+            null -> Unit
+        }
+        val lp = window.attributes
+        val want = dimmer.brightness()
+            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        if (lp.screenBrightness != want) {
+            android.util.Log.i(
+                "Riko.dim",
+                "brightness -> " + if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                    "system"
+                } else {
+                    "%.2f".format(want)
+                },
+            )
+            lp.screenBrightness = want
+            window.attributes = lp
+        }
+    }
+
+    /** One interaction: undims (when dimmed), restarts the timer, logs. */
+    private fun noteDimActivity(reason: dev.riko.companion.kiosk.ScreenDimmer.WakeReason) =
+        applyKioskBrightness(dimmer.activity(reason))
+
+    /** Clip source → wake reason for the dimmer (vad/ptt/wake clips). */
+    private fun dimReasonForClip(source: String) = when (source) {
+        "vad" -> dev.riko.companion.kiosk.ScreenDimmer.WakeReason.VAD
+        "wake", "wake_follow" -> dev.riko.companion.kiosk.ScreenDimmer.WakeReason.WAKE
+        else -> dev.riko.companion.kiosk.ScreenDimmer.WakeReason.PTT
+    }
+
+    /**
+     * Re-read Settings > Kiosk dim rows (main thread). Called from onStart
+     * and live from the Settings rows via [dimSettingsChanged] — the kiosk
+     * applies a change without a restart.
+     */
+    private fun syncDimSettings() =
+        applyKioskBrightness(
+            dimmer.configure(
+                Riko.settings.dimAfterMinutes * 60_000L,
+                Riko.settings.dimBrightnessPct,
+            ),
+        )
+
+    /** Settings > Kiosk edited the dim rows while the kiosk sits behind. */
+    fun dimSettingsChanged() {
+        runOnUiThread { syncDimSettings() }
+    }
+
+    /**
+     * DEBUG-BUILD entry (src/debug's DebugDimReceiver): a short dim timeout
+     * (seconds) IN MEMORY ONLY — never persisted; the next onStart or dim
+     * Settings row restores the stored value.
+     */
+    fun debugSetDimTimeout(seconds: Long) {
+        runOnUiThread {
+            applyKioskBrightness(dimmer.setAfterMs(seconds * 1000L))
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -183,6 +269,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         refreshPagesIfNeeded()
         updateDashboardVisibility()
         startPresence()
+        // DIM1: pick up Settings > Kiosk dim changes made while we were away
+        // and start the inactivity timer FROM the return (the tick loop is
+        // re-posted by startPresence(); onStop already removed it).
+        syncDimSettings()
+        applyKioskBrightness(dimmer.resume())
     }
 
     override fun onStop() {
@@ -337,13 +428,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         }
     }
 
-    /** Night blanking (PhotoFrame sleep_*): black overlay + brightness off. */
+    /**
+     * Night blanking (PhotoFrame sleep_*): black overlay + brightness off.
+     * DIM1: the blank is an INPUT to the dimmer — [applyKioskBrightness]
+     * stays the one writer of screenBrightness (blank > dim > system), and
+     * when the blank ends the dimmer's own state is re-applied.
+     */
     private fun applyFrameBlank(on: Boolean) {
         binding.nightOverlay.visibility = if (on) View.VISIBLE else View.GONE
-        val lp = window.attributes
-        lp.screenBrightness =
-            if (on) 0f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-        window.attributes = lp
+        applyKioskBrightness(dimmer.setNightBlank(on))
     }
 
     /**
@@ -374,10 +467,15 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         FrameController.applyIdleScreen(true)
     }
 
-    /** Any touch: wake a blanked screen, or leave the idle screen (consume). */
+    /** Any touch: wake a blanked/dimmed screen, or leave the idle screen (consume). */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
             presence?.onTouch() // A5: any touch is presence; may un-idle via effects
+            // DIM1: every touch restarts the inactivity timer; a touch that
+            // wakes a dimmed screen is CONSUMED — it must not press a tile
+            // or the avatar (the owner taps again deliberately, awake).
+            val wokeDim = dimmer.dimmed
+            applyKioskBrightness(dimmer.activity(WakeReason.TOUCH))
             if (FrameController.blanked) {
                 FrameController.requestBlank(false)
                 return true
@@ -386,6 +484,7 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                 FrameController.applyIdleScreen(false)
                 return true
             }
+            if (wokeDim) return true
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -792,11 +891,14 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             // vad clips: KioskSession filters on evidence before any status;
             // ptt taps keep their chips (source decides, never the mode)
             binding.root.post { presence?.onSpeech() }
+            // DIM1: a submitted voice clip wakes/restarts the dimmer.
+            binding.root.post { noteDimActivity(dimReasonForClip(source)) }
             session.submitClip(pcm16, source, voicedSeconds, meanProb)
         }
 
         override fun onClip(pcm16: ByteArray, source: String) {
             binding.root.post { presence?.onSpeech() }
+            binding.root.post { noteDimActivity(dimReasonForClip(source)) }
             session.submitClip(pcm16, source)
         }
 
@@ -832,7 +934,12 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
             // acceptance. The armed capture runs inside the controller.
             // UX1 latency: the request follows the wake in a breath — prewarm
             // the CURRENT persona (fire and forget, never a different one).
-            binding.root.post { session.onWakeAddressed(personaId, score); session.prewarm("wake") }
+            binding.root.post {
+                session.onWakeAddressed(personaId, score)
+                session.prewarm("wake")
+                // DIM1: a wake fire wakes a dimmed screen (docs/ANDROID.md).
+                noteDimActivity(WakeReason.WAKE)
+            }
         }
 
         override fun onWakeNothing(personaId: String) {
@@ -842,6 +949,9 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
 
     /** A7: session asks for the "yes?" response (phrase, nothing after). */
     override fun onYesPrompt() = showYesPrompt()
+
+    /** DIM1: a timer turn she voices wakes the dim screen (owner sees it ring). */
+    override fun onTimerTurnVoiced() = noteDimActivity(WakeReason.TIMER)
 
     /**
      * A7g: the session verdicted a wake fire (ASR transcript names her or
@@ -915,6 +1025,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         // UX1 latency: the press-down IS the intent to talk — warm the hub so
         // the LLM spin-up overlaps her speech (debounced in KioskSession).
         session.prewarm("ptt")
+        // DIM1: a push/hold-to-talk start wakes/restarts the dimmer.
+        noteDimActivity(WakeReason.PTT)
         binding.chip.text = getString(R.string.chip_listening)
         binding.micBtn.setBackgroundResource(R.drawable.bg_mic_active)
         try {

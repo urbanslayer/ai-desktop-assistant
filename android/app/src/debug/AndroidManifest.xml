@@ -50,5 +50,15 @@
                 <action android:name="dev.riko.companion.DEBUG_STRIP" />
             </intent-filter>
         </receiver>
+        <!-- DIM1: short in-memory dim timeout for the on-device dim check
+             (DebugDimReceiver; same DUMP lock, never persisted). -->
+        <receiver
+            android:name=".debug.DebugDimReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="dev.riko.companion.DEBUG_DIM" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
