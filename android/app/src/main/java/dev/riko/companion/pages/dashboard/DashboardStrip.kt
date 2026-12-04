@@ -430,6 +430,11 @@ object StripDebug {
     @Volatile
     var force: String? = null
 
+    /** DB2 (debug receiver only): a fake playing song for the now-playing
+     *  tile's progress bar; null = the real source. */
+    @Volatile
+    var fakeProgress: LyricClock? = null
+
     val fakeHeadlines = dev.riko.companion.hub.Headlines(
         items = (1..12).map { dev.riko.companion.hub.Headline("Example News", "Debug headline number $it for the info strip ticker") },
         configured = true,

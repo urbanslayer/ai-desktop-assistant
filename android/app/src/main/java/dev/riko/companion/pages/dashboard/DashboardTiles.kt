@@ -115,6 +115,17 @@ internal class NowPlayingTile(
     private val transport = mutableListOf<View>()
 
     /**
+     * Transport button side for a row [avail] px wide holding [n] buttons:
+     * 56 dp, shrinking to no less than 48 dp (shared by the controls row and
+     * the DB2 height budget of the art row).
+     */
+    private fun buttonSide(avail: Int, n: Int = transport.size + (if (outputButton != null) 1 else 0)): Int {
+        val k = n.coerceAtLeast(1)
+        val gap = root.context.dp(4)
+        return ((avail - gap * k) / k).coerceIn(root.context.dp(48), root.context.dp(56))
+    }
+
+    /**
      * Transport row (+ the MA3 output button at its far end). Buttons are
      * 56 dp, shrinking to no less than 48 dp when a narrow (phone) tile
      * can't fit four — never clipped.
@@ -124,9 +135,7 @@ internal class NowPlayingTile(
             val avail = MeasureSpec.getSize(widthMeasureSpec)
             if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED && avail > 0) {
                 val buttons = (0 until childCount).map { getChildAt(it) }.filter { it is AppCompatImageButton }
-                val n = buttons.size.coerceAtLeast(1)
-                val gap = context.dp(4)
-                val side = ((avail - gap * n) / n).coerceIn(context.dp(48), context.dp(56))
+                val side = buttonSide(avail, buttons.size)
                 for (b in buttons) {
                     val lp = b.layoutParams as LayoutParams
                     if (lp.width != side) {
@@ -139,6 +148,34 @@ internal class NowPlayingTile(
         }
     }.apply { orientation = LinearLayout.HORIZONTAL }
 
+    // DB2 progress fields: declared BEFORE `init` (Kotlin runs initializers
+    // in declaration order; init adds the bar to the body).
+    /** DB2: thin song progress bar under the controls (tests read it). */
+    internal val progressBar = SongProgressBar(context)
+
+    /** DB2: the position anchor the bar follows (null = hidden). */
+    internal var progressClock: LyricClock? = null
+        private set
+
+    /** DB2: page visible + attached — the 1 s tick may run. */
+    private var progressRunning = false
+
+    /** DB2: bar refreshes done by the tick (tests: proves it runs/stops). */
+    internal var progressTicks = 0
+        private set
+
+    private val progressHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val progressTick = Runnable {
+        progressTicks++
+        drawProgress()
+    }
+
+    /**
+     * DB2: follow [clock] (position + duration, extrapolated while it
+     * plays); null or an unknown duration hides the bar. Cheap by design:
+     * at most one pending postDelayed (1 s) while visible and playing, and
+     * the bar only invalidates when its filled pixel width changes.
+     */
     var lastArtUrl: String = ""
 
     /** The bitmap the art view shows now (null = placeholder). */
@@ -159,7 +196,18 @@ internal class NowPlayingTile(
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val avail = MeasureSpec.getSize(widthMeasureSpec)
                 if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED && avail > 0) {
-                    val side = minOf(artMax, (avail * 0.4f).toInt())
+                    var side = minOf(artMax, (avail * 0.4f).toInt())
+                    // DB2: the art also gives way in HEIGHT, so the transport
+                    // row and the progress bar below it always fit a short
+                    // tile (the Show's real 960x480 screen) instead of being
+                    // clipped at the tile's bottom edge. The body hands this
+                    // row everything left under the tile title (AT_MOST).
+                    val hAvail = MeasureSpec.getSize(heightMeasureSpec)
+                    if (MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED && hAvail > 0) {
+                        val reserve = buttonSide(avail) + context.dp(2) +
+                            SongProgressBar.heightPx(context) + context.dp(BAR_GAP_DP)
+                        side = minOf(side, (hAvail - reserve).coerceAtLeast(context.dp(24)))
+                    }
                     val gap = minOf(gapMax, avail / 20)
                     if (artLp.width != side || artLp.marginEnd != gap) {
                         artLp.width = side
@@ -215,6 +263,31 @@ internal class NowPlayingTile(
             }
         }
         body.addView(controls)
+        // DB2: the song progress bar, just below the transport row, across
+        // the tile's full inner width. Fixed height, always in the layout
+        // (hidden = draws nothing), so updating it never measures anything.
+        val barLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, SongProgressBar.heightPx(context))
+        barLp.topMargin = context.dp(BAR_GAP_DP)
+        body.addView(progressBar, barLp)
+    }
+
+    fun setProgressClock(clock: LyricClock?) {
+        progressClock = clock?.takeIf { it.durationMs > 0 }
+        drawProgress()
+    }
+
+    fun setProgressRunning(on: Boolean) {
+        if (on == progressRunning) return
+        progressRunning = on
+        drawProgress()
+    }
+
+    private fun drawProgress() {
+        progressHandler.removeCallbacks(progressTick)
+        val c = progressClock
+        val now = android.os.SystemClock.elapsedRealtime()
+        progressBar.setFraction(c?.fractionAt(now))
+        if (c != null && c.playing && progressRunning) progressHandler.postDelayed(progressTick, PROGRESS_TICK_MS)
     }
 
     fun render(now: NowPlaying) {
@@ -241,18 +314,86 @@ internal class NowPlayingTile(
         title.text = root.context.getString(R.string.dash_nothing_playing)
         artist.text = idleDevice
         setArt(null)
+        setProgressClock(null)
         for (b in transport) b.isEnabled = false
     }
 
     fun renderMessage(text: String) {
         title.text = text
         artist.text = ""
+        setProgressClock(null)
         for (b in transport) b.isEnabled = false
     }
 
     fun setArt(bitmap: Bitmap?) {
         shownBitmap = bitmap
         if (bitmap != null) art.setImageBitmap(bitmap) else art.setImageResource(R.drawable.ic_tile_music)
+    }
+}
+
+/** DB2: gap between the transport row and the progress bar. */
+internal const val BAR_GAP_DP = 4
+
+/** DB2: the now-playing bar's refresh period (at most once a second). */
+internal const val PROGRESS_TICK_MS = 1_000L
+
+/**
+ * DB2: a thin song progress bar — accent fill on a muted track, FIXED
+ * height ([HEIGHT_DP]) and the width its parent gives it. [setFraction]
+ * null hides it (draws nothing; the slot stays, so nothing relayouts) and
+ * only invalidates when the filled pixel width actually changes — never a
+ * requestLayout, never an accessibility event.
+ */
+internal class SongProgressBar(context: Context) : View(context) {
+    private val trackPaint = android.graphics.Paint().apply { color = TRACK }
+    private val fillPaint = android.graphics.Paint().apply { color = ACCENT }
+
+    /** 0..1, or -1 = hidden. */
+    var fraction: Float = -1f
+        private set
+
+    /** Invalidations caused by [setFraction] (tests). */
+    var redraws = 0
+        private set
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    fun setFraction(f: Float?) {
+        val v = f?.coerceIn(0f, 1f) ?: -1f
+        val w = width.coerceAtLeast(1)
+        val oldPx = if (fraction < 0) -1 else (fraction * w).toInt()
+        val newPx = if (v < 0) -1 else (v * w).toInt()
+        fraction = v
+        if (oldPx != newPx) {
+            redraws++
+            invalidate()
+        }
+    }
+
+    val shown: Boolean get() = fraction >= 0f
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension(
+            getDefaultSize(suggestedMinimumWidth, widthMeasureSpec),
+            heightPx(context),
+        )
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        if (fraction < 0) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val r = h / 2f
+        canvas.drawRoundRect(0f, 0f, w, h, r, r, trackPaint)
+        if (fraction > 0f) canvas.drawRoundRect(0f, 0f, (w * fraction).coerceAtLeast(h), h, r, r, fillPaint)
+    }
+
+    companion object {
+        const val HEIGHT_DP = 3
+        private val TRACK = Color.parseColor("#33FFFFFF")
+        fun heightPx(context: Context): Int = context.dp(HEIGHT_DP).coerceAtLeast(2)
     }
 }
 

@@ -79,7 +79,8 @@ class DashboardStripTest {
         }
 
         override fun localMedia(): LocalMedia? = null
-        override fun spotifyNow(): SpotifyNow? = null
+        var spotify: SpotifyNow? = null
+        override fun spotifyNow(): SpotifyNow? = spotify
         override fun inAppMedia(): InAppMedia? = inApp
         override fun inAppArt(): android.graphics.Bitmap? = null
         override fun watchInApp(listener: () -> Unit): () -> Unit {
@@ -393,6 +394,220 @@ class DashboardStripTest {
         assertEquals("two", s.lyricNow.text.toString())
     }
 
+    // ── DB2: owner bug — the last lyric stayed after the queue ended ──
+
+    private fun showPlayers(state: String, title: String = "BONVOYAGE", pos: Double? = null, dur: Double? = null) = MaPlayers(
+        listOf(MaPlayer("media_player.riko_show", "Riko Show", state, title = title, positionS = pos, durationS = dur)),
+        active = "media_player.riko_show",
+    )
+
+    @Test
+    fun `the queue ending leaves the held lyric for the headlines ticker`() {
+        val f = Fake().apply {
+            inApp = InAppMedia("BONVOYAGE", "Artist", "", playing = true)
+            clock = LyricClock(0, SystemClock.elapsedRealtime(), true, durationMs = 214_000)
+            lyrics = Lyrics(true, false, lines)
+            headlines = Headlines(listOf(Headline("Example News", "First story")), true, 900)
+            ma = showPlayers("playing")
+        }
+        val p = build(FakeHost(), f)
+        advance(300)
+        val s = strip(p)
+        assertEquals(StripMode.LYRICS, s.mode)
+        // The live shape when the playlist finished: the in-app player got
+        // `stopped` with its metadata kept (exactly like an MA pause), and
+        // the hub reports the Show's own MA player idle at 0.0 / 214.
+        f.ma = showPlayers("idle", pos = 0.0, dur = 214.0)
+        f.changeInApp(f.inApp!!.copy(playing = false), LyricClock(2_100, SystemClock.elapsedRealtime(), false, 214_000))
+        advance(400)
+        assertEquals("an ended queue must not hold the lyric", StripMode.HEADLINES, s.mode)
+        assertEquals(View.GONE, s.lyricsBox.visibility)
+        assertEquals(View.VISIBLE, s.ticker.visibility)
+        // the marquee (re)starts after leaving lyrics mode
+        assertTrue("ticker laid out", s.ticker.width > 0)
+        assertNotNull("marquee must run after lyrics", s.marquee)
+        // playing again (a new queue) brings lyrics back at once
+        f.ma = showPlayers("playing")
+        f.changeInApp(f.inApp!!.copy(playing = true), LyricClock(0, SystemClock.elapsedRealtime(), true, 214_000))
+        advance(300)
+        assertEquals(StripMode.LYRICS, s.mode)
+        assertNull(s.marquee)
+    }
+
+    @Test
+    fun `a disconnected in-app player drops the lyric for headlines`() {
+        val f = Fake().apply {
+            inApp = InAppMedia("BONVOYAGE", "Artist", "", playing = true)
+            clock = LyricClock(0, SystemClock.elapsedRealtime(), true)
+            lyrics = Lyrics(true, false, lines)
+            headlines = Headlines(listOf(Headline("Example News", "First story")), true, 900)
+        }
+        val p = build(FakeHost(), f)
+        advance(300)
+        assertEquals(StripMode.LYRICS, strip(p).mode)
+        f.changeInApp(null, null) // connection gone (inAppMedia null while disconnected)
+        advance(300)
+        assertEquals(StripMode.HEADLINES, strip(p).mode)
+    }
+
+    @Test
+    fun `a pause holds the lyric line for five minutes then shows headlines`() {
+        val f = Fake().apply {
+            inApp = InAppMedia("FUBUKI", "Artist", "", playing = true)
+            clock = LyricClock(0, SystemClock.elapsedRealtime(), true)
+            lyrics = Lyrics(true, false, lines)
+            headlines = Headlines(listOf(Headline("Example News", "First story")), true, 900)
+            ma = showPlayers("paused", title = "FUBUKI")
+        }
+        // A slow poll: only the 1 s render tick runs in the window.
+        val p = build(FakeHost(), f, pollMs = 60_000L)
+        advance(300)
+        val s = strip(p)
+        assertEquals(StripMode.LYRICS, s.mode)
+        // paused (no pause stamp from the source → the page stamps it)
+        f.changeInApp(f.inApp!!.copy(playing = false), LyricClock(1_100, SystemClock.elapsedRealtime(), false))
+        advance(200)
+        assertEquals(StripMode.LYRICS, s.mode)
+        assertEquals("one", s.lyricNow.text.toString())
+        shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.MINUTES)
+        advance(300)
+        assertEquals("held at 4 min", StripMode.LYRICS, s.mode)
+        shadowOf(Looper.getMainLooper()).idleFor(65, TimeUnit.SECONDS)
+        advance(1_300)
+        assertEquals("released after 5 min", StripMode.HEADLINES, s.mode)
+        assertNotNull(s.marquee)
+    }
+
+    @Test
+    fun `a pause stamped by the source over five minutes ago shows headlines at once`() {
+        shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MINUTES) // a clock well past 0
+        val now = SystemClock.elapsedRealtime()
+        val f = Fake().apply {
+            inApp = InAppMedia("FUBUKI", "Artist", "", playing = false)
+            clock = LyricClock(1_100, now, false, idleSinceMs = now - LYRIC_PAUSE_HOLD_MS - 1_000)
+            lyrics = Lyrics(true, false, lines)
+            headlines = Headlines(listOf(Headline("Example News", "First story")), true, 900)
+        }
+        val p = build(FakeHost(), f)
+        advance(300)
+        assertEquals(StripMode.HEADLINES, strip(p).mode)
+        f.changeInApp(f.inApp, LyricClock(1_100, now, false, idleSinceMs = SystemClock.elapsedRealtime() - 60_000))
+        advance(200)
+        assertEquals(StripMode.LYRICS, strip(p).mode)
+    }
+
+    @Test
+    fun `feeds configured later show the ticker within a minute and drop the hint`() {
+        val f = Fake().apply { headlines = Headlines(emptyList(), configured = false, refreshS = 900) }
+        val p = build(FakeHost(), f)
+        advance(300)
+        val s = strip(p)
+        assertEquals(StripMode.EMPTY, s.mode)
+        assertEquals("No timers · add news feeds on the hub page", s.empty.text.toString())
+        assertEquals(1, f.calls.count { it == "headlines" })
+        // the owner adds a feed on the hub page
+        f.headlines = Headlines(listOf(Headline("Example News", "First story")), true, 900)
+        advance(300)
+        assertEquals("not re-asked within the minute", 1, f.calls.count { it == "headlines" })
+        shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
+        advance(500)
+        assertEquals(2, f.calls.count { it == "headlines" })
+        assertEquals(StripMode.HEADLINES, s.mode)
+        assertEquals("No timers", s.empty.text.toString())
+        assertNotNull(s.marquee)
+        // configured with items: back to the hub's refresh_s (no 60 s retry)
+        shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
+        advance(300)
+        assertEquals(2, f.calls.count { it == "headlines" })
+    }
+
+    // ── DB2: the now-playing tile's song progress bar ───────
+
+    @Test
+    fun `the progress bar follows the in-app anchor holds on pause and resets on track change`() {
+        val f = Fake().apply {
+            inApp = InAppMedia("BONVOYAGE", "Artist", "", playing = true)
+            clock = LyricClock(50_000, SystemClock.elapsedRealtime(), true, durationMs = 200_000)
+            ma = showPlayers("playing")
+        }
+        val host = FakeHost()
+        val p = build(host, f, pollMs = 60_000L)
+        advance(300)
+        val tile = p.nowTile!!
+        val bar = tile.progressBar
+        assertTrue("bar shown while playing", bar.shown)
+        assertTrue("~0.25: ${bar.fraction}", bar.fraction in 0.249f..0.26f)
+        // extrapolated while playing; at most one redraw a second
+        val r0 = bar.redraws
+        val f0 = bar.fraction
+        idle(3_000)
+        assertTrue("advanced: ${bar.fraction}", bar.fraction > f0 + 0.01f)
+        assertTrue("≤ 1 redraw/s: ${bar.redraws - r0}", bar.redraws - r0 <= 4)
+        // paused: held, nothing ticks
+        f.changeInApp(f.inApp!!.copy(playing = false), LyricClock(60_000, SystemClock.elapsedRealtime(), false, 200_000))
+        advance(100)
+        assertEquals(0.3f, bar.fraction, 0.002f)
+        val r1 = bar.redraws
+        val t1 = tile.progressTicks
+        idle(3_000)
+        assertEquals(0.3f, bar.fraction, 0.002f)
+        assertEquals(r1, bar.redraws)
+        assertEquals("no tick while paused", t1, tile.progressTicks)
+        // track change: the new anchor starts at 0
+        f.changeInApp(InAppMedia("NEXT", "Artist", "", playing = true), LyricClock(0, SystemClock.elapsedRealtime(), true, 180_000))
+        advance(100)
+        assertTrue("reset: ${bar.fraction}", bar.fraction in 0f..0.01f)
+        // hidden page: no tick runs
+        host.visible = false
+        advance(700)
+        val t2 = tile.progressTicks
+        idle(3_000)
+        assertEquals("no tick while hidden", t2, tile.progressTicks)
+        host.visible = true
+        advance(300)
+        // queue ended (own MA player idle, in-app stopped with metadata kept)
+        f.ma = showPlayers("idle", pos = 0.0, dur = 214.0)
+        f.changeInApp(f.inApp!!.copy(playing = false), LyricClock(2_000, SystemClock.elapsedRealtime(), false, 180_000))
+        shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
+        advance(1_300)
+        assertTrue("hidden once the queue ended", !bar.shown)
+    }
+
+    @Test
+    fun `the progress bar uses a remote MA player's position and hides without a duration`() {
+        val wall = System.currentTimeMillis()
+        val f = Fake().apply {
+            ma = MaPlayers(
+                listOf(
+                    MaPlayer(
+                        "media_player.tv", "TV", "paused", title = "Lion", artist = "May'n",
+                        positionS = 70.0, positionUpdatedAtMs = wall - 500, durationS = 280.0,
+                    ),
+                ),
+                active = "media_player.tv",
+            )
+        }
+        val p = build(FakeHost(), f)
+        advance(300)
+        val bar = p.nowTile!!.progressBar
+        assertEquals(0.25f, bar.fraction, 0.002f)
+        // duration unknown → hidden
+        f.ma = f.ma!!.copy(players = listOf(f.ma!!.players[0].copy(durationS = null)))
+        advance(300)
+        assertTrue(!bar.shown)
+    }
+
+    @Test
+    fun `the progress bar is hidden for hub Spotify and when nothing plays`() {
+        val f = Fake().apply { spotify = SpotifyNow(true, "Song", "Artist", "", "Phone") }
+        val p = build(FakeHost(), f)
+        advance(300)
+        assertTrue("hub Spotify has no position", !p.nowTile!!.progressBar.shown)
+        f.spotify = SpotifyNow(false, "", "", "", "")
+        advance(300)
+        assertTrue(!p.nowTile!!.progressBar.shown)
+    }
+
     // ── cost: no relayout from an animating / swapping strip ──
 
     @Test
@@ -434,6 +649,21 @@ class DashboardStripTest {
         idle(3_000)
         assertTrue("lyrics must swap: ${s.lyricSwaps - swaps0}", s.lyricSwaps - swaps0 >= 10)
         assertTrue("lyric swaps re-laid the page $layouts times", layouts <= 1)
+
+        // DB2: the now-playing progress bar moving (in-app playing with a
+        // duration) never relayouts either: fixed height, invalidate only.
+        f.clock = LyricClock(0, SystemClock.elapsedRealtime(), true, durationMs = 20_000)
+        f.progressListeners.toList().forEach { it() }
+        idle(50)
+        val bar = p.nowTile!!.progressBar
+        assertTrue(bar.shown)
+        val tileH = p.nowTile!!.root.height
+        val r0 = bar.redraws
+        layouts = 0
+        idle(5_000)
+        assertTrue("bar must move: ${bar.redraws - r0}", bar.redraws - r0 >= 3)
+        assertTrue("progress bar re-laid the page $layouts times", layouts <= 1)
+        assertEquals("tile keeps its measured size", tileH, p.nowTile!!.root.height)
 
         // the counter is live: a real requestLayout IS counted
         layouts = 0

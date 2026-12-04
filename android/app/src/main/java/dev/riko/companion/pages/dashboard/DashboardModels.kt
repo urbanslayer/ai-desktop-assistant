@@ -205,9 +205,23 @@ fun tickerText(items: List<dev.riko.companion.hub.Headline>, maxChars: Int = 300
  * Playback position anchor for the lyrics clock: [posMs] at [atElapsedMs]
  * (elapsedRealtime), extrapolated while [playing].
  */
-data class LyricClock(val posMs: Long, val atElapsedMs: Long, val playing: Boolean) {
-    fun positionAt(elapsedMs: Long): Long =
-        if (playing) posMs + (elapsedMs - atElapsedMs).coerceAtLeast(0L) else posMs
+data class LyricClock(
+    val posMs: Long,
+    val atElapsedMs: Long,
+    val playing: Boolean,
+    /** DB2: track length (0 = unknown → no progress bar). */
+    val durationMs: Long = 0L,
+    /** DB2: elapsedRealtime when the source stopped playing (-1 = unknown / playing). */
+    val idleSinceMs: Long = -1L,
+) {
+    fun positionAt(elapsedMs: Long): Long {
+        val p = if (playing) posMs + (elapsedMs - atElapsedMs).coerceAtLeast(0L) else posMs
+        return if (durationMs > 0) p.coerceIn(0L, durationMs) else p.coerceAtLeast(0L)
+    }
+
+    /** DB2: progress-bar fill 0..1, or null when the duration is unknown. */
+    fun fractionAt(elapsedMs: Long): Float? =
+        if (durationMs <= 0) null else (positionAt(elapsedMs).toFloat() / durationMs).coerceIn(0f, 1f)
 }
 
 /**
@@ -218,8 +232,68 @@ fun maLyricClock(p: dev.riko.companion.hub.MaPlayer, wallNowMs: Long, elapsedNow
     val pos = p.positionS ?: return null
     val base = (pos * 1000).toLong()
     val since = if (p.positionUpdatedAtMs > 0 && p.playing) (wallNowMs - p.positionUpdatedAtMs).coerceAtLeast(0L) else 0L
-    return LyricClock(base + since, elapsedNowMs, p.playing)
+    val durationMs = ((p.durationS ?: 0.0) * 1000).toLong().coerceAtLeast(0L)
+    // DB2: HA stamps media_position_updated_at when the player pauses, so a
+    // paused player's stamp is (about) when it stopped playing.
+    val idleSince = if (!p.playing && p.positionUpdatedAtMs > 0) {
+        elapsedNowMs - (wallNowMs - p.positionUpdatedAtMs).coerceAtLeast(0L)
+    } else {
+        -1L
+    }
+    return LyricClock(base + since, elapsedNowMs, p.playing, durationMs, idleSince)
 }
+
+/**
+ * DB2 (docs/DASHBOARD.md): how long a paused source keeps its lyric line
+ * on the strip before the lane falls back to headlines.
+ */
+const val LYRIC_PAUSE_HOLD_MS = 5 * 60_000L
+
+/**
+ * DB2: may the strip show lyrics for this source? Only while it PLAYS; a
+ * pause holds the line for up to [holdMs] after it stopped ([idleSinceMs],
+ * elapsedRealtime; -1 = unknown = hold), and never once the source has
+ * [ended] (queue finished / player idle, transferred away, disconnected).
+ */
+fun lyricsAllowed(
+    playing: Boolean,
+    ended: Boolean,
+    idleSinceMs: Long,
+    nowMs: Long,
+    holdMs: Long = LYRIC_PAUSE_HOLD_MS,
+): Boolean = when {
+    playing -> true
+    ended -> false
+    idleSinceMs < 0 -> true
+    else -> nowMs - idleSinceMs < holdMs
+}
+
+/**
+ * DB2: the in-app (Sendspin) player has ENDED when the hub's MA players
+ * answer reports this Show's own player (matched by name) idle/off/standby:
+ * Music Assistant keeps the last track's metadata after a queue ends, and
+ * its Sendspin pause is the same `stopped` state, so the in-app snapshot
+ * alone can't tell "paused" from "finished". Unknown (no answer, player not
+ * listed, unavailable) = not ended.
+ */
+fun ownMaPlayerEnded(players: dev.riko.companion.hub.MaPlayers?, ownName: String): Boolean {
+    val p = players?.players?.firstOrNull { samePlayerName(it.name, ownName) } ?: return false
+    return p.state == "idle" || p.state == "off" || p.state == "standby"
+}
+
+/**
+ * DB2: when the strip may ask for headlines again. While the last answer
+ * was unconfigured / empty / missing, a short retry (so feeds added on the
+ * hub show within ~a minute); else the hub's own refresh_s (floor 60 s).
+ */
+fun headlinesIntervalMs(last: dev.riko.companion.hub.Headlines?): Long =
+    if (last == null || !last.configured || last.items.isEmpty()) {
+        HEADLINES_RETRY_MS
+    } else {
+        last.refreshS.coerceAtLeast(60) * 1000L
+    }
+
+const val HEADLINES_RETRY_MS = 60_000L
 
 // ── now playing ─────────────────────────────────────────────
 

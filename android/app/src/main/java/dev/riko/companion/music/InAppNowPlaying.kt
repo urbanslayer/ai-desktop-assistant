@@ -91,6 +91,16 @@ class InAppNowPlaying(private val now: () -> Long = { SystemClock.elapsedRealtim
     fun clockMs(): Long = now()
 
     /**
+     * DB2: when (on [now]'s clock) the player last stopped PLAYING (pause,
+     * stop, queue end, disconnect); -1 while playing or before it ever
+     * played. The strip holds a paused lyric line only for a while after
+     * this. Written by [update] on the main thread.
+     */
+    @Volatile
+    var idleSinceMs: Long = -1L
+        private set
+
+    /**
      * When the current [Snapshot.art] arrived; [Long.MIN_VALUE] after an
      * artwork-cleared message, so the kept bitmap never survives the next
      * track change. Main thread only, like every writer.
@@ -180,6 +190,12 @@ class InAppNowPlaying(private val now: () -> Long = { SystemClock.elapsedRealtim
     private fun update(next: Snapshot) {
         // Bitmap equality is identity, so a new decode is always a change.
         if (next == snapshot) return
+        val prev = snapshot
+        if (next.playing) {
+            idleSinceMs = -1L
+        } else if (prev.playing) {
+            idleSinceMs = now()
+        }
         snapshot = next
         for (l in listeners) l()
     }

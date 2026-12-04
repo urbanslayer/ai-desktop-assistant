@@ -238,7 +238,7 @@ class HubDashboardFetcher(
         val s = inApp.snapshot
         if (!s.connected) return null
         val now = inApp.clockMs()
-        return LyricClock(p.positionAt(now, s.playing), now, s.playing)
+        return LyricClock(p.positionAt(now, s.playing), now, s.playing, p.durationMs, if (s.playing) -1L else inApp.idleSinceMs)
     }
 
     override fun watchInAppProgress(listener: () -> Unit): () -> Unit {
