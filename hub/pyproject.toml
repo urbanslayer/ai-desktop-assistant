@@ -20,6 +20,12 @@ dependencies = [
     # MCP client (docs/ROUNDS.md R2-M). The hub imports it lazily, so local
     # mode without it still boots — MCP just reports "unavailable".
     "mcp",
+    # web chat document attachments (docs/WEBCHAT.md WC4, hub/doc_extract.py):
+    # xlsx/xlsm via openpyxl, legacy xls via xlrd, PDF text layer via pypdf.
+    # doc/ppt go through antiword/catdoc (apt, hub/Dockerfile).
+    "openpyxl",
+    "xlrd",
+    "pypdf",
 ]
 
 [tool.uv]
