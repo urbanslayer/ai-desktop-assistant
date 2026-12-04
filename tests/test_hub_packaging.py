@@ -344,3 +344,27 @@ def test_compose_publishes_the_web_chat_port():
     # the listener module + the (WC2) page folder ride the COPY . ./ layer
     assert "chat_listener" in _modules_server_needs()
     assert not _excluded_by_dockerignore("webchat")
+
+
+def test_image_ships_the_document_converters_and_libs():
+    """docs/WEBCHAT.md WC4: legacy .doc/.ppt go through antiword / catdoc
+    (catppt) from apt; xlsx/xls/pdf through openpyxl / xlrd / pypdf, which
+    the image's `uv sync --frozen` only installs when hub/uv.lock has them."""
+    apt = [l for l in DOCKERFILE.replace("\\\n", " ").splitlines()
+           if "apt-get install" in l]
+    assert apt, "Dockerfile must apt-get install the system packages"
+    words = set(" ".join(apt).split())
+    assert {"antiword", "catdoc"} <= words, apt
+    assert "doc_extract" in _modules_server_needs()
+    assert not _excluded_by_dockerignore("doc_extract.py")
+    deps = " ".join(__import__("tomllib").loads(
+        (HUB / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"])
+    lock = (HUB / "uv.lock").read_text(encoding="utf-8")
+    for pkg in ("openpyxl", "xlrd", "pypdf"):
+        assert re.search(rf"(^|\s|\"){pkg}\b", deps), f"hub/pyproject misses {pkg}"
+        assert f'name = "{pkg}"' in lock, f"hub/uv.lock misses {pkg}"
+    # the root venv runs the test suite and hub local mode: same libs there
+    root_deps = " ".join(__import__("tomllib").loads(
+        (ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"])
+    for pkg in ("openpyxl", "xlrd", "pypdf"):
+        assert pkg in root_deps
