@@ -213,6 +213,7 @@ def test_chat_stores_both_messages(client, fake_llm):
                    "timers_set": [],     # timers round: timers this turn created
                    "message_ids": [1, 2], "state_version": st0["version"] + 1,
                    "audio_url": None,  # no TTS configured on this hub
+                   "audio_stream_url": None,  # docs/VOICE_STREAM.md VS1
                    # docs/WEBCHAT.md: no conversation_id -> the Main chat
                    "conversation_id": "main-riko"}
 
