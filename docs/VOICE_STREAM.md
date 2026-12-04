@@ -1,6 +1,6 @@
 # Voice streaming: she starts talking while Breeze is still generating
 
-Status: VS1 (hub stream route) and VS2 (desktop streamed playback) — contract written, in progress.
+Status: VS1 (hub stream route) and VS2 (desktop streamed playback) — merged, full suite green (3,715 passed), hub deployed to eve and live-verified (2026-12-04). Live check: 125-char / 8.80 s clip streamed in 14 chunks (2.87 s total; headers/first bytes in 6 ms, instant 6 ms cache hit on `/audio` with `pcm_equal=True`, ASR transcription exact). Cross-system probe: 0.203 s vs 5.834 s time-to-first-audio for ~230 chars.
 
 ## Why (measured baseline)
 
