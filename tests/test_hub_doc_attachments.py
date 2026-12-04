@@ -1,8 +1,10 @@
 """Round WC4 (docs/WEBCHAT.md "WC4: document attachments"): hub/doc_extract.py
 per format on fixtures BUILT HERE (zipfile + XML strings, openpyxl writer,
-hand-made PDF bytes) plus one committed tiny .xls (tests/fixtures/docs/,
-made once with xlwt — xlrd cannot write); the safety refusals; the antiword
-path with a fake runner; and the upload -> turn -> download routes through
+hand-made PDF bytes) plus committed tiny OLE files (tests/fixtures/docs/:
+tiny.xls made once with xlwt — xlrd cannot write; deck.ppt and note.doc
+saved by LibreOffice); the native .ppt record reader (also on hand-built
+[MS-PPT] streams); the safety refusals; the antiword path with a fake
+runner; and the upload -> turn -> download routes through
 the real app with the probe's fake LLM.
 """
 from __future__ import annotations
@@ -484,8 +486,8 @@ def test_converters_missing_415_and_failures_422(monkeypatch):
     _bins(monkeypatch, set())
     e = _err(FAKE_DOC, "doc")
     assert e.status == 415 and "needs antiword on the hub" in e.detail
-    e = _err(FAKE_PPT, "ppt")
-    assert e.status == 415 and "catppt" in e.detail
+    e = _err(blank_deck(), "ppt")      # native reader found nothing, no catppt
+    assert e.status == 422 and "no text in the slides" in e.detail
     _bins(monkeypatch, {"catdoc"})                     # fallback alone is enough
     monkeypatch.setattr(D, "_run", FakeRunner({"catdoc": (0, b"only catdoc", b"")}))
     assert D.extract(FAKE_DOC, "doc") == "only catdoc"
@@ -499,13 +501,202 @@ def test_converters_missing_415_and_failures_422(monkeypatch):
     assert e.status == 422 and "boom" in e.detail
 
 
-def test_catppt_argv(monkeypatch):
+def test_catppt_is_only_the_fallback_when_native_finds_no_text(monkeypatch):
     _bins(monkeypatch, {"catppt"})
     fake = FakeRunner({"catppt": (0, b"Slide words", b"")})
     monkeypatch.setattr(D, "_run", fake)
-    assert D.extract(FAKE_PPT, "ppt") == "Slide words"
+    # a real deck: the native reader answers, catppt is never run
+    assert "Holiday plan" in D.extract((FIX / "deck.ppt").read_bytes(), "ppt")
+    assert fake.calls == []
+    # the same deck with its text blanked: catppt gets the file
+    data = blank_deck()
+    assert D.extract(data, "ppt") == "Slide words"
     assert fake.calls[0]["argv"][:-1] == ["/usr/bin/catppt", "-d", "utf-8"]
     assert fake.calls[0]["argv"][-1].endswith("/input.ppt")
+    assert fake.calls[0]["data"] == data
+    # catppt printing nothing (catdoc 0.95 on real decks) -> 422 naming both
+    monkeypatch.setattr(D, "_run", FakeRunner({"catppt": (0, b"", b"")}))
+    e = _err(data, "ppt")
+    assert e.status == 422
+    assert "no text in the slides" in e.detail and "catppt: no text" in e.detail
+
+
+# ── native .ppt reader ([MS-PPT] records) ──────────────────────────────────
+
+def blank_deck() -> bytes:
+    """deck.ppt with its two slide strings overwritten by spaces (same
+    length, so the OLE container and every record length stay valid)."""
+    data = (FIX / "deck.ppt").read_bytes()
+    for s in ("Holiday plan", "Train to York at 9am"):
+        raw = s.encode("utf-16-le")
+        assert data.count(raw) == 1
+        data = data.replace(raw, " ".encode("utf-16-le") * len(s))
+    return data
+
+
+def rec(rtype: int, body: bytes = b"", inst: int = 0, ver: int = 0) -> bytes:
+    return ((inst << 4) | ver).to_bytes(2, "little") + rtype.to_bytes(2, "little") \
+        + len(body).to_bytes(4, "little") + body
+
+
+def cont(rtype: int, *children: bytes, inst: int = 0) -> bytes:
+    return rec(rtype, b"".join(children), inst=inst, ver=0xF)
+
+
+def chars(ttype: int, s: str) -> bytes:
+    return rec(0x0F9F, ttype.to_bytes(4, "little")) + rec(0x0FA0, s.encode("utf-16-le"))
+
+
+def tbytes(ttype: int, s: str) -> bytes:
+    return rec(0x0F9F, ttype.to_bytes(4, "little")) + rec(0x0FA8, s.encode("latin-1"))
+
+
+def u32s(*v: int) -> bytes:
+    return b"".join(int(x).to_bytes(4, "little") for x in v)
+
+
+def persist(ref: int, slide_id: int) -> bytes:
+    return rec(0x03F3, u32s(ref, 0, 0, slide_id, 0))
+
+
+def slide(notes_id: int, *shapes: bytes) -> bytes:
+    atom = rec(0x03EF, u32s(0, 0, 0, 0x80000000, notes_id) + b"\x00" * 4)
+    return cont(0x03EE, atom, cont(0x040C, cont(0xF002, cont(0xF004, *shapes))))
+
+
+def powerpoint_stream():
+    """A PowerPoint-style stream: outline text in SlideListWithText, a
+    shape text on the slide, notes, a master full of boilerplate, a stale
+    fast-save copy of slide 1, and SLWT order != stream order."""
+    master = cont(0x03F8, chars(0, "Click to edit Master title style"),
+                  chars(1, "Click to edit Master text styles\rSecond level"))
+    stale = slide(0, chars(4, "OLD DRAFT TEXT"))
+    s1 = slide(0x100, chars(4, "Footer note"), chars(0, "Quarterly plan"), chars(4, "*"))
+    s2 = slide(0, chars(1, "Café lunch\x0bat noon"))
+    notes = cont(0x03F0, chars(2, "Speaker says hi\rSpeaker says hi"))
+    doc = cont(0x03E8,
+               cont(0x0FF0, persist(9, 0x80000000), chars(0, "Click to edit Master title style"),
+                    inst=1),
+               cont(0x0FF0, persist(2, 256), chars(0, "Quarterly plan"),
+                    tbytes(1, "Ship it\rReview"), persist(3, 257), chars(0, "Second slide"),
+                    inst=0),
+               cont(0x0FF0, persist(5, 0x100), inst=2))
+    parts = [("doc", doc), ("master", master), ("s2", s2), ("stale", stale),
+             ("s1", s1), ("notes", notes)]
+    stream, offs = b"", {}
+    for name, body in parts:
+        offs[name] = len(stream)
+        stream += body
+    pdir_off = len(stream)
+    ids = [(1, "doc"), (2, "s1"), (3, "s2"), (4, "stale"), (5, "notes"), (9, "master")]
+    pdir = rec(0x1772, u32s((5 << 20) | 1, *(offs[n] for _i, n in ids[:5]),
+                            (1 << 20) | 9, offs["master"]))
+    edit_off = pdir_off + len(pdir)
+    edit = rec(0x0FF5, u32s(0, 0x03000000 | 0, 0, pdir_off, 1, 10) + b"\x00" * 4)
+    stream += pdir + edit
+    current = rec(0x0FF6, u32s(0x14, 0xE391C05F, edit_off) + b"\x00" * 8)
+    return stream, current, offs
+
+
+def ppt(stream: bytes, current: bytes | None) -> str:
+    out = D.Out(D.Budget(5))
+    assert D.ppt_text(stream, current, out)
+    return out.text().strip()
+
+
+def test_ppt_fixture_from_libreoffice():
+    text = D.extract((FIX / "deck.ppt").read_bytes(), "ppt")
+    assert text == "## Slide 1\nHoliday plan\nTrain to York at 9am"
+
+
+def test_ppt_slides_in_presentation_order_with_notes_and_no_boilerplate():
+    stream, current, _ = powerpoint_stream()
+    assert ppt(stream, current) == (
+        "## Slide 1\nQuarterly plan\nShip it\nReview\nFooter note\n"
+        "Notes: Speaker says hi\n\n"
+        "## Slide 2\nSecond slide\nCafé lunch\nat noon")
+
+
+def test_ppt_without_persist_directory_reads_stream_order():
+    stream, _current, _ = powerpoint_stream()
+    text = ppt(stream, None)
+    assert "## Slide" not in text and "Click to edit" not in text
+    assert "Speaker says hi" not in text            # notes are not slide text
+    lines = text.splitlines()
+    assert lines == list(dict.fromkeys(lines))      # exact repeats dropped
+    assert lines.index("Quarterly plan") < lines.index("Café lunch")
+    assert "OLD DRAFT TEXT" in lines                # no directory: can't tell
+
+
+@pytest.mark.parametrize("bad", ["reclen", "edit_loop", "pdir_past", "offset_out"])
+def test_ppt_damaged_records_raise(bad):
+    stream, current, offs = powerpoint_stream()
+    s = bytearray(stream)
+    if bad == "reclen":                              # recLen past the stream
+        s[offs["s1"] + 4:offs["s1"] + 8] = (len(s) * 4).to_bytes(4, "little")
+    elif bad == "edit_loop":                         # offsetLastEdit -> itself
+        e = int.from_bytes(current[16:20], "little")
+        s[e + 16:e + 20] = e.to_bytes(4, "little")
+    elif bad == "pdir_past":                         # cPersist larger than the atom
+        p = int.from_bytes(s[int.from_bytes(current[16:20], "little") + 20:][:4], "little")
+        s[p + 8:p + 12] = ((900 << 20) | 1).to_bytes(4, "little")
+    else:                                            # persist offset outside
+        e = int.from_bytes(current[16:20], "little")
+        s[e + 20:e + 24] = (len(s) + 100).to_bytes(4, "little")
+    with pytest.raises(D._PptBroken):
+        D.ppt_text(bytes(s), current, D.Out(D.Budget(5)))
+
+
+def test_ppt_depth_and_record_caps(monkeypatch):
+    deep = chars(0, "deep")
+    for _ in range(40):
+        deep = cont(0x0FF0 if _ == 39 else 0xF003, deep)
+    with pytest.raises(A.AttachmentError) as e:
+        D.ppt_text(cont(0x03E8, deep), None, D.Out(D.Budget(5)))
+    assert e.value.status == 422 and "nested too deeply" in e.value.detail
+    stream, current, _ = powerpoint_stream()
+    monkeypatch.setattr(D, "PPT_RECORDS_MAX", 10)
+    with pytest.raises(A.AttachmentError) as e:
+        D.ppt_text(stream, current, D.Out(D.Budget(5)))
+    assert e.value.status == 413
+
+
+def test_ppt_refusals_422(monkeypatch):
+    _bins(monkeypatch, set())
+    data = (FIX / "deck.ppt").read_bytes()
+    for cut in (512, 30_000, len(data) // 2, len(data) - 1000):      # truncated file
+        e = _err(data[:cut], "ppt")
+        assert e.status == 422 and "damaged or truncated" in e.detail, cut
+    bad = bytearray(data)                            # DocumentContainer recLen overflow
+    i = bad.find(b"\x0f\x00\xe8\x03")
+    bad[i + 4:i + 8] = (0xFFFFFF00).to_bytes(4, "little")
+    e = _err(bytes(bad), "ppt")
+    assert e.status == 422 and "runs past the end" in e.detail
+    e = _err(b"just some text, not a presentation\n" * 20, "ppt")
+    assert e.status == 422 and "checked by content" in e.detail
+    e = _err((FIX / "tiny.xls").read_bytes(), "ppt")  # OLE, but no PowerPoint stream
+    assert e.status == 422 and "checked by content" in e.detail
+    e = _err(FAKE_PPT, "ppt")                         # stream name only, no OLE body
+    assert e.status == 422
+
+
+# ── note.doc fixture (LibreOffice .doc) ────────────────────────────────────
+
+def test_note_doc_through_the_fake_antiword(monkeypatch):
+    data = (FIX / "note.doc").read_bytes()
+    _bins(monkeypatch, {"antiword"})
+    fake = FakeRunner({"antiword": (0, b"Shopping plan\n\nBuy oat milk\n", b"")})
+    monkeypatch.setattr(D, "_run", fake)
+    assert D.extract(data, "doc") == "Shopping plan\n\nBuy oat milk"
+    assert fake.calls[0]["data"] == data
+
+
+@pytest.mark.skipif(not shutil.which("antiword"), reason="antiword not installed")
+def test_note_doc_through_the_real_antiword():
+    text = D.extract((FIX / "note.doc").read_bytes(), "doc")
+    assert "Shopping plan" in text
+    assert "Buy oat milk and three lemons on Saturday." in text
+    assert "Lemons" in text and "3" in text
 
 
 def test_run_uses_argv_list_never_a_shell(monkeypatch):
@@ -627,6 +818,21 @@ def test_document_upload_refusals_through_the_route(hub, monkeypatch):
     assert store.db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 0
     r = _upload(c, cid, "t.tsv", b"a\tb\n")
     assert r.status_code == 201 and r.json()["kind"] == "text" and "chars" not in r.json()
+
+
+def test_ppt_upload_route_reads_the_deck_natively(hub, monkeypatch, tmp_path):
+    app, c, llm = hub
+    _bins(monkeypatch, set())          # no catppt: the native reader alone
+    cid = c.post("/api/conversations", json={}).json()["id"]
+    data = (FIX / "deck.ppt").read_bytes()
+    r = _upload(c, cid, "deck.ppt", data)
+    assert r.status_code == 201, r.text
+    a = r.json()
+    assert a["kind"] == "document" and a["mime"] == "application/vnd.ms-powerpoint"
+    side = (tmp_path / "hubdata" / "attachments" / cid / (a["id"] + ".txt")).read_text()
+    assert "Holiday plan" in side and "Train to York at 9am" in side
+    r = _upload(c, cid, "broken.ppt", data[:30_000])
+    assert r.status_code == 422 and "truncated" in r.json()["detail"]
 
 
 def test_sweep_and_delete_remove_the_sidecar(hub, tmp_path):

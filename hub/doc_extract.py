@@ -6,7 +6,9 @@ text / Markdown for the LLM, or raises `AttachmentError` (the status is the
 HTTP code the upload route answers):
 
 - 413: limits (members, uncompressed size)
-- 415: a converter binary (antiword / catdoc / catppt) is not installed
+- 415: a converter binary (antiword / catdoc) is not installed for a .doc;
+  .ppt is read natively (olefile + the [MS-PPT] record tree), catppt is only
+  a fallback when that finds no text
 - 422: content does not match the extension (checked by zip / OLE / PDF /
   RTF magic and the container's own structure), a zip bomb, a DOCTYPE /
   ENTITY declaration, an encrypted or text-less PDF, a corrupt file, or the
@@ -1080,7 +1082,7 @@ def extract_rtf(data: bytes, out: Out) -> None:
     out.add(_tidy("\n".join(lines)))
 
 
-# ── legacy binaries: doc (antiword, fallback catdoc) / ppt (catppt) ───────
+# ── legacy binaries: doc (antiword, fallback catdoc) / ppt fallback (catppt) ─
 
 def _which(name: str) -> str | None:
     return shutil.which(name)
@@ -1102,20 +1104,25 @@ def _converters(ext: str) -> list[tuple[str, list[str]]]:
     return [("catppt", ["-d", "utf-8"])]
 
 
-def convert_legacy(data: bytes, ext: str, budget: Budget) -> str:
+def convert_legacy(data: bytes, ext: str, budget: Budget,
+                   prior: list[str] | None = None) -> str:
     """Text of a .doc/.ppt via the first installed converter that works.
     The input is written into a private (0700) temp dir that is removed
-    afterwards; only fixed argv + that path reach the binary."""
+    afterwards; only fixed argv + that path reach the binary. `prior` are
+    earlier failures (the native .ppt reader) kept for the 422 message;
+    with them, a missing converter is a 422 rather than a 415."""
     stream = "WordDocument" if ext == "doc" else "PowerPoint Document"
     if stream.encode("utf-16-le") not in data:
         raise _mismatch(ext)
     tools = [(name, args, _which(name)) for name, args in _converters(ext)]
     installed = [(n, a, b) for n, a, b in tools if b]
+    errors = list(prior or [])
     if not installed:
-        need = "antiword" if ext == "doc" else "catppt (from catdoc)"
-        raise AttachmentError(415, f"this .{ext} file needs {need} on the hub, "
+        if errors:
+            raise AttachmentError(422, f"could not read the .{ext} file "
+                                       f"({'; '.join(errors)})")
+        raise AttachmentError(415, f"this .{ext} file needs antiword on the hub, "
                                    "which is not installed")
-    errors = []
     with tempfile.TemporaryDirectory(prefix="riko-doc-") as tmp:
         os.chmod(tmp, 0o700)
         src = os.path.join(tmp, "input." + ext)
@@ -1145,7 +1152,323 @@ def convert_legacy(data: bytes, ext: str, budget: Budget) -> str:
     raise AttachmentError(422, f"could not read the .{ext} file ({'; '.join(errors)})")
 
 
+# ── native .ppt ([MS-PPT] record tree inside the OLE2 file) ───────────────
+#
+# catppt (catdoc 0.95) prints nothing for many real .ppt files, so the text
+# is read here: the 'PowerPoint Document' stream is a tree of records with an
+# 8-byte header (recVer:4 | recInstance:12 as u16, recType u16, recLen u32;
+# recVer 0xF = container). Slides are found through the persist directory
+# (Current User -> UserEditAtom chain -> PersistDirectoryAtom) and the
+# DocumentContainer's SlideListWithText (instance 0 = slides, 2 = notes), so
+# masters, layouts and stale fast-save copies are never read. A file without a
+# usable persist directory falls back to every slide container in stream order.
+
+PPT_RECORDS_MAX = 500_000          # records walked in one file
+PPT_DEPTH_MAX = 32                 # container nesting
+PPT_EDITS_MAX = 1_000              # UserEditAtom chain length
+
+_RT_DOCUMENT = 0x03E8
+_RT_SLIDE = 0x03EE
+_RT_SLIDE_ATOM = 0x03EF
+_RT_NOTES = 0x03F0
+_RT_SLIDE_PERSIST = 0x03F3
+_RT_MAIN_MASTER = 0x03F8
+_RT_TEXT_HEADER = 0x0F9F
+_RT_TEXT_CHARS = 0x0FA0
+_RT_TEXT_BYTES = 0x0FA8
+_RT_SLWT = 0x0FF0
+_RT_USER_EDIT = 0x0FF5
+_RT_CURRENT_USER = 0x0FF6
+_RT_PERSIST_DIR = 0x1772
+
+_TT_NOTES = 2                      # TextHeaderAtom.textType
+_PPT_BOILERPLATE = frozenset(s.casefold() for s in (
+    "Click to edit Master title style", "Click to edit Master subtitle style",
+    "Click to edit Master text styles", "Click to edit the outline text format",
+    "Second level", "Third level", "Fourth level", "Fifth level",
+    "Sixth Outline Level", "Seventh Outline Level", "Eighth Outline Level",
+    "Ninth Outline Level", "Click to add title", "Click to add text",
+    "Click to add subtitle", "Click to add notes", "Click to edit the notes format",
+    "<header>", "<footer>", "<date/time>", "<number>", "<#>", "*"))
+
+
+class _PptBroken(Exception):
+    """Internal: the PowerPoint record tree is damaged (a 422 reason)."""
+
+
+class _PptWalker:
+    """Bounds-checked [MS-PPT] record reader over one stream."""
+
+    def __init__(self, stream: bytes, budget: Budget):
+        self.s = stream
+        self.budget = budget
+        self.count = 0
+
+    def header(self, off: int, end: int) -> tuple[int, int, int, int]:
+        """(recVer, recInstance, recType, recLen) of the record at `off`,
+        which must lie fully inside [off, end)."""
+        if off + 8 > end:
+            raise _PptBroken("record header past the end of its container")
+        vi, rtype, rlen = int.from_bytes(self.s[off:off + 2], "little"), \
+            int.from_bytes(self.s[off + 2:off + 4], "little"), \
+            int.from_bytes(self.s[off + 4:off + 8], "little")
+        if rlen > end - off - 8:
+            raise _PptBroken(f"record length {rlen:,} runs past the end of the stream")
+        self.count += 1
+        if self.count > PPT_RECORDS_MAX:
+            raise AttachmentError(413, "the presentation has too many records "
+                                       f"(> {PPT_RECORDS_MAX:,})")
+        if self.count % 2_000 == 0:
+            self.budget.check()
+        return vi & 0xF, vi >> 4, rtype, rlen
+
+    def children(self, start: int, end: int):
+        """(ver, inst, type, body_offset, length) of each record in [start, end)."""
+        off = start
+        while off < end:
+            ver, inst, rtype, rlen = self.header(off, end)
+            yield ver, inst, rtype, off + 8, rlen
+            off += 8 + rlen
+
+    def record_at(self, off: int):
+        if not 0 <= off <= len(self.s) - 8:
+            raise _PptBroken("an offset points outside the stream")
+        ver, inst, rtype, rlen = self.header(off, len(self.s))
+        return ver, inst, rtype, off + 8, rlen
+
+    def u32(self, off: int) -> int:
+        if off + 4 > len(self.s):
+            raise _PptBroken("an atom is shorter than its fields")
+        return int.from_bytes(self.s[off:off + 4], "little")
+
+    def texts(self, start: int, end: int, depth: int = 0,
+              ttype: int | None = None, skip_notes: bool = False):
+        """(textType, text) of every TextCharsAtom / TextBytesAtom below
+        [start, end), in stream order; nested containers are walked."""
+        if depth > PPT_DEPTH_MAX:
+            raise AttachmentError(422, "the document is nested too deeply")
+        for ver, inst, rtype, body, rlen in self.children(start, end):
+            if ver == 0xF:
+                yield from self.texts(body, body + rlen, depth + 1, ttype, skip_notes)
+            elif rtype == _RT_TEXT_HEADER and rlen >= 4:
+                ttype = self.u32(body)
+            elif rtype in (_RT_TEXT_CHARS, _RT_TEXT_BYTES):
+                if skip_notes and ttype == _TT_NOTES:
+                    continue
+                raw = self.s[body:body + rlen]
+                if rtype == _RT_TEXT_CHARS:
+                    txt = raw[: rlen - rlen % 2].decode("utf-16-le", "replace")
+                else:
+                    txt = raw.decode("latin-1")
+                yield ttype, txt
+
+
+def _ppt_lines(text: str) -> list[str]:
+    """Paragraphs of one text atom ('\\r' = paragraph, '\\v' = line break),
+    control characters dropped, master boilerplate removed."""
+    text = text.replace("\x0b", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0c\x0e-\x1f\ufffe\uffff]", "", text)
+    lines = []
+    for ln in text.split("\n"):
+        ln = re.sub(r"[ \t]+", " ", ln).strip()
+        if ln and ln.casefold() not in _PPT_BOILERPLATE:
+            lines.append(ln)
+    return lines
+
+
+def _ppt_persist_map(w: _PptWalker, current_user: bytes | None) -> tuple[dict, int] | None:
+    """persistId -> stream offset, plus the DocumentContainer's persist id,
+    from the newest UserEditAtom back along its chain; None when the file
+    has no usable Current User / edit chain (the caller falls back)."""
+    if not current_user or len(current_user) < 20:
+        return None
+    if int.from_bytes(current_user[2:4], "little") != _RT_CURRENT_USER:
+        return None
+    off = int.from_bytes(current_user[16:20], "little")
+    pmap: dict[int, int] = {}
+    doc_ref = None
+    seen = set()
+    while off and len(seen) < PPT_EDITS_MAX:
+        if off in seen:
+            raise _PptBroken("the edit chain loops")
+        seen.add(off)
+        _v, _i, rtype, body, rlen = w.record_at(off)
+        if rtype != _RT_USER_EDIT or rlen < 20:
+            return None
+        if doc_ref is None:
+            doc_ref = w.u32(body + 16)
+        last, pdir = w.u32(body + 8), w.u32(body + 12)
+        _v, _i, rtype, pbody, plen = w.record_at(pdir)
+        if rtype != _RT_PERSIST_DIR:
+            return None
+        p, pend = pbody, pbody + plen
+        while p + 4 <= pend:
+            if len(pmap) % 5_000 == 4_999:
+                w.budget.check()
+            word = w.u32(p)
+            first, n = word & 0xFFFFF, word >> 20
+            p += 4
+            if p + 4 * n > pend:
+                raise _PptBroken("the persist directory runs past its record")
+            for k in range(n):
+                pmap.setdefault(first + k, w.u32(p + 4 * k))   # newest edit wins
+            p += 4 * n
+        off = last
+    if doc_ref is None or doc_ref not in pmap:
+        return None
+    return pmap, doc_ref
+
+
+def _ppt_slides(w: _PptWalker, current_user: bytes | None):
+    """[(slide texts, notes texts)] in presentation order, or None when the
+    persist structures are missing (the caller then reads stream order)."""
+    found = _ppt_persist_map(w, current_user)
+    if found is None:
+        return None
+    pmap, doc_ref = found
+    _v, _i, rtype, dbody, dlen = w.record_at(pmap[doc_ref])
+    if rtype != _RT_DOCUMENT:
+        return None
+    slides: list[dict] = []           # {"ref", "outline": [...]}
+    notes_by_id: dict[int, int] = {}  # notes slideId -> persist ref
+    for ver, inst, rtype, body, rlen in w.children(dbody, dbody + dlen):
+        if rtype != _RT_SLWT or ver != 0xF or inst not in (0, 2):
+            continue
+        cur = None
+        ttype = None
+        for _v2, _i2, rt2, b2, l2 in w.children(body, body + rlen):
+            if rt2 == _RT_SLIDE_PERSIST and l2 >= 16:
+                ref, slide_id = w.u32(b2), w.u32(b2 + 12)
+                if inst == 2:
+                    notes_by_id[slide_id] = ref
+                    cur = None
+                else:
+                    cur = {"ref": ref, "outline": []}
+                    slides.append(cur)
+            elif cur is not None and rt2 == _RT_TEXT_HEADER and l2 >= 4:
+                ttype = w.u32(b2)
+            elif cur is not None and rt2 in (_RT_TEXT_CHARS, _RT_TEXT_BYTES):
+                raw = w.s[b2:b2 + l2]
+                txt = (raw[: l2 - l2 % 2].decode("utf-16-le", "replace")
+                       if rt2 == _RT_TEXT_CHARS else raw.decode("latin-1"))
+                cur["outline"].append((ttype, txt))
+    result = []
+    for sl in slides:
+        texts = list(sl["outline"])
+        notes: list = []
+        off = pmap.get(sl["ref"])
+        if off is not None:
+            _v, _i, rtype, body, rlen = w.record_at(off)
+            if rtype == _RT_SLIDE:
+                texts += list(w.texts(body, body + rlen, skip_notes=True))
+                for _v2, _i2, rt2, b2, l2 in w.children(body, body + rlen):
+                    if rt2 == _RT_SLIDE_ATOM and l2 >= 20:
+                        nref = notes_by_id.get(w.u32(b2 + 16))
+                        noff = pmap.get(nref) if nref is not None else None
+                        if noff is not None:
+                            _v3, _i3, rt3, b3, l3 = w.record_at(noff)
+                            if rt3 == _RT_NOTES:
+                                notes = [t for tt, t in w.texts(b3, b3 + l3)
+                                         if tt in (None, _TT_NOTES)]
+                        break
+        result.append(([t for _tt, t in texts], notes))
+    return result
+
+
+def _ppt_stream_order(w: _PptWalker) -> list[str]:
+    """Fallback: text of every slide container (and the slides' outline
+    list) in stream order; masters and notes are skipped."""
+    out: list[str] = []
+
+    def walk(start, end, depth):
+        if depth > PPT_DEPTH_MAX:
+            raise AttachmentError(422, "the document is nested too deeply")
+        for ver, inst, rtype, body, rlen in w.children(start, end):
+            if rtype in (_RT_SLIDE, _RT_SLWT) and ver == 0xF and not (
+                    rtype == _RT_SLWT and inst != 0):
+                out.extend(t for _tt, t in w.texts(body, body + rlen, depth + 1,
+                                                    skip_notes=True))
+            elif ver == 0xF and rtype not in (_RT_MAIN_MASTER, _RT_NOTES):
+                walk(body, body + rlen, depth + 1)
+    walk(0, len(w.s), 0)
+    return out
+
+
+def ppt_text(stream: bytes, current_user: bytes | None, out: Out) -> bool:
+    """Write the text of a 'PowerPoint Document' stream into `out` as
+    `## Slide N` blocks (presentation order) or, without a usable persist
+    directory, one block in stream order. Exact repeats within a slide are
+    dropped. Returns False when no text was found; raises _PptBroken."""
+    w = _PptWalker(stream, out.budget)
+    slides = _ppt_slides(w, current_user)
+    if slides is not None and any(t or n for t, n in slides):
+        wrote = False
+        for n, (texts, notes) in enumerate(slides, 1):
+            lines = list(dict.fromkeys(ln for t in texts for ln in _ppt_lines(t)))
+            note_lines = list(dict.fromkeys(ln for t in notes for ln in _ppt_lines(t)))
+            out.line(f"## Slide {n}")
+            for ln in lines:
+                out.line(ln)
+            if note_lines:
+                out.line("Notes: " + " ".join(note_lines))
+            out.line()
+            wrote = wrote or bool(lines or note_lines)
+        return wrote
+    w.count = 0
+    lines = list(dict.fromkeys(ln for t in _ppt_stream_order(w) for ln in _ppt_lines(t)))
+    for ln in lines:
+        out.line(ln)
+    return bool(lines)
+
+
+def _ppt_damaged() -> AttachmentError:
+    return AttachmentError(422, "could not read the .ppt file (its OLE2 container "
+                                "is damaged or truncated)")
+
+
+def extract_ppt(data: bytes, out: Out) -> None:
+    """Native reader first; catppt only when it finds no text (or the
+    record tree is damaged and catppt happens to be installed)."""
+    try:
+        import olefile
+    except ImportError:  # pragma: no cover
+        olefile = None
+    reason = "the native reader is unavailable (olefile missing)"
+    if olefile is not None:
+        try:
+            ole = olefile.OleFileIO(io.BytesIO(data))
+        except Exception:
+            raise _ppt_damaged() from None
+        try:
+            if not ole.exists("PowerPoint Document"):
+                raise _mismatch("ppt")
+            stream = ole.openstream("PowerPoint Document").read()
+            cur = (ole.openstream("Current User").read(4096)
+                   if ole.exists("Current User") else None)
+        except AttachmentError:
+            raise
+        except Exception:
+            raise _ppt_damaged() from None
+        finally:
+            ole.close()
+        mark = len(out.parts), out.n
+        try:
+            if ppt_text(stream, cur, out):
+                return
+            reason = "no text in the slides"
+        except _PptBroken as e:
+            reason = f"damaged slide records: {e}"
+        del out.parts[mark[0]:]
+        out.n = mark[1]
+    text = convert_legacy(data, "ppt", out.budget, prior=[reason])
+    lines = [ln.rstrip() for ln in text.replace("\r", "\n").split("\n")]
+    out.add(_tidy("\n".join(lines)))
+
+
 def extract_legacy(data: bytes, out: Out, ext: str) -> None:
+    if ext == "ppt":
+        extract_ppt(data, out)
+        return
     text = convert_legacy(data, ext, out.budget)
     lines = [ln.rstrip() for ln in text.replace("\r", "\n").split("\n")]
     out.add(_tidy("\n".join(lines)))
