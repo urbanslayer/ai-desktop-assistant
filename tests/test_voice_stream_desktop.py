@@ -318,17 +318,120 @@ def test_error_after_first_byte_is_failed_even_if_the_page_says_ended(viewer_env
     assert viewer.play_stream(stream, "oops") == "failed"
 
 
+class _FakeClock:
+    """A time.monotonic() that only moves when the test advances it.
+
+    The real-time version of test_timeout_extends_while_bytes_are_still_arriving
+    flaked in the full suite: under in-process GIL contention a 0.2 s chunk
+    gap stretches (measured up to ~2 s with 8 busy threads), bytes 'stop' for
+    longer than PAGE_SLACK_S, and play_stream times out EARLY — which is what
+    page_deadline is designed to do, so no real-time slack/delay ratio can be
+    made safe. With a fake clock the deadline arithmetic is deterministic at
+    any load; only the test's wall-clock duration varies.
+    """
+
+    def __init__(self):
+        self._t = 0.0
+        self._lock = threading.Lock()
+
+    def now(self):
+        with self._lock:
+            return self._t
+
+    def advance(self, dt):
+        with self._lock:
+            self._t += dt
+
+    def as_module(self):
+        clock = self
+
+        class _TimeProxy:
+            def __getattr__(self, name):    # time.time(), time.sleep(), ... stay real
+                return getattr(time, name)
+
+            def monotonic(self):
+                return clock.now()
+
+        return _TimeProxy()
+
+
 def test_timeout_extends_while_bytes_are_still_arriving(viewer_env, monkeypatch):
     _base, page, _root = viewer_env
     page(report="never")
     monkeypatch.setattr(voice_stream, "PAGE_SLACK_S", 0.4)
-    # estimate 0.1 s + 0.4 s slack = 0.5 s, but bytes keep coming for ~1.6 s
-    stream = make_stream([wav_header()] + [b"\0\0" * 10] * 8, delay=0.2, estimate=0.1)
-    t0 = time.monotonic()
-    assert viewer.play_stream(stream, "long") == "timeout"
-    took = time.monotonic() - t0
-    assert took >= 1.6 + 0.4 - 0.1, took   # last byte + slack, not estimate + slack
-    assert took < 4.0
+
+    clock = _FakeClock()
+    fake_time = clock.as_module()
+    monkeypatch.setattr(voice_stream, "time", fake_time)   # StreamClip stamps,
+    monkeypatch.setattr(viewer, "time", fake_time)         # play_stream's wait
+
+    # see the clip play_stream builds, so the test can watch pump progress
+    clips = []
+    real_clip = voice_stream.StreamClip
+
+    class _SpyClip(real_clip):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            clips.append(self)
+
+    monkeypatch.setattr(voice_stream, "StreamClip", _SpyClip)
+
+    # estimate 0.1 s + 0.4 s slack = 0.5 s, but bytes keep coming until fake
+    # t = 1.6 s: 8 chunks the pump may only yield once the clock reaches them
+    gap, chunk = 0.2, b"\0\0" * 10
+    n = 8
+
+    def timed_chunks():
+        for i in range(1, n + 1):
+            while clock.now() < gap * i:          # real wait for a clock step
+                time.sleep(0.01)
+            yield chunk
+    stream = voice_stream.HubAudioStream(wav_header(), timed_chunks(),
+                                         "audio/wav", 0.1, None)
+
+    out = []
+    worker = threading.Thread(
+        target=lambda: out.append((viewer.play_stream(stream, "long"), clock.now())),
+        daemon=True)
+    worker.start()
+
+    def wait_until(cond, limit=20.0):             # real-clock bound: slow != stuck
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return False
+
+    assert wait_until(lambda: bool(clips), 10.0), "play_stream never built a clip"
+    clip = clips[0]
+    assert wait_until(lambda: clip.byte_count >= 44), "pump never started"
+    # advance the fake clock at a fixed 1 fake s per real s and wait for the
+    # pump after each step, so a stalled pump only slows the test — the clock
+    # never runs far enough ahead of the bytes for the slack to expire
+    # mid-stream. Each chunk lands at fake t in [0.2i, 0.2i + 0.05].
+    for i in range(1, n + 1):
+        while clock.now() < gap * i - 1e-9:
+            clock.advance(0.05)
+            time.sleep(0.05)
+        clock.advance(0.05)
+        assert wait_until(lambda c=i: clip.byte_count >= 44 + 20 * c), \
+            f"chunk {i} never reached the pump"
+    assert clip.byte_count == 44 + 20 * n      # every byte flowed
+
+    # bytes are over: let the clock run on (1 fake s per real s) until the
+    # wait gives up; the last byte sits at ~1.6 fake s, so ~0.4 fake s to go
+    end = time.monotonic() + 30.0
+    while not out and time.monotonic() < end:
+        clock.advance(0.05)
+        time.sleep(0.05)
+    assert out, "play_stream never returned"
+    result, fake_return = out[0]
+    assert result == "timeout"
+    # the wait rode the LAST byte + slack (>= 2.0 fake s), not estimate+slack
+    # (which the 0.1 s estimate alone would have given at 0.5 fake s)
+    assert fake_return >= 1.6 + 0.4, fake_return
+    assert fake_return < 1.6 + 0.4 + 0.5, fake_return
 
 
 def test_timeout_without_news_is_estimate_plus_slack(viewer_env, monkeypatch):
