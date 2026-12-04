@@ -82,6 +82,13 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         /** A3: avatar_version of the active persona (drives the pane cache key). */
         fun onPersonaVersion(version: Int) {}
 
+        /**
+         * DIM1: a hub turn with `origin: "timer"` is playing with voice on
+         * this device — the owner hears/sees what rang, so the kiosk shell
+         * wakes a dimmed screen with it (docs/ANDROID.md "Round DIM1").
+         */
+        fun onTimerTurnVoiced() {}
+
         /** A3: the live avatar pane, when the kiosk shell has one. */
         fun avatarPane(): AvatarPane? = null
 
@@ -338,6 +345,9 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                 // A1 who-speaks rule: play only when no embodied desktop is online.
                 val online = runCatching { client.clients() }.getOrDefault(emptyList())
                 if (reply.isNotEmpty() && shouldPlayTimerTurn(online)) {
+                    // DIM1: a voiced timer turn counts as interaction — it
+                    // wakes a dimmed screen so the owner sees what rang.
+                    post { ui.onTimerTurnVoiced() }
                     post { ui.onBubble(reply) }
                     // UX1: text rides along so a live page can own the bubble
                     playAudio(client, audioUrl, text = reply)

@@ -31,6 +31,23 @@
         android:title="@string/pref_kiosk_recovery_title"
         android:summary="@string/pref_kiosk_recovery_summary" />
 
+    <!-- DIM1: inactivity dim (docs/ANDROID.md "Round DIM1"; kiosk.ScreenDimmer).
+         Summaries are bound to the STORED values in KioskFragment, never a
+         static android:summary. Music playing does not count as activity. -->
+    <ListPreference
+        android:key="dim_after_minutes"
+        android:persistent="false"
+        android:title="@string/pref_dim_after_title"
+        android:entries="@array/dim_after_entries"
+        android:entryValues="@array/dim_after_values" />
+
+    <ListPreference
+        android:key="dim_brightness_pct"
+        android:persistent="false"
+        android:title="@string/pref_dim_level_title"
+        android:entries="@array/dim_level_entries"
+        android:entryValues="@array/dim_level_values" />
+
     <!-- MEM1: status of "Display over other apps" + the button that opens
          the system screen for it. The periodic recovery attempt needs it on
          this ROM; the listener-reconnect and screen-unlock paths do not. -->

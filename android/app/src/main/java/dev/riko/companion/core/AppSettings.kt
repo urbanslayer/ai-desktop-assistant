@@ -212,6 +212,25 @@ class AppSettings(private val store: KeyValueStore) {
         get() = store.getBoolean(KEY_KIOSK_RECOVERY, true)
         set(v) = store.putBoolean(KEY_KIOSK_RECOVERY, v)
 
+    /**
+     * DIM1 (Settings > Kiosk "Dim screen after", default 10 min): after this
+     * many minutes with NO touch and NO voice command the window brightness
+     * drops to [dimBrightnessPct]. Music playing does NOT count as activity.
+     * 0 = Off (never dim). See kiosk.ScreenDimmer.
+     */
+    var dimAfterMinutes: Int
+        get() = store.getInt(KEY_DIM_AFTER_MIN, DEFAULT_DIM_AFTER_MIN)
+        set(v) = store.putInt(KEY_DIM_AFTER_MIN, v)
+
+    /**
+     * DIM1 (Settings > Kiosk "Dim brightness", default 3 %): the window
+     * brightness used while dimmed, percent of full (clamped 1–30 — checked
+     * on the Show: 3 % is visible but dim, not black).
+     */
+    var dimBrightnessPct: Int
+        get() = clampDimPct(store.getInt(KEY_DIM_BRIGHTNESS_PCT, DEFAULT_DIM_BRIGHTNESS_PCT))
+        set(v) = store.putInt(KEY_DIM_BRIGHTNESS_PCT, clampDimPct(v))
+
     // ── Music Assistant player (MA2, docs/MUSIC_ASSISTANT.md) ──
     /**
      * Settings > Music "Music Assistant player" (default ON): the in-app
@@ -308,6 +327,17 @@ class AppSettings(private val store: KeyValueStore) {
 
         fun clampBpm(v: Int): Int = v.coerceIn(MIN_DANCE_BPM, MAX_DANCE_BPM)
         const val KEY_KIOSK_RECOVERY = "kiosk_recovery_on"
+        const val KEY_DIM_AFTER_MIN = "dim_after_minutes"
+        const val KEY_DIM_BRIGHTNESS_PCT = "dim_brightness_pct"
+        const val DEFAULT_DIM_AFTER_MIN = 10
+        const val DEFAULT_DIM_BRIGHTNESS_PCT = 3
+        const val MIN_DIM_PCT = 1
+        const val MAX_DIM_PCT = 30
+
+        /** DIM1: the allowed "Dim screen after" choices, minutes (0 = Off). */
+        val DIM_AFTER_CHOICES_MIN = listOf(0, 1, 2, 5, 10, 15, 30)
+
+        fun clampDimPct(v: Int): Int = v.coerceIn(MIN_DIM_PCT, MAX_DIM_PCT)
         const val KEY_MA_PLAYER_ON = "ma_player_on"
         const val KEY_MA_PLAYER_NAME = "ma_player_name"
         const val KEY_MA_SERVER_URL = "ma_server_url"

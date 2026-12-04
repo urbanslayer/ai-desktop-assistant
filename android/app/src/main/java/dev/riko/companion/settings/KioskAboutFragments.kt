@@ -71,6 +71,33 @@ class KioskFragment : PreferenceFragmentCompat() {
             }
         }
 
+        // DIM1: "Dim screen after" + "Dim brightness". Summaries show the
+        // STORED value (a static summary would mask it forever — owner rule):
+        // "%s" lets ListPreference render the SELECTED entry, which is safe
+        // even for the "N %" entries (an entry containing a literal '%' used
+        // as the summary would itself be a format string and throw).
+        // Edits reach the running kiosk live (no restart).
+        findPreference<androidx.preference.ListPreference>("dim_after_minutes")?.apply {
+            value = s.dimAfterMinutes.toString()
+            summary = "%s"
+            setOnPreferenceChangeListener { pref, value ->
+                s.dimAfterMinutes = (value as String).toIntOrNull() ?: s.dimAfterMinutes
+                pref.summary = "%s"
+                dev.riko.companion.KioskActivity.live?.dimSettingsChanged()
+                true
+            }
+        }
+        findPreference<androidx.preference.ListPreference>("dim_brightness_pct")?.apply {
+            value = s.dimBrightnessPct.toString()
+            summary = "%s"
+            setOnPreferenceChangeListener { pref, value ->
+                s.dimBrightnessPct = (value as String).toIntOrNull() ?: s.dimBrightnessPct
+                pref.summary = "%s"
+                dev.riko.companion.KioskActivity.live?.dimSettingsChanged()
+                true
+            }
+        }
+
         // MEM1: "Display over other apps" status + the system screen for it.
         // The owner grants it there himself; Riko never does it silently.
         findPreference<Preference>("overlay_status")?.apply {
