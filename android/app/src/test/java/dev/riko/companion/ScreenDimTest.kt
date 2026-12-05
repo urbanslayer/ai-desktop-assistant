@@ -262,6 +262,47 @@ class ScreenDimTest {
     }
 
     @Test
+    fun `a brightness applied while the token is null hands off to the panel instead of latching the fallback`() {
+        // DIM1c: on the device a night blank/dim can arrive while the
+        // activity window is NOT attached yet (decorView.windowToken null).
+        // addView would throw BadTokenException and the old code latched
+        // the main-window fallback PERMANENTLY — re-arming the DIM1b eaten-
+        // first-tap bug on the Show. The want must ride the main window
+        // only until attach, then move to the panel (exactly one route).
+        val c = launch(afterMinutes = 1)
+        val a = c.get()
+        try {
+            a.panelTokenOverride = { null } // the un-attached window
+            FrameController.requestBlank(true)
+            assertEquals("no panel while the token is null", null, a.dimOverlay)
+            assertEquals("the main window carries the want meanwhile", 0f, a.kioskBrightness(), 0f)
+            assertEquals(0f, a.window.attributes.screenBrightness, 0f)
+
+            a.panelTokenOverride = null // the window attaches; the post runs
+            looper.idle()
+            assertNotNull("attach hands the override to the panel", a.dimOverlay)
+            assertEquals("the panel carries the want", 0f, a.kioskBrightness(), 0f)
+            assertEquals(
+                "the main window is reset to the system (one route carries it)",
+                none, a.window.attributes.screenBrightness, 0f,
+            )
+
+            // the fallback was NOT latched: a later real dim rides the panel
+            FrameController.requestBlank(false)
+            assertEquals("undim parks the panel", none, a.kioskBrightness(), 0f)
+            idle(70_000L)
+            assertEquals("the next dim still rides the panel", 0.03f, a.kioskBrightness(), 0f)
+            assertEquals(
+                "no permanent fallback latch: the main window stays untouched",
+                none, a.window.attributes.screenBrightness, 0f,
+            )
+        } finally {
+            FrameController.requestBlank(false)
+            a.finish()
+        }
+    }
+
+    @Test
     fun `settings kiosk shows the dim rows with the stored values`() {
         Riko.init(app)
         val fresh = AppSettings(dev.riko.companion.core.KeyValueStore.MapStore())
