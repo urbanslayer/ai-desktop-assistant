@@ -45,7 +45,13 @@ class ScreenDimTest {
     private val none: Float
         get() = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
-    private fun brightness(a: KioskActivity): Float = a.window.attributes.screenBrightness
+    /**
+     * Effective kiosk brightness (DIM1b): the dim override rides the 1x1
+     * panel window, NOT the activity window — reading
+     * `window.attributes.screenBrightness` here would hide regressions
+     * (see `the dim rides the panel window and never touches`).
+     */
+    private fun brightness(a: KioskActivity): Float = a.kioskBrightness()
 
     private fun launch(afterMinutes: Int = 10): ActivityController<KioskActivity> {
         Riko.init(app)
@@ -212,6 +218,84 @@ class ScreenDimTest {
             val tile = clockTile(a)!!
             tap(a, tile, up = false)
             assertEquals(none, brightness(a), 0f)
+        } finally {
+            FrameController.requestBlank(false)
+            a.finish()
+        }
+    }
+
+    @Test
+    fun `the dim rides the panel window and never touches the main window`() {
+        // DIM1b: on the owner's Show ROM a main-window relayout (the old
+        // dim write) re-armed the system-bar touch catcher and the FIRST
+        // tap after a dim was eaten by the system — the dim must be a pure
+        // extra-window override so the focused window is never relaid out.
+        val c = launch(afterMinutes = 1)
+        val a = c.get()
+        try {
+            assertEquals("no panel before the dim", null, a.dimOverlay)
+            assertEquals(none, a.window.attributes.screenBrightness, 0f)
+
+            idle(70_000L)
+            assertNotNull("the dim added the brightness panel", a.dimOverlay)
+            assertEquals("the panel carries the dim", 0.03f, brightness(a), 0f)
+            assertEquals(
+                "the main window attributes stay untouched (no relayout)",
+                none, a.window.attributes.screenBrightness, 0f,
+            )
+
+            // the FIRST touch after the dim undims (and stays consumed)
+            val tile = clockTile(a)!!
+            var clicks = 0
+            tile.setOnClickListener { clicks++ }
+            tap(a, tile, up = false)
+            assertEquals("first touch undims", none, brightness(a), 0f)
+            assertEquals("the wake touch is still consumed", 0, clicks)
+            assertEquals(
+                "undim never touches the main window",
+                none, a.window.attributes.screenBrightness, 0f,
+            )
+            assertEquals("the panel parks hidden while undimmed", View.GONE, a.dimOverlay!!.visibility)
+        } finally {
+            a.finish()
+        }
+    }
+
+    @Test
+    fun `a brightness applied while the token is null hands off to the panel instead of latching the fallback`() {
+        // DIM1c: on the device a night blank/dim can arrive while the
+        // activity window is NOT attached yet (decorView.windowToken null).
+        // addView would throw BadTokenException and the old code latched
+        // the main-window fallback PERMANENTLY — re-arming the DIM1b eaten-
+        // first-tap bug on the Show. The want must ride the main window
+        // only until attach, then move to the panel (exactly one route).
+        val c = launch(afterMinutes = 1)
+        val a = c.get()
+        try {
+            a.panelTokenOverride = { null } // the un-attached window
+            FrameController.requestBlank(true)
+            assertEquals("no panel while the token is null", null, a.dimOverlay)
+            assertEquals("the main window carries the want meanwhile", 0f, a.kioskBrightness(), 0f)
+            assertEquals(0f, a.window.attributes.screenBrightness, 0f)
+
+            a.panelTokenOverride = null // the window attaches; the post runs
+            looper.idle()
+            assertNotNull("attach hands the override to the panel", a.dimOverlay)
+            assertEquals("the panel carries the want", 0f, a.kioskBrightness(), 0f)
+            assertEquals(
+                "the main window is reset to the system (one route carries it)",
+                none, a.window.attributes.screenBrightness, 0f,
+            )
+
+            // the fallback was NOT latched: a later real dim rides the panel
+            FrameController.requestBlank(false)
+            assertEquals("undim parks the panel", none, a.kioskBrightness(), 0f)
+            idle(70_000L)
+            assertEquals("the next dim still rides the panel", 0.03f, a.kioskBrightness(), 0f)
+            assertEquals(
+                "no permanent fallback latch: the main window stays untouched",
+                none, a.window.attributes.screenBrightness, 0f,
+            )
         } finally {
             FrameController.requestBlank(false)
             a.finish()

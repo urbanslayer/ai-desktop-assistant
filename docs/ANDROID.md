@@ -847,6 +847,46 @@ rebuild, a visible dashboard in HEADLINES mode has a running marquee whose offse
 | DIM1 | new `kiosk/ScreenDimmer.kt` (+ tests), `KioskActivity.kt` except the bodies of `refreshPagesIfNeeded()`/`updateDashboardVisibility()`, `settings/KioskAboutFragments.kt`, `res/xml/preferences_kiosk.xml`, `res/values/strings.xml` (append only), `core/AppSettings.kt` (append only), `app/build.gradle.kts` (version bump) | `pages/dashboard/**` |
 | DB3 | `pages/dashboard/**` (+ tests); in `KioskActivity.kt` ONLY the bodies of `refreshPagesIfNeeded()`/`updateDashboardVisibility()` if the root cause lies there | everything DIM1 owns |
 
+## Round DIM1b: the first tap on a dimmed screen did nothing (reviewer repro 2026-12-04)
+
+**Symptom** (owner's Echo Show, LineageOS 18.1 / API 30, the merged DIM1 debug build): after the
+screen dims, the FIRST tap does not undim it — no `Riko.dim` line at all, the brightness override
+stays at the dim value. A second identical tap undims at once. Reproduced 4/4 on the first dim
+cycle of a process (6/6 across this round's repro rounds); later dim cycles in the same process
+sometimes undim on the first tap.
+
+**Root cause (proven on the device):** the dim itself — the `window.attributes.screenBrightness`
+write — relayouts the kiosk's focused, immersive window, and this ROM's immersive-mode plumbing
+re-arms a system-bar touch catcher above the app window on that relayout: `dumpsys input` shows a
+full-screen `nav_input_consumer` while the bars are hidden, and on the very tap that vanished the
+WM verbose log prints `nav_input_consumer dismissed.` while `NavigationBar0` flips
+`visible=false→true` (screenshot: both bars flashed transiently over the dashboard). The first
+ACTION_DOWN is consumed by the system for that transient bar reveal — a top-of-`dispatchTouchEvent`
+probe logs nothing for it. The second tap passes: the catcher dismissed (removed) itself.
+A/B with one variable (`debug.riko.immersive`): immersive OFF → the first tap after a dim reaches
+the app and undims in the same millisecond; immersive ON → eaten 3/3, while a control tap made
+before the dim is delivered. Platform power handling, focus churn and the IME were ruled out
+(`mWakefulness=Awake`, focus stable, taps eaten with and without a pre-dim tap).
+
+**Fix (app-side; the consumption itself is a ROM quirk):** the dim brightness override rides a
+dedicated 1×1 `TYPE_APPLICATION_PANEL` window (no-focus, no-touch, `alpha = 0`, `GONE` while
+undimmed) that `applyKioskBrightness` adds and updates — still the ONE writer, single apply
+function, night blank included. Dim/undim becomes a display-level change that never relayouts the
+focused window, so the catcher is never re-armed and the FIRST touch after a dim reaches the app,
+undims, and stays consumed per contract. If the panel window cannot be added, the old main-window
+write is used (logged `overlay add failed`).
+
+- `KioskActivity`: `applyKioskBrightness` routes to `applyOverlayBrightness` (panel) with an
+  `applyMainBrightness` fallback; the panel is released in `onDestroy`; test seam
+  `kioskBrightness()`.
+- `ScreenDimTest`: `brightness()` now reads the effective override (panel first); new test
+  `the dim rides the panel window and never touches the main window` — panel carries 0.03, the
+  main-window attributes never move, the first DOWN undims and is still consumed, the panel parks
+  `GONE` while undimmed.
+- Device: 3/3 fresh-process dim cycles — `dim on after 10 s idle` → override `0.03` in
+  `dumpsys power` → first tap → `dim off: touch` + `brightness -> system` (override `NaN`).
+
+
 ## Rounds
 
 | Round | Scope | Status |
@@ -878,6 +918,7 @@ rebuild, a visible dashboard in HEADLINES mode has a running marquee whose offse
 | HOME1 | Home page removed: dashboard 1 is page 1 (start/wake/rebuild page); clock tile drops its "Clock" heading, shows the date with the year and a `● hub: online · <persona>` status line (listeners removed on detach), and owns the 1.5 s long-press → Settings (docs/DASHBOARD.md "Round HOME1") | branch `home1`; on the Show 2026-12-04 (own MA player idle, so install was safe): crash log empty, app starts on dashboard 1 (5 dots), uiautomator: clock tile 322–627 × 15–221 (row 1 unchanged), no heading, time / "Friday, 4 December 2026" / "● hub: online · Jahoda" single lines unclipped; one swipe pass = dashboard 1 → dashboard 2 (HA) → Playlists → Photo frame → More, no Home page; long-press → Settings unit-tested only (PIN screen); TOTAL PSS 343 MB |
 | DIM1 | Dim after `dim_after_minutes` (default 10) without touch/voice, music doesn't count; touch (consumed) or voice wakes; Settings > Kiosk rows (section above) | dispatched 2026-12-04 |
 | DB3 | Headlines ticker frozen after Settings open/close (section above) | dispatched 2026-12-04 |
+| DIM1b | First tap on a dimmed screen eaten by the Show ROM's immersive touch catcher; dim override moved to a dedicated 1×1 panel window (section above) | fixed 2026-12-05 on branch `android/dim1b` (device: 3/3 first taps undim) |
 
 ### Round A1 scope (basic functionality)
 

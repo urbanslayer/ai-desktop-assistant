@@ -144,21 +144,183 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                 android.util.Log.i("Riko.dim", "re-apply: settings/blank change while dimmed")
             null -> Unit
         }
-        val lp = window.attributes
         val want = dimmer.brightness()
             ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        // DIM1b: the override rides a dedicated 1x1 panel window, NOT the
+        // activity window. On the owner's Show ROM (LineageOS 18.1) relaying
+        // out the focused window while immersive re-arms the system-bar
+        // touch catcher (`nav_input_consumer dismissed.` in the WM log): the
+        // FIRST tap after any main-window write — including a dim — was
+        // consumed by the system to flash the transient bars, so a tap on a
+        // dimmed screen did nothing (proved with the debug.riko.immersive
+        // A/B and the dimfix A/B on the device). The panel keeps the dim a
+        // pure display-level change; the fallback covers devices where the
+        // panel window cannot be added.
+        if (!dimOverlayBroken) applyOverlayBrightness(want) else applyMainBrightness(want)
+    }
+
+    /** DIM1 fallback route: the activity window itself carries the override. */
+    private fun applyMainBrightness(want: Float) {
+        val lp = window.attributes
         if (lp.screenBrightness != want) {
-            android.util.Log.i(
-                "Riko.dim",
-                "brightness -> " + if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
-                    "system"
-                } else {
-                    "%.2f".format(want)
-                },
-            )
+            logBrightness(want)
             lp.screenBrightness = want
             window.attributes = lp
         }
+    }
+
+    /**
+     * DIM1b: the 1x1 panel window that carries [applyKioskBrightness]'s
+     * brightness override while dimmed (kept GONE while undimmed).
+     */
+    internal var dimOverlay: View? = null
+
+    /** Effective kiosk brightness override (test seam, DIM1b). */
+    internal fun kioskBrightness(): Float {
+        val v = dimOverlay
+        return if (v != null) {
+            (v.layoutParams as WindowManager.LayoutParams).screenBrightness
+        } else {
+            window.attributes.screenBrightness
+        }
+    }
+
+    private fun logBrightness(want: Float) {
+        android.util.Log.i(
+            "Riko.dim",
+            "brightness -> " + if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                "system"
+            } else {
+                "%.2f".format(want)
+            },
+        )
+    }
+
+    private fun applyOverlayBrightness(want: Float) {
+        val v = dimOverlay
+        if (v == null) {
+            if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                // DIM1c: a pre-attach deferral may still have the OLD want
+                // parked on the main window; the want was retracted before
+                // the hand-off ran → hand the screen back to the system.
+                if (dimPendingPanel) {
+                    dimPendingPanel = false
+                    window.decorView.removeCallbacks(panelHandoff)
+                    applyMainBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                }
+                return
+            }
+            val token = panelToken()
+            if (token == null) {
+                // DIM1c: the activity window is not attached yet (night
+                // blank or a dim landing in onCreate/early onStart) — an
+                // addView here would throw BadTokenException, and latching
+                // the fallback PERMANENTLY would put every later dim back
+                // on the main window, i.e. re-introduce the DIM1b eaten-
+                // first-tap bug on the Show. Carry the want on the main
+                // window JUST until attach, then hand off to the panel.
+                if (!dimPendingPanel) {
+                    android.util.Log.i(
+                        "Riko.dim",
+                        "window not attached yet: main window carries the override until attach",
+                    )
+                }
+                dimPendingPanel = true
+                applyMainBrightness(want)
+                window.decorView.removeCallbacks(panelHandoff)
+                window.decorView.post(panelHandoff)
+                return
+            }
+            val lp = WindowManager.LayoutParams(
+                1,
+                1,
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                android.graphics.PixelFormat.TRANSLUCENT,
+            )
+            lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            lp.token = token
+            lp.screenBrightness = want
+            lp.alpha = 0f
+            try {
+                logBrightness(want)
+                val nv = View(this)
+                windowManager.addView(nv, lp)
+                dimOverlay = nv
+            } catch (e: Exception) {
+                // DIM1c: a GENUINE add failure with a real token — the only
+                // thing allowed to latch the permanent main-window fallback.
+                android.util.Log.w("Riko.dim", "overlay add failed: ${e.message}")
+                dimOverlayBroken = true
+                applyMainBrightness(want)
+            }
+            return
+        } else {
+            val lp = v.layoutParams as WindowManager.LayoutParams
+            if (lp.screenBrightness != want) {
+                logBrightness(want)
+                lp.screenBrightness = want
+                v.visibility =
+                    if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                        View.GONE
+                    } else {
+                        View.VISIBLE
+                    }
+                windowManager.updateViewLayout(v, lp)
+            }
+        }
+    }
+
+    /** Set when the overlay window cannot be created (falls back to the main window). */
+    private var dimOverlayBroken = false
+
+    /**
+     * DIM1c: true while an override lives on the MAIN window only because
+     * the activity window was not attached when the want arrived (token
+     * null). A [panelHandoff] is then posted; it moves the CURRENT want to
+     * the panel and resets the main window, so exactly one route carries
+     * the override once the window is up. This is NOT the broken latch.
+     */
+    private var dimPendingPanel = false
+
+    private val panelHandoff = Runnable { handoffDimToPanel() }
+
+    private fun handoffDimToPanel() {
+        if (!dimPendingPanel) return
+        if (isFinishing || isDestroyed) {
+            dimPendingPanel = false
+            return
+        }
+        if (panelToken() == null) {
+            // dispatched before the token existed (shouldn't happen: decor
+            // posts run AT attach) — wait for the next loop, don't latch.
+            window.decorView.post(panelHandoff)
+            return
+        }
+        val want = dimmer.brightness()
+            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        applyOverlayBrightness(want) // builds the panel (or cancels cleanly)
+        dimPendingPanel = false
+        if (dimOverlay != null) {
+            // the panel took it: the main window goes back to the system
+            // so only the panel carries the override from here on.
+            applyMainBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+        }
+    }
+
+    /**
+     * DIM1c test seam: the panel token source. Production reads the live
+     * decor token (null until the window is attached); a Robolectric test
+     * overrides it to reproduce the pre-attach state after setup() has
+     * already attached the activity.
+     */
+    internal var panelTokenOverride: (() -> android.os.IBinder?)? = null
+
+    private fun panelToken(): android.os.IBinder? {
+        val o = panelTokenOverride
+        return if (o != null) o() else window.decorView.windowToken
     }
 
     /** One interaction: undims (when dimmed), restarts the timer, logs. */
@@ -305,6 +467,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         FrameController.blankListener = null
         FrameController.idleListener = null
         FrameController.frameVisible = false
+        // DIM1b: release the brightness panel with its parent window.
+        dimOverlay?.let {
+            runCatching { windowManager.removeView(it) }
+        }
+        dimOverlay = null
         super.onDestroy()
     }
 
