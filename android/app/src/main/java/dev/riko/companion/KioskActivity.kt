@@ -144,22 +144,104 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                 android.util.Log.i("Riko.dim", "re-apply: settings/blank change while dimmed")
             null -> Unit
         }
-        val lp = window.attributes
         val want = dimmer.brightness()
             ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        // DIM1b: the override rides a dedicated 1x1 panel window, NOT the
+        // activity window. On the owner's Show ROM (LineageOS 18.1) relaying
+        // out the focused window while immersive re-arms the system-bar
+        // touch catcher (`nav_input_consumer dismissed.` in the WM log): the
+        // FIRST tap after any main-window write — including a dim — was
+        // consumed by the system to flash the transient bars, so a tap on a
+        // dimmed screen did nothing (proved with the debug.riko.immersive
+        // A/B and the dimfix A/B on the device). The panel keeps the dim a
+        // pure display-level change; the fallback covers devices where the
+        // panel window cannot be added.
+        if (!dimOverlayBroken) applyOverlayBrightness(want) else applyMainBrightness(want)
+    }
+
+    /** DIM1 fallback route: the activity window itself carries the override. */
+    private fun applyMainBrightness(want: Float) {
+        val lp = window.attributes
         if (lp.screenBrightness != want) {
-            android.util.Log.i(
-                "Riko.dim",
-                "brightness -> " + if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
-                    "system"
-                } else {
-                    "%.2f".format(want)
-                },
-            )
+            logBrightness(want)
             lp.screenBrightness = want
             window.attributes = lp
         }
     }
+
+    /**
+     * DIM1b: the 1x1 panel window that carries [applyKioskBrightness]'s
+     * brightness override while dimmed (kept GONE while undimmed).
+     */
+    internal var dimOverlay: View? = null
+
+    /** Effective kiosk brightness override (test seam, DIM1b). */
+    internal fun kioskBrightness(): Float {
+        val v = dimOverlay
+        return if (v != null) {
+            (v.layoutParams as WindowManager.LayoutParams).screenBrightness
+        } else {
+            window.attributes.screenBrightness
+        }
+    }
+
+    private fun logBrightness(want: Float) {
+        android.util.Log.i(
+            "Riko.dim",
+            "brightness -> " + if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                "system"
+            } else {
+                "%.2f".format(want)
+            },
+        )
+    }
+
+    private fun applyOverlayBrightness(want: Float) {
+        val v = dimOverlay
+        if (v == null) {
+            if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) return
+            val lp = WindowManager.LayoutParams(
+                1,
+                1,
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                android.graphics.PixelFormat.TRANSLUCENT,
+            )
+            lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            lp.token = window.decorView.windowToken
+            lp.screenBrightness = want
+            lp.alpha = 0f
+            try {
+                logBrightness(want)
+                val nv = View(this)
+                windowManager.addView(nv, lp)
+                dimOverlay = nv
+            } catch (e: Exception) {
+                android.util.Log.w("Riko.dim", "overlay add failed: ${e.message}")
+                dimOverlayBroken = true
+                applyMainBrightness(want)
+            }
+            return
+        } else {
+            val lp = v.layoutParams as WindowManager.LayoutParams
+            if (lp.screenBrightness != want) {
+                logBrightness(want)
+                lp.screenBrightness = want
+                v.visibility =
+                    if (want == WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+                        View.GONE
+                    } else {
+                        View.VISIBLE
+                    }
+                windowManager.updateViewLayout(v, lp)
+            }
+        }
+    }
+
+    /** Set when the overlay window cannot be created (falls back to the main window). */
+    private var dimOverlayBroken = false
 
     /** One interaction: undims (when dimmed), restarts the timer, logs. */
     private fun noteDimActivity(reason: dev.riko.companion.kiosk.ScreenDimmer.WakeReason) =
@@ -305,6 +387,11 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
         FrameController.blankListener = null
         FrameController.idleListener = null
         FrameController.frameVisible = false
+        // DIM1b: release the brightness panel with its parent window.
+        dimOverlay?.let {
+            runCatching { windowManager.removeView(it) }
+        }
+        dimOverlay = null
         super.onDestroy()
     }
 
