@@ -934,9 +934,14 @@ ring backlog (docs/API.md "Events long-poll": every event with `seq > after`), a
   voiced; hub restart resyncs without replay; a re-register keeps the SAME jobs);
   `KioskAvatarTapStopTest` (real KioskActivity: tap on the pane while she speaks cuts clip +
   bubble and starts no turn; idle tap keeps the old route; a tap off her column does not cut).
-- Device (G0911…T24): see the round's device check — 60 s of normal running after install:
-  zero `say/clip`; one 20 s test timer voiced exactly once and not again for the rest of the
-  observation window; re-registers visible in the hub log every 15 s.
+- Device (the Show, 2026-12-07): after install + restart, boot log shows
+  `[events] cursor synced to hub last=N (no replay)`; a steady 60 s window: zero `say/clip`
+  while the hub log keeps one `POST /api/clients/<id>/register` every 15 s. Test timers
+  ("tl1 test", 20 s): `[events] timer turn seq=… played` exactly ONCE per timer, no re-voice
+  for the rest of the observation windows. Stop tap: with the screen Awake, ONE `input tap` at
+  the pane centre mid-clip → `clip via page: stopped` within ~2 s (page barge-in +
+  `/done "stopped"`), no `POST /api/chat` from the device, no re-voice; timers left fired,
+  none pending, crash log empty, app foreground on dashboard 1.
 
 
 ## Rounds
@@ -971,7 +976,7 @@ ring backlog (docs/API.md "Events long-poll": every event with `seq > after`), a
 | DIM1 | Dim after `dim_after_minutes` (default 10) without touch/voice, music doesn't count; touch (consumed) or voice wakes; Settings > Kiosk rows (section above) | done 2026-12-05 (merged, device-verified) |
 | DB3 | Headlines ticker frozen after Settings open/close (section above) | done 2026-12-05 (merged, device-verified) |
 | DIM1b | First tap on a dimmed screen eaten by the Show ROM's immersive touch catcher; dim override moved to a dedicated 1×1 panel window (section above) | fixed 2026-12-05 on branch `android/dim1b` (device: 3/3 first taps undim) |
-| TL1 | Timer turn replayed every 15 s (owner 2026-12-07): events cursor never rewinds on the periodic re-register, hub-restart resync, healthy loops kept, once-per-process timer-turn memory + 2-min age rule, tap the avatar while she speaks = stop (section above) | done 2026-12-07 on branch `android/tl1` (device: 60 s clean — 0 `say/clip`; one 20 s test timer voiced exactly once; re-registers every 15 s kept) |
+| TL1 | Timer turn replayed every 15 s (owner 2026-12-07): events cursor never rewinds on the periodic re-register, hub-restart resync, healthy loops kept, once-per-process timer-turn memory + 2-min age rule, tap the avatar while she speaks = stop (section above) | done 2026-12-07 on branch `android/tl1` (device: 60 s clean — 0 `say/clip`; one 20 s test timer voiced exactly once; re-registers every 15 s kept; one mid-clip pane tap cut her: `clip via page: stopped`) |
 
 ### Round A1 scope (basic functionality)
 
