@@ -317,6 +317,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     // (docs/API.md "Events long-poll"). A timer fired from now on
                     // still arrives as seq > last and plays exactly once.
                     eventsLast = client.events(Long.MAX_VALUE, waitSeconds = 0).last
+                    android.util.Log.i("Riko", "[events] cursor synced to hub last=$eventsLast (no replay)")
                     continue
                 }
                 val page = client.events(eventsLast)
@@ -326,6 +327,7 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     // the new `last` but skip that hub's backlog (old turns were
                     // already voiced — or never belonged to this session).
                     eventsLast = page.last
+                    android.util.Log.i("Riko", "[events] hub restart: cursor resynced to last=$eventsLast (backlog skipped)")
                     continue
                 }
                 if (page.last > 0) eventsLast = page.last
@@ -392,13 +394,22 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     // A1 who-speaks rule: play only when no embodied desktop is online.
                     val online = runCatching { client.clients() }.getOrDefault(emptyList())
                     if (shouldPlayTimerTurn(online) && claimTimerTurn(ev)) {
+                        android.util.Log.i("Riko", "[events] timer turn seq=${ev.optLong("seq")} played")
                         // DIM1: a voiced timer turn counts as interaction — it
                         // wakes a dimmed screen so the owner sees what rang.
                         post { ui.onTimerTurnVoiced() }
                         post { ui.onBubble(reply) }
                         // UX1: text rides along so a live page can own the bubble
                         playAudio(client, audioUrl, text = reply)
+                    } else {
+                        android.util.Log.i(
+                            "Riko",
+                            "[events] timer turn seq=${ev.optLong("seq")} skipped" +
+                                " (desktop-online-or-already-played)",
+                        )
                     }
+                } else if (reply.isNotEmpty()) {
+                    android.util.Log.i("Riko", "[events] timer turn seq=${ev.optLong("seq")} skipped stale")
                 }
             }
         }
