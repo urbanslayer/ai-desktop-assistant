@@ -18,6 +18,7 @@ import dev.riko.companion.audio.AudioFrameSource
 import dev.riko.companion.audio.MicRecorder
 import dev.riko.companion.avatar.AvatarPane
 import dev.riko.companion.core.AppSettings
+import dev.riko.companion.core.Diag
 import dev.riko.companion.core.PinHash
 import dev.riko.companion.databinding.ActivityKioskBinding
 import dev.riko.companion.hub.HubClient
@@ -61,7 +62,8 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
     PresenceManager.Listener {
 
     private lateinit var binding: ActivityKioskBinding
-    private lateinit var session: KioskSession
+    // TL1: tests drive the tap-to-stop seam against the real session.
+    internal lateinit var session: KioskSession
     private val recorder = MicRecorder()
 
     /**
@@ -664,8 +666,35 @@ class KioskActivity : AppCompatActivity(), PageHost, KioskSession.Ui,
                 return true
             }
             if (wokeDim) return true
+            // TL1 (owner: no way to stop her talking): while a clip plays, a
+            // tap ON the avatar pane stops the playback (and the bubble) and
+            // is consumed — it never starts a turn. With nothing playing the
+            // tap keeps its old route. A tap that just woke a DIMMED screen
+            // was consumed above, so on a dim screen: first tap wakes, second
+            // tap stops — that is intended.
+            if (stopSpeakingOnAvatarTap(ev)) return true
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    /**
+     * TL1: eat an ACTION_DOWN on the visible avatar pane and cut her current
+     * clip. False = the tap belongs to whatever is under it (unchanged path).
+     */
+    private fun stopSpeakingOnAvatarTap(ev: MotionEvent): Boolean {
+        if (!::session.isInitialized || !::binding.isInitialized) return false
+        if (!session.isSpeaking()) return false
+        val pane = binding.avatarPane
+        if (pane.visibility != View.VISIBLE || pane.width == 0 || pane.height == 0) return false
+        val loc = IntArray(2)
+        pane.getLocationInWindow(loc)
+        val inside = ev.x >= loc[0] && ev.x < loc[0] + pane.width &&
+            ev.y >= loc[1] && ev.y < loc[1] + pane.height
+        if (!inside) return false
+        if (!session.stopSpeaking()) return false
+        clearBubbleNow() // "stop her (and the bubble)" — now, not 6 s later
+        Diag.event("tl1", "avatar tap stopped her clip")
+        return true
     }
 
     private fun updateDots(selected: Int) {

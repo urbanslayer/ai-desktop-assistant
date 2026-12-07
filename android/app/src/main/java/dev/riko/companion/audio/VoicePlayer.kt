@@ -90,7 +90,7 @@ class VoicePlayer(private val context: Context, focus: Focus? = null) {
         onFinished?.invoke()
     }
 
-    val isSpeaking: Boolean get() = player?.isPlaying == true
+    val isSpeaking: Boolean get() = clipOpen || player?.isPlaying == true
 
     fun stop(notify: Boolean = true) {
         var wasPlaying = false

@@ -887,6 +887,58 @@ write is used (logged `overlay add failed`).
   `dumpsys power` → first tap → `dim off: touch` + `brightness -> system` (override `NaN`).
 
 
+## Round TL1: timer turn replayed every 15 s (owner 2026-12-07)
+
+**Symptom** (owner's Echo Show kiosk, live incident): hub timer 9 ("Flight nudge", status
+`fired`) spoke its reply every ~15 s, endlessly, and the owner had NO way to stop her. The
+reviewer stopped it only by restarting the hub (its event ring is memory-only). Device log:
+`Riko.viewer: /next -> say/clip` + the same clip every 15 s; hub log: `POST
+/api/clients/<id>/register` every ~15 s.
+
+**Root cause:** `KioskSession.connectOnce()` runs every 15 s (the re-register carries Settings
+changes) and used to set `eventsLast = 0` plus cancel/restart the events/requests/heartbeat jobs
+on EVERY pass. The new events loop then called `events(after=0)`, the hub returned its whole
+ring backlog (docs/API.md "Events long-poll": every event with `seq > after`), and the timer's
+`turn_finished` (origin `timer`) sitting in that backlog was voiced again — forever.
+
+**Rules (Android only, `KioskSession.kt`):**
+- The events cursor NEVER rewinds on a re-register. First connect of a process syncs it to the
+  hub's current `last` WITHOUT replaying (a `GET /api/events?after=<huge>&wait=0` read — answers
+  immediately with `{events: [], last: N}`), and the steady loop just rides `last`. A timer that
+  fires while connected arrives as `seq > last` and plays exactly once.
+- Hub restart: a returned `last` LOWER than our cursor means the ring restarted (`seq` is
+  monotonic per hub boot only) → adopt the new `last`, skip that ring's backlog.
+- The periodic re-register keeps healthy loops: each of heartbeat/events/requests restarts only
+  when its job is not active (crashed / first connect / hub was unreachable) or the hub URL
+  changed. The re-register itself still runs every 15 s.
+- Belt and braces: a timer `turn_finished` is voiced at most ONCE per process (bounded LRU of
+  turn keys — `message_id`, else `seq`, else timer id, cap 64), and one whose own `time` is
+  older than ~2 minutes is never voiced (old ring leftover).
+- Stop-while-speaking: while a clip plays (page clip path or the MediaPlayer fallback), a tap on
+  the avatar pane STOPS the playback and the bubble and is consumed — it never starts a turn.
+  With nothing playing the tap keeps its old route. The page path uses the viewer's existing
+  barge-in (`ViewerServer.stopClip()` → `voice:stop` command + `/done "stopped"`, so busy/bubble
+  release on the normal terminal); the fallback goes through `VoicePlayer.stop()`. Per DIM1 the
+  touch that WAKES a dimmed screen stays consumed — on a dim screen the first tap wakes, the
+  next tap stops.
+
+- `KioskActivity`: `dispatchTouchEvent` routes an ACTION_DOWN inside the visible avatar pane to
+  `stopSpeakingOnAvatarTap` (after the blank/idle/dim wake rules); `clearBubbleNow()` hides the
+  strip bubble at once. `KioskSession`: `isSpeaking()` / `stopSpeaking()`, page-clip window
+  tracked around `AvatarPane.speak`. `AvatarPane.stopClip()` / `isClipPlaying()` over the new
+  `ViewerServer.clipInFlight()`. `VoicePlayer.isSpeaking` also covers the preparing window
+  (clip started, MediaPlayer not yet started).
+- Tests: `KioskTimerReplayTest` (real KioskSession vs scripted MockWebServer hub: re-registers
+  never rewind the cursor and voice an old ring turn 0×; a turn published after connect is voiced
+  once across re-registers AND when the hub re-delivers its page; a >2-min-old turn is never
+  voiced; hub restart resyncs without replay; a re-register keeps the SAME jobs);
+  `KioskAvatarTapStopTest` (real KioskActivity: tap on the pane while she speaks cuts clip +
+  bubble and starts no turn; idle tap keeps the old route; a tap off her column does not cut).
+- Device (G0911…T24): see the round's device check — 60 s of normal running after install:
+  zero `say/clip`; one 20 s test timer voiced exactly once and not again for the rest of the
+  observation window; re-registers visible in the hub log every 15 s.
+
+
 ## Rounds
 
 | Round | Scope | Status |
@@ -919,6 +971,7 @@ write is used (logged `overlay add failed`).
 | DIM1 | Dim after `dim_after_minutes` (default 10) without touch/voice, music doesn't count; touch (consumed) or voice wakes; Settings > Kiosk rows (section above) | done 2026-12-05 (merged, device-verified) |
 | DB3 | Headlines ticker frozen after Settings open/close (section above) | done 2026-12-05 (merged, device-verified) |
 | DIM1b | First tap on a dimmed screen eaten by the Show ROM's immersive touch catcher; dim override moved to a dedicated 1×1 panel window (section above) | fixed 2026-12-05 on branch `android/dim1b` (device: 3/3 first taps undim) |
+| TL1 | Timer turn replayed every 15 s (owner 2026-12-07): events cursor never rewinds on the periodic re-register, hub-restart resync, healthy loops kept, once-per-process timer-turn memory + 2-min age rule, tap the avatar while she speaks = stop (section above) | done 2026-12-07 on branch `android/tl1` (device: 60 s clean — 0 `say/clip`; one 20 s test timer voiced exactly once; re-registers every 15 s kept) |
 
 ### Round A1 scope (basic functionality)
 
