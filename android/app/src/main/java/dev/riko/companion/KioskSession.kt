@@ -108,6 +108,12 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     private var requestsJob: Job? = null
     private val player: VoicePlayer = Riko.player
 
+    /**
+     * TL1: true while a clip is playing THROUGH the avatar page (the
+     * MediaPlayer fallback reports itself via [VoicePlayer.isSpeaking]).
+     */
+    private val pageClipPlaying = java.util.concurrent.atomic.AtomicBoolean(false)
+
     @Volatile
     private var stateVersion = -1
 
@@ -137,8 +143,19 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     @Volatile
     var wakeActive = false
 
+    /**
+     * TL1 (owner incident 2026-12-07): the events cursor NEVER rewinds to 0
+     * on a re-register — `events(0)` re-reads the hub's whole ring and re-plays
+     * the last timer turn every 15 s. -1 = never synced in this process: the
+     * events loop first syncs it to the hub's current `last` without replaying
+     * the backlog.
+     */
     @Volatile
-    private var eventsLast = 0L
+    private var eventsLast = -1L
+
+    /** TL1: the hub URL the long-poll jobs were started for (restart on change). */
+    @Volatile
+    private var loopsForUrl: String? = null
 
     @Volatile
     private var heartbeatSeconds = 30
@@ -252,9 +269,19 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             if (hb > 0) heartbeatSeconds = hb
             refreshState(client)
             greetIfNeeded(client)
-            eventsLast = 0
-            heartbeatJob?.cancel()
-            heartbeatJob = io {
+            // TL1 (owner incident 2026-12-07): this 15 s re-register carries
+            // Settings changes but must NOT tear down healthy long-poll loops —
+            // a restarted events loop with a rewound cursor replayed the hub's
+            // backlog forever (the last timer turn voiced every 15 s). A job
+            // restarts only when it died (crash / first connect / hub was
+            // unreachable) or the hub URL changed.
+            if (loopsForUrl != settings.hubUrl) {
+                loopsForUrl = settings.hubUrl
+                heartbeatJob?.cancel()
+                eventsJob?.cancel()
+                requestsJob?.cancel()
+            }
+            if (heartbeatJob?.isActive != true) heartbeatJob = io {
                 while (isActive) {
                     delay(heartbeatSeconds * 1000L)
                     try {
@@ -264,10 +291,8 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     }
                 }
             }
-            eventsJob?.cancel()
-            eventsJob = io { eventsLoop() }
-            requestsJob?.cancel()
-            requestsJob = io { requestsLoop() }
+            if (eventsJob?.isActive != true) eventsJob = io { eventsLoop() }
+            if (requestsJob?.isActive != true) requestsJob = io { requestsLoop() }
             true
         } catch (e: HubException) {
             post {
@@ -285,7 +310,26 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         val client = hub()
         try {
             while (isActive) {
+                if (eventsLast < 0) {
+                    // TL1 first connect of this process: adopt the hub's current
+                    // `last` WITHOUT replaying the ring — an `after=<huge>` read
+                    // with wait=0 answers immediately with {events: [], last: N}
+                    // (docs/API.md "Events long-poll"). A timer fired from now on
+                    // still arrives as seq > last and plays exactly once.
+                    eventsLast = client.events(Long.MAX_VALUE, waitSeconds = 0).last
+                    android.util.Log.i("Riko", "[events] cursor synced to hub last=$eventsLast (no replay)")
+                    continue
+                }
                 val page = client.events(eventsLast)
+                if (page.last in 0 until eventsLast) {
+                    // TL1 hub restart: `seq` is monotonic only per hub boot, so
+                    // a `last` BELOW our cursor means the ring restarted. Adopt
+                    // the new `last` but skip that hub's backlog (old turns were
+                    // already voiced — or never belonged to this session).
+                    eventsLast = page.last
+                    android.util.Log.i("Riko", "[events] hub restart: cursor resynced to last=$eventsLast (backlog skipped)")
+                    continue
+                }
                 if (page.last > 0) eventsLast = page.last
                 for (ev in page.events) handleEvent(client, ev)
             }
@@ -342,18 +386,46 @@ class KioskSession(private val context: Context, private val ui: Ui) {
             "turn_finished" -> if (ev.optString("origin") == "timer") {
                 val reply = ev.optString("reply")
                 val audioUrl = if (ev.isNull("audio_url")) null else ev.optString("audio_url")
-                // A1 who-speaks rule: play only when no embodied desktop is online.
-                val online = runCatching { client.clients() }.getOrDefault(emptyList())
-                if (reply.isNotEmpty() && shouldPlayTimerTurn(online)) {
-                    // DIM1: a voiced timer turn counts as interaction — it
-                    // wakes a dimmed screen so the owner sees what rang.
-                    post { ui.onTimerTurnVoiced() }
-                    post { ui.onBubble(reply) }
-                    // UX1: text rides along so a live page can own the bubble
-                    playAudio(client, audioUrl, text = reply)
+                // TL1 belt and braces on top of the cursor: an event whose OWN
+                // `time` is older than ~2 min is a ring leftover, not a live
+                // ring, and one timer turn is voiced at most once per process
+                // (bounded memory below) — whatever the cursor does.
+                if (reply.isNotEmpty() && timerTurnFresh(ev)) {
+                    // A1 who-speaks rule: play only when no embodied desktop is online.
+                    val online = runCatching { client.clients() }.getOrDefault(emptyList())
+                    if (shouldPlayTimerTurn(online) && claimTimerTurn(ev)) {
+                        android.util.Log.i("Riko", "[events] timer turn seq=${ev.optLong("seq")} played")
+                        // DIM1: a voiced timer turn counts as interaction — it
+                        // wakes a dimmed screen so the owner sees what rang.
+                        post { ui.onTimerTurnVoiced() }
+                        post { ui.onBubble(reply) }
+                        // UX1: text rides along so a live page can own the bubble
+                        playAudio(client, audioUrl, text = reply)
+                    } else {
+                        android.util.Log.i(
+                            "Riko",
+                            "[events] timer turn seq=${ev.optLong("seq")} skipped" +
+                                " (desktop-online-or-already-played)",
+                        )
+                    }
+                } else if (reply.isNotEmpty()) {
+                    android.util.Log.i("Riko", "[events] timer turn seq=${ev.optLong("seq")} skipped stale")
                 }
             }
         }
+    }
+
+    /**
+     * TL1: a timer `turn_finished` whose hub-side timestamp is older than
+     * ~2 minutes is an old ring event re-delivered to us — never voice it.
+     * An event without a parsable `time` (older hub) stays allowed: the
+     * cursor rule and the once-per-process memory still apply.
+     */
+    private fun timerTurnFresh(ev: JSONObject): Boolean {
+        val t = ev.optString("time")
+        if (t.isEmpty()) return true
+        val ms = parseHubIsoUtc(t) ?: return true
+        return System.currentTimeMillis() - ms <= TIMER_TURN_MAX_AGE_MS
     }
 
     private suspend fun refreshState(client: HubClient) {
@@ -838,10 +910,13 @@ class KioskSession(private val context: Context, private val ui: Ui) {
                     // the MediaPlayer fallback does — from clip start to the
                     // page's /done terminal (speak() blocks until then).
                     pageFocus.onClipStart()
+                    // TL1: mark the page-clip window so an avatar tap can stop it.
+                    pageClipPlaying.set(true)
                     val report = try {
                         pane.speak(file, text, emotion, actions,
                             showText = settings.speechBubble)
                     } finally {
+                        pageClipPlaying.set(false)
                         pageFocus.onClipEnd()
                     }
                     if (report != null) {
@@ -886,6 +961,13 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     fun debugWakeVerdict(heard: String) {
         io { runWakeTurn(heard, "wake", debugVerdictOnly = true) }
     }
+
+    /**
+     * TL1 test seam: the long-poll job identities (heartbeat, events, requests).
+     * A re-register must keep the SAME jobs while they are healthy.
+     */
+    internal fun debugLoopJobs(): Triple<Job?, Job?, Job?> =
+        Triple(heartbeatJob, eventsJob, requestsJob)
 
     /** Settings "Test connection": hub health + ASR reachability. */
     fun testConnection(onResult: (hubLine: String, asrLine: String) -> Unit) {
@@ -950,6 +1032,30 @@ class KioskSession(private val context: Context, private val ui: Ui) {
         ui.avatarPane()?.pushStatus(stateName)
     }
 
+    /** TL1: true while THIS device is voicing a clip (page path or player). */
+    fun isSpeaking(): Boolean =
+        pageClipPlaying.get() || player.isSpeaking
+
+    /**
+     * TL1 (owner: no way to stop her talking): cut the current clip. The page
+     * clip path gets the viewer's `voice:stop` + a `/done "stopped"` terminal,
+     * so [playAudio] releases busy/bubble exactly like a natural clip end;
+     * the MediaPlayer fallback stops through its own line-end terminal.
+     * Returns true when something was actually cut.
+     */
+    fun stopSpeaking(): Boolean {
+        val pane = ui.avatarPane()
+        if (pageClipPlaying.get() && pane != null) {
+            pane.stopClip()
+            return true
+        }
+        if (player.isSpeaking) {
+            player.stop() // notify=true → onFinished → ui.onBubbleVoiceEnd
+            return true
+        }
+        return false
+    }
+
     fun toast(message: String) =
         main.post { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
 
@@ -960,5 +1066,61 @@ class KioskSession(private val context: Context, private val ui: Ui) {
     companion object {
         /** How long a reply waits (IO thread) for a starting pane's voice gate. */
         private const val PANE_GATE_WAIT_MS = 20_000L
+
+        /** TL1: a timer `turn_finished` older than this is never voiced. */
+        private const val TIMER_TURN_MAX_AGE_MS = 120_000L
+
+        /** TL1: cap of the voiced-timer-turn memory (LRU, per process). */
+        private const val TIMER_MEMORY = 64
+
+        /**
+         * TL1 belt and braces: keys of timer turns voiced in THIS process.
+         * Even with a cursor bug re-delivering the same event, one timer turn
+         * is never voiced twice. Access under the monitor (the events loop is
+         * single, but stop/start and tests touch it too).
+         */
+        private val timerTurnsPlayed =
+            object : LinkedHashMap<String, Unit>(16, 0.75f, true) {
+                override fun removeEldestEntry(
+                    eldest: MutableMap.MutableEntry<String, Unit>?,
+                ) = size > TIMER_MEMORY
+            }
+
+        /**
+         * One timer turn's identity: the hub's `message_id` is stable across a
+         * hub restart (seq is not); fall back to seq, then to the timer id.
+         */
+        private fun timerTurnKey(ev: JSONObject): String {
+            val mid = ev.optLong("message_id", -1L)
+            return when {
+                mid > 0 -> "m$mid"
+                ev.has("seq") -> "s${ev.optLong("seq")}"
+                else -> "t${ev.optJSONObject("timer")?.optInt("id", -1)}:${ev.optString("time")}"
+            }
+        }
+
+        /** True for the FIRST sighting of a timer turn in this process. */
+        private fun claimTimerTurn(ev: JSONObject): Boolean = synchronized(timerTurnsPlayed) {
+            val k = timerTurnKey(ev)
+            if (timerTurnsPlayed.containsKey(k)) false
+            else { timerTurnsPlayed[k] = Unit; true }
+        }
+
+        /** Test seam: tests run in one JVM and share the process memory. */
+        internal fun clearTimerTurnMemory() = synchronized(timerTurnsPlayed) {
+            timerTurnsPlayed.clear()
+        }
     }
+}
+
+/** Hub `now_iso()` ("YYYY-MM-DDTHH:MM:SSZ", docs/API.md) → epoch millis, null if unparseable. */
+internal fun parseHubIsoUtc(text: String): Long? = try {
+    java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US)
+        .apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+            isLenient = false
+        }
+        .parse(text.removeSuffix("Z"))?.time
+} catch (e: Exception) {
+    null
 }

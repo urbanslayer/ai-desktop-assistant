@@ -229,6 +229,20 @@ open class AvatarPane(
     fun pageVoiceReady(): Boolean =
         state == State.LIVE && server?.pageVoiceReady() == true
 
+    /**
+     * TL1 (owner: no way to stop her talking): cut the clip the page is
+     * playing right now — pushes the page's `voice:stop` command (the bubble
+     * hides too) and reports `/done "stopped"`, so the waiting [speak] call
+     * returns and busy/bubble release on the normal terminal path.
+     */
+    fun stopClip() {
+        server?.stopClip()
+    }
+
+    /** TL1: true while a [speak] call has a clip in flight on the page. */
+    fun isClipPlaying(): Boolean =
+        state == State.LIVE && server?.clipInFlight() == true
+
     /** Block (IO thread) until the page's voice gate opens or the pane died. */
     fun awaitVoiceReady(timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs

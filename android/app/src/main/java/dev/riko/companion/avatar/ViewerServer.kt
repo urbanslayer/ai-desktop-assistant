@@ -158,6 +158,9 @@ class ViewerServer(private val host: ViewerHost) {
     fun pageVoiceReady(): Boolean =
         lastReadyNs > 0 && (System.nanoTime() - lastReadyNs) < 2_000_000_000L
 
+    /** TL1: true while [playClip] has a clip queued and waits for its /done. */
+    fun clipInFlight(): Boolean = lock.withLock { currentClipUrl != null }
+
     fun pageOpen(): Boolean =
         lastPollNs > 0 && (System.nanoTime() - lastPollNs) < 2_000_000_000L
 
