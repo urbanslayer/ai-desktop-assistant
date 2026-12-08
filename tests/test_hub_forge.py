@@ -389,8 +389,9 @@ def test_propose_e2e_person_turn(tmp_path, forge):
     assert "find_tools" in st["last_post"]["existing_tool_names"]
     tool_res = [m["content"] for m in llm.chat_requests[2]["messages"]
                 if m["role"] == "tool"]
-    assert any("Proposal sent. The owner can approve it on the hub page's "
-               "Forge tab." in m for m in tool_res)
+    assert any("Proposal sent. Forge is checking whether it can be built; "
+               "the owner will see options on the hub page's Forge tab."
+               in m for m in tool_res)
 
 
 def test_propose_not_offered_on_timer_turns(tmp_path, forge):
@@ -490,7 +491,8 @@ def test_deploy_and_retire_routes_resync(tmp_path, forge):
                         "existing_tool_names": []},
                   headers={"Authorization": "Bear" + f"er {FKEY}"},
                   timeout=5).json()["id"]   # real id shape: p000001
-    ap = client.post(f"/api/forge/proposals/{pid}/approve", json={})
+    ap = client.post(f"/api/forge/proposals/{pid}/approve",
+                     json={"option": "a"})   # TF10: approve PICKS an option
     assert ap.status_code == 200
     bid = ap.json()["build_id"]
     assert client.get(f"/api/forge/builds/{bid}/files").json()["tool_py"]
@@ -553,14 +555,16 @@ API_KEY_VAL = "kitten-" + "secret-value"     # concat: maskers can't eat it
 
 def _propose_approve(client, forge, tool="api_pinger"):
     """Direct forge POST (approve/deploy have no chat tool by design), then
-    approve over the HUB route. Returns (pid, bid)."""
+    approve-over-the-HUB-route by picking option 'a' (the fake's scripted
+    assessment always answers a forge_tool option a). Returns (pid, bid)."""
     h = {"Authorization": "Bear" + f"er {FKEY}"}
     pid = rq.post(forge["base"] + "/proposals",
                   json={"need": "ping my api", "persona": "riko",
                         "existing_tool_names": []}, headers=h,
                   timeout=5).json()["id"]
     forge["state"](build_tool=tool)
-    ap = client.post(f"/api/forge/proposals/{pid}/approve", json={})
+    ap = client.post(f"/api/forge/proposals/{pid}/approve",
+                     json={"option": "a"})
     assert ap.status_code == 200, ap.text
     return pid, ap.json()["build_id"]
 
@@ -653,6 +657,274 @@ def test_proposals_normalized_to_flat_page_rows(tmp_path, forge):
     assert p["need"] == "measure pond oxygen"
     assert p["examples"] == ["how is the pond?"]
     assert p["tools"] == ["get_time"]
-    assert p["state"] == "proposed"
+    # TF9/T state machine: the fake auto-assesses, so the row lands in
+    # `assessed` WITH the assessment (options ride the row for the page)
+    assert p["state"] == "assessed"
+    a = p.get("assessment") or {}
+    assert [o["id"] for o in a.get("options") or []] == ["a", "b", "c"]
     one = client.get(f"/api/forge/proposals/{p['id']}").json()
     assert one["need"] == "measure pond oxygen"
+
+
+# ── TF10: feasibility check (assess), options, handoff, settings ──────────
+
+def _fh():
+    return {"Authorization": "Bear" + f"er {FKEY}"}
+
+
+def _post_proposal(forge, need="watch my mailbox", persona="riko") -> str:
+    return rq.post(forge["base"] + "/proposals",
+                   json={"need": need, "persona": persona,
+                         "existing_tool_names": []},
+                   headers=_fh(), timeout=5).json()["id"]
+
+
+def test_assess_and_approve_option_gates(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    pid = _post_proposal(forge)
+    # TF9: approve PICKS an option; unknown option = the forge's own 400
+    assert client.post(f"/api/forge/proposals/{pid}/approve",
+                       json={"option": "zz"}).status_code == 400
+    # a proposal without option is refused by the forge too
+    assert client.post(f"/api/forge/proposals/{pid}/approve",
+                       json={}).status_code == 400
+    # hub-side shape gate (never leaves the hub)
+    assert client.post(f"/api/forge/proposals/{pid}/approve",
+                       json={"option": "bad option!"}).status_code == 422
+    # re-assessing an assessed proposal is the forge's 409, passed through
+    assert client.post(f"/api/forge/proposals/{pid}/assess").status_code == 409
+    # hub_builtin option: HAND OFF (no build, no cost) — TF9 owner decision 8
+    ap = client.post(f"/api/forge/proposals/{pid}/approve",
+                     json={"option": "b"})
+    assert ap.status_code == 200 and ap.json()["state"] == "handoff"
+    assert client.get(f"/api/forge/proposals/{pid}").json()["state"] \
+        == "handoff"
+    # a handed-off proposal is neither approvable nor assessable anymore
+    assert client.post(f"/api/forge/proposals/{pid}/approve",
+                       json={"option": "a"}).status_code == 409
+
+
+def test_assess_failed_retry_and_cap(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    forge["state"](assess_result="fail")
+    pid = _post_proposal(forge, persona="")   # no persona: never notes
+    assert client.get(f"/api/forge/proposals/{pid}").json()["state"] \
+        == "assess_failed"
+    st = rq.get(forge["base"] + "/status", headers=_fh(), timeout=5).json()
+    assert st["caps"]["assessments_per_day"] == 10   # TF9 default
+    assert st["assessments_today"] == 1              # the auto-assess counted
+    forge["state"](assessments_today=10)
+    r = client.post(f"/api/forge/proposals/{pid}/assess")
+    assert r.status_code == 429                      # cap, forge's own 429
+    forge["state"](assessments_today=0, assess_result="")
+    r = client.post(f"/api/forge/proposals/{pid}/assess")
+    assert r.status_code == 200 and r.json()["state"] == "assessed"
+    # and it is approvable now
+    ap = client.post(f"/api/forge/proposals/{pid}/approve",
+                     json={"option": "a"})
+    assert ap.status_code == 200 and ap.json()["build_id"]
+
+
+def test_status_badge_counts_assessed(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    _post_proposal(forge)                   # assessed = awaiting approval
+    forge["state"](assess_result="fail")
+    _post_proposal(forge, persona="")       # assess_failed = awaiting retry
+    st = client.get("/api/forge/status").json()
+    assert st["proposals_awaiting"] == 2
+
+
+def _bus_forge_events(client, after):
+    """forge_update events on the hub bus after cursor `after`. The hub's
+    background poller (0.2 s in tests; hub routes also poller.wake()) may
+    drain poll_once() before the test calls it — the bus is the race-free
+    record."""
+    body = client.get(f"/api/events?after={after}&wait=0").json()
+    fe = [e for e in body.get("events", []) if e["type"] == "forge_update"]
+    return fe, body.get("last", after)
+
+
+def _bus_wait(client, after, want, timeout=10):
+    import time as _t
+    deadline = _t.monotonic() + timeout
+    cur = after
+    seen = []
+    while _t.monotonic() < deadline:
+        fe, cur = _bus_forge_events(client, cur)
+        seen += [(e.get("build_id") or e.get("proposal_id"), e["state"])
+                 for e in fe]
+        if tuple(want) in seen:
+            return seen, cur
+        _t.sleep(0.1)
+    return seen, cur
+
+
+def test_poller_events_assess_handoff_failed(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    p = client.app.state.forge_poller
+    p.poll_once()                                    # seeds the baseline
+    _, cur = _bus_forge_events(client, 0)
+    forge["state"](assess_result="")
+    pid2 = _post_proposal(forge)                     # auto-assessed
+    forge["state"](assess_result="fail")
+    pid3 = _post_proposal(forge, persona="")         # assess_failed
+    seen, cur = _bus_wait(client, cur, (pid2, "assessed"))
+    assert (pid2, "assessed") in seen
+    assert (pid3, "assess_failed") in seen
+    # hub_builtin approval -> handoff event (approve route wakes the poller)
+    assert client.post(f"/api/forge/proposals/{pid2}/approve",
+                       json={"option": "c"}).status_code == 200
+    seen, cur = _bus_wait(client, cur, (pid2, "handoff"))
+    assert (pid2, "handoff") in seen
+    # a failed build fails the proposal too — BOTH cards show the reason
+    forge["state"](assess_result="", build_tool="weather_report")
+    pid4 = _post_proposal(forge)
+    bid = client.post(f"/api/forge/proposals/{pid4}/approve",
+                      json={"option": "a"}).json()["build_id"]
+    forge["state"](build={bid: {"state": "failed", "error":
+                                "planner exploded"}})
+    seen, cur = _bus_wait(client, cur, (pid4, "failed"))
+    assert (bid, "failed") in seen
+    prow = client.get(f"/api/forge/proposals/{pid4}").json()
+    assert prow["state"] == "failed"
+    assert "planner exploded" in str(prow.get("error"))
+    rows = {r["id"]: r for r in client.get("/api/forge/proposals").json()}
+    assert "planner exploded" in str(rows[pid4].get("error"))
+
+
+def test_assessment_note_next_person_turn_only(tmp_path, forge):
+    import json as _json
+    from datetime import UTC, datetime, timedelta
+    steps = [
+        call_step("timer", {"prompt": "check the mail", "time": "+10m",
+                            "label": "mail"}),
+        {"content": "timer set."},                # person turn 1 (no note yet)
+        {"content": "timer turn."},               # fired timer turn
+        {"content": "options explained."},        # person turn 2 — THE note
+        {"content": "and now?"},                  # person turn 3 — consumed
+    ]
+    client, llm = hub(tmp_path, forge["defaults"], steps=steps)
+    poller = client.app.state.forge_poller
+    poller.poll_once()
+    r = client.post("/api/chat", json={"text": "remind me in ten minutes",
+                                       "source": "tf2-dev"})
+    assert r.status_code == 200, r.text
+    # the proposal she proposed reaches `assessed` -> exactly one note queued
+    pid = _post_proposal(forge)
+    poller.poll_once()
+    # the timer fires FIRST: a timer turn neither shows nor consumes it
+    client.app.state.timer_scheduler.stop()
+    sched = client.app.state.timer_scheduler
+    sched.clock = lambda: datetime.now(UTC) + timedelta(minutes=11)
+    sched.tick()
+    fired = [m for m in llm.chat_requests[2]["messages"]
+             if m["role"] == "system"]
+    assert not any("Forge checked your proposal" in str(m.get("content"))
+                   for m in fired)
+    # next person-originated turn: the note rides the VOLATILE system
+    # message (the LAST one), and only once
+    r = client.post("/api/chat", json={"text": "anything new?",
+                                       "source": "tf2-dev"})
+    assert r.status_code == 200, r.text
+    req = llm.chat_requests[3]
+    sysm = [m for m in req["messages"] if m["role"] == "system"]
+    note = ("Forge checked your proposal 'Build a mail watcher tool': An "
+            "IMAP watcher fits with changes: the bridge must be reachable "
+            "on the LAN. Options are on the Forge tab.")
+    assert len(note) <= 300
+    assert any(note in str(m["content"]) for m in sysm)
+    assert sysm.index([m for m in sysm if note in str(m["content"])][0]) \
+        == len(sysm) - 1               # volatile tail, recall stays last
+    # PROMPT CACHE: the always-set/stable prefix (messages[0]) and the
+    # tools array are BYTE-IDENTICAL to the note-less person turn before
+    assert req["messages"][0]["content"] \
+        == llm.chat_requests[0]["messages"][0]["content"]
+    assert _json.dumps(req["tools"], sort_keys=True) \
+        == _json.dumps(llm.chat_requests[0]["tools"], sort_keys=True)
+    # consumed once: the next person turn has no note anywhere
+    client.post("/api/chat", json={"text": "and now?", "source": "tf2-dev"})
+    req2 = llm.chat_requests[4]
+    assert not any("Forge checked your proposal" in str(m.get("content"))
+                   for m in req2["messages"] if m["role"] == "system")
+
+
+def test_note_builder_caps_and_once_per_proposal(tmp_path, forge):
+    from hub.forge import ASSESS_NOTE_MAX, assessment_note
+    row = {"persona": "riko", "need": "n",
+           "assessment": {"summary": "s" * 400,
+                          "options": [{"id": "a", "title": "t" * 120}]}}
+    note = assessment_note("riko", row)
+    assert note and len(note) <= ASSESS_NOTE_MAX
+    assert assessment_note("", row) == ""           # no persona, no note
+    fc = ForgeClient("http://127.0.0.1:9", "k")
+    assert fc.queue_assessment_note("riko", "p1", note) is True
+    assert fc.queue_assessment_note("riko", "p1", note) is False  # once only
+    assert fc.take_assessment_note("riko") == note
+    assert fc.take_assessment_note("riko") == ""     # consumed once
+
+
+def test_settings_endpoints_hostkeys_deploy_gate(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    pid = _post_proposal(forge)
+    forge["state"](build_tool="mail_watcher")
+    ap = client.post(f"/api/forge/proposals/{pid}/approve",
+                     json={"option": "a"})
+    assert ap.status_code == 200, ap.text
+    bid = ap.json()["build_id"]
+    b = client.get(f"/api/forge/builds/{bid}").json()
+    assert b["manifest"]["settings"] == ["MAIL_HOST"]      # manifest v2
+    files = client.get(f"/api/forge/builds/{bid}/files").json()
+    assert files["endpoints"][0]["proto"] == "imap"        # TF9 files answer
+    # deploy gates on the declared settings AND the secrets (TF9)
+    r = client.post(f"/api/forge/builds/{bid}/deploy")
+    assert r.status_code == 409, r.text
+    assert sorted(r.json()["missing"]) == ["MAIL_HOST", "MAIL_PASS",
+                                           "MAIL_USER"]
+    # hub route: page wrapper -> FLAT forge body; visible values
+    assert client.put(f"/api/forge/builds/{bid}/settings",
+                      json={"nope": {}}).status_code == 422
+    assert client.put(f"/api/forge/builds/{bid}/settings",
+                      json={"settings": {"MAIL_HOST": 7}}).status_code == 422
+    assert client.put(f"/api/forge/builds/{bid}/settings",
+                      json={"settings": {"BAD NAME": "x"}}).status_code == 422
+    r = client.put(f"/api/forge/builds/{bid}/settings",
+                   json={"settings": {"NOPE": "x"}})
+    assert r.status_code == 400                            # the forge's 400
+    r = client.put(f"/api/forge/builds/{bid}/settings",
+                   json={"settings": {"MAIL_HOST": "mail.example"}})
+    assert r.status_code == 200 and "mail.example" in r.text  # VISIBLE
+    for s in ("MAIL_USER", "MAIL_PASS"):
+        assert client.put(f"/api/forge/builds/{bid}/secrets",
+                          json={"secrets": {s: "v"}}).status_code == 200
+    assert client.post(f"/api/forge/builds/{bid}/deploy").status_code == 200
+    rows = {x["name"]: x for x in client.get("/api/forge/tools").json()}
+    assert rows["mail_watcher"]["settings"] == {"MAIL_HOST": "mail.example"}
+    assert rows["mail_watcher"]["manifest"]["endpoints"][0]["id"] == "bridge"
+    # live rows: settings stay visible and editable over PUT /tools/{name}
+    r = client.put("/api/forge/tools/mail_watcher",
+                   json={"settings": {"MAIL_HOST": "smtp.example"}})
+    assert r.status_code == 200, r.text
+    rows = {x["name"]: x for x in client.get("/api/forge/tools").json()}
+    assert rows["mail_watcher"]["settings"]["MAIL_HOST"] == "smtp.example"
+    assert client.put("/api/forge/tools/mail_watcher",
+                      json={"settings": {"MAIL_HOST": 7}}).status_code == 422
+    assert client.put("/api/forge/tools/mail_watcher",
+                      json={"settings": {"NOPE": "v"}}).status_code == 400
+    # null clears a setting (same rule as secrets)
+    assert client.put("/api/forge/tools/mail_watcher",
+                      json={"settings": {"MAIL_HOST": None}}).status_code == 200
+    rows = {x["name"]: x for x in client.get("/api/forge/tools").json()}
+    assert rows["mail_watcher"]["settings"]["MAIL_HOST"] is None
+
+
+def test_ssh_endpoint_host_keys_on_the_card(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    pid = _post_proposal(forge, need="back up the NAS")
+    forge["state"](build_tool="ssh_backup")
+    bid = client.post(f"/api/forge/proposals/{pid}/approve",
+                      json={"option": "a"}).json()["build_id"]
+    files = client.get(f"/api/forge/builds/{bid}/files").json()
+    # TF9: the review card shows the pinned ssh host key fingerprint
+    assert files["endpoints"][0]["proto"] == "ssh"
+    assert files["endpoints"][0]["access"] == "write"
+    assert files["ssh_host_keys"]["nas"].startswith("SHA256:")

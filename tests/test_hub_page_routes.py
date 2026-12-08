@@ -239,18 +239,29 @@ def test_homelab_tab_controls():
 
 
 def test_forge_tab_controls():
-    """The Forge tab (docs/TOOL_FORGE.md round TF2) sits between Homelab
-    and Settings, keeps secrets write-only, and every api() call hits a
-    real /api/forge/* route (the audit test above proves they exist)."""
+    """The Forge tab (docs/TOOL_FORGE.md round TF2 + TF10) sits between
+    Homelab and Settings, keeps secrets write-only, shows the feasibility
+    check (verdict, option radios, endpoints, settings, write badges), and
+    every api() call hits a real /api/forge/* route (the audit test above
+    proves they exist)."""
     html = PAGE.read_text(encoding="utf-8")
     for el in ("tab-forge", "fbadge", "fstrip", "fprops", "fdetail",
                "fverdict", "fcode", "ftools", "fo_key", "fcc_token",
-               "fsave", "fsecrets", "fsecmsg"):
+               "fsave", "fsecrets", "fsecmsg",
+               # TF10: feasibility check + endpoints/settings/host keys
+               "fassessment", "fendpoints", "fhostkeys", "fsettings",
+               "fsetmsg", "fcap_assessments_per_day"):
         assert f'id="{el}"' in html, f"forge control {el} missing"
-    for token in ("approve & build", "deploy", "retire", "default (ask)",
+    for token in ("deploy", "retire", "default (ask)",
                   "*** stored", "forge_update",
                   # TF3b: owner sets tool secrets from the page (write-only)
-                  "tool secrets (write-only)", "save secrets"):
+                  "tool secrets (write-only)", "save secrets",
+                  # TF10: assessment options, hand-off, retry, badges
+                  "assessing…", "Hand off to developer",
+                  "Retry assessment", "options", "owner setup",
+                  "est cost", "ssh host key", "tls: insecure-lan",
+                  '>write</span>', "tool settings (visible values)",
+                  "settings (visible values)", "assessments / day"):
         assert token in html, f"forge UI token {token!r} missing"
     # owner hand only: code shown via textContent, never innerHTML, and
     # there is NO chat-visible tool that approves or deploys
@@ -258,6 +269,19 @@ def test_forge_tab_controls():
     assert '$("fcode").innerHTML = "<' not in html
     script = page_script(html)
     assert "PROPOSE" not in script   # the page never forges proposals
+    # TF10: the new option/settings renderers are textContent-only
+    # (empty-string innerHTML clears are fine; values go through textContent)
+    for fn in ("renderFAssessment", "fEndpointEls", "fSettingsRows"):
+        start = script.index(f"function {fn}(")
+        nxt = script.find("\nfunction ", start + 1)
+        nxt2 = script.find("\nasync function ", start + 1)
+        if nxt2 >= 0:
+            nxt = nxt2 if nxt < 0 else min(nxt, nxt2)
+        body = script[start:nxt if nxt > 0 else len(script)]
+        m2 = re.search(r"innerHTML\s*=\s*(.)", body)
+        assert not m2 or m2.group(1) in "\"'" and \
+            body[m2.end() - 1:m2.end() + 1] in ('""', "''"), \
+            f"{fn} assigns innerHTML to a value: {body[m2.start():m2.end()+20]}"
     calls, _ = page_calls()
     pairs = {(m, p) for m, p, _ in calls}
     for pair in (("GET", "/api/forge/status"), ("GET", "/api/forge/config"),
@@ -267,11 +291,13 @@ def test_forge_tab_controls():
                  ("GET", "/api/forge/proposals/{p}"),
                  ("POST", "/api/forge/proposals/{p}/approve"),
                  ("POST", "/api/forge/proposals/{p}/reject"),
+                 ("POST", "/api/forge/proposals/{p}/assess"),
                  ("GET", "/api/forge/builds/{p}"),
                  ("GET", "/api/forge/builds/{p}/files"),
                  ("POST", "/api/forge/builds/{p}/deploy"),
                  ("POST", "/api/forge/builds/{p}/cancel"),
                  ("PUT", "/api/forge/builds/{p}/secrets"),
+                 ("PUT", "/api/forge/builds/{p}/settings"),
                  ("PUT", "/api/forge/tools/{p}"),
                  ("GET", "/api/forge/tools"),
                  ("DELETE", "/api/forge/tools/{p}"),

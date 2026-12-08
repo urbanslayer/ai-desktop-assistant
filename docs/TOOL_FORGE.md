@@ -1106,3 +1106,61 @@ fixed since the first commit, each with a pinning test:
   own network) both `assess_failed` with illegal endpoints; runner has
   no greenmail route, no internet route, reaches forge-api only;
   containers/volumes/networks all empty after `down -v`.
+### TF10 notes
+
+- **Routes shipped.** `POST /api/forge/proposals/{id}/assess`,
+  `POST …/approve {option, need?}` (hub validates only the SHAPES —
+  `option` against the id rule, `need` as string — the state rule
+  "approve only when assessed" and option existence are forge-side and
+  pass through as its 409/400), `PUT /api/forge/builds/{id}/settings`
+  (page `{settings:{NAME:value|null}}` → flat map; values are plain and
+  round-trip — a setting is a knob, not a secret) and `PUT
+  /api/forge/tools/{name}` gaining `{settings?}` next to `{secrets?}`.
+- **The proposal note is volatile, never prefix.** `hub/forge.py` keeps
+  an in-memory per-persona FIFO (`ASSESS_NOTE_MAX = 300`,
+  `ASSESS_NOTE_PENDING_MAX = 4`, at most ONE note per proposal ever —
+  `_noted_pids`). The chat turn appends it to the volatile post-history
+  system message and consumes it only when the turn is person-originated
+  (`timer is None` and source not `timer*`); a hub restart simply drops
+  pending notes (facts stay on the Forge tab).
+  `tests/test_hub_forge.py::test_assessment_note_next_person_turn_only`
+  pins the always-set bytes: the stable system message is BYTE-identical
+  with and without a pending note, the note ride-along is the LAST system
+  message, and timer turns neither see nor consume it. Note text joins
+  the summary's own punctuation ("…on the LAN. Options are on the Forge
+  tab.") — no double period.
+- **Poller gaps TF9 exposed.** (1) A fast forge can assess between two
+  polls: first sight of an ACTIONABLE state (`assessed`/`assess_failed`/
+  `handoff`/`failed`) now fires an event (fresh `proposed`/`awaiting_owner`
+  rows stay silent). (2) `_with_build_states` used to fetch only `approved`
+  proposals, so a build that failed before the hub ever saw `approved`
+  never entered the diff state and its failure event was LOST — the fetch
+  now also fires the first time a `build_id` appears (budget unchanged).
+- **Caps: page leads the forge.** `assessments_per_day` is on the page and
+  in `FCAPS`, while TF9 (sibling) owns `forge/app/config.py` `DEFAULT_CAPS`
+  and had no key in this tree yet; `tests/test_hub_forge_caps.py` lists it
+  explicitly in `PAGE_ONLY_CAPS` (unknown extra page caps still fail the
+  audit). When TF9 lands the key the entry moves out of `PAGE_ONLY_CAPS`
+  and the test needs no change.
+- **`forge` import shadowing.** Depending on collection order `hub/forge.py`
+  can occupy `sys.modules["forge"]` as a MODULE and hide the `forge/`
+  package; `tests/test_hub_forge_caps.py` re-imports the package when the
+  top-level `forge` has no `__path__`.
+- **Page.** `renderFAssessment` / `fEndpointEls` / `fSettingsRows` build DOM
+  with `textContent` only (the route test audits it; empty-string
+  innerHTML clears are allowed). `write` badge = any manifest endpoint with
+  `access === "write"`; relaxing such a tool to `always` opens a second
+  confirm; `tls: insecure-lan` renders red. Approve is disabled until an
+  option radio is picked; `hub_builtin`/`manual` relabel it "Hand off to
+  developer". Assessment `questions` render from the TOP level of the
+  assessment (contract shape), option `endpoints` per option.
+- **fake_forge.py is now the contract fake**: proposal states through
+  `assessing/assessed/assess_failed/handoff/failed`, scripted 3-option
+  assessment (hooks pin `assessing`/`assess_failed`), separate builds,
+  deploy gate 409 with `missing` covering secrets AND settings,
+  `GET /builds/{id}/files` returns `endpoints` + `ssh_host_keys`, a build
+  patch to `failed` fails its proposal with the reason on both. Probe
+  direct mode follows assess → approve(option) → deploy → MCP and is ALL
+  PASS against it; `--integration` (assess → approve(option) → 409 gate →
+  settings PUT → deploy → visible settings on the live row) needs the
+  TF9 forge — real run left to the owner.

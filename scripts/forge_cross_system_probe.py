@@ -9,8 +9,8 @@ Two modes:
        RIKO_FORGE_KEY=... python3 scripts/forge_cross_system_probe.py \
            [--base http://127.0.0.1:18006]
 
-2. --integration (TF3b): ORCHESTRATES the whole real stack on scratch ports
-   (18xxx only) and flows through HUB ROUTES ONLY:
+2. --integration (TF3b + TF10): ORCHESTRATES the whole real stack on scratch
+   ports (18xxx only) and flows through HUB ROUTES ONLY:
        python3 scripts/forge_cross_system_probe.py --integration
    Starts: a stdlib scripted-LLM stub (serves the forge cloud backend, the
    forge local model and the hub brain; OpenAIBackend/LocalLLM hub-side and
@@ -19,15 +19,19 @@ Two modes:
    (forge.app.main, real pipeline/lint/pytest/call driver), and the REAL
    hub (python -m hub.server; `uvicorn hub.server:app` does NOT work).
    A local OpenAI-compatible stub stands in for the LLM (no real cloud, no
-   claude CLI). Flow: status -> prompt breakdown -> PROPOSE through a hub
-   chat turn (find_tools hint -> propose_tool) -> approve on the hub route
-   -> wait for awaiting_owner -> deploy BLOCKED by the secrets gate (409
-   with missing names) -> set the secret through the NEW hub secrets route
-   -> deploy -> poller reconnects the pack -> mcp_forge__<name> in
-   /api/tools with permission ask, NOT in the always-set breakdown, IS in
-   the keyword breakdown + a find_tools result, and a chat-driven call
-   through the hub MCP manager returns the runner result WITH the secret
-   marker. Every step prints PASS/FAIL; secrets never appear in output.
+   claude CLI). Flow (TF10): status -> prompt breakdown -> PROPOSE through a
+   hub chat turn (find_tools hint -> propose_tool) -> wait for the feasibility
+   check (`assessed`, options on the proposal row) -> the ONE queued system
+   note lands on the next person chat turn (never earlier, once only) ->
+   approve ON THE SELECTED OPTION on the hub route -> wait for awaiting_owner
+   -> deploy BLOCKED by the secrets+settings gate (409 with missing names) ->
+   set the secret through the hub secrets route and the setting through the
+   hub build-settings route (visible value) -> deploy -> poller reconnects the
+   pack -> mcp_forge__<name> in /api/tools with permission ask, NOT in the
+   always-set breakdown, IS in the keyword breakdown + a find_tools result,
+   and a chat-driven call through the hub MCP manager returns the runner
+   result WITH the secret marker. Every step prints PASS/FAIL; secrets never
+   appear in output.
 
 Stdlib only; never prints secrets. Exit 0 = all steps passed.
 """
@@ -160,7 +164,6 @@ TOOL_PY = (
     "    except Exception:\n"
     "        key = ''\n"
     "    return 'echo: ' + text + (' [key]' if key else ' [nokey]')\n")
-
 TEST_PY = (
     "from forge.toolkit.testing import FakeCtx\n"
     "import tool\n"
@@ -169,6 +172,33 @@ TEST_PY = (
     "def test_with_key():\n"
     "    ctx = FakeCtx(secrets={'PROBE_API_KEY': 'frozen'})\n"
     "    assert tool.run({'text': 'hi'}, ctx) == 'echo: hi [key]'\n")
+
+# TF10: the feasibility check reply (schema per docs/TOOL_FORGE.md). Option
+# a is the buildable one; b/c exercise the hand-off kinds.
+ASSESS_REPLY = {
+    "verdict": "feasible_with_changes",
+    "summary": "A forge tool can echo text and read one declared secret.",
+    "options": [
+        {"id": "a", "kind": "forge_tool",
+         "title": "Build a probe echo tool",
+         "summary": "tool.run echoes args.text, flagged when the api key is "
+                    "loaded; one declared secret, no hosts, no endpoints.",
+         "endpoints": [], "settings": ["PROBE_SETTING"],
+         "secrets": ["PROBE_API_KEY"],
+         "owner_setup": "supply the api key and a probe setting value",
+         "risk": "read", "est_cost_usd": 0.05},
+        {"id": "b", "kind": "hub_builtin",
+         "title": "Reuse the hub echo",
+         "summary": "no build; the hub already echoes somewhere.",
+         "endpoints": [], "settings": [], "secrets": [],
+         "owner_setup": "", "risk": "read", "est_cost_usd": 0.0},
+        {"id": "c", "kind": "manual",
+         "title": "Hand to the developer",
+         "summary": "build it by hand outside the forge.",
+         "endpoints": [], "settings": [], "secrets": [],
+         "owner_setup": "", "risk": "read", "est_cost_usd": 0.0}],
+    "questions": ["Is one echo shape enough for the probe?"],
+}
 
 PLAN_REPLY = {
     "feasible": True,
@@ -180,6 +210,7 @@ PLAN_REPLY = {
             "type": "string", "description": "text to echo"}},
             "required": ["text"]},
         "risk": "read", "hosts": [], "secrets": ["PROBE_API_KEY"],
+        "endpoints": [], "settings": ["PROBE_SETTING"],
         "timeout_s": 10, "max_output_chars": 500},
     "test_tool_py": TEST_PY,
     "implementation_notes": ("Return 'echo: ' + args['text']; append ' [key]' "
@@ -248,6 +279,8 @@ class StubLLM:
                 if p.startswith("/cloud"):
                     stub.cloud_requests.append(body)
                     fmt = json.dumps(body.get("response_format") or {})
+                    if '"options"' in fmt:      # TF10 feasibility check
+                        return self._send(_chat_json(ASSESS_REPLY))
                     if '"verdict"' in fmt:
                         return self._send(_chat_json(REVIEW_REPLY))
                     if '"feasible"' in fmt:
@@ -477,7 +510,8 @@ def run_integration(keep: bool) -> int:
         mine = [p for p in (props or []) if isinstance(p, dict)
                 and NEED in str(p.get("need") or "")]
         step("proposal exists via hub route (hub normalized rows)",
-             st == 200 and len(mine) == 1 and mine[0]["state"] == "proposed"
+             st == 200 and len(mine) == 1
+             and mine[0]["state"] in ("proposed", "assessing", "assessed")
              and isinstance(mine[0].get("tools"), list),
              str([p.get("state") for p in (props or [])]) if not mine
              else f"need/tools flattened")
@@ -485,11 +519,68 @@ def run_integration(keep: bool) -> int:
             return 1
         pid = mine[0]["id"]
 
-        # ── 3. approve on the hub route; real pipeline builds ─────────────
+        # ── 2b. TF10: wait for the feasibility check on the hub rows ──────
+        assess, one = {}, {}
+        deadline = time.time() + 150
+        while time.time() < deadline:
+            st, one, _ = req(cbase, f"/api/forge/proposals/{pid}", HUB_KEY)
+            if st == 200 and one.get("state") in ("assessed",
+                                                  "assess_failed"):
+                assess = one.get("assessment") or {}
+                break
+            time.sleep(1.5)
+        kinds = [o.get("kind") for o in (assess.get("options") or [])]
+        step("feasibility check lands on the hub row (assessed + options)",
+             (one or {}).get("state") == "assessed" and "forge_tool" in kinds
+             and bool(assess.get("verdict")),
+             f"state={(one or {}).get('state')} "
+             f"verdict={assess.get('verdict')} kinds={kinds}")
+        if (one or {}).get("state") != "assessed":
+            return 1
+        opt_id = next((o.get("id") for o in (assess.get("options") or [])
+                       if o.get("kind") == "forge_tool"), "a")
+
+        # ── 2c. TF10: the ONE queued note rides the next person chat turn
+        # (hub poller queues it on its ~60 s pass; keep asking until it
+        # shows, max 90 s, then fail) ──────────────────────────────────────
+        noted_at = -1
+        deadline = time.time() + 90
+        n = 0
+        while time.time() < deadline and noted_at < 0:
+            n_before = len(stub.hub_requests)
+            req(cbase, "/api/chat", HUB_KEY, "POST",
+                {"text": f"anything new about the probe tool? {n}",
+                 "source": "probe", "speak": False}, timeout=120)
+            for i in range(n_before, len(stub.hub_requests)):
+                sysm = [m.get("content") or ""
+                        for m in (stub.hub_requests[i].get("messages") or [])
+                        if m.get("role") == "system"]
+                if any("Forge checked your proposal" in str(c) for c in sysm):
+                    noted_at = i
+                    break
+            n += 1
+            time.sleep(2.0)
+        step("assessed note reaches the persona's next person turn (once)",
+             noted_at >= 0,
+             f"looked at {n} turns" if noted_at < 0 else "")
+        # consumed once: the following person turn carries no note
+        if noted_at >= 0:
+            n_before = len(stub.hub_requests)
+            req(cbase, "/api/chat", HUB_KEY, "POST",
+                {"text": "and now?", "source": "probe", "speak": False},
+                timeout=120)
+            fresh = stub.hub_requests[n_before:]
+            step("note is consumed once (no repeat on the next turn)",
+                 not any("Forge checked your proposal" in str(m.get("content"))
+                         for r in fresh
+                         for m in (r.get("messages") or [])
+                         if m.get("role") == "system"))
+
+        # ── 3. approve THE OPTION on the hub route; real pipeline builds ──
         st, ap, _ = req(cbase, f"/api/forge/proposals/{pid}/approve",
-                        HUB_KEY, "POST", {})
-        step("approve over hub route starts a real build", st == 200,
-             str(ap))
+                        HUB_KEY, "POST", {"option": opt_id})
+        step("approve(selected option) over hub route starts a real build",
+             st == 200, str(ap))
         bid = str((ap or {}).get("build_id") or "")
         state, b = "", {}
         deadline = time.time() + 300
@@ -514,14 +605,25 @@ def run_integration(keep: bool) -> int:
              f"secrets={(b.get('manifest') or {}).get('secrets')} "
              f"verdict={(b.get('review') or {}).get('verdict')}")
 
-        # ── 4. deploy BLOCKED by the secrets gate (409 + missing names) ───
+        # ── 4. deploy BLOCKED by the secrets+settings gate (TF9/T 409) ────
         st, d, _ = req(cbase, f"/api/forge/builds/{bid}/deploy", HUB_KEY,
                        "POST", {})
-        step("deploy blocked pre-secret: 409 with the missing name",
-             st == 409 and (d or {}).get("missing") == ["PROBE_API_KEY"],
+        step("deploy blocked pre-owner-input: 409 with both missing names",
+             st == 409 and (d or {}).get("missing")
+             == ["PROBE_API_KEY", "PROBE_SETTING"],
              f"HTTP {st} {str(d)[:160]}")
+        step("manifest v2 declares the setting + endpoints list",
+             (b.get("manifest") or {}).get("settings") == ["PROBE_SETTING"]
+             and isinstance((b.get("manifest") or {}).get("endpoints"), list),
+             f"settings={(b.get('manifest') or {}).get('settings')}")
 
-        # ── 5. owner sets the secret through the NEW hub route ────────────
+        # ── 5. owner input through the NEW hub routes ─────────────────────
+        st, setb, _ = req(cbase, f"/api/forge/builds/{bid}/settings",
+                          HUB_KEY, "PUT",
+                          {"settings": {"PROBE_SETTING": "probe-val"}})
+        step("hub build-settings route: 200 with VISIBLE value",
+             st == 200 and json.dumps(setb or {}).find("probe-val") >= 0,
+             f"HTTP {st} {str(setb)[:160]}")
         st, sec, _ = req(cbase, f"/api/forge/builds/{bid}/secrets", HUB_KEY,
                          "PUT", {"secrets": {"PROBE_API_KEY": SECRET}})
         body_txt = json.dumps(sec or {})
@@ -629,8 +731,11 @@ def run_integration(keep: bool) -> int:
         frow = next((r for r in (ft or []) if isinstance(r, dict)
                      and r.get("name") == "probe_secret_echo"),
                     {}) if st == 200 else {}
-        step("live forge row: secrets {PROBE_API_KEY:{set:true}}, flat name",
+        step("live forge row: secrets {PROBE_API_KEY:{set:true}}, settings "
+             "VISIBLE, flat name",
              frow.get("secrets") == {"PROBE_API_KEY": {"set": True}}
+             and (frow.get("settings") or {}).get("PROBE_SETTING")
+             == "probe-val"
              and SECRET not in json.dumps(ft or []),
              f"{st} {json.dumps(frow)[:180]}")
         st, cl, _ = req(cbase, "/api/forge/tools/probe_secret_echo", HUB_KEY,
@@ -701,8 +806,26 @@ def main() -> int:
         "persona": "probe", "existing_tool_names": []})
     step("propose", st == 201, str(p))
     pid = (p or {}).get("id", "")
-    st, a, _ = req(base, f"/proposals/{pid}/approve", key, "POST", {})
-    step("approve", st == 200, str(a))
+
+    # TF10: the feasibility check runs BEFORE approval; approve picks an
+    # option from the assessment (the first forge_tool kind)
+    one, deadline = {}, time.time() + 150
+    while time.time() < deadline:
+        st, one, _ = req(base, f"/proposals/{pid}", key)
+        if st == 200 and one and one.get("state") in ("assessed",
+                                                      "assess_failed"):
+            break
+        time.sleep(1.5)
+    one = one or {}
+    assess = one.get("assessment") or {}
+    opt_id = next((o.get("id") for o in (assess.get("options") or [])
+                   if o.get("kind") == "forge_tool"), "a")
+    step("feasibility check done before approve (assessed + options)",
+         one.get("state") == "assessed",
+         f"state={one.get('state')} verdict={assess.get('verdict')}")
+    st, a, _ = req(base, f"/proposals/{pid}/approve", key, "POST",
+                   {"option": opt_id})
+    step("approve(option)", st == 200, str(a))
     bid = (a or {}).get("build_id", "")
 
     state, b = wait_build(base, key, bid, "awaiting_owner")
@@ -721,13 +844,15 @@ def main() -> int:
     m.init()
     tools = m.rpc("tools/list", {}).get("tools", [])
     names = [t["name"] for t in tools]
-    step("mcp tools/list has echo_back", "echo_back" in names, str(names))
-    if "echo_back" in names:
-        r = m.rpc("tools/call", {"name": "echo_back",
-                                 "arguments": {"text": "probe-ping"}})
+    step("mcp tools/list has the deployed tool",
+         "weather_report" in names, str(names))
+    if "weather_report" in names:
+        r = m.rpc("tools/call", {"name": "weather_report",
+                                 "arguments": {"query": "probe-ping"}})
         txt = (r.get("content") or [{}])[0].get("text", "")
-        step("mcp tools/call runs in forge-runner",
-             (not r.get("isError")) and txt == "echo: probe-ping", txt)
+        step("mcp tools/call answers (fake runner lane)",
+             (not r.get("isError")) and txt.startswith("weather_report: ok"),
+             txt[:80])
 
     print("\n" + ("ALL PASS" if not FAILS else f"FAILED: {FAILS}"))
     return 0 if not FAILS else 1

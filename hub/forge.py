@@ -63,6 +63,47 @@ POLL_INTERVAL_S = 60.0       # GET /status cadence (tools_version + events)
 KEYWORDS_MAX = 64            # manifest keywords mirrored into the pack vocab
 PROPOSE_RESULT_MAX = 1200    # plain-line result cap for propose_tool
 
+# TF10: the ONE queued note for the proposing persona's next
+# person-originated turn (docs/TOOL_FORGE.md 'Hub side (TF10)'). ≤ 300
+# chars, at most one per proposal; it rides the VOLATILE post-history
+# system message, never the stable prefix (docs/API.md 'Prompt cache
+# layout' — messages[0] must stay byte-identical or cache-0).
+ASSESS_NOTE_MAX = 300
+ASSESS_NOTE_PENDING_MAX = 4  # pending notes per persona (defensive bound)
+
+
+def assessment_note(persona_id: str, row: dict) -> str:
+    """The system-note text for a proposal that just reached `assessed`
+    (contract wording, ≤ ASSESS_NOTE_MAX chars): the first option's title
+    as '<title>' (fallback: the need) + the assessment summary. '' when
+    the row cannot produce one (no persona — the note is per persona)."""
+    if not str(persona_id or ""):
+        return ""
+    a = row.get("assessment")
+    if not isinstance(a, dict):
+        a = {}
+    opts = a.get("options")
+    if not isinstance(opts, list):
+        opts = []
+    title = ""
+    for o in opts:
+        if isinstance(o, dict) and str(o.get("title") or "").strip():
+            title = str(o["title"]).strip()[:80]
+            break
+    if not title:
+        title = str(row.get("need") or "").strip().replace("\n", " ")[:60]
+    summary = str(a.get("summary") or "").strip().replace("\n", " ")
+    joiner = " " if summary.endswith((".", "!", "?")) else ". "
+    note = (f"Forge checked your proposal '{title}': {summary}"
+            f"{joiner}Options are on the Forge tab.")
+    if len(note) > ASSESS_NOTE_MAX:
+        keep = ASSESS_NOTE_MAX - (len(note) - len(summary)) - 1
+        summary = summary[:max(0, keep)] + "…"
+        joiner = " " if summary.endswith((".", "!", "?")) else ". "
+        note = (f"Forge checked your proposal '{title}': {summary}"
+                f"{joiner}Options are on the Forge tab.")[:ASSESS_NOTE_MAX]
+    return note
+
 
 def valid_id(value: str) -> bool:
     """Proposal/build/tool ids accepted by the /api/forge/* templates."""
@@ -198,13 +239,18 @@ def _with_build_states(client, rows: list) -> list:
     separate resource) — fetch it for the proposals whose build is still
     moving (state 'approved'); everything else is terminal anyway."""
     budget = _BUILD_STATE_FETCH_MAX
+    states = getattr(client, "_states", None) or {}
     for p in rows:
         bid = str(p.get("build_id") or "")
         if not bid or p.get("build_state") is not None or budget <= 0:
             continue
-        budget -= 1
-        if str(p.get("state") or "") != "approved":
+        # TF10: fetch while the build may still move ('approved') AND the
+        # first time any build id appears — a fast forge can fail the build
+        # before the hub ever polled during the 'approved' window, and the
+        # diff needs the b: key to exist to report the failure.
+        if str(p.get("state") or "") != "approved" and f"b:{bid}" in states:
             continue
+        budget -= 1
         try:
             p["build_state"] = str(client.get_build(bid).get("state") or "")
         except ForgeError:
@@ -231,6 +277,10 @@ def _norm_tool_row(row) -> dict:
         out[k] = row.get(k)
     sec = row.get("secrets")
     out["secrets"] = sec if isinstance(sec, dict) else {}
+    # TF10: row-level settings map ({NAME: visible value|null}) — keep it,
+    # same no-clobber rule as the secret set-flags above
+    st = row.get("settings")
+    out["settings"] = st if isinstance(st, dict) else {}
     return out
 
 
@@ -251,6 +301,36 @@ class ForgeClient:
         self.violations: dict[str, str] = {}  # model name -> not-offered reason
         self._tools_version: int | None = None
         self._states: dict[str, str] | None = None   # poll event baseline
+        # TF10 assessment notes: persona_id -> pending notes (FIFO) + the
+        # proposal ids that already queued one (at most one per proposal
+        # ever). In-memory by design: a hub restart drops pending notes,
+        # the facts stay on the Forge tab.
+        self._notes_lock = threading.Lock()
+        self._notes: dict[str, list] = {}
+        self._noted_pids: set = set()
+
+    def queue_assessment_note(self, persona_id: str, pid: str,
+                              text: str) -> bool:
+        """Queue the ONE note for a proposal that just reached `assessed`
+        (docs/TOOL_FORGE.md 'Hub side (TF10)'): at most one per proposal,
+        bounded pending queue per persona."""
+        if not persona_id or not pid or not text or pid in self._noted_pids:
+            return False
+        with self._notes_lock:
+            if pid in self._noted_pids:
+                return False
+            self._noted_pids.add(pid)
+            q = self._notes.setdefault(persona_id, [])
+            if len(q) < ASSESS_NOTE_PENDING_MAX:
+                q.append(text[:ASSESS_NOTE_MAX])
+            return True
+
+    def take_assessment_note(self, persona_id: str) -> str:
+        """Pop the oldest pending note (consumed once, on the persona's
+        next person-originated turn; timer turns never touch it)."""
+        with self._notes_lock:
+            q = self._notes.get(persona_id) or []
+            return q.pop(0) if q else ""
 
     @property
     def configured(self) -> bool:
@@ -342,6 +422,17 @@ class ForgeClient:
 
     def cancel_build(self, bid: str):
         return self._call("POST", f"/builds/{bid}/cancel")
+
+    def assess_proposal(self, pid: str):
+        """TF10: owner retry of a failed feasibility check (only an
+        assess_failed proposal re-queues; counts vs assessments_per_day)."""
+        return self._call("POST", f"/proposals/{pid}/assess", {})
+
+    def put_build_settings(self, bid: str, settings: dict):
+        """TF10: PUT /builds/{bid}/settings — FLAT body {NAME: value|null}
+        like secrets, but the values are plain and VISIBLE (host names,
+        user names)."""
+        return self._call("PUT", f"/builds/{bid}/settings", settings)
 
     def list_tools(self) -> list:
         # NOTE: rows carry arbitrary input_schema property names ("api_key"
@@ -566,6 +657,7 @@ class ForgePoller:
         except ForgeError:
             return events
         seen: dict[str, str] = {}
+        rows_by_id: dict[str, dict] = {}
         for p in proposals if isinstance(proposals, list) else []:
             if not isinstance(p, dict):
                 continue
@@ -574,6 +666,7 @@ class ForgePoller:
             if not pid or not state:
                 continue
             seen[f"p:{pid}"] = state
+            rows_by_id[pid] = p
             bid = str(p.get("build_id") or "")
             bstate = str(p.get("build_state") or "")
             if bid and bstate:
@@ -584,12 +677,28 @@ class ForgePoller:
             return events
         for key, state in seen.items():
             old = base.get(key)
-            if old is not None and old != state:
+            # TF10: a proposal can appear ALREADY assessed (fast forge,
+            # slow poll). Its owner still gets the note and the page still
+            # gets the event — fire on first sight for the actionable
+            # states; fresh 'proposed' rows stay silent.
+            if old is None and state not in ("assessed", "assess_failed",
+                                             "handoff", "failed"):
+                continue
+            if old != state:
                 kind, ident = key.split(":", 1)
                 payload = ({"proposal_id": ident, "state": state}
                            if kind == "p" else
                            {"build_id": ident, "state": state})
                 events.append(payload)
+                if kind == "p" and state == "assessed":
+                    # TF10: the ONE note for the proposing persona's next
+                    # person-originated turn (at most one per proposal)
+                    row = rows_by_id.get(ident) or {}
+                    note = assessment_note(str(row.get("persona") or ""),
+                                           row)
+                    if note:
+                        self.forge.queue_assessment_note(
+                            str(row.get("persona") or ""), ident, note)
                 if self.forge.events is not None:
                     try:
                         self.forge.events.publish("forge_update", **payload)
@@ -697,12 +806,15 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
         # do not (TF2 counted a manifest.state that only the fake had).
         # builds_awaiting = an approved proposal whose build sits in
         # awaiting_owner (owner-decision gate before deploy).
+        # TF10: with the feasibility check the awaiting-approval state is
+        # `assessed` (options picked on the page); `assess_failed` counts
+        # too — the owner is the only one who can hit Retry assessment.
         awaiting_p = 0
         open_p = 0
         try:
             for p in forge.list_proposals():
                 pst = str(p.get("state") or "")
-                if pst == "proposed":
+                if pst in ("assessed", "assess_failed"):
                     open_p += 1
                 elif (pst == "approved"
                       and str(p.get("build_state") or "") == "awaiting_owner"):
@@ -781,8 +893,32 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
                 return err(400, "invalid JSON body")
             if not isinstance(body, dict):
                 return err(422, "body must be a JSON object")
+        # TF10: approval means PICKING an option ({option: "a", need?}).
+        # The hub only checks the shape; the forge enforces that the
+        # proposal is `assessed` and the option id exists (409/400).
+        if body is not None and "option" in body:
+            opt = body["option"]
+            if not isinstance(opt, str) or not valid_id(opt):
+                return err(422, "option must be an id matching "
+                                "^[A-Za-z0-9_-]{1,64}$")
+        if body is not None and "need" in body and not isinstance(
+                body["need"], str):
+            return err(422, "need must be a string")
         try:
             out = forge.approve_proposal(pid, body)
+        except ForgeError as e:
+            return fail(e)
+        poller.wake()
+        return out
+
+    @app.post("/api/forge/proposals/{pid}/assess")
+    def forge_assess(pid: str):
+        """TF10: retry the feasibility check of an assess_failed proposal
+        (forge 409s any other state; caps.assessments_per_day -> 429)."""
+        if bad_id(pid):
+            return bad_id(pid)
+        try:
+            out = forge.assess_proposal(pid)
         except ForgeError as e:
             return fail(e)
         poller.wake()
@@ -882,6 +1018,38 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
                 "secrets": {k: {"set": v is not None and str(v).strip() != ""}
                             for k, v in flat.items()}}
 
+    @app.put("/api/forge/builds/{bid}/settings")
+    async def forge_build_settings(bid: str, request: Request):
+        """TF10: owner sets a build's declared tool SETTINGS (host names,
+        user names — plain owner values, NOT secrets). Page body
+        {settings: {NAME: "value" | null}}; the forge takes the FLAT map
+        like secrets. Values are visible: they round-trip plainly."""
+        if bad_id(bid):
+            return bad_id(bid)
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(422, "body must be a JSON object")
+        settings = body.get("settings")
+        if not isinstance(settings, dict):
+            return err(422, "settings must be an object")
+        flat: dict[str, object] = {}
+        for k, v in settings.items():
+            if not valid_id(k):
+                return err(422, "setting names must match "
+                                "^[A-Za-z0-9_-]{1,64}$")
+            if v is not None and not isinstance(v, str):
+                return err(422, "setting values must be strings or null")
+            flat[k] = v
+        try:
+            forge.put_build_settings(bid, flat)
+        except ForgeError as e:
+            return fail(e)
+        poller.wake()      # deployability changed; refresh the page state
+        return {"ok": True, "settings": flat}
+
     @app.post("/api/forge/builds/{bid}/cancel")
     def forge_cancel(bid: str):
         if bad_id(bid):
@@ -918,6 +1086,18 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
             for v in secrets.values():
                 if v is not None and not isinstance(v, str):
                     return err(422, "secret values must be strings or null")
+        # TF10: {settings: {NAME: value|null}} — same shape as secrets, but
+        # the values are plain and visible (they round-trip in responses)
+        settings = body.get("settings")
+        if settings is not None:
+            if not isinstance(settings, dict):
+                return err(422, "settings must be an object")
+            for k, v in settings.items():
+                if not valid_id(k):
+                    return err(422, "setting names must match "
+                                    "^[A-Za-z0-9_-]{1,64}$")
+                if v is not None and not isinstance(v, str):
+                    return err(422, "setting values must be strings or null")
         try:
             out = forge.put_tool(name, body)
         except ForgeError as e:

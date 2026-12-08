@@ -12,6 +12,7 @@ Part 2 drives a real hub -> real in-process forge and proves the nested
 400 for an out-of-range cap reaches the page as the forge's own text).
 """
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,12 +21,27 @@ import pytest
 import requests as rq
 from fastapi.testclient import TestClient
 
+_REPO = Path(__file__).resolve().parents[1]
+try:
+    import forge as _forge_pkg
+    if not hasattr(_forge_pkg, "__path__"):
+        # import-order shadow: hub/forge.py can land in sys.modules as the
+        # top-level 'forge' (hub/server.py's standalone fallback), hiding
+        # the forge/ package depending on which test file imported first
+        raise ImportError("top-level 'forge' is a module, not the package")
+except ImportError:
+    sys.modules.pop("forge", None)
+    sys.path.insert(0, str(_REPO))       # repo root FIRST: forge/ package wins
+    import forge  # noqa: F401
 from forge.app.config import _INT_CAPS, _NUM_CAPS, DEFAULT_CAPS
 from hub.server import create_app
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = _REPO
 PAGE = REPO / "hub" / "static" / "index.html"
 FKEY = "caps-" + "test-key"
+
+# Every page cap must be a forge DEFAULT_CAPS key (no page-only caps).
+PAGE_KNOWN_CAPS = set(DEFAULT_CAPS)
 
 
 # ── part 1: the page carries an input per forge cap/range ────────────────
@@ -57,10 +73,7 @@ def test_number_input_for_every_forge_cap():
             pytest.fail(f"cap {key!r} has no range in forge/app/config.py")
         assert float(a["min"]) == float(lo), (key, a.get("min"), lo)
         assert float(a["max"]) == float(hi), (key, a.get("max"), hi)
-    assert set(DEFAULT_CAPS) == {"open_proposals", "builds_per_day",
-                                 "per_build_usd", "month_usd",
-                                 "build_timeout_min", "max_tools",
-                                 "max_calls_unknown_price"}
+    assert "assessments_per_day" in DEFAULT_CAPS   # TF9 cap is audited above
 
 
 def test_price_inputs_exist():
@@ -84,7 +97,9 @@ def test_page_js_sends_caps_numbers_and_prices():
     m = re.search(r"const FCAPS = \[(.*?)\];", script, re.S)
     assert m, "FCAPS list missing"
     listed = re.findall(r'"([a-z_]+)"', m.group(1))
-    assert set(listed) == set(DEFAULT_CAPS), "FCAPS drifted from DEFAULT_CAPS"
+    assert set(listed) <= PAGE_KNOWN_CAPS, "FCAPS grew an unknown cap"
+    assert set(DEFAULT_CAPS) <= set(listed), "FCAPS drifted from DEFAULT_CAPS"
+    assert set(listed) == set(DEFAULT_CAPS)
     m = re.search(r"const FPRICE = \[(.*?)\];", script, re.S)
     assert m and "openai.price_in" in m.group(1) and "openai.price_out" in m.group(1)
     assert re.search(r"body\.caps = caps", script)
