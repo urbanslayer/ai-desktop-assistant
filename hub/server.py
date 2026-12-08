@@ -2941,6 +2941,20 @@ def create_app(data_dir, api_key: str | None = None,
                             " A timer you set has just fired: its prompt is the "
                             "next user message — act on it now (remind, check, "
                             "answer); do not schedule it again unless asked")))
+        # ── TF10 forge-assessment note (docs/TOOL_FORGE.md 'Hub side
+        # (TF10)') ── one pending note per persona, queued when a proposal
+        # SHE proposed reached `assessed`; it rides this VOLATILE
+        # post-history system message (never the stable prefix, so the
+        # prompt cache and build_prefix_payload stay byte-identical), fires
+        # only on person-originated turns (a timer turn must not consume or
+        # surface it), and is consumed once by take_assessment_note.
+        if timer is None and not str(source or "").startswith("timer"):
+            try:
+                _fnote = forge.take_assessment_note(pid)
+            except Exception:
+                _fnote = ""
+            if _fnote:
+                volatile.append(_fnote)
         # ── round M2 request-builder seam (docs/CONVERSATION_MEMORY.md) ──
         # THE one place the chat request touches long-term memory:
         # build_turn_memory decides the verbatim recent window

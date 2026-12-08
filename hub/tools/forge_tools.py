@@ -29,8 +29,9 @@ except (ImportError, SystemError):      # this inside its functions)
 
 PROPOSE_TOOL_NAME = "propose_tool"
 STRONG_MATCH_FLOOR = _tg.SEM_GATE_FLOOR + 0.1   # 0.70 (docs/TOOL_FORGE.md)
-PROPOSE_SENT_MSG = ("Proposal sent. The owner can approve it on the "
-                    "hub page's Forge tab.")
+PROPOSE_SENT_MSG = ("Proposal sent. Forge is checking whether it can be "
+                    "built; the owner will see options on the hub page's "
+                    "Forge tab.")
 
 DESCRIPTION = (
     "Propose a NEW tool to the owner (only after find_tools found nothing). "

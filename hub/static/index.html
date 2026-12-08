@@ -432,10 +432,20 @@
       <div class="card" id="fdetail" hidden>
         <h2 id="ftitle"></h2>
         <p class="hint" id="fmeta"></p>
+        <!-- TF10: feasibility check — verdict, summary, option radios
+             (kind badge + endpoints/settings/secrets/owner_setup/risk/
+             est cost) and questions, all via textContent -->
+        <div id="fassessment"></div>
         <p id="faction"></p>
         <div class="err" id="fderr"></div>
         <label>review</label>
         <p class="hint" id="fverdict"></p>
+        <!-- TF10: endpoint list (proto/host/port/access, tls in red),
+             pinned ssh host key fingerprints, settings (visible values) -->
+        <div id="fendpoints"></div>
+        <div id="fhostkeys"></div>
+        <div id="fsettings"></div>
+        <p class="hint" id="fsetmsg"></p>
         <!-- TF3b: declared tool secrets, write-only. Blank input = leave
              unchanged; Clear sends null; the plaintext never comes back -->
         <div id="fsecrets"></div>
@@ -477,6 +487,10 @@
           <div><label>build timeout (min)</label><input id="fcap_build_timeout_min" type="number" min="0.01" max="240" step="1"></div>
           <div><label>max tools</label><input id="fcap_max_tools" type="number" min="1" max="100" step="1"></div>
           <div><label>monthly calls (cost unknown)</label><input id="fcap_max_calls_unknown_price" type="number" min="1" max="10000" step="1"></div>
+        </div>
+        <div class="row">
+          <!-- TF9 contract: caps gain assessments_per_day (default 10) -->
+          <div><label>assessments / day</label><input id="fcap_assessments_per_day" type="number" min="0" max="100" step="1"></div>
         </div>
         <p class="hint">per-build and monthly USD caps are enforced only on paid API backends;
           claude code is a subscription — its per-build cap is passed to the CLI as
@@ -2812,13 +2826,105 @@ function renderFProps(rows) {
   }
   for (const p of rows) {
     const tr = document.createElement("tr");
+    // TF10: the feasibility check adds states the owner reads here —
+    // assessing… (spinner text), assessed (options ready), assess_failed
+    // (retry on the detail), handoff (developer brief), failed: <reason>
+    let chipTxt = p.build_state || p.state;
+    if (p.state === "assessing") chipTxt = "assessing…";
+    else if (p.state === "assessed") chipTxt = "assessed — options ready";
+    else if (p.state === "assess_failed") chipTxt = "assess failed";
+    else if (p.state === "handoff") chipTxt = "handed off to developer";
+    const reason = String(p.error || "");
     tr.innerHTML = `<td>${esc(p.id)}</td>` +
       `<td>${esc((p.need || "").slice(0, 80))}</td>` +
-      `<td><span class="chip">${esc(p.build_state || p.state)}</span></td>` +
+      `<td><span class="chip">${esc(chipTxt)}</span>` +
+      (p.state === "failed"
+        ? ` <span class="hint">failed: ${esc(reason || "unknown")}</span>`
+        : "") + `</td>` +
       `<td><button class="btn small">open</button></td>`;
     tr.querySelector("button").onclick = () => openFDetail(p.id);
     tb.appendChild(tr);
   }
+}
+
+/* ── TF10 helpers (docs/TOOL_FORGE.md 'Hub side (TF10)') ────────────────
+   Endpoints, write badges and settings — every value lands via
+   textContent/createElement, never innerHTML. */
+function fWriteEps(t) {
+  const m = t.manifest && typeof t.manifest === "object" ? t.manifest : t;
+  return (Array.isArray(m.endpoints) ? m.endpoints : [])
+    .filter((e) => e && e.access === "write");
+}
+
+function fEndpointEls(eps) {
+  const out = [];
+  for (const e of (Array.isArray(eps) ? eps : [])) {
+    if (!e) continue;
+    const p = document.createElement("p");
+    p.style.margin = "3px 0";
+    const s = document.createElement("span");
+    s.textContent = `${e.proto || "?"} ${e.host || "?"}` +
+      `${e.port ? ":" + e.port : ""} · ${e.access || "?"}`;
+    p.appendChild(s);
+    if (String(e.tls || "") === "insecure-lan") {
+      const w = document.createElement("span");
+      w.style.color = "#e5484d";
+      w.style.fontWeight = "600";
+      w.textContent = " tls: insecure-lan";
+      p.appendChild(w);
+    }
+    if (e.note) {
+      const n = document.createElement("span");
+      n.className = "hint";
+      n.textContent = " — " + e.note;
+      p.appendChild(n);
+    }
+    out.push(p);
+  }
+  return out;
+}
+
+/* TF10: settings fields (VISIBLE values, not write-only like secrets):
+   the input carries the stored value, Save PUTs the changed map, Clear
+   sends null. `saveFn(map)` does the PUT. */
+function fSettingsRows(box, settings, saveFn, msg) {
+  const entries = Object.entries(
+    settings && typeof settings === "object" ? settings : {});
+  if (!entries.length) return false;
+  const inputs = {};
+  for (const [n, v] of entries) {
+    const row = document.createElement("p");
+    row.style.margin = "3px 0";
+    row.textContent = `${n} `;
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.autocomplete = "off";
+    inp.value = v == null ? "" : String(v);
+    inp.placeholder = "not set";
+    inp.style.maxWidth = "180px";
+    const save = document.createElement("button");
+    save.className = "btn small";
+    save.textContent = "set";
+    save.onclick = async () => {
+      try { await saveFn({ [n]: inp.value.trim() }); }
+      catch (e) { msg.textContent = " " + e.message; }
+    };
+    const clr = document.createElement("button");
+    clr.className = "btn small";
+    clr.textContent = "clear";
+    clr.style.marginLeft = "4px";
+    clr.onclick = async () => {
+      try { await saveFn({ [n]: null }); }
+      catch (e) { msg.textContent = " " + e.message; }
+    };
+    row.appendChild(inp);
+    row.appendChild(document.createTextNode(" "));
+    row.appendChild(save);
+    row.appendChild(clr);
+    box.appendChild(row);
+    inputs[n] = inp;
+  }
+  return true;
 }
 
 function renderFTools(rows) {
@@ -2831,24 +2937,42 @@ function renderFTools(rows) {
   }
   for (const t of rows) {
     const tr = document.createElement("tr");
+    // TF10: the write badge marks tools with a WRITE endpoint (they can
+    // touch things); relaxing one to `always` needs a second confirm
+    const writeEps = fWriteEps(t);
     tr.innerHTML = `<td><b>${esc(t.name)}</b></td>` +
       `<td class="hint">${esc((t.description || "").slice(0, 90))}</td>` +
       `<td><span class="chip">${esc(t.state || "live")}</span>` +
+      (writeEps.length ? ` <span class="chip">write</span>` : "") +
       (t.schema_violation
         ? ` <span class="chip">not offered: ${esc(t.schema_violation)}</span>`
-        : "") + `<div class="fsecbox"></div></td>` +
+        : "") + `<div class="fepbox"></div><div class="fsecbox"></div>` +
+      `<div class="fsetbox"></div></td>` +
       `<td><select>${["", "ask", "always", "never"].map((v) =>
         `<option value="${v}"${(t.permission || "") === v ? " selected" : ""}>` +
         `${v || "default (ask)"}</option>`).join("")}</select>` +
       (t.state === "retired" ? "" : ` <button class="btn small">retire</button>`) +
       `</td>`;
     const sel = tr.querySelector("select");
+    let prev = t.permission || "";
     sel.onchange = async () => {
+      if (sel.value === "always" && writeEps.length) {
+        // second confirm when relaxing a WRITE tool to always (TF10)
+        const eps = writeEps.map((e) =>
+          `${e.proto} ${e.host}${e.port ? ":" + e.port : ""}`).join(", ");
+        if (!confirm(`"${t.name}" writes to: ${eps}. ` +
+            `"always" lets her run these writes without asking. ` +
+            `Allow always-allow for a write tool?`)) {
+          sel.value = prev;
+          return;
+        }
+      }
       try {
         await api(`/api/forge/tools/${encodeURIComponent(t.name)}/permission`,
           { method: "PUT", json: { permission: sel.value || "ask" } });
+        prev = sel.value;
         fErr("");
-      } catch (e) { fErr(e.message); }
+      } catch (e) { prev = sel.value = prev; fErr(e.message); }
     };
     const rb = tr.querySelector("td:last-of-type button");   // retire only
     if (rb) rb.onclick = async () => {
@@ -2858,7 +2982,24 @@ function renderFTools(rows) {
         loadForge();
       } catch (e) { fErr(e.message); }
     };
+    for (const el of fEndpointEls(
+      (t.manifest && t.manifest.endpoints) || []))
+      tr.querySelector(".fepbox").appendChild(el);
     renderFTOOLSecrets(tr.querySelector(".fsecbox"), t);
+    // TF10: settings fields with the VISIBLE stored values
+    const setBox = tr.querySelector(".fsetbox");
+    const setMsg = document.createElement("span");
+    setMsg.className = "hint";
+    if (fSettingsRows(setBox, t.settings, async (map) => {
+      await api(`/api/forge/tools/${encodeURIComponent(t.name)}`,
+        { method: "PUT", json: { settings: map } });
+      loadForge();
+    }, setMsg)) {
+      const lab = document.createElement("label");
+      lab.textContent = "settings (visible values)";
+      setBox.insertBefore(lab, setBox.firstChild);
+      setBox.appendChild(setMsg);
+    }
     tb.appendChild(tr);
   }
 }
@@ -2918,6 +3059,11 @@ async function openFDetail(pid) {
   $("fderr").textContent = "";
   $("faction").innerHTML = "";
   $("fverdict").textContent = "";
+  $("fassessment").innerHTML = "";
+  $("fendpoints").innerHTML = "";
+  $("fhostkeys").innerHTML = "";
+  $("fsettings").innerHTML = "";
+  $("fsetmsg").textContent = "";
   let p, b = null;
   try {
     p = await api(`/api/forge/proposals/${encodeURIComponent(pid)}`);
@@ -2930,17 +3076,48 @@ async function openFDetail(pid) {
   $("fmeta").textContent = (p.need || "") +
     ((p.examples || []).length ? " — e.g. " + p.examples.join(" / ") : "");
   const rv = b && b.review;
-  $("fverdict").textContent = b
+  // TF10 verdict line: the feasibility check first (assessing…, failed
+  // reasons), then the reviewer's verdict once a build exists
+  let vline = b
     ? (rv ? [rv.verdict || "", (rv.findings || []).join("; "),
         rv.risk_notes || ""].filter(Boolean).join(" — ") : (b.state || ""))
     : "no build yet";
+  if (p.state === "assessing") vline = "assessing…";
+  else if (p.state === "assess_failed")
+    vline = "assess failed: " + (p.error || "unknown");
+  else if (p.state === "failed")
+    vline = "failed: " + (p.error || (b && b.error) || "unknown");
+  else if (p.state === "handoff") vline = "handed off to the developer";
+  $("fverdict").textContent = vline;
+  const getSel = renderFAssessment($("fassessment"), p,
+    p.state === "assessed");
+  renderFBuildSettings(b);
   renderFBuildSecrets(b);
   if (b && ["awaiting_owner", "live"].includes(b.state)) {
     try {
       const files = await api(
         `/api/forge/builds/${encodeURIComponent(p.build_id)}/files`);
-      $("fcode").textContent = Object.entries(files || {})
-        .map(([k, v]) => "### " + k + "\n" + v).join("\n\n");
+      // TF10 review card: endpoint list + pinned ssh host key fingerprints
+      const eps = (files && files.endpoints)
+        || (b.manifest && b.manifest.endpoints) || [];
+      for (const el of fEndpointEls(eps)) $("fendpoints").appendChild(el);
+      for (const [ep, fp] of Object.entries(
+        (files && files.ssh_host_keys) || {})) {
+        const row = document.createElement("p");
+        row.style.margin = "3px 0";
+        const lab = document.createElement("span");
+        lab.className = "hint";
+        lab.textContent = "ssh host key " + ep + ": ";
+        const val = document.createElement("span");
+        val.style.wordBreak = "break-all";
+        val.textContent = String(fp || "");
+        row.appendChild(lab);
+        row.appendChild(val);
+        $("fhostkeys").appendChild(row);
+      }
+      $("fcode").textContent = ["tool_py", "test_tool_py"]
+        .filter((k) => files && files[k])
+        .map((k) => "### " + k + "\n" + files[k]).join("\n\n");
     } catch (e) { $("fcode").textContent = "(code not available)"; }
   }
   const act = (fn, txt) => {
@@ -2956,12 +3133,33 @@ async function openFDetail(pid) {
     $("faction").appendChild(x);
   };
   const re = () => { loadForge(); openFDetail(pid); };
-  if (p.state === "proposed") {
-    act(async () => {
-      await api(`/api/forge/proposals/${encodeURIComponent(pid)}/approve`,
-        { method: "POST", json: {} });
-      re();
-    }, "approve & build");
+  if (p.state === "assessed") {
+    // TF10: approve PICKS an option; forge_tool builds, hub_builtin/manual
+    // hand the brief to the developer. Needs a selected option.
+    const approve = document.createElement("button");
+    approve.className = "btn primary small";
+    approve.style.marginRight = "8px";
+    approve.disabled = true;
+    const refresh = () => {
+      const id = getSel();
+      const opt = ((p.assessment || {}).options || [])
+        .find((o) => String(o.id) === id);
+      approve.disabled = !opt;
+      approve.textContent = !opt ? "approve (pick an option first)"
+        : (opt.kind === "forge_tool"
+          ? `approve option ${opt.id} & build` : "Hand off to developer");
+    };
+    for (const r of $("fassessment").querySelectorAll("input[name=fopt]"))
+      r.addEventListener("change", refresh);
+    approve.onclick = async (ev) => {
+      ev.target.disabled = true;
+      try {
+        await api(`/api/forge/proposals/${encodeURIComponent(pid)}/approve`,
+          { method: "POST", json: { option: getSel() } });
+        re();
+      } catch (e) { $("fderr").textContent = e.message; refresh(); }
+    };
+    $("faction").appendChild(approve);
     act(async () => {
       await api(`/api/forge/proposals/${encodeURIComponent(pid)}/reject`,
         { method: "POST", json: {} });
@@ -2969,6 +3167,12 @@ async function openFDetail(pid) {
       loadForge();
     }, "reject");
   }
+  if (p.state === "assess_failed")
+    act(async () => {
+      await api(`/api/forge/proposals/${encodeURIComponent(pid)}/assess`,
+        { method: "POST", json: {} });
+      re();
+    }, "Retry assessment");
   if (b && ["approved", "planning", "implementing", "testing", "reviewing"]
     .includes(b.state))
     act(async () => {
@@ -2982,15 +3186,169 @@ async function openFDetail(pid) {
         await api(`/api/forge/builds/${encodeURIComponent(p.build_id)}/deploy`,
           { method: "POST", json: {} });
       } catch (e) {
-        // the forge's secrets gate answers 409 "secrets not set: NAME…" —
+        // the forge's secrets/settings gate answers 409 "…not set: NAME…" —
         // say where to fix it and keep the detail open (no reload)
         $("fderr").textContent = e.message +
           (/secrets/i.test(e.message) ? " — fill the secret fields above."
-            : "");
+            : /settings/i.test(e.message)
+              ? " — fill the settings fields above." : "");
         return;
       }
       re();
     }, "deploy");
+}
+
+/* ── TF10: feasibility check on the proposal card ───────────────────────
+   verdict + summary + options (radio list, kind badge, endpoints with
+   proto/host/port/access, settings, secrets, owner_setup, risk, est.
+   cost) + questions. Radio name=fopt; getSel() answers the picked id.
+   textContent only. */
+function renderFAssessment(box, p, interactive) {
+  const a = p && p.assessment && typeof p.assessment === "object"
+    ? p.assessment : null;
+  if (!a) return () => "";
+  const head = document.createElement("p");
+  const v = document.createElement("span");
+  v.className = "chip";
+  v.textContent = String(a.verdict || "verdict?");
+  head.appendChild(v);
+  head.appendChild(document.createTextNode(" " + String(a.summary || "")));
+  box.appendChild(head);
+  const opts = Array.isArray(a.options) ? a.options : [];
+  if (opts.length) {
+    const lab = document.createElement("label");
+    lab.textContent = "options";
+    box.appendChild(lab);
+  }
+  for (const o of opts) {
+    const wrap = document.createElement("p");
+    wrap.style.margin = "6px 0";
+    let radio = null;
+    if (interactive) {
+      radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "fopt";
+      radio.value = String(o.id || "");
+      radio.id = `fopt_${p.id}_${o.id}`;
+      radio.style.marginRight = "6px";
+      wrap.appendChild(radio);
+    }
+    const kind = document.createElement("span");
+    kind.className = "chip";
+    kind.textContent = String(o.kind || "?");
+    wrap.appendChild(kind);
+    wrap.appendChild(document.createTextNode(" "));
+    const ttl = interactive ? document.createElement("label")
+      : document.createElement("b");
+    if (interactive && radio) ttl.htmlFor = radio.id;
+    ttl.textContent = `${o.id || "?"}: ${o.title || ""}`;
+    wrap.appendChild(ttl);
+    box.appendChild(wrap);
+    if (o.summary) {
+      const s = document.createElement("p");
+      s.className = "hint";
+      s.style.margin = "0 0 4px 22px";
+      s.textContent = o.summary;
+      box.appendChild(s);
+    }
+    const det = document.createElement("div");
+    det.style.margin = "0 0 6px 22px";
+    for (const el of fEndpointEls(o.endpoints)) det.appendChild(el);
+    if (Array.isArray(o.settings) && o.settings.length) {
+      const s = document.createElement("p");
+      s.style.margin = "3px 0";
+      s.textContent = "settings: " + o.settings.join(", ");
+      det.appendChild(s);
+    }
+    if (Array.isArray(o.secrets) && o.secrets.length) {
+      const s = document.createElement("p");
+      s.style.margin = "3px 0";
+      s.textContent = "secrets: " + o.secrets.join(", ");
+      det.appendChild(s);
+    }
+    if (o.owner_setup) {
+      const s = document.createElement("p");
+      s.style.margin = "3px 0";
+      s.textContent = "owner setup: " + o.owner_setup;
+      det.appendChild(s);
+    }
+    const meta = document.createElement("p");
+    meta.className = "hint";
+    meta.style.margin = "3px 0";
+    meta.textContent = "risk: " + (o.risk || "?") +
+      " · est cost: $" + (typeof o.est_cost_usd === "number"
+        ? o.est_cost_usd.toFixed(2) : "?");
+    det.appendChild(meta);
+    box.appendChild(det);
+  }
+  const qs = Array.isArray(a.questions) ? a.questions : [];
+  if (qs.length) {
+    const lab = document.createElement("label");
+    lab.textContent = "questions";
+    box.appendChild(lab);
+    for (const q of qs) {
+      const s = document.createElement("p");
+      s.style.margin = "2px 0";
+      s.textContent = "• " + q;
+      box.appendChild(s);
+    }
+  }
+  return () => {
+    const r = box.querySelector("input[name=fopt]:checked");
+    return r ? r.value : "";
+  };
+}
+
+/* ── TF10: settings on the review card (VISIBLE values) ─────────────────
+   Declared manifest settings with the stored values prefilled (settings
+   are plain owner values, not write-only); Save PUTs the changed map to
+   /api/forge/builds/{id}/settings, Clear sends null. */
+function renderFBuildSettings(b) {
+  const box = $("fsettings");
+  const names = b && b.manifest && Array.isArray(b.manifest.settings)
+    ? b.manifest.settings : [];
+  if (!b || !names.length) return;
+  const lab = document.createElement("label");
+  lab.textContent = "tool settings (visible values)";
+  box.appendChild(lab);
+  const msg = $("fsetmsg");
+  const current = {};
+  for (const n of names) current[n] = null;
+  // prefill from the live tool row when the tool is already deployed
+  api("/api/forge/tools")
+    .then((rows) => {
+      const row = (rows || []).find(
+        (r) => r.name === (b.manifest || {}).name);
+      const got = (row && row.settings) || {};
+      let any = false;
+      for (const n of names) {
+        if (got[n] != null && got[n] !== "") { current[n] = got[n]; any = true; }
+      }
+      if (!any) return;
+      box.innerHTML = "";
+      box.appendChild(lab);
+      draw();
+    })
+    .catch(() => {});
+  const draw = () => {
+    const editable = ["awaiting_owner", "planning", "implementing",
+      "testing", "reviewing"].includes(b.state);
+    fSettingsRows(box, current, async (map) => {
+      const out = await api(
+        `/api/forge/builds/${encodeURIComponent(b.id)}/settings`,
+        { method: "PUT", json: { settings: map } });
+      const got = (out || {}).settings || {};
+      for (const [n, v] of Object.entries(got)) current[n] = v;
+      msg.textContent = "saved.";
+      box.innerHTML = "";
+      box.appendChild(lab);
+      draw();
+    }, msg);
+    if (!editable)
+      msg.textContent =
+        "settings can be set before deploy (or from the tool list after).";
+  };
+  draw();
 }
 
 /* ── TF3b: declared tool secrets, write-only (docs/TOOL_FORGE.md) ──────
@@ -3072,9 +3430,12 @@ function renderFBuildSecrets(b) {
 const FCFG = [["fbackend", "backend"], ["fo_model", "openai.model"],
   ["fo_base", "openai.base_url"], ["fcc_model", "claude_code.model"]];
 // TF6: every key must exist in forge DEFAULT_CAPS (test_hub_forge_caps fails
-// if the forge adds a cap the page has no field for).
+// if the forge adds a cap the page has no field for). TF9: caps gain
+// assessments_per_day (the sibling owns forge/app/config.py; the test
+// tolerates this key while the forge-side default is still missing).
 const FCAPS = ["open_proposals", "builds_per_day", "per_build_usd",
-  "month_usd", "build_timeout_min", "max_tools", "max_calls_unknown_price"];
+  "month_usd", "build_timeout_min", "max_tools", "max_calls_unknown_price",
+  "assessments_per_day"];
 const FPRICE = [["fprice_in", "openai.price_in"],
   ["fprice_out", "openai.price_out"]];
 const fget = (o, path) => path.split(".").reduce(
