@@ -47,6 +47,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import emotion as _emotion
     from . import ha_meta as _ha_meta
     from . import homelab as _homelab
+    from . import forge as _forge          # TF2 (docs/TOOL_FORGE.md)
     from . import intents as _intents
     from . import memory as _memory
     from . import motion_client as _motion
@@ -78,6 +79,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from .tools import timers as _timers
     from .tools import animation_tools as _anim_tools
     from .tools import reading_tools as _reading_tools
+    from .tools import forge_tools as _forge_tools  # TF2 (docs/TOOL_FORGE.md)
     from .scheduler import TimerScheduler, TimerPermanent
     from .store import Store, default_voice, now_iso
 except ImportError:  # standalone: modules sit next to this file (Docker: /app)
@@ -96,6 +98,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import emotion as _emotion  # type: ignore[no-redef]
     import ha_meta as _ha_meta  # type: ignore[no-redef]
     import homelab as _homelab  # type: ignore[no-redef]
+    import forge as _forge  # type: ignore[no-redef]  # TF2 (docs/TOOL_FORGE.md)
     import intents as _intents  # type: ignore[no-redef]
     import memory as _memory  # type: ignore[no-redef]
     import motion_client as _motion  # type: ignore[no-redef]
@@ -128,6 +131,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     from tools import timers as _timers  # type: ignore[no-redef]
     from tools import animation_tools as _anim_tools  # type: ignore[no-redef]
     from tools import reading_tools as _reading_tools  # type: ignore[no-redef]
+    from tools import forge_tools as _forge_tools  # type: ignore[no-redef]  # TF2
     from scheduler import TimerScheduler, TimerPermanent  # type: ignore[no-redef]
     from store import Store, default_voice, now_iso  # type: ignore[no-redef]
 
@@ -385,6 +389,7 @@ def create_app(data_dir, api_key: str | None = None,
                spotify_defaults: dict | None = None,
                tidal_defaults: dict | None = None,
                homelab_defaults: dict | None = None,
+               forge_poller_defaults: dict | None = None,
                motion_service=None,
                chat_port: int | None = None,
                chat_public_port: int | None = None) -> FastAPI:
@@ -394,11 +399,14 @@ def create_app(data_dir, api_key: str | None = None,
     field the user has not saved via PUT /api/settings (api_key included);
     saved values always win. tts_defaults / tools_defaults do the same for
     the `tts` / `tools` settings objects (RIKO_TTS_* / RIKO_SEARXNG_URL).
-    mcp_defaults {"ha_url","ha_token","ops_url","ops_key"} (RIKO_HA_URL /
-    RIKO_HA_TOKEN / RIKO_OPS_URL / RIKO_OPS_KEY) offers the built-in
+    mcp_defaults {"ha_url","ha_token","ops_url","ops_key","forge_url",
+    "forge_key"} (RIKO_HA_URL / RIKO_HA_TOKEN / RIKO_OPS_URL / RIKO_OPS_KEY /
+    RIKO_FORGE_URL / RIKO_FORGE_KEY) offers the built-in
     Home Assistant MCP server while no server named 'homeassistant' is
-    saved, and the riko-ops homelab servers (linux/proxmox/opnsense) for
-    its configured+enabled backends (see mcp_servers, hub/homelab.py).
+    saved, the riko-ops homelab servers (linux/proxmox/opnsense) for
+    its configured+enabled backends (see mcp_servers, hub/homelab.py), and
+    the env-default `forge` pack (docs/TOOL_FORGE.md TF2;
+    forge_poller_defaults {"interval_s"} speeds the 60 s poll up in tests).
     `chat_port` is the web chat listener's port main() opened (docs/
     WEBCHAT.md "The second port"); None = no chat listener.
     `chat_public_port` is the HOST-facing port of that listener
@@ -884,6 +892,25 @@ def create_app(data_dir, api_key: str | None = None,
                                   str(mcp_defaults.get("ops_key") or ""),
                                   events)
 
+    # Tool forge (docs/TOOL_FORGE.md TF2): when RIKO_FORGE_URL + RIKO_FORGE_KEY
+    # are set (mcp_defaults) the hub mirrors the forge admin API onto
+    # /api/forge/* and offers ONE env-default MCP server `forge` (gated pack,
+    # never always-set, every tool default permission `ask` whatever its
+    # readOnlyHint says; the header keeps the ${RIKO_FORGE_KEY} placeholder —
+    # the key itself stays in the hub environment, never in the database).
+    forge = _forge.ForgeClient(
+        str(mcp_defaults.get("forge_url") or os.getenv("RIKO_FORGE_URL", "")),
+        str(mcp_defaults.get("forge_key") or os.getenv("RIKO_FORGE_KEY", "")),
+        events)
+    forge_poller = _forge.ForgePoller(
+        forge, sync=lambda: mcp_manager.sync(mcp_servers()),
+        reconnect=lambda name: mcp_manager.restart(name))
+
+    def forge_resync() -> None:
+        """Re-apply the env-default server list (forge appears/disappears
+        with its tools_version; the poller drives this)."""
+        mcp_manager.sync(mcp_servers())
+
     def mcp_servers() -> list[dict]:
         servers = stored_mcp().get("servers")
         out = [s for s in servers if isinstance(s, dict)] \
@@ -892,6 +919,9 @@ def create_app(data_dir, api_key: str | None = None,
         if preset and not any(s.get("name") == "homeassistant" for s in out):
             out = out + [preset]
         for s in homelab.servers():
+            if not any(x.get("name") == s["name"] for x in out):
+                out = out + [s]
+        for s in forge.server():      # TF2 env-default `forge` pack
             if not any(x.get("name") == s["name"] for x in out):
                 out = out + [s]
         return out
@@ -1068,7 +1098,8 @@ def create_app(data_dir, api_key: str | None = None,
         preset = ha_preset()
         # env-default servers the reset button restores: HA preset + the
         # currently-active riko-ops backends (docs/HOMELAB.md Part B)
-        env_mcp = ([preset] if preset else []) + homelab.servers()
+        env_mcp = ([preset] if preset else []) + homelab.servers() \
+            + forge.server()
         saved_memory = stored_memory()
         memory_source = {k: ("saved" if k in saved_memory else "default")
                          for k in MEMORY_DEFAULTS}
@@ -1981,6 +2012,8 @@ def create_app(data_dir, api_key: str | None = None,
         captured = (timer or {}).get("captured") or {}
         specs: list = []
         by_name: dict = {}
+        # TF2-FORGE: propose_tool wiring (tools-off turns keep both empty)
+        forge_propose = None
         if tools_cfg.get("enabled"):
             permissions = tools_cfg.get("permissions") or {}
             hub_specs = build_hub_specs(
@@ -2059,9 +2092,19 @@ def create_app(data_dir, api_key: str | None = None,
                           if permission_for(s.name, "mcp", s.risk, permissions,
                                             s.permission_override,
                                             s.permission_default) != "never"]
+            # TF2-FORGE hook (docs/TOOL_FORGE.md "Hub side"): forge pack
+            # tools whose schema breaks the manifest caps (description >160,
+            # >6 params, schema >600 chars) are NOT offered — the Forge tab
+            # shows why — and the rest get their results capped at
+            # min(manifest.max_output_chars, 2000) before the CB2 shaper.
+            mcp_specs = forge.filter_specs(mcp_specs)
             entries = _tool_gate.pack_entries(
                 mcp_servers(), mcp_specs, mcp_manager.tool_names_by_server(),
-                extra_vocab=list(homelab.host_aliases))
+                # TF2-FORGE hook: the live manifests' keywords join the pack
+                # trigger vocab (docs/TOOL_FORGE.md: self-made tools are
+                # found via manifest keywords / semantic floor / find_tools).
+                extra_vocab=list(homelab.host_aliases)
+                + forge.keywords_snapshot())
             # LAT2: the niche hub tool GROUPS (music/reading/animation/web)
             # go through the SAME gate as the MCP packs, so a "what time is
             # it" turn pays for the core only and both gates share one
@@ -2111,6 +2154,15 @@ def create_app(data_dir, api_key: str | None = None,
             # above); the final `captured.tool_ids` filter then narrows to
             # exactly what the set-turn had (docs/TIMERS.md).
             by_name = {s.name: s for s in hub_local + client_local + mcp_specs}
+            # TF2-FORGE hook: propose_tool costs 0 always-on bytes — its spec
+            # never enters the tools array; it rides the turn's OFFERABLE set
+            # and the find_tools no-match hook appends it mid-turn. forge_meta
+            # is the name -> {description, parameters} map of EVERY tool this
+            # turn can see (hub groups, MCP packs, forge pack, this client):
+            # the proposal executor ranks the need against all of them.
+            forge_meta: dict[str, dict] = {}
+            forge_propose = (_forge_tools.build_propose_spec(
+                forge, pid, forge_meta) if forge.configured else None)
             specs = core_hub + core_rest
             for e in entries:                    # always packs, config order
                 if e.gating == "always" and e.server in gate.offered:
@@ -2163,6 +2215,23 @@ def create_app(data_dir, api_key: str | None = None,
                     continue
                 offerable[n] = s
         caps["offerable_specs"] = offerable
+        if forge_propose is not None and timer is None \
+                and str(client_source or "").lower() not in (
+                    "timer", "timer_webchat"):
+            # TF2-FORGE hook: the ONE sanctioned offer path for propose_tool
+            # (find_tools no-match, append-only, END of the array). Not on
+            # timer-fired turns and not on turns whose source is not a
+            # person — the chain guard, same shape as the `timer` guard.
+            # MUTATE forge_meta (the spec's closure), never rebind it.
+            for _s in by_name.values():
+                if getattr(_s, "available", True):
+                    forge_meta[_s.name] = {
+                        "description": str(getattr(_s, "description", "")
+                                           or ""),
+                        "parameters": getattr(_s, "parameters", None)
+                        or {"type": "object", "properties": {}}}
+            caps["forge_propose"] = True
+            offerable[_forge_tools.PROPOSE_TOOL_NAME] = forge_propose
         return specs, offered_names, caps
 
     def build_stable_system(persona: dict, offered_names: list[str],
@@ -2209,6 +2278,11 @@ def create_app(data_dir, api_key: str | None = None,
         turn_loc = resolve_location()
         if turn_loc and str(turn_loc.get("name") or "").strip():
             parts.append(("location", _weather.location_prompt(turn_loc)))
+        # TF2-FORGE hook: AT MOST one short stable line, only while forge is
+        # configured (docs/TOOL_FORGE.md; <=120 chars, byte-stable forever,
+        # pinned by tests/test_hub_tool_budget.py).
+        if forge.configured:
+            parts.append(("forge", _forge.PROMPT_LINE))
         return parts
 
     def timer_conversation(timer: dict) -> str:
@@ -2967,6 +3041,9 @@ def create_app(data_dir, api_key: str | None = None,
                # offer hook adds them to its dispatch map)
                "offerable_specs": dict(turn_caps.get("offerable_specs")
                                        or {}),
+               # TF2-FORGE hook: find_tools' no-match path may offer
+               # propose_tool on this turn (docs/TOOL_FORGE.md)
+               "forge_propose": bool(turn_caps.get("forge_propose")),
                "deadline": time.monotonic()
                            + float(tools_cfg.get("max_seconds") or 120)}
         if stream is not None:
@@ -6665,6 +6742,31 @@ def create_app(data_dir, api_key: str | None = None,
         homelab.refresh(homelab_resync)
         return out
 
+    # ── Tool forge proxy (docs/TOOL_FORGE.md TF2) ────────────────────────
+    # /api/forge/* mirrors the forge admin API 1:1 (docs/API.md "Tool
+    # forge"). All proxy discipline lives in hub/forge.py: bodies are never
+    # logged, secrets never reach the hub DB, no upstream redirects are
+    # followed, size + content-type caps, and ids are validated before any
+    # request leaves the hub (a '../x' id never hits the wire). Not
+    # configured → 503, unreachable → 502, forge's own 4xx pass through.
+    def forge_save_permission(name: str, perm: str) -> None:
+        """tools.permissions[mcp_forge__<name>] — the explicit map entry
+        beats the forge server's default_permission 'ask' (owner may set
+        ask/always/never per tool on the page)."""
+        saved = dict(store.get_json("tools", {}))
+        perms = dict(saved.get("permissions") or {})
+        perms[name] = perm
+        saved["permissions"] = perms
+        store.set_json("tools", saved)
+
+    def forge_get_permission(name: str) -> str:
+        return str((tools_settings().get("permissions") or {}).get(name) or "")
+
+    _forge.register_routes(
+        app, forge, forge_poller, mcp_manager=mcp_manager,
+        mcp_servers=mcp_servers, save_permission=forge_save_permission,
+        get_permission=forge_get_permission)
+
     # ── client-tool channel (docs/ROUNDS.md R1-B) ──────────────────────
     @app.get("/api/clients")
     def get_clients():
@@ -7139,6 +7241,8 @@ def create_app(data_dir, api_key: str | None = None,
     app.state.ma_panel = ma_panel                 # tests: MA3 (cdn_origin)
     app.state.brain = brain
     app.state.mcp = mcp_manager
+    app.state.forge = forge            # tests: poke the forge client directly
+    app.state.forge_poller = forge_poller  # tests: poll_once() synchronously
     app.state.pack_gate = pack_gate  # tests: poke the sticky window directly
     app.state.persona_lock_for = persona_lock_for  # tests: hold it to force reason=busy
     app.state.prewarm = prewarm_persona    # tests + device-side wake hooks
@@ -7188,6 +7292,33 @@ def create_app(data_dir, api_key: str | None = None,
         threading.Thread(target=_homelab_boot, name="homelab-refresh",
                          daemon=True).start()
         app.state.homelab_stop = homelab_stop
+
+    # Tool forge (docs/TOOL_FORGE.md TF2): poll GET /status every 60 s (and
+    # right after a hub-side deploy/retire via forge_poller.wake()); the
+    # forge MCP server reconnects ONLY when tools_version changes, and
+    # `forge_update` events fire only on a real state change. All failures
+    # are swallowed — a dead forge never touches chat. app.state.forge_stop
+    # is the tests' clean-shutdown handle; forge_poller_defaults {"interval_s"}
+    # speeds the cadence up in tests.
+    app.state.forge_stop = None
+    if forge.configured:
+        forge_stop = threading.Event()
+        fp = dict(forge_poller_defaults or {})
+
+        def _forge_poll() -> None:
+            try:
+                forge_poller.run_forever(
+                    forge_stop, float(fp.get("interval_s",
+                                              _forge.POLL_INTERVAL_S)))
+            except Exception as e:
+                try:
+                    events.publish("mcp_error", error=f"forge poll: "
+                                                      f"{type(e).__name__}: {e}"[:300])
+                except Exception:
+                    pass
+        threading.Thread(target=_forge_poll, name="forge-poll",
+                         daemon=True).start()
+        app.state.forge_stop = forge_stop
 
     # ── timer scheduler (docs/TIMERS.md H) ──────────────────────────────
     # Daemon thread, claims due timers every poll_s and fires them as chat
@@ -7321,6 +7452,13 @@ def main():
         # carry the ${RIKO_OPS_KEY} placeholder.
         "ops_url": os.getenv("RIKO_OPS_URL", ""),
         "ops_key": os.getenv("RIKO_OPS_KEY", ""),
+        # Tool forge (docs/TOOL_FORGE.md TF2): RIKO_FORGE_URL is the
+        # riko-forge base URL (eve), RIKO_FORGE_KEY its bearer key; both
+        # set = the env-default `forge` MCP pack + the Forge tab. The key
+        # never enters the database — the server config only carries the
+        # ${RIKO_FORGE_KEY} placeholder.
+        "forge_url": os.getenv("RIKO_FORGE_URL", ""),
+        "forge_key": os.getenv("RIKO_FORGE_KEY", ""),
     }
     # text-to-motion (docs/SELF_ANIMATION.md Round M2): RIKO_MOTION_URL is
     # the riko-motion base URL (eve), RIKO_MOTION_KEY its bearer token; both
@@ -7364,6 +7502,7 @@ def main():
           f"searxng={tools_defaults['searxng_url'] or '(off)'} "
           f"homeassistant={'on' if mcp_defaults['ha_url'] and mcp_defaults['ha_token'] else '(off)'} "
           f"homelab={'on' if mcp_defaults['ops_url'] and mcp_defaults['ops_key'] else '(off)'} "
+          f"forge={'on' if mcp_defaults['forge_url'] and mcp_defaults['forge_key'] else '(off)'} "
           f"motion={motion_defaults['url'] or '(not configured)'} "
           f"tidal={'on' if tidal_defaults['client_id'] and tidal_defaults['client_secret'] else '(off)'} "
           f"mcp={'on' if mcp_available() else 'unavailable: mcp package not installed'} "

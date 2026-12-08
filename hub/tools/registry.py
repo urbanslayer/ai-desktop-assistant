@@ -159,6 +159,15 @@ def _find_tools_run(args: dict, ctx: dict) -> dict:
            "tools": [_tg.signature(n, index[n]) for n in top]}
     if top:
         out["_offer_tools"] = top
+    elif (ctx or {}).get("forge_propose"):
+        # TF2-FORGE hook (docs/TOOL_FORGE.md): nothing fits AND this turn may
+        # propose (forge configured, person source, not a fired timer) ->
+        # the hint line plus the append-only offer of propose_tool (the
+        # toolloop adds its real spec from ctx["offerable_specs"] at the END
+        # of the tools array; it costs 0 always-on bytes).
+        out["hint"] = ("No tool does that. If the owner needs it often, "
+                       "you may call propose_tool.")
+        out["_offer_tools"] = ["propose_tool"]
     return out
 
 
