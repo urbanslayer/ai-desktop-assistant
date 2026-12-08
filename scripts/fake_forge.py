@@ -1,7 +1,34 @@
 #!/usr/bin/env python3
-"""Fake riko-forge for TF2 hub tests — BUILT STRICTLY FROM the
-docs/TOOL_FORGE.md "Forge API" table (contract-built; NOT the real forge,
-which is round TF1's deliverable in forge/).
+"""Fake riko-forge for hub tests — ALIGNED WITH THE REAL TF1 FORGE
+(forge/app/main.py) after the TF3b cross-system probe: the REAL forge wins
+on every shape the TF2 contract pass had guessed differently:
+
+  * GET /proposals   -> {"proposals":[{id, state, created, body:{…},
+                      build_id}]}   (rows nest the text under `body`;
+                      NO build_state — builds are a separate resource)
+  * proposal states  -> proposed → approved → live | rejected
+  * build states     -> approved → planning/implementing/testing/reviewing
+                      → awaiting_owner → live | failed | cancelled
+                      (the fake skips straight to awaiting_owner)
+  * POST /proposals  -> takes existing_tool_names; 201 {id, state:"proposed"}
+  * GET /tools       -> {"tools":[{manifest:{…}, version, enabled, calls,
+                      last_error, secrets:{NAME:{set}}}], tools_version}
+  * PUT /tools/{n}   -> {ok, enabled}; supports {enabled} and plaintext
+                      {secrets:{NAME: value|null}} (values validated
+                      against the manifest's declared secret names)
+  * PUT /builds/{b}/secrets -> FLAT body {NAME: value|null}; 400 for a
+                      name the build's manifest does not declare
+  * deploy           -> 409 {error:"secrets not set", missing:[…]} while a
+                      declared secret is unset; 409 on the wrong state;
+                      200 {ok, name, version, tools_version}; build→live,
+                      proposal→live
+  * GET /builds/{b}/log -> {build_id, log:[{ts, line}]}
+  * DELETE /tools/{n} -> {ok, retired: true}
+  * config           -> backend ids "openai" | "claude-code"; caps keys =
+                      the real DEFAULT_CAPS; PUT /config answers
+                      {"config": …} (GET answers the bare masked view)
+  * cancel           -> {ok, cancel_requested} while the build is active
+Only the /__test/* hooks are outside the contract (they are NOT contract).
 
 Runs as: python scripts/fake_forge.py --http PORT --key KEY
 Serves the admin API over plain HTTP plus ONE real streamable-HTTP MCP
@@ -11,12 +38,15 @@ so the hub's real MCP client connects for real.
 
 Test hooks live under /__test/* (they are NOT part of the contract):
   POST /__test/state {tools_version?, live?, version_bump?, proposals?,
-                      build?, fail?, posts_reset?}
+                      build?, build_tool?, fail?, posts_reset?, config?,
+                      reset?}
      - "live": list of tool names from the pool to mark live
      - "version_bump": true -> tools_version += 1
      - "proposals"/"build": raw state patches by id (drive forge_update)
+     - "build_tool": name from the pool the next approve builds (default
+       weather_report; "api_pinger" declares secrets ["API_KEY"])
      - "fail": "" | "slow" | "redirect" | "text" | "big" | "429"
-  GET  /__test/stats -> {proposal_posts, last_post, request_count}
+  GET  /__test/stats -> {proposal_posts, last_post, request_count, seen}
 
 All state is in-memory; nothing persists. Ports come from the caller
 (scratch range only — never the owner's live ports).
@@ -60,42 +90,53 @@ for _i in range(20):
     TOOL_POOL[f"max_tool_{_i:02d}"] = {
         "description": LONG_DESC, "risk": "read",
         "keywords": [f"zzz_keyword_{_i:02d}"],
-        "max_output_chars": 2000, "schema": _max_schema()}
+        "max_output_chars": 2000, "schema": _max_schema(), "secrets": []}
 TOOL_POOL["weather_report"] = {
     "description": "Weather for a place the owner mentioned.",
     "risk": "read", "keywords": ["weather", "rain", "forecast"],
-    "max_output_chars": 2000,
+    "max_output_chars": 2000, "secrets": [],
     "schema": {"type": "object", "properties": {
         "place": {"type": "string", "description": "city name"}}}}
 TOOL_POOL["actuator_push"] = {
     "description": "Pushes the valve actuator to a position.",
     "risk": "act", "keywords": ["valve", "actuator"],
-    "max_output_chars": 2000,
+    "max_output_chars": 2000, "secrets": [],
     "schema": {"type": "object", "properties": {
         "position": {"type": "number", "description": "0..100"}}}}
+TOOL_POOL["api_pinger"] = {   # declares a secret: deploy gates on it
+    "description": "Pings the owner's API endpoint with a stored key.",
+    "risk": "read", "keywords": ["api", "pinger"],
+    "max_output_chars": 2000, "secrets": ["API_KEY"],
+    "schema": {"type": "object", "properties": {
+        "target": {"type": "string", "description": "endpoint label"}}}}
 TOOL_POOL["broken_tool"] = {  # violates the hub-side revalidation
     "description": "D" + "o" * 200 + "es.", "risk": "read",
-    "keywords": ["broken"], "max_output_chars": 2000,
+    "keywords": ["broken"], "max_output_chars": 2000, "secrets": [],
     "schema": {"type": "object", "properties": {}}}
 
 # ── in-memory state ───────────────────────────────────────────────────────
+# caps keys/defaults = the REAL forge/app/config.py DEFAULT_CAPS
 DEFAULT_CONFIG = {"backend": "openai",
                   "claude_code": {"model": "", "token": ""},
                   "openai": {"base_url": "https://api.example.com/v1",
                              "model": "gpt-5-mini", "price_in": 0.25,
                              "price_out": 2.0, "key": ""},
-                  "caps": {"max_tools": 40, "builds_per_day": 5,
-                           "spend_per_month_usd": 2.0}}
+                  "caps": {"open_proposals": 2, "builds_per_day": 3,
+                           "per_build_usd": 2.0, "month_usd": 20.0,
+                           "build_timeout_min": 20, "max_tools": 20,
+                           "max_calls_unknown_price": 40}}
 
-
-STATE = {
+STATE: dict = {
     "backend": "openai", "backend_ready": True, "local_llm_ready": False,
     "tools_version": 0, "live": [], "retired": [],
-    "max_tools": 40, "builds_today": 0, "spend_month_usd": 0.0,
+    "builds_today": 0, "spend_month_usd": 0.0,
     "config": copy.deepcopy(DEFAULT_CONFIG),
     "proposals": {}, "builds": {}, "seq": 0,
+    "tool_secrets": {},   # tool -> {NAME: value}   (plaintext, forge-side)
+    "tool_version": {},   # tool -> deployed version int
+    "build_tool": "weather_report",
     "fail": "",   # "" | slow | redirect | text | big | 429
-    "posts": 0, "last_post": None, "requests": 0,
+    "requests": 0,
 }
 STATS = {"proposal_posts": 0, "last_post": None, "request_count": 0,
          "seen": []}   # every forged request path (test audit)
@@ -103,16 +144,17 @@ STATS = {"proposal_posts": 0, "last_post": None, "request_count": 0,
 
 def _manifest(name: str) -> dict:
     t = TOOL_POOL[name]
-    return {"name": name, "description": t["description"], "risk": t["risk"],
-            "keywords": list(t["keywords"]),
-            "max_output_chars": t["max_output_chars"],
+    return {"name": name, "version": 1, "description": t["description"],
+            "risk": t["risk"], "keywords": list(t["keywords"]),
+            "hosts": [], "secrets": list(t.get("secrets") or []),
+            "timeout_s": 10, "max_output_chars": t["max_output_chars"],
+            "parameters": copy.deepcopy(t["schema"]),
             "input_schema": copy.deepcopy(t["schema"])}
 
 
-def _rows() -> list[dict]:
-    return [{"name": n, **_manifest(n), "version": STATE["tools_version"],
-             "enabled": True, "secrets": {}, "calls": 0, "last_error": None}
-            for n in STATE["live"] if n not in STATE["retired"]]
+def _secrets_map(name: str, declared: list) -> dict:
+    stored = STATE["tool_secrets"].get(name) or {}
+    return {s: {"set": bool(stored.get(s))} for s in declared}
 
 
 # ── the MCP endpoint (real streamable-HTTP, mcp SDK) ─────────────────────
@@ -168,7 +210,7 @@ def build_app(key: str) -> FastAPI:
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
         f = STATE["fail"]
         if f and request.url.path.startswith(("/status", "/proposals",
-                                              "/tools", "/config")):
+                                              "/tools", "/config", "/builds")):
             if f == "slow":
                 time.sleep(2.5)
             elif f == "redirect":
@@ -192,8 +234,10 @@ def build_app(key: str) -> FastAPI:
                 "tools_version": STATE["tools_version"],
                 "live_tools": len([n for n in STATE["live"]
                                    if n not in STATE["retired"]]),
+                # the real forge counts BOTH proposed and approved as open
                 "open_proposals": sum(1 for p in STATE["proposals"].values()
-                                      if p["state"] == "open"),
+                                      if p["state"] in ("proposed",
+                                                        "approved")),
                 "builds_today": STATE["builds_today"],
                 "spend_month_usd": STATE["spend_month_usd"],
                 "caps": dict(STATE["config"]["caps"]),
@@ -213,7 +257,7 @@ def build_app(key: str) -> FastAPI:
 
     @app.get("/config")
     async def get_config():
-        return _cfg_view()
+        return _cfg_view()          # real forge: BARE masked view
 
     @app.put("/config")
     async def put_config(request: Request):
@@ -222,7 +266,11 @@ def build_app(key: str) -> FastAPI:
             return JSONResponse({"error": "body must be an object"},
                                 status_code=422)
         c = STATE["config"]
-        if body.get("backend") in ("claude_code", "openai"):
+        if "backend" in body:
+            if body["backend"] not in ("claude-code", "openai"):
+                return JSONResponse(
+                    {"error": 'backend must be "claude-code" or "openai"'},
+                    status_code=400)
             c["backend"] = body["backend"]
         for sec in ("claude_code", "openai"):
             patch_ = body.get(sec)
@@ -238,16 +286,15 @@ def build_app(key: str) -> FastAPI:
                     c[sec][k] = v if isinstance(v, (int, float)) else str(v)
         if isinstance(body.get("caps"), dict):
             for k, v in body["caps"].items():
-                if k in c["caps"] and v is not None:
+                if k not in c["caps"]:
+                    return JSONResponse({"error": f"unknown cap {k!r}"},
+                                        status_code=400)
+                if v is not None:
                     c["caps"][k] = v
-                    if k == "max_tools":
-                        STATE["max_tools"] = int(v)
-        return _cfg_view()
+        return {"config": _cfg_view()}      # real forge: WRAPPED answer
 
     @app.post("/config/test")
     async def config_test(request: Request):
-        if STATE["fail"] == "429":
-            pass   # 429 is a proposals cap thing; test always answers here
         return {"ok": True, "latency_ms": 42, "error": None}
 
     @app.post("/proposals")
@@ -256,91 +303,101 @@ def build_app(key: str) -> FastAPI:
         STATS["proposal_posts"] += 1
         STATS["last_post"] = body
         if STATE["fail"] == "429":
-            return JSONResponse({"error": "3 proposals open today (cap 3)"},
-                                status_code=429)
+            return JSONResponse({"error": "at most 2 open proposals right "
+                                          "now"}, status_code=429)
         need = str((body or {}).get("need") or "").strip()
         if not need:
             return JSONResponse({"error": "need is required"},
-                                status_code=422)
+                                status_code=400)
         STATE["seq"] += 1
-        pid = f"p{STATE['seq']:04d}"
+        pid = f"p{STATE['seq']:06d}"       # real id shape: p000001
         STATE["proposals"][pid] = {
-            "id": pid, "need": need,
-            "examples": list((body or {}).get("examples") or []),
-            "persona": str((body or {}).get("persona") or ""),
-            "tools": list((body or {}).get("tools") or []),
-            "state": "open", "build_id": None}
-        return JSONResponse({"id": pid, "state": "open"}, status_code=201)
+            "id": pid, "state": "proposed", "created": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "body": {"need": need,
+                     "examples": list((body or {}).get("examples") or []),
+                     "persona": str((body or {}).get("persona") or ""),
+                     "existing_tool_names": list(
+                         (body or {}).get("existing_tool_names") or [])},
+            "build_id": None}
+        return JSONResponse({"id": pid, "state": "proposed"},
+                            status_code=201)
 
     @app.get("/proposals")
     async def list_proposals(state: str = ""):
         rows = [copy.deepcopy(p) for p in STATE["proposals"].values()]
-        for p in rows:
-            b = STATE["builds"].get(p.get("build_id") or "")
-            p["build_state"] = b["state"] if b else None
         if state:
             rows = [p for p in rows if p["state"] == state]
-        return sorted(rows, key=lambda p: p["id"])
+        rows.sort(key=lambda p: p["id"])
+        # real shape: WRAPPED, rows carry no build_state
+        return {"proposals": rows}
 
     @app.get("/proposals/{pid}")
     async def get_proposal(pid: str):
         p = STATE["proposals"].get(pid)
-        if not p:
-            return JSONResponse({"error": "no such proposal"},
-                                status_code=404)
-        out = copy.deepcopy(p)
-        b = STATE["builds"].get(p.get("build_id") or "")
-        out["build_state"] = b["state"] if b else None
-        return out
+        return p or JSONResponse({"error": "no such proposal"},
+                                 status_code=404)
 
     @app.post("/proposals/{pid}/approve")
     async def approve(pid: str, request: Request):
         p = STATE["proposals"].get(pid)
-        if not p or p["state"] != "open":
-            return JSONResponse({"error": "not open"}, status_code=409)
+        if not p or p["state"] != "proposed":
+            return JSONResponse({"error": "not a proposed proposal"},
+                                status_code=409)
         body = await request.body()
         try:
             note = (await request.json() or {}).get("need") if body else None
         except Exception:
             note = None
         if note:
-            p["need"] = str(note)
+            p["body"]["need"] = str(note)
         STATE["seq"] += 1
-        bid = f"b{STATE['seq']:04d}"
-        STATE["builds"][bid] = {"id": bid, "proposal_id": pid,
-                                "state": "building",
-                                "tool_name": "weather_report",
-                                "manifest": _manifest("weather_report"),
-                                "review": {"verdict": "pass", "findings": []},
-                                "test_output": "2 passed", "cost_usd": 0.03,
-                                "timings": {"build_s": 90}}
+        bid = f"b{STATE['seq']:06d}"
+        tool = str(STATE.get("build_tool") or "weather_report")
+        STATE["builds"][bid] = {
+            "id": bid, "proposal_id": pid,
+            "state": "approved",
+            "manifest": _manifest(tool),
+            "tests_ok": True, "test_output": "2 passed",
+            "review": {"verdict": "pass", "findings": [],
+                       "risk_notes": "", "host_justification": "no hosts"},
+            "review_rounds": 1, "cost_usd": 0.03, "notional_usd": 0.0,
+            "cost_unknown": False, "error": None,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         p["state"], p["build_id"] = "approved", bid
-        # the fake builds instantly: it lands in `approved` (= built + tests
-        # + review passed, waiting for the owner's deploy). Tests that want
-        # to watch an in-progress build patch the state via /__test/state.
-        STATE["builds"][bid]["state"] = "approved"
+        # the fake builds instantly: it lands in `awaiting_owner` (= built +
+        # tests + review passed, waiting for the owner's deploy). Tests that
+        # want an in-progress build patch the state via /__test/state.
+        STATE["builds"][bid]["state"] = "awaiting_owner"
         STATE["builds_today"] += 1
         return {"id": pid, "state": "approved", "build_id": bid}
 
     @app.post("/proposals/{pid}/reject")
     async def reject(pid: str):
         p = STATE["proposals"].get(pid)
-        if not p or p["state"] != "open":
-            return JSONResponse({"error": "not open"}, status_code=409)
+        if not p or p["state"] != "proposed":
+            return JSONResponse({"error": "not a proposed proposal"},
+                                status_code=409)
         p["state"] = "rejected"
         return {"id": pid, "state": "rejected"}
 
     @app.get("/builds/{bid}")
     async def get_build(bid: str):
         b = STATE["builds"].get(bid)
-        return b or JSONResponse({"error": "no such build"}, status_code=404)
+        if not b:
+            return JSONResponse({"error": "no such build"}, status_code=404)
+        return copy.deepcopy(b)
 
     @app.get("/builds/{bid}/log")
     async def build_log(bid: str):
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
-        return {"lines": [f"[fake] build {bid}: drafted, tested, reviewed"]}
+        return {"build_id": bid,
+                "log": [{"ts": b["created"],
+                         "line": f"[fake] build {bid}: drafted, tested, "
+                                 "reviewed"}]}
 
     @app.get("/builds/{bid}/files")
     async def build_files(bid: str):
@@ -354,50 +411,123 @@ def build_app(key: str) -> FastAPI:
     @app.post("/builds/{bid}/deploy")
     async def deploy(bid: str):
         b = STATE["builds"].get(bid)
-        if not b or b["state"] != "approved":
-            return JSONResponse({"error": "not approved"}, status_code=409)
-        b["state"] = "deployed"
-        name = b["tool_name"]
+        if not b:
+            return JSONResponse({"error": "no such build"}, status_code=404)
+        if b["state"] != "awaiting_owner":
+            return JSONResponse({"error": f"build is {b['state']}, not "
+                                          "awaiting_owner"}, status_code=409)
+        manifest = b["manifest"]
+        missing = [s for s in (manifest.get("secrets") or [])
+                   if not (STATE["tool_secrets"].get(manifest["name"])
+                           or {}).get(s)]
+        if missing:
+            return JSONResponse({"error": "secrets not set",
+                                 "missing": missing}, status_code=409)
+        name = manifest["name"]
+        version = int(STATE["tool_version"].get(name, 0)) + (
+            1 if name in STATE["tool_version"] else int(
+                manifest.get("version") or 1))
+        STATE["tool_version"][name] = version
         if name not in STATE["live"]:
             STATE["live"].append(name)
         STATE["retired"] = [n for n in STATE["retired"] if n != name]
         STATE["tools_version"] += 1
+        b["state"] = "live"
+        p = STATE["proposals"].get(b["proposal_id"])
+        if p:
+            p["state"] = "live"
         _sync_mcp_tools()
-        return {"id": bid, "state": "deployed",
+        return {"ok": True, "name": name, "version": version,
                 "tools_version": STATE["tools_version"]}
 
     @app.post("/builds/{bid}/cancel")
     async def cancel(bid: str):
         b = STATE["builds"].get(bid)
-        if not b or b["state"] not in ("building", "approved"):
-            return JSONResponse({"error": "not cancellable"},
-                                status_code=409)
+        if not b:
+            return JSONResponse({"error": "no such build"}, status_code=404)
+        if b["state"] not in ("approved", "planning", "implementing",
+                              "testing", "reviewing"):
+            return JSONResponse({"error": f"build is {b['state']}, not "
+                                          "cancellable"}, status_code=409)
         b["state"] = "cancelled"
-        return {"id": bid, "state": "cancelled"}
+        return {"ok": True, "cancel_requested": True}
+
+    @app.put("/builds/{bid}/secrets")
+    async def build_secrets(bid: str, request: Request):
+        b = STATE["builds"].get(bid)
+        if not b:
+            return JSONResponse({"error": "no such build"}, status_code=404)
+        allowed = set((b.get("manifest") or {}).get("secrets") or [])
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"},
+                                status_code=400)
+        tname = (b.get("manifest") or {}).get("name") or ""
+        for k, v in body.items():
+            if k not in allowed:
+                return JSONResponse(
+                    {"error": f"manifest declares no secret {k!r}"},
+                    status_code=400)
+            if v is None:
+                STATE["tool_secrets"].setdefault(tname, {}).pop(k, None)
+            elif isinstance(v, str) and v.strip():
+                STATE["tool_secrets"].setdefault(tname, {})[k] = v.strip()
+        return {"ok": True}
 
     @app.get("/tools")
     async def tools():
         _sync_mcp_tools()
-        return _rows()
+        out = []
+        for n in STATE["live"]:
+            if n in STATE["retired"]:
+                continue
+            m = _manifest(n)
+            out.append({"manifest": m,
+                        "version": int(STATE["tool_version"].get(n, 1)),
+                        "enabled": not STATE.get("tool_disabled",
+                                                 {}).get(n, False),
+                        "calls": 0, "last_error": None,
+                        "secrets": _secrets_map(n, m["secrets"])})
+        return {"tools": out, "tools_version": STATE["tools_version"]}
 
     @app.put("/tools/{name}")
     async def put_tool(name: str, request: Request):
-        if name not in STATE["live"]:
+        if name not in STATE["live"] or name in STATE["retired"]:
             return JSONResponse({"error": "no such tool"}, status_code=404)
         body = await request.json()
-        if isinstance(body, dict) and "enabled" in body:
-            return JSONResponse({"error": "enabled has no effect in v1"},
-                                status_code=422)
-        return {"ok": True, "name": name}
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be a JSON object"},
+                                status_code=400)
+        if "enabled" in body:
+            STATE.setdefault("tool_disabled", {})[name] = not bool(
+                body["enabled"])
+        secrets = body.get("secrets")
+        if secrets is not None:
+            if not isinstance(secrets, dict):
+                return JSONResponse({"error": "secrets must be an object"},
+                                    status_code=400)
+            allowed = set(_manifest(name)["secrets"])
+            for k, v in secrets.items():
+                if k not in allowed:
+                    return JSONResponse(
+                        {"error": f"tool {name} declares no secret {k!r}"},
+                        status_code=400)
+                if v is None:
+                    STATE["tool_secrets"].setdefault(name, {}).pop(k, None)
+                elif isinstance(v, str) and v.strip():
+                    STATE["tool_secrets"].setdefault(name, {})[k] = v.strip()
+        return {"ok": True,
+                "enabled": not STATE.get("tool_disabled", {}).get(name,
+                                                                  False)}
 
     @app.delete("/tools/{name}")
     async def retire(name: str):
-        if name not in STATE["live"]:
+        if name not in STATE["live"] or name in STATE["retired"]:
             return JSONResponse({"error": "no such tool"}, status_code=404)
         STATE["retired"].append(name)
         STATE["tools_version"] += 1
         _sync_mcp_tools()
-        return {"ok": True, "name": name, "state": "retired"}
+        return {"ok": True, "retired": True}
 
     # ── test hooks (NOT contract) ────────────────────────────────────────
     @app.post("/__test/state")
@@ -413,10 +543,26 @@ def build_app(key: str) -> FastAPI:
             STATE["tools_version"] = int(body["tools_version"])
         if body.get("proposals"):
             for pid, patch in body["proposals"].items():
-                STATE["proposals"].setdefault(pid, {"id": pid}).update(patch)
+                row = STATE["proposals"].setdefault(
+                    pid, {"id": pid, "state": "proposed",
+                          "body": {"need": "x", "examples": [],
+                                   "persona": "", "existing_tool_names": []},
+                          "build_id": None})
+                row.update(patch)
+                if "body" in patch:
+                    row["body"] = {**row.get("body", {}), **patch["body"]}
         if body.get("build"):
             for bid, patch in body["build"].items():
-                STATE["builds"].setdefault(bid, {"id": bid}).update(patch)
+                STATE["builds"].setdefault(
+                    bid, {"id": bid, "proposal_id": "",
+                          "state": "awaiting_owner", "manifest": None,
+                          "tests_ok": True, "test_output": "",
+                          "review": None, "review_rounds": 0,
+                          "cost_usd": 0.0, "notional_usd": 0.0,
+                          "cost_unknown": False, "error": None,
+                          "created": "", "updated": ""}).update(patch)
+        if body.get("build_tool") is not None:
+            STATE["build_tool"] = str(body["build_tool"])
         if "fail" in body:
             STATE["fail"] = str(body["fail"] or "")
         if body.get("posts_reset"):
@@ -427,13 +573,16 @@ def build_app(key: str) -> FastAPI:
                                     if v is not None})
         if body.get("reset"):
             STATE["config"] = copy.deepcopy(DEFAULT_CONFIG)
-            STATE["max_tools"] = 40
             STATE["proposals"] = {}
             STATE["builds"] = {}
             STATE["seq"] = 0
             STATE["tools_version"] = 0
             STATE["live"] = []
             STATE["retired"] = []
+            STATE["tool_secrets"] = {}
+            STATE["tool_version"] = {}
+            STATE["tool_disabled"] = {}
+            STATE["build_tool"] = "weather_report"
             STATE["fail"] = ""
             STATE["builds_today"] = 0
             STATS["proposal_posts"] = 0

@@ -436,6 +436,10 @@
         <div class="err" id="fderr"></div>
         <label>review</label>
         <p class="hint" id="fverdict"></p>
+        <!-- TF3b: declared tool secrets, write-only. Blank input = leave
+             unchanged; Clear sends null; the plaintext never comes back -->
+        <div id="fsecrets"></div>
+        <p class="hint" id="fsecmsg"></p>
         <label>code (what the forge wrote — text only)</label>
         <pre id="fcode" style="white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto;background:var(--bg);padding:10px;border-radius:8px"></pre>
       </div>
@@ -448,7 +452,7 @@
         <div class="row">
           <div><label>backend</label><select id="fbackend">
             <option value="openai">openai</option>
-            <option value="claude_code">claude code</option></select></div>
+            <option value="claude-code">claude code</option></select></div>
           <div><label>openai model</label><input id="fo_model" autocomplete="off"></div>
         </div>
         <label>openai base_url</label>
@@ -2808,7 +2812,7 @@ function renderFTools(rows) {
       `<td><span class="chip">${esc(t.state || "live")}</span>` +
       (t.schema_violation
         ? ` <span class="chip">not offered: ${esc(t.schema_violation)}</span>`
-        : "") + `</td>` +
+        : "") + `<div class="fsecbox"></div></td>` +
       `<td><select>${["", "ask", "always", "never"].map((v) =>
         `<option value="${v}"${(t.permission || "") === v ? " selected" : ""}>` +
         `${v || "default (ask)"}</option>`).join("")}</select>` +
@@ -2822,7 +2826,7 @@ function renderFTools(rows) {
         fErr("");
       } catch (e) { fErr(e.message); }
     };
-    const rb = tr.querySelector("button");
+    const rb = tr.querySelector("td:last-of-type button");   // retire only
     if (rb) rb.onclick = async () => {
       try {
         await api(`/api/forge/tools/${encodeURIComponent(t.name)}`,
@@ -2830,8 +2834,58 @@ function renderFTools(rows) {
         loadForge();
       } catch (e) { fErr(e.message); }
     };
+    renderFTOOLSecrets(tr.querySelector(".fsecbox"), t);
     tb.appendChild(tr);
   }
+}
+
+/* TF3b: write-only secret fields on a live tool row (the row only ever
+   reports {set:true}; blank input = unchanged, Clear sends null). */
+function renderFTOOLSecrets(box, t) {
+  const flags = t.secrets && typeof t.secrets === "object" ? t.secrets : {};
+  const names = Object.keys(flags);
+  if (!names.length) return;
+  const msg = document.createElement("span");
+  msg.className = "hint";
+  for (const n of names) {
+    const row = document.createElement("p");
+    row.style.margin = "3px 0";
+    row.textContent = `${n} (${flags[n] && flags[n].set ? "set" : "not set"}) `;
+    const inp = document.createElement("input");
+    inp.type = "password";
+    inp.autocomplete = "new-password";
+    inp.placeholder = flags[n] && flags[n].set ? "*** stored" : "not set";
+    inp.style.maxWidth = "180px";
+    const save = document.createElement("button");
+    save.className = "btn small";
+    save.textContent = "set";
+    save.onclick = async () => {
+      const v = inp.value.trim();
+      if (!v) { msg.textContent = " blank = unchanged"; return; }
+      try {
+        await api(`/api/forge/tools/${encodeURIComponent(t.name)}`,
+          { method: "PUT", json: { secrets: { [n]: v } } });
+        loadForge();
+      } catch (e) { msg.textContent = " " + e.message; }
+    };
+    const clr = document.createElement("button");
+    clr.className = "btn small";
+    clr.textContent = "clear";
+    clr.style.marginLeft = "4px";
+    clr.onclick = async () => {
+      try {
+        await api(`/api/forge/tools/${encodeURIComponent(t.name)}`,
+          { method: "PUT", json: { secrets: { [n]: null } } });
+        loadForge();
+      } catch (e) { msg.textContent = " " + e.message; }
+    };
+    row.appendChild(inp);
+    row.appendChild(document.createTextNode(" "));
+    row.appendChild(save);
+    row.appendChild(clr);
+    box.appendChild(row);
+  }
+  box.appendChild(msg);
 }
 
 async function openFDetail(pid) {
@@ -2853,9 +2907,11 @@ async function openFDetail(pid) {
     ((p.examples || []).length ? " — e.g. " + p.examples.join(" / ") : "");
   const rv = b && b.review;
   $("fverdict").textContent = b
-    ? (rv ? (rv.verdict || "") + (rv.notes ? " — " + rv.notes : "") : b.state || "")
+    ? (rv ? [rv.verdict || "", (rv.findings || []).join("; "),
+        rv.risk_notes || ""].filter(Boolean).join(" — ") : (b.state || ""))
     : "no build yet";
-  if (b && b.state === "review_passed") {
+  renderFBuildSecrets(b);
+  if (b && ["awaiting_owner", "live"].includes(b.state)) {
     try {
       const files = await api(
         `/api/forge/builds/${encodeURIComponent(p.build_id)}/files`);
@@ -2876,7 +2932,7 @@ async function openFDetail(pid) {
     $("faction").appendChild(x);
   };
   const re = () => { loadForge(); openFDetail(pid); };
-  if (p.state === "open") {
+  if (p.state === "proposed") {
     act(async () => {
       await api(`/api/forge/proposals/${encodeURIComponent(pid)}/approve`,
         { method: "POST", json: {} });
@@ -2889,18 +2945,104 @@ async function openFDetail(pid) {
       loadForge();
     }, "reject");
   }
-  if (b && ["queued", "building"].includes(b.state))
+  if (b && ["approved", "planning", "implementing", "testing", "reviewing"]
+    .includes(b.state))
     act(async () => {
       await api(`/api/forge/builds/${encodeURIComponent(p.build_id)}/cancel`,
         { method: "POST", json: {} });
       re();
     }, "cancel build");
-  if (b && b.state === "review_passed")
+  if (b && b.state === "awaiting_owner")
     act(async () => {
-      await api(`/api/forge/builds/${encodeURIComponent(p.build_id)}/deploy`,
-        { method: "POST", json: {} });
+      try {
+        await api(`/api/forge/builds/${encodeURIComponent(p.build_id)}/deploy`,
+          { method: "POST", json: {} });
+      } catch (e) {
+        // the forge's secrets gate answers 409 "secrets not set: NAME…" —
+        // say where to fix it and keep the detail open (no reload)
+        $("fderr").textContent = e.message +
+          (/secrets/i.test(e.message) ? " — fill the secret fields above."
+            : "");
+        return;
+      }
       re();
     }, "deploy");
+}
+
+/* ── TF3b: declared tool secrets, write-only (docs/TOOL_FORGE.md) ──────
+   The forge never returns plaintext secret values (rows carry {set:true});
+   inputs are password-type, blank = unchanged, Clear sends null. Values
+   are forwarded once through the hub (hub never stores or logs bodies). */
+function renderFBuildSecrets(b) {
+  const box = $("fsecrets");
+  box.innerHTML = "";
+  $("fsecmsg").textContent = "";
+  const names = b && b.manifest && Array.isArray(b.manifest.secrets)
+    ? b.manifest.secrets : [];
+  if (!b || !names.length) return;
+  const editable = ["awaiting_owner", "planning", "implementing",
+    "testing", "reviewing"].includes(b.state);
+  const lab = document.createElement("label");
+  lab.textContent = "tool secrets (write-only)";
+  box.appendChild(lab);
+  const inputs = {};
+  const cleared = {};
+  for (const n of names) {
+    const row = document.createElement("p");
+    row.style.margin = "4px 0";
+    const inp = document.createElement("input");
+    inp.type = "password";
+    inp.autocomplete = "new-password";
+    inp.placeholder = "not set";
+    inp.style.maxWidth = "260px";
+    const clr = document.createElement("button");
+    clr.className = "btn small";
+    clr.textContent = "clear";
+    clr.onclick = () => {
+      cleared[n] = !cleared[n];
+      inp.disabled = !!cleared[n];
+      clr.textContent = cleared[n] ? "cleared" : "clear";
+    };
+    const stat = document.createElement("span");
+    stat.className = "hint";
+    stat.textContent = ` ${n} `;
+    row.appendChild(stat);
+    row.appendChild(inp);
+    row.appendChild(document.createTextNode(" "));
+    row.appendChild(clr);
+    box.appendChild(row);
+    inputs[n] = inp;
+  }
+  if (!editable) {
+    $("fsecmsg").textContent =
+      "secrets can be set before deploy (or from the tool list after).";
+    return;
+  }
+  const save = document.createElement("button");
+  save.className = "btn primary small";
+  save.textContent = "save secrets";
+  save.onclick = async () => {
+    $("fsecmsg").textContent = "";
+    const secrets = {};
+    for (const n of names) {
+      if (cleared[n]) secrets[n] = null;
+      else if (inputs[n].value.trim()) secrets[n] = inputs[n].value.trim();
+    }
+    if (!Object.keys(secrets).length) {
+      $("fsecmsg").textContent = "nothing changed.";
+      return;
+    }
+    try {
+      const out = await api(
+        `/api/forge/builds/${encodeURIComponent(b.id)}/secrets`,
+        { method: "PUT", json: { secrets } });
+      for (const [n, st] of Object.entries((out || {}).secrets || {}))
+        inputs[n].placeholder = st.set ? "*** stored" : "not set";
+      $("fsecmsg").textContent = "saved (values are not stored here).";
+      for (const inp of Object.values(inputs)) inp.value = "";
+    } catch (e) { $("fsecmsg").textContent = e.message; }
+  };
+  box.appendChild(save);
 }
 
 const FCFG = [["fbackend", "backend"], ["fo_model", "openai.model"],
