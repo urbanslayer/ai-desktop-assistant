@@ -14,6 +14,7 @@ DEFAULT_CAPS = {
     "build_timeout_min": 20,
     "max_tools": 20,
     "max_calls_unknown_price": 40,  # monthly cap counts calls while cost unknown
+    "assessments_per_day": 10,      # TF9 feasibility assessments (UTC day)
 }
 
 DEFAULT_CONFIG = {
@@ -29,7 +30,8 @@ _NUM_CAPS = {"per_build_usd": (0.0, 10000.0, float),
              "month_usd": (0.0, 100000.0, float),
              "build_timeout_min": (0.01, 240.0, float)}
 _INT_CAPS = {"open_proposals": (1, 50), "builds_per_day": (1, 50),
-             "max_tools": (1, 100), "max_calls_unknown_price": (1, 10000)}
+             "max_tools": (1, 100), "max_calls_unknown_price": (1, 10000),
+             "assessments_per_day": (1, 500)}   # TF9
 
 
 class ConfigError(ValueError):

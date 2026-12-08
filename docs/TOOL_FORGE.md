@@ -950,3 +950,159 @@ still walled.
   exposure still drifts between versions, the verdict no longer does.
   `tests/test_forge_*`: 334 passed on CPython 3.12.0 and on 3.14.10; full
   suite 4080 passed, 8 skipped.
+
+### TF9 notes
+
+**TF9 — standard-protocol egress (2026-12-08).** Owner decisions 6-8 are
+implemented; nothing was deployed this round.
+
+- **Manifest v2 (`spec.py`).** `hosts` is replaced by `endpoints` (max 5) +
+  `settings` (max 5, plain owner values, NOT secrets). Endpoint = `{id, proto:
+  https|imap|smtp|ssh|smb, host (name or IP or $SETTING), port, access:
+  read|write, tls?, user/user_setting/user_secret/pass_secret/key_secret,
+  allowed_recipients (smtp), commands (ssh allowlist prefixes), note}`; smtp/
+  ssh are forced `access:write`. `$SETTING` refs are validated against the
+  declared `settings` at plan time and substituted at call time by
+  `resolve_endpoints` (missing/non-numeric setting = hard error). v1
+  manifests (`hosts` list, no `endpoints`) load through a ONE-WAY migration:
+  every old host becomes an `https/read/443` endpoint (`h1..hN`, host:port
+  preserved); `validate_manifest` runs the migration inline and `Store`
+  rewrites stored proposal/build/tool manifests once at startup, so v1 shape
+  is never re-converted. A stored proposal whose build FAILED now reads as
+  `failed` (the live eve DB's p000001 + b000001 flips to `failed` on first
+  open — covered by `test_store_migration_approved_plus_failed_build`).
+  `hosts` survives only as a DERIVED read-only view of the https endpoints.
+- **Address rules (`addrrule.py`).** Always refused for every protocol,
+  re-checked after DNS: loopback (v4/v6; in tests only under
+  `RIKO_FORGE_ALLOW_FAKE=1`), link-local incl. the 169.254.169.254 metadata
+  address, the forge's own docker networks + api/runner URLs + docker gateway
+  (detected at startup or injected via `deny_ips` for tests), multicast,
+  broadcast, unspecified. `https`: public-only, IP literals refused (TF1 rule,
+  now via the shared checker). `imap/smtp/ssh/smb`: private/LAN space is
+  allowed ONLY for the exact host+port of an owner-approved endpoint bound on
+  the call token; a generic connect (no endpoint) into private space is
+  refused. Every table class is exercised in
+  `tests/test_forge_tf9.py::test_address_rule_table` (25 cases).
+- **Brokered clients.** The runner container keeps NO network and the lint
+  import allowlist did NOT grow. Tools call `ctx.imap/smtp/ssh/smb(endpoint_id)
+  .<op>(...)` (`forge/toolkit/__init__.py` `CLIENT_OPS` — single source of
+  truth, ops: imap `folders|search|fetch|set_seen|move`, smtp `send`, ssh
+  `run|sftp_list|sftp_read|sftp_write`, smb `list|read|write|delete`; ops
+  tagged read/write, write ops need `access:write` endpoints). Each op POSTs
+  `{op, endpoint, args}` to `/broker/<token>` on forge-api with the SAME
+  per-call token the egress proxy uses. `forge/app/brokers.py` (`BrokerHub`)
+  opens the connection: re-checks the endpoint against the token binding,
+  runs `AddressRules` after DNS and pins the socket to the checked IP (EHLO/
+  SNI/cert still use the endpoint hostname), enforces a 20-protocol-ops +
+  call-deadline budget, per-op byte caps (64 KiB result, 20 000-char smtp
+  text, 1 MiB write payload), the smtp recipient allowlist (max 1 recipient per
+  send), IMAP/SMTP STARTTLS-required unless the endpoint declares
+  `tls:"insecure-lan"`, SSH host-key pinning (mismatch = refused), and TF5
+  secret redaction on every result. Secret VALUES never enter the runner for
+  brokered protocols; `paramiko`/`smbprotocol` are lazy imports inside
+  forge-api only (pinned in `forge/requirements.txt`; no-network import wall
+  pinned by `test_brokers_module_imports_nothing_heavy`). SSH host keys are
+  pinned TOFU-style at owner-initiated deploy (`pin_ssh_host_key` →
+  kv `sshkey:{tool}:{ep_id}`); a swapped key is refused until re-deploy.
+  `FakeCtx` serves canned per-endpoint replies and records `broker_calls`.
+- **Feasibility assessment (pre-approval).** Proposal states are now
+  `proposed → assessing → assessed → approved → …` with terminal
+  `assess_failed | rejected | failed | cancelled | retired | handoff`.
+  `POST /proposals` auto-enqueues the assess step (own lane: a 90 s-capped
+  call on the assessor backend, cap `assessments_per_day`, default 10); the
+  reply is schema-checked (`ASSESS_SCHEMA`) and sanitised: verdict enum,
+  summary ≤300 chars, ≤3 options (each with kind `forge_tool|hub_builtin|
+  external_service|manual`, exact endpoints/settings/secrets/owner_setup/risk/
+  est_cost_usd), ≤3 questions; every option endpoint is validated against the
+  address rules + spec and ILLEGAL options are dropped (logged); if a reply
+  carried forge_tool options but all were illegal the assessment FAILS rather
+  than promising the impossible. The prompt embeds `capability_sheet()` —
+  GENERATED from `CLIENT_OPS`, spec limits and `REFUSED_CLASSES` so it cannot
+  drift; `test_capability_sheet_covers_every_toolkit_method` pins that every
+  toolkit method + every refused address class appears in it. `POST
+  /proposals/{pid}/approve` now REQUIRES `{option: <id>}` and state
+  `assessed` (409 otherwise; approving a non-`forge_tool` option = `handoff`);
+  the approved option is stored and the plan step must build exactly it
+  (`option_binds` — divergence fails the build). `POST /proposals/{pid}/assess`
+  (owner, only from `assess_failed`) re-queues. A failed build drags its
+  linked proposal to `failed`. Status exposes `assessments_today`.
+- **Settings on the owner surface.** `PUT /builds/{bid}/settings
+  {settings:{NAME:value}}` before first deploy, `PUT /tools/{name}` accepts
+  `settings`; tool list/status expose settings as plain values while secrets
+  stay `{set: true|false}`; deploy refuses while any declared setting or
+  secret is missing (`missing` / `missing_set` in the 409).
+- **Broker wire (for the hub side).** `POST /broker/{token}` body
+  `{"op":"imap.search","endpoint":"mail","args":{...}}` →
+  `{"ok":true,"data":{...}}` or `{"error":"..."}` (token errors:
+  `{"error":"invalid or expired broker token"}`). Ops mirror `CLIENT_OPS`
+  names exactly. IMAP search args: `folder,since(YYYY-MM-DD),from_contains,
+  subject_contains,limit`; fetch: `uid,folder`; ssh run: `command,timeout`;
+  smb/sftp list: `share|path`, read/write: `share|path|text`.
+- **Tests.** New `tests/test_forge_tf9.py`: 58 tests — the full address-rule
+  table, manifest v2 + migration (incl. store-level p000001 case), option
+  binding, capability-sheet coverage, the assess lane end-to-end on the
+  harness (valid / invalid / oversized / illegal-endpoint replies, daily cap,
+  re-assess, approve gating), and live brokers against real in-process
+  servers on 127.0.0.1 (stdlib-socket fake IMAP + SMTP, a paramiko SSH
+  server with host-key pin/swap checks; SMB faked at the smbclient layer —
+  real cross-machine proof is the container check). Redaction is asserted on
+  every protocol result.
+
+**TF9 addendum (builder 2, finish round).** No deploy. Bugs found and
+fixed since the first commit, each with a pinning test:
+
+- **Risk vocabularies** (the known bug): the fake-backend `_plan_for`
+  wrote manifest `risk: "write"` — the OPTION vocabulary. Manifest risk
+  is `read|act` (spec). Now: any `access:write` endpoint → manifest
+  `"act"`; the canned assess reply maps the same fact to option
+  `"write"`. Pinned by `test_write_option_plan_yields_manifest_risk_act`
+  (end-to-end approve→build, manifest validates) plus the existing
+  vocabulary test for the canned plans.
+- **Settings shape (spec v2 = plain UPPER_SNAKE names).** The API
+  handlers assumed `{name, description}` dicts (`s["name"]`), which
+  500'd/400'd the deploy gate and both settings routes once a manifest
+  declared any setting; all four sites now use plain names and flat
+  `{NAME: value}` bodies. The doc line `PUT /builds/{bid}/settings
+  {settings:{NAME:value}}` describes a wrapped body — the ACTUAL
+  contract (docs table aside, this is what main.py enforces) is a flat
+  object; flagged, not silently changed elsewhere.
+- **`option_binds` lowercased option hosts**, so a `$SETTING` ref host
+  (`$SSH_HOST`, UPPER_SNAKE) never matched its manifest and EVERY
+  settings-based endpoint died with "plan diverged from the approved
+  option". `SETTING_REF_RE` hosts compare case-sensitively now; plain
+  hostnames stay case-insensitive
+  (`test_option_binds_setting_ref_host_case_sensitive`).
+- **Same-name builds are upgrades.** The plan step refused any name an
+  existing tool held, which made the deploy version-bump path (and the
+  `version == 2` half of `test_version_bump_on_redeploy`, and ssh
+  re-pin after a host-key rotation) unreachable. Only names the caller
+  declares in `existing_tool_names` are refused now.
+- **Container check** (`forge/checks/tf9_container_check.py`) fixes
+  found by running it, not by reading it: raise caps first (default
+  `builds_per_day=3` killed the 4th scripted build — quota, not flow);
+  flat secret PUT bodies; the openssh image keeps host keys in
+  `/config/ssh_host_keys` (NOT `/config/ssh/…`) and does NOT
+  regenerate them on restart, so the swap step replaces the key with a
+  fresh `ssh-keygen` ed25519 pair and retries through sshd warm-up;
+  failed builds now report the stored build error; `down
+  -v --remove-orphans` and the leftover assert also checks networks;
+  a stray root-owned `forge/checks/tf9share` (dockerd re-created it
+  once) self-heals or stops with advice. `tf9share/` is a runtime
+  artifact — gitignored, not committed.
+- **Tests.** `tests/test_forge_tf9.py` now collects 65 (adds the
+  manifest-vs-option risk vocabulary pin — write-endpoint plan →
+  `risk:"act"` end to end — the settings routes + deploy gate on a
+  non-empty settings list, and `$SETTING` option-host binding; the
+  earlier "58 tests" note line is stale).
+- **Gate 2 transcript (all PASS, exit 0, zero leftovers):** stack up +
+  caps; greenmail seed; IMAP list+read via MCP returns
+  `SUBJ:tf9 hello mail|FROM:sender@example.com`; SMTP send →
+  `SENT:owner@mail.local`, non-allowed recipient refused by the
+  endpoint allowlist; SSH deploy blocked until `SSH_HOST` set, then
+  pinned-host-key run returns uptime, off-allowlist `id` refused,
+  swapped host key refused (`MISMATCH — refused (possible
+  man-in-the-middle)`), re-deploy re-pins and works; SMB list+read
+  returns the marker file; TF9BAD (metadata IP) and TF9SELF (forge's
+  own network) both `assess_failed` with illegal endpoints; runner has
+  no greenmail route, no internet route, reaches forge-api only;
+  containers/volumes/networks all empty after `down -v`.

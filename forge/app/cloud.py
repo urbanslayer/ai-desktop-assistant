@@ -17,6 +17,7 @@ implements under the frozen tests; it never triggers a model load.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -25,6 +26,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+# scratch-only fake recipient for the TF9SMTP fake plan (public-repo rule:
+# test address space only; the container check sends to this exact address)
+MAIL_ALLOWED_TO = "owner" + "@mail.local"
 
 CLAUDE_CLI = "claude"
 # pinned in forge/Dockerfile; kept here for the argv-pinning test message
@@ -272,7 +277,15 @@ class OpenAIBackend:
 
 class ScriptedCloud:
     """Cloud stub replaying a list of replies; each item is a dict (data), a
-    CloudReply, or a CloudError instance (raised). Records every prompt."""
+    CloudReply, or a CloudError instance (raised). Records every prompt.
+
+    TF9: assess-schema calls (feasibility check) do NOT consume the build
+    script and land in .assess_calls, so every pre-TF9 test's script and
+    .calls indices stay valid. To script an assess reply explicitly, put
+    ``{"__assess__": {...reply...}}`` at the needed position — assess calls
+    pop those in order. Otherwise a canned feasible reply is derived from
+    the next scripted plan item (its validated manifest), so the approved
+    option always matches what the plan will build."""
 
     name = "fake"
     paid = True
@@ -280,8 +293,55 @@ class ScriptedCloud:
     def __init__(self, script: list):
         self.script = list(script)
         self.calls: list[dict] = []
+        self.assess_calls: list[dict] = []
+
+    @staticmethod
+    def _is_assess(schema) -> bool:
+        return isinstance(schema, dict) and schema.get("required") == [
+            "verdict", "summary", "options", "questions"]
+
+    def _canned_assess(self) -> dict:
+        from .spec import SpecError, validate_manifest
+        eps, setnames, secretnames = [], [], []
+        for item in self.script:
+            if isinstance(item, dict) and "__assess__" not in item \
+                    and isinstance(item.get("manifest"), dict):
+                try:
+                    m = validate_manifest(copy.deepcopy(item["manifest"]))
+                    eps = m["endpoints"]
+                    setnames = [s if isinstance(s, str) else s.get("name", "")
+                                for s in m["settings"]]
+                    secretnames = list(m["secrets"])
+                except SpecError:
+                    pass
+                break
+        risk = "write" if any(e.get("access") == "write" for e in eps) \
+            else "read"
+        return {"verdict": "feasible",
+                "summary": "scripted default assessment",
+                "options": [{"id": "a", "kind": "forge_tool",
+                             "title": "build the tool",
+                             "summary": "scripted", "endpoints": eps,
+                             "settings": setnames, "secrets": secretnames,
+                             "owner_setup": "", "risk": risk,
+                             "est_cost_usd": 0.3}],
+                "questions": []}
 
     def complete(self, system, user, schema, budget_left=None) -> CloudReply:
+        if self._is_assess(schema):
+            self.assess_calls.append({"system": system, "user": user,
+                                      "schema": schema,
+                                      "budget_left": budget_left})
+            if self.script and isinstance(self.script[0], dict) \
+                    and "__assess__" in self.script[0]:
+                item = self.script.pop(0)["__assess__"]
+            else:
+                item = self._canned_assess()
+            if isinstance(item, CloudError):
+                raise item
+            if isinstance(item, CloudReply):
+                return item
+            return CloudReply(item, cost=0.0, notional_cost=0.0)
         self.calls.append({"system": system, "user": user, "schema": schema,
                            "budget_left": budget_left})
         if not self.script:
@@ -314,10 +374,16 @@ class ScriptedLocal:
 class FakeCloudFromEnv:
     """Deterministic cloud for the container check (fake backends switch):
     plans a fixed `echo_back` tool, always reviews pass unless the tool code
-    says REVIEW_FAIL."""
+    says REVIEW_FAIL. TF9: requests tagged TF9IMAP / TF9SMTP / TF9SSH /
+    TF9SMB get the
+    matching brokered-protocol plan (endpoints + settings + secrets), and a
+    feasibility-assess call answers with the canned feasible assessment
+    derived from the plan the request will get."""
 
     name = "fake"
     paid = False
+
+    _ASSESS_REQUIRED = ["verdict", "summary", "options", "questions"]
 
     PLAN = {
         "feasible": True,
@@ -341,7 +407,174 @@ class FakeCloudFromEnv:
         "implementation_notes": "Return 'echo: ' + args['text'].",
     }
 
+    _PARAMS_EMPTY = {"type": "object", "properties": {}, "required": []}
+
+    PLAN_TF9 = {
+        "TF9BAD": {
+            "name": "meta_probe",
+            "description": "Probe: endpoint at the metadata address.",
+            "keywords": ["probe", "metadata"],
+            "endpoints": [{
+                "id": "mail", "proto": "imap", "host": "169.254.169.254",
+                "port": 143, "access": "read", "tls": "insecure-lan",
+                "user_secret": "IMAP_USER", "pass_secret": "IMAP_PASS",
+                "note": "always-refused class"}],
+            "settings": [], "secrets": ["IMAP_USER", "IMAP_PASS"],
+            "test_tool_py": (
+                "import tool\n"
+                "def test_never():\n"
+                "    assert True\n"),
+        },
+        "TF9SELF": {
+            "name": "self_probe",
+            "description": "Probe: endpoint at forge-api's own address.",
+            "keywords": ["probe", "self"],
+            "endpoints": [{
+                "id": "mail", "proto": "imap", "host": "forge-api",
+                "port": 3143, "access": "read", "tls": "insecure-lan",
+                "user_secret": "IMAP_USER", "pass_secret": "IMAP_PASS",
+                "note": "forge-internal address"}],
+            "settings": [], "secrets": ["IMAP_USER", "IMAP_PASS"],
+            "test_tool_py": (
+                "import tool\n"
+                "def test_never():\n"
+                "    assert True\n"),
+        },
+        "TF9IMAP": {
+            "name": "mail_latest",
+            "description": "Latest subject from the fake IMAP mailbox.",
+            "keywords": ["mail", "inbox", "imap"],
+            "endpoints": [{
+                "id": "mail", "proto": "imap", "host": "greenmail",
+                "port": 3143, "access": "read", "tls": "insecure-lan",
+                "user_secret": "IMAP_USER", "pass_secret": "IMAP_PASS",
+                "note": "greenmail on the scratch network"}],
+            "settings": [], "secrets": ["IMAP_USER", "IMAP_PASS"],
+            "test_tool_py": (
+                "from forge.toolkit.testing import FakeCtx\n"
+                "import tool\n"
+                "def test_latest():\n"
+                "    ctx = FakeCtx(imap={'mail': {'search': {'messages': ["
+                "{'uid': 1, 'subject': 's', 'from': 'f@x'}]}}})\n"
+                "    out = tool.run({}, ctx)\n"
+                "    assert out == 'SUBJ:s|FROM:f@x'\n"),
+        },
+        "TF9SMTP": {
+            "name": "mail_send",
+            "description": "Send a short note to the owner's allowed address.",
+            "keywords": ["mail", "send", "smtp"],
+            "parameters": {
+                "type": "object",
+                "properties": {"to": {"type": "string"},
+                               "body": {"type": "string"}},
+                "required": ["to"]},
+            "endpoints": [{
+                "id": "relay", "proto": "smtp", "host": "greenmail",
+                "port": 3025, "access": "write", "tls": "insecure-lan",
+                "user_secret": "SMTP_USER", "pass_secret": "SMTP_PASS",
+                "allowed_recipients": [MAIL_ALLOWED_TO],
+                "note": "greenmail on the scratch network"}],
+            "settings": [], "secrets": ["SMTP_USER", "SMTP_PASS"],
+            "test_tool_py": (
+                "from forge.toolkit.testing import FakeCtx\n"
+                "import tool\n"
+                "def test_send():\n"
+                "    ctx = FakeCtx(smtp={'relay': {'send': {'ok': True}}})\n"
+                "    out = tool.run({'to': 'owner@mail.local'}, ctx)\n"
+                "    assert out == 'SENT:owner@mail.local'\n"),
+        },
+        "TF9SSH": {
+            "name": "box_uptime",
+            "description": "Run uptime on the ssh box and return stdout.",
+            "keywords": ["ssh", "uptime", "server"],
+            "parameters": {
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "required": []},
+            "endpoints": [{
+                "id": "box", "proto": "ssh", "host": "$SSH_HOST",
+                "port": 2222, "access": "write", "commands": ["uptime"],
+                "user_secret": "SSH_USER", "pass_secret": "SSH_PASS",
+                "note": "openssh on the scratch network"}],
+            "settings": ["SSH_HOST"],
+            "secrets": ["SSH_USER", "SSH_PASS"],
+            "test_tool_py": (
+                "from forge.toolkit.testing import FakeCtx\n"
+                "import tool\n"
+                "def test_uptime():\n"
+                "    ctx = FakeCtx(ssh={'box': {'run': {'stdout': 'up',"
+                " 'exit': 0}}})\n"
+                "    assert tool.run({}, ctx) == 'up'\n"),
+        },
+        "TF9SMB": {
+            "name": "share_peek",
+            "description": "List the smb share and read notes.txt.",
+            "keywords": ["smb", "share", "files"],
+            "endpoints": [{
+                "id": "files", "proto": "smb", "host": "samba", "port": 445,
+                "access": "read", "user_secret": "SMB_USER",
+                "pass_secret": "SMB_PASS", "note": "samba scratch share"}],
+            "settings": [], "secrets": ["SMB_USER", "SMB_PASS"],
+            "test_tool_py": (
+                "from forge.toolkit.testing import FakeCtx\n"
+                "import tool\n"
+                "def test_peek():\n"
+                "    ctx = FakeCtx(smb={'files': {'list': {'entries': ["
+                "{'name': 'notes.txt'}]}, 'read': {'text': 'hello'}}})\n"
+                "    assert tool.run({}, ctx) == 'NOTES:hello'\n"),
+        },
+    }
+
+    @classmethod
+    def _plan_for(cls, user: str) -> dict:
+        """Full plan dict for a request text (marker routing)."""
+        for marker, spec in cls.PLAN_TF9.items():
+            if marker in user:
+                man = {
+                    "name": spec["name"], "version": 1,
+                    "description": spec["description"],
+                    "keywords": spec["keywords"],
+                    "parameters": spec.get("parameters", cls._PARAMS_EMPTY),
+                    # manifest vocabulary: read|act (option vocabulary is
+                    # read|write — do not mix the two)
+                    "risk": "act" if any(
+                        e.get("access") == "write" for e in
+                        spec["endpoints"]) else "read",
+                    "endpoints": spec["endpoints"],
+                    "settings": spec["settings"],
+                    "secrets": spec["secrets"],
+                    "timeout_s": 20, "max_output_chars": 500,
+                }
+                return {"feasible": True, "manifest": man,
+                        "test_tool_py": spec["test_tool_py"],
+                        "implementation_notes":
+                            "See test_tool_py; use the brokered ctx client."}
+        return json.loads(json.dumps(cls.PLAN))
+
     def complete(self, system, user, schema, budget_left=None) -> CloudReply:
+        if isinstance(schema, dict) and schema.get("required") \
+                == self._ASSESS_REQUIRED:
+            plan = self._plan_for(user)
+            eps = plan["manifest"].get("endpoints", [])
+            return CloudReply(
+                {"verdict": "feasible",
+                 "summary": "fake feasible assessment",
+                 "options": [{"id": "a", "kind": "forge_tool",
+                              "title": "build the tool",
+                              "summary": "fake", "endpoints": eps,
+                              "settings": [s if isinstance(s, str)
+                                           else s.get("name", "")
+                                           for s in plan["manifest"].get(
+                                               "settings", [])],
+                              "secrets": plan["manifest"].get("secrets", []),
+                              "owner_setup": "",
+                              # ASSESS option vocabulary is read|write;
+                              # manifest risk is read|act — map explicitly.
+                              "risk": "write" if any(
+                                  e.get("access") == "write"
+                                  for e in eps) else "read",
+                              "est_cost_usd": 0.2}],
+                 "questions": []}, cost=0.0)
         if "verdict" in json.dumps(schema):
             failed = "REVIEW_FAIL" in user
             return CloudReply(
@@ -349,11 +582,48 @@ class FakeCloudFromEnv:
                  "findings": ["REVIEW_FAIL marker present"] if failed else [],
                  "risk_notes": "", "host_justification": "no hosts"},
                 cost=0.0)
-        return CloudReply(json.loads(json.dumps(self.PLAN)), cost=0.0)
+        return CloudReply(self._plan_for(user), cost=0.0)
 
 
 class FakeLocalFromEnv:
+    _BODIES = {
+        "mail_latest": (
+            "def run(args, ctx):\n"
+            "    res = ctx.imap('mail').search(folder='INBOX', limit=5)\n"
+            "    msgs = res.get('messages') or []\n"
+            "    if not msgs:\n"
+            "        return 'SUBJ:|FROM:'\n"
+            "    top = msgs[0]\n"
+            "    return 'SUBJ:' + top.get('subject', '') + '|FROM:' + "
+            "top.get('from', '')\n"),
+        "box_uptime": (
+            "def run(args, ctx):\n"
+            "    res = ctx.ssh('box').run(command=str(args.get('cmd') or "
+            "'uptime'))\n"
+            "    return str(res.get('stdout', ''))\n"),
+        "mail_send": (
+            "def run(args, ctx):\n"
+            "    to = str(args.get('to') or '')\n"
+            "    ctx.smtp('relay').send(to=[to], subject='tf9 note',\n"
+            "                           text=str(args.get('body') or 'hi')"
+            ")\n"
+            "    return 'SENT:' + to\n"),
+        "share_peek": (
+            "def run(args, ctx):\n"
+            "    lst = ctx.smb('files').list(share='public', path='')\n"
+            "    names = [e.get('name') for e in lst.get('entries', [])]\n"
+            "    if 'notes.txt' not in names:\n"
+            "        return 'NOTES:'\n"
+            "    r = ctx.smb('files').read(share='public', path='notes.txt')"
+            "\n"
+            "    return 'NOTES:' + str(r.get('text', ''))\n"),
+    }
+
     def implement(self, prompt: str) -> str:
+        for name, body in self._BODIES.items():
+            if name in prompt:
+                return "REVIEW_FAIL\n" + body if "REVIEW_FAIL" in prompt \
+                    else body
         body = ("def run(args, ctx):\n"
                 "    return 'echo: ' + str(args.get('text', ''))\n")
         return "REVIEW_FAIL\n" + body if "REVIEW_FAIL" in prompt else body

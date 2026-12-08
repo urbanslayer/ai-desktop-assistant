@@ -26,3 +26,7 @@ client/node_modules/
 client/package-lock.json
 dist/
 browser-ext/.amo-upload-uuid
+
+# runtime SMB share dir for the TF9 container check (created/torn down by
+# forge/checks/tf9_container_check.py itself)
+forge/checks/tf9share/

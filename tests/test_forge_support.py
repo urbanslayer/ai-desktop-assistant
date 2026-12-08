@@ -224,15 +224,32 @@ class ForgeServer:
             time.sleep(0.05)
         raise AssertionError(f"build {bid} still in {st!r} after {timeout}s")
 
+    def wait_proposal(self, pid, states=("assessed", "assess_failed"),
+                      timeout=60.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st = self.get(f"/proposals/{pid}").json()["state"]
+            if st in states:
+                return st
+            time.sleep(0.05)
+        raise AssertionError(f"proposal {pid} still in {st!r} after {timeout}s")
+
     # -- one-call proposal flow -------------------------------------------
-    def propose_and_approve(self, need="add two numbers", body_extra=None):
+    def propose(self, need="add two numbers", body_extra=None):
         body = {"need": need, "examples": ["sum 2 and 3"], "persona": "riko",
                 "existing_tool_names": []}
         body.update(body_extra or {})
         r = self.post("/proposals", body)
         assert r.status_code == 201, r.text
-        pid = r.json()["id"]
-        r2 = self.post(f"/proposals/{pid}/approve")
+        return r.json()["id"]
+
+    def propose_and_approve(self, need="add two numbers", body_extra=None,
+                            option="a"):
+        # TF9: wait for the feasibility assessment, then approve an option.
+        pid = self.propose(need, body_extra)
+        st = self.wait_proposal(pid)
+        assert st == "assessed", f"assessment did not succeed: {st}"
+        r2 = self.post(f"/proposals/{pid}/approve", {"option": option})
         assert r2.status_code == 200, r2.text
         return pid, r2.json()["build_id"]
 

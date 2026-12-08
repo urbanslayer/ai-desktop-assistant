@@ -319,7 +319,9 @@ def main():
         return
 
     ctx = Ctx(proxy_url=proxy_url, proxy_token=str(req.get("proxy_token") or ""),
-              secrets=secrets, timeout_s=timeout_s)
+              secrets=secrets, timeout_s=timeout_s,
+              broker_url=proxy_url)   # TF9: /broker/<token> lives on the
+                                      # same forge-api base as /egress
     try:
         result = run(req.get("args") or {}, ctx)
     except ToolError as exc:

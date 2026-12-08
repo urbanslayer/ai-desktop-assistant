@@ -238,19 +238,25 @@ class TestCaps:
             assert s.wait_state(bid2) == "failed"
             assert "daily build cap" in s.get(f"/builds/{bid2}").json()["error"]
 
-    def test_monthly_cap_blocks_approve(self, tmp_path):
+    def test_monthly_cap_blocks_assessment(self, tmp_path):
+        # TF9: the spend cap now bites one step earlier — the feasibility
+        # assessment is itself a paid cloud call, so the proposal lands in
+        # assess_failed and approve (409) is never reached.
         with ForgeServer(tmp_path, cloud=ScriptedCloud([PLAN_OK, REVIEW_PASS]),
                          local=ScriptedLocal([CODE_OK])) as s:
             s.svc.store.add_usage("openai", cost=25.0, cost_unknown=False,
                                   paid=True, build_id="b_x")
-            pid, _ = None, None
             r = s.post("/proposals", {"need": "n", "examples": [],
                                       "persona": "", "existing_tool_names": []})
             pid = r.json()["id"]
-            r2 = s.post(f"/proposals/{pid}/approve")
-            assert r2.status_code == 429 and "monthly" in r2.json()["error"]
+            assert s.wait_proposal(pid) == "assess_failed"
+            p = s.get(f"/proposals/{pid}").json()
+            assert "monthly cap" in (p.get("error") or "")
+            r2 = s.post(f"/proposals/{pid}/approve", {"option": "a"})
+            assert r2.status_code == 409 and "assess" in r2.json()["error"]
 
     def test_unknown_price_call_cap(self, tmp_path):
+        # TF9: the unknown-price call cap blocks the assessment itself.
         with ForgeServer(tmp_path, cloud=ScriptedCloud([]),
                          local=ScriptedLocal([]),
                          caps={"max_calls_unknown_price": 2}) as s:
@@ -260,7 +266,11 @@ class TestCaps:
             r = s.post("/proposals", {"need": "n", "examples": [],
                                       "persona": "", "existing_tool_names": []})
             pid = r.json()["id"]
-            assert s.post(f"/proposals/{pid}/approve").status_code == 429
+            assert s.wait_proposal(pid) == "assess_failed"
+            p = s.get(f"/proposals/{pid}").json()
+            assert "monthly cap" in (p.get("error") or "")
+            assert s.post(f"/proposals/{pid}/approve",
+                          {"option": "a"}).status_code == 409
 
     def test_per_build_cap_kills_build(self, tmp_path):
         cloud = ScriptedCloud([CloudReply(PLAN_OK, cost=2.5, notional_cost=2.5),
@@ -298,6 +308,18 @@ class TestCaps:
                 self.calls = []
 
             def complete(self, system, user, schema, budget_left=None):
+                if isinstance(schema, dict) and schema.get("required") == [
+                        "verdict", "summary", "options", "questions"]:
+                    # TF9 assess lane: canned feasible, no script consume
+                    return CloudReply(
+                        {"verdict": "feasible", "summary": "ok",
+                         "options": [{"id": "a", "kind": "forge_tool",
+                                      "title": "t", "summary": "s",
+                                      "endpoints": [], "settings": [],
+                                      "secrets": [], "owner_setup": "",
+                                      "risk": "read", "est_cost_usd": 0.1}],
+                         "questions": []},
+                        cost=None, notional_cost=9.99)
                 self.calls.append(user)
                 return CloudReply(self.script.pop(0), cost=None,
                                   notional_cost=9.99)
