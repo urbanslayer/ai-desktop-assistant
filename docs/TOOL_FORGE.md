@@ -611,3 +611,16 @@ and in the real sandbox (`rt_ctx_surface` with skip_lint). `FakeCtx`
   first non-ASCII hostname lazily imports them INSIDE the toolkit after the
   hook (measured; TF3a would have refused them too — latent honest-tool bug,
   fixed here).
+
+**Container check (TF4 re-run)** — scratch project on host port 18006,
+fake-backend switches on: build (runner image now carries `__pycache__`
+from the new `compileall` step — verified inside the container), API
+`/health` OK, runner `NET-BLOCKED` on the internal net, scripted
+propose→approve→build(awaiting_owner)→deploy→MCP `tools/call` executed in
+forge-runner: **ALL PASS**, `down -v` clean. `--integration` probe (real
+hub+forge+daemon on scratch ports): **ALL PASS**. Pitfall: a fresh
+worktree has no `forge/.env` (compose `env_file` is `required: false`) —
+without `RIKO_FORGE_KEY` the API restart-loops and every authed route
+answers `unauthorized`; `cp forge/.env.example forge/.env` and fill one
+key, and make sure the check script READS that key from `forge/.env`
+instead of exporting a different one.
