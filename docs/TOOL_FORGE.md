@@ -1164,3 +1164,73 @@ fixed since the first commit, each with a pinning test:
   PASS against it; `--integration` (assess → approve(option) → 409 gate →
   settings PUT → deploy → visible settings on the live row) needs the
   TF9 forge — real run left to the owner.
+
+### TF11 notes
+
+Seam round: run the REAL hub against the REAL forge (integration probe)
+and make the fake forge honest. The probe found the seam; every mismatch
+found, fixed, and pinned by `tests/test_forge_contract.py` (drives the
+real forge app and `scripts/fake_forge.py` with the SAME requests and
+fails on any route/status/top-level-shape divergence on the shared
+flow — including the full route-set parity):
+
+- **Verdict vocabulary.** The docs contract has four verdicts; the real
+  forge's schema/prompt/validator only accepted three (`feasible_with_
+  changes` was rejected → `assess_failed` on any LLM that obeyed the
+  docs). Added to enum, prompt, and validation.
+- **Assess is a QUEUE, not a synchronous assess.** Real forge: 202
+  `{id, state:<pre>, assess:"queued"}`; the `assessments_per_day` cap is
+  spent in the WORKER, so an over-cap retry also queues and lands back on
+  `assess_failed` with the cap reason in the row's `error` (no 429 from
+  the route). The fake answered 200-with-assessment + route-side 429;
+  the hub's docs/tests assumed the 429. All three now agree: hub flattens
+  the 202 to 200 + `{assess:"queued"}` body and says "check the Forge tab
+  in a minute".
+- **POST /proposals returns the PRE-worker row** (`state:"proposed"`) —
+  assessment lands via the row/poller, not the POST body. The fake had
+  been returning `assessed` inline; hub tests that relied on that were
+  realigning to poll-the-row.
+- **Deploy 409 carries TWO lists.** Real forge evaluates the secrets and
+  settings gates TOGETHER: `{error, missing:[SECRETS], missing_set:
+  [SETTINGS]}`. The fake merged both into `missing`; the hub docs said
+  the same. The hub route now forwards both lists and words
+  `error`/`detail` ("secrets not set: …; settings not set: …"); the page
+  shows both through that text.
+- **Approve handoff echoes the option**: `{id, state:"handoff", option}`
+  (fake and docs had no `option`; probe now pins the echo).
+- **GET /builds/{id}/files** grew `endpoints` (manifest v2 list) and
+  `ssh_host_keys` (`{ep_id: fingerprint}` from the deploy-time TOFU pins,
+  kv `sshkey:{tool}:{ep_id}`; `{}` before deploy) — the review card needs
+  both.
+- **Option settings shape.** The real sanitizer stores
+  `settings:[{name: NAME}]`, the fake emitted plain names. Fake aligned;
+  the page renders both shapes.
+- **Settings value semantics.** Never-set → `""`; owner-cleared → `null`
+  (stored null survives the row). Fake aligned (`{NAME: null}` PUT clears
+  a value and the row shows null, which re-arms the deploy gate).
+- **Fake gaps closed:** malformed ids now 400 like the real `ID_PATH`
+  gates; `/health` answers exactly `{ok}`; assessed rows keep `error:
+  null` instead of dropping the column.
+- **Probe bug (TF10): find_tools was self-poisoning.** The note-poll
+  turns said "anything new about the probe tool? N"; after deploy
+  `probe`/`echo` are the pack's manifest keywords, so the gate — which
+  reads the last 3 user messages — OFFERED the pack on the find_tools
+  turn (nothing gated out → nothing to find). Polls are keyword-neutral
+  now; the check then exercises the designed path (gated pack + QUERY
+  matching). The leg also gained the same-turn-call assertion: a tool
+  find_tools found must be callable in that same turn (it is).
+- **Hub-side check against the fake that passed anyway** (the 6 TF10
+  self-resolutions): approve body/status ✓ real forge matches; settings
+  PUT body (flat `{NAME: value}`) ✓; tools/{name} PUT with
+  `{settings,secrets}` ✓ implemented; note FIFO ✓ forge-side unaffected;
+  caps `assessments_per_day` ✓ (both sides); page-only-caps audit ✓
+  (`PAGE_ONLY_CAPS` empty since TF9 shipped the key).
+- **Gate transcript:** integration probe `--integration` ALL PASS (37
+  legs, exit 0) — assess → approve(option) → 409 `missing_set` gate →
+  settings PUT → deploy → `/api/tools` shows the tool → MCP `tools/call`
+  returns `echo: … [key]` → hub_builtin approve → `handoff` with option
+  echo; `tests/test_forge_contract.py` 4 passed; forge suites (403
+  tests) on uv `venv312`/`venv314` exit 0; full `uv run pytest -q`
+  4157 passed / 8 skipped, exit 0; `node --test js/` 0 fail and both
+  hub-page inline scripts `node --check` clean
+  (`scripts/extract_page_scripts.py` pins the extraction).
