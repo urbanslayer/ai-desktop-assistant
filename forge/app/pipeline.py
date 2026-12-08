@@ -55,7 +55,8 @@ ASSESS_SCHEMA = {
     "type": "object",
     "required": ["verdict", "summary", "options", "questions"],
     "properties": {
-        "verdict": {"enum": ["feasible", "not_feasible", "unclear"]},
+        "verdict": {"enum": ["feasible", "feasible_with_changes",
+                             "not_feasible", "unclear"]},
         "summary": {"type": "string", "maxLength": 300},
         "options": {"type": "array", "maxItems": 3, "items": {
             "type": "object",
@@ -127,8 +128,9 @@ ASSESS_SYSTEM = """You are the feasibility assessor for riko-forge: BEFORE the \
 owner approves any spend, you judge one need against the capability sheet below \
 and return a structured assessment. Rules:
 - verdict: "feasible" (you can name <=3 concrete ways to build/run it), \
-"not_feasible" (outside the sheet - say why in summary), or "unclear" (put the \
-missing facts in questions, <=3).
+"feasible_with_changes" (buildable once the owner supplies setup the sheet \
+already allows - say what in summary), "not_feasible" (outside the sheet - \
+say why in summary), or "unclear" (put the missing facts in questions, <=3).
 - options <=3, ordered best first, each: id (a|b|c), kind forge_tool|hub_builtin|\
 manual, title, summary (plain Chinese-friendly wording for the owner, not the \
 model), endpoints — the EXACT endpoints a forge_tool build would declare \
@@ -436,7 +438,8 @@ class Pipeline:
         option — an option carrying an illegal endpoint is DROPPED (with a
         log note), not a hard failure."""
         verdict = raw.get("verdict")
-        if verdict not in ("feasible", "not_feasible", "unclear"):
+        if verdict not in ("feasible", "feasible_with_changes",
+                           "not_feasible", "unclear"):
             raise SpecError(f"bad verdict {verdict!r}")
         summary = str(raw.get("summary") or "")[:300]
         dropped: list[str] = []

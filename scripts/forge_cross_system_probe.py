@@ -200,6 +200,21 @@ ASSESS_REPLY = {
     "questions": ["Is one echo shape enough for the probe?"],
 }
 
+# TF11: a SECOND scripted proposal whose best option is hub_builtin —
+# approving it must LAND ON THE HUB ROW as `handoff` (no build, no cost).
+NEED2 = "probe: reuse the existing hub echo instead of building (tf11-handoff)"
+ASSESS_REPLY_HANDOFF = {
+    "verdict": "feasible",
+    "summary": "The hub already echoes; nothing needs to be built.",
+    "options": [
+        {"id": "a", "kind": "hub_builtin",
+         "title": "Reuse the hub echo",
+         "summary": "no build; wire the need to the existing hub tool.",
+         "endpoints": [], "settings": [], "secrets": [],
+         "owner_setup": "", "risk": "read", "est_cost_usd": 0.0}],
+    "questions": [],
+}
+
 PLAN_REPLY = {
     "feasible": True,
     "manifest": {
@@ -280,6 +295,11 @@ class StubLLM:
                     stub.cloud_requests.append(body)
                     fmt = json.dumps(body.get("response_format") or {})
                     if '"options"' in fmt:      # TF10 feasibility check
+                        # TF11: the handoff-probe need gets a hub_builtin-
+                        # only assessment (verdict vocab per the schema)
+                        if NEED2 in json.dumps(body.get("messages") or []):
+                            return self._send(_chat_json(
+                                ASSESS_REPLY_HANDOFF))
                         return self._send(_chat_json(ASSESS_REPLY))
                     if '"verdict"' in fmt:
                         return self._send(_chat_json(REVIEW_REPLY))
@@ -514,7 +534,8 @@ def run_integration(keep: bool) -> int:
              and mine[0]["state"] in ("proposed", "assessing", "assessed")
              and isinstance(mine[0].get("tools"), list),
              str([p.get("state") for p in (props or [])]) if not mine
-             else f"need/tools flattened")
+             else ("state=%s tools=%s" % (mine[0].get("state"),
+                                          type(mine[0].get("tools")).__name__)))
         if not mine:
             return 1
         pid = mine[0]["id"]
@@ -608,9 +629,11 @@ def run_integration(keep: bool) -> int:
         # ── 4. deploy BLOCKED by the secrets+settings gate (TF9/T 409) ────
         st, d, _ = req(cbase, f"/api/forge/builds/{bid}/deploy", HUB_KEY,
                        "POST", {})
-        step("deploy blocked pre-owner-input: 409 with both missing names",
-             st == 409 and (d or {}).get("missing")
-             == ["PROBE_API_KEY", "PROBE_SETTING"],
+        # TF11 contract: the combined gate answers `missing` (secrets)
+        # AND `missing_set` (settings); the hub forwards both lists.
+        step("deploy blocked pre-owner-input: 409 missing + missing_set",
+             st == 409 and (d or {}).get("missing") == ["PROBE_API_KEY"]
+             and (d or {}).get("missing_set") == ["PROBE_SETTING"],
              f"HTTP {st} {str(d)[:160]}")
         step("manifest v2 declares the setting + endpoints list",
              (b.get("manifest") or {}).get("settings") == ["PROBE_SETTING"]
@@ -748,6 +771,49 @@ def run_integration(keep: bool) -> int:
              st == 200 and frow2.get("secrets")
              == {"PROBE_API_KEY": {"set": False}},
              f"{st} {json.dumps(frow2)[:180]}")
+
+        # ── 10. TF11: hub_builtin option -> HANDOFF (no build, no cost) ──
+        # The proposal is submitted straight to the forge (the hub has no
+        # POST /api/forge/proposals route — chat's propose_tool is its own
+        # path); everything the OWNER does on this leg goes via hub routes.
+        st, hp, _ = req(fbase, "/proposals", FORGE_KEY, "POST", {
+            "need": NEED2, "examples": ["use the hub echo"],
+            "persona": "probe", "existing_tool_names": []})
+        step("handoff proposal accepted (201, state proposed)",
+             st == 201 and (hp or {}).get("state") == "proposed",
+             f"HTTP {st} {str(hp)[:160]}")
+        hpid = str((hp or {}).get("id") or "")
+        hrow = {}
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            st, hrow, _ = req(cbase, f"/api/forge/proposals/{hpid}", HUB_KEY)
+            if st == 200 and (hrow or {}).get("state") in ("assessed",
+                                                           "assess_failed"):
+                break
+            time.sleep(1.5)
+        ho = (hrow or {}).get("assessment") or {}
+        step("handoff proposal assessed on the hub row (hub_builtin only)",
+             (hrow or {}).get("state") == "assessed"
+             and [oo.get("kind") for oo in ho.get("options") or []
+                  if isinstance(oo, dict)]
+             == ["hub_builtin"],
+             f"state={(hrow or {}).get('state')} "
+             f"kinds={[oo.get('kind') for oo in ho.get('options') or []
+                       if isinstance(oo, dict)]}")
+        hopt = next((oo.get("id") for oo in (ho.get("options") or [])
+                     if isinstance(oo, dict)
+                     and oo.get("kind") == "hub_builtin"), "a")
+        st, hap, _ = req(cbase, f"/api/forge/proposals/{hpid}/approve",
+                         HUB_KEY, "POST", {"option": hopt})
+        step("approve(hub_builtin option) over hub route -> handoff, "
+             "no build_id",
+             st == 200 and (hap or {}).get("state") == "handoff"
+             and not (hap or {}).get("build_id"),
+             f"HTTP {st} {str(hap)[:160]}")
+        st, hrow2, _ = req(cbase, f"/api/forge/proposals/{hpid}", HUB_KEY)
+        step("handoff state lands on the hub proposal row",
+             st == 200 and (hrow2 or {}).get("state") == "handoff",
+             f"HTTP {st} state={(hrow2 or {}).get('state')}")
         return 0 if not FAILS else 1
     finally:
         for p in procs:

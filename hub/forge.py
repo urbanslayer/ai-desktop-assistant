@@ -969,15 +969,28 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
         try:
             out = forge.deploy_build(bid)
         except ForgeError as e:
-            if e.status == 409 and isinstance(e.payload.get("missing"), list):
-                # the real forge's secrets gate: {error: "secrets not set",
-                # missing: [NAMES]} — the page shows exactly which ones
-                miss = [str(m)[:64] for m in e.payload["missing"]][:32]
-                base_msg = e.message or "secrets not set"
-                msg = base_msg + (": " + ", ".join(miss) if miss else "")
+            if e.status == 409 and (isinstance(e.payload.get("missing"), list)
+                                    or isinstance(
+                                        e.payload.get("missing_set"), list)):
+                # the real forge's combined gate (TF11): {error, missing:
+                # [SECRETS], missing_set: [SETTINGS]} — the page shows
+                # exactly which ones, on both hint lines
+                miss = [str(m)[:64] for m in e.payload.get("missing")
+                        or []][:32]
+                miss_set = [str(m)[:64] for m in e.payload.get("missing_set")
+                            or []][:32]
+                parts = []
+                if miss:
+                    parts.append("secrets not set: " + ", ".join(miss))
+                if miss_set:
+                    parts.append("settings not set: " + ", ".join(miss_set))
+                msg = ("; ".join(parts)
+                       or e.message or "not deployable")
                 from fastapi.responses import JSONResponse
                 return JSONResponse({"error": msg, "detail": msg,
-                                     "missing": miss}, status_code=409)
+                                     "missing": miss,
+                                     "missing_set": miss_set},
+                                    status_code=409)
             return fail(e)
         poller.wake()      # deploy changes tools_version: apply it now
         return out

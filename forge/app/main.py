@@ -459,9 +459,24 @@ class ForgeService:
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
         d = b["data"]
-        return JSONResponse({"manifest": d.get("manifest"),
+        manifest = d.get("manifest") or {}
+        # TF9/T (TF11 seam): the review card shows the approved endpoints
+        # and, once deployed, the pinned ssh host-key fingerprints (kv
+        # `sshkey:{tool}:{ep_id}`, written at deploy's TOFU moment).
+        eps = [e for e in (manifest.get("endpoints") or [])
+               if isinstance(e, dict)]
+        name = str(manifest.get("name") or "")
+        keys = {}
+        for e in eps:
+            if e.get("proto") == "ssh" and e.get("id"):
+                fp = self.store.kv_get(f"sshkey:{name}:{e['id']}")
+                if fp:
+                    keys[str(e["id"])] = str(fp)
+        return JSONResponse({"manifest": manifest,
                              "tool_py": d.get("tool_py_final") or d.get("tool_py"),
-                             "test_tool_py": d.get("test_tool_py")})
+                             "test_tool_py": d.get("test_tool_py"),
+                             "endpoints": eps,
+                             "ssh_host_keys": keys})
 
     async def h_deploy(self, request):
         bid = self._bid(request)
@@ -484,20 +499,26 @@ class ForgeService:
                                 status_code=409)
         tool_py = str(d.get("tool_py_final") or "")
         test_py = str(d.get("test_tool_py") or "")
-        # secrets gate first (cheap, clearer 409)
+        # TF11 contract: BOTH gates are evaluated together — the 409
+        # carries `missing` (unset secrets) AND `missing_set` (unset
+        # settings) so the hub/page can point at everything at once.
         missing = [s for s in manifest["secrets"]
                    if not self.store.tool_secrets(manifest["name"]).get(s)]
-        if missing:
-            return JSONResponse({"error": "secrets not set",
-                                 "missing": missing}, status_code=409)
         # TF9 settings gate: owner-filled non-secret endpoint values
         # (manifest settings are plain UPPER_SNAKE NAMES — spec v2)
         tool_settings = self.store.tool_settings(manifest["name"])
         missing_set = [s for s in manifest.get("settings", [])
                        if not str(tool_settings.get(s) or "").strip()]
-        if missing_set:
-            return JSONResponse({"error": "settings not set",
-                                 "missing": missing_set}, status_code=409)
+        if missing or missing_set:
+            if missing and missing_set:
+                gate = "secrets and settings not set"
+            elif missing:
+                gate = "secrets not set"
+            else:
+                gate = "settings not set"
+            return JSONResponse({"error": gate, "missing": missing,
+                                 "missing_set": missing_set},
+                                status_code=409)
         # TF9: the stored manifest must still match the approved option
         option = d.get("option")
         if option:

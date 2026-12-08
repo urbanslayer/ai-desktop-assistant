@@ -3253,10 +3253,16 @@ function renderFAssessment(box, p, interactive) {
     const det = document.createElement("div");
     det.style.margin = "0 0 6px 22px";
     for (const el of fEndpointEls(o.endpoints)) det.appendChild(el);
-    if (Array.isArray(o.settings) && o.settings.length) {
+    // TF11: the real forge stores option settings as [{name: NAME}];
+    // older/fake rows use plain strings — render both shapes
+    const setNames = (Array.isArray(o.settings) ? o.settings : [])
+      .map(s => (typeof s === "string" ? s
+        : (s && typeof s === "object" ? String(s.name || "") : "")))
+      .filter(Boolean);
+    if (setNames.length) {
       const s = document.createElement("p");
       s.style.margin = "3px 0";
-      s.textContent = "settings: " + o.settings.join(", ");
+      s.textContent = "settings: " + setNames.join(", ");
       det.appendChild(s);
     }
     if (Array.isArray(o.secrets) && o.secrets.length) {

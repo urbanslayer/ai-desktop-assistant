@@ -568,7 +568,9 @@ def test_settings_routes_and_deploy_gate(tmp_path):
         bid = r.json()["build_id"]
         assert s.wait_state(bid) == "awaiting_owner"
         r = s.post(f"/builds/{bid}/deploy")
-        assert r.status_code == 409 and r.json()["missing"] == ["MAIL_TO"]
+        # TF11: settings ride `missing_set`; `missing` lists secrets only
+        assert (r.status_code == 409 and r.json()["missing"] == []
+                and r.json()["missing_set"] == ["MAIL_TO"])
         assert s.put(f"/builds/{bid}/settings",
                      {"NOPE": "x"}).status_code == 400
         assert s.put(f"/builds/{bid}/settings",

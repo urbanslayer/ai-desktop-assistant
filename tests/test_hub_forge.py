@@ -713,12 +713,23 @@ def test_assess_failed_retry_and_cap(tmp_path, forge):
     st = rq.get(forge["base"] + "/status", headers=_fh(), timeout=5).json()
     assert st["caps"]["assessments_per_day"] == 10   # TF9 default
     assert st["assessments_today"] == 1              # the auto-assess counted
+    # TF11 (matches the REAL forge): POST /assess only checks the state,
+    # queues the worker and answers 202 {state:<pre>, assess:"queued"};
+    # the hub flattens that to 200 + the forge body. The per-day cap is
+    # spent in the WORKER — an over-cap retry lands back on assess_failed
+    # with "daily assessment cap" as the row error.
     forge["state"](assessments_today=10)
     r = client.post(f"/api/forge/proposals/{pid}/assess")
-    assert r.status_code == 429                      # cap, forge's own 429
+    assert r.status_code == 200 and r.json()["assess"] == "queued"
+    assert r.json()["state"] == "assess_failed"      # the PRE-retry state
+    row = client.get(f"/api/forge/proposals/{pid}").json()
+    assert row["state"] == "assess_failed"
+    assert "daily assessment cap" in str(row.get("error"))
     forge["state"](assessments_today=0, assess_result="")
     r = client.post(f"/api/forge/proposals/{pid}/assess")
-    assert r.status_code == 200 and r.json()["state"] == "assessed"
+    assert r.status_code == 200 and r.json()["assess"] == "queued"
+    assert client.get(f"/api/forge/proposals/{pid}").json()["state"] \
+        == "assessed"
     # and it is approvable now
     ap = client.post(f"/api/forge/proposals/{pid}/approve",
                      json={"option": "a"})
@@ -878,8 +889,12 @@ def test_settings_endpoints_hostkeys_deploy_gate(tmp_path, forge):
     # deploy gates on the declared settings AND the secrets (TF9)
     r = client.post(f"/api/forge/builds/{bid}/deploy")
     assert r.status_code == 409, r.text
-    assert sorted(r.json()["missing"]) == ["MAIL_HOST", "MAIL_PASS",
-                                           "MAIL_USER"]
+    # TF11: the hub forwards BOTH forge lists — secrets under `missing`,
+    # settings under `missing_set` (the message names both, so the page
+    # shows both hints)
+    assert sorted(r.json()["missing"]) == ["MAIL_PASS", "MAIL_USER"]
+    assert sorted(r.json()["missing_set"]) == ["MAIL_HOST"]
+    assert "secrets" in r.json()["error"] and "settings" in r.json()["error"]
     # hub route: page wrapper -> FLAT forge body; visible values
     assert client.put(f"/api/forge/builds/{bid}/settings",
                       json={"nope": {}}).status_code == 422

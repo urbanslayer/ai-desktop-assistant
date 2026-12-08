@@ -84,6 +84,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hmac
+import re
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -198,6 +199,18 @@ STATS = {"proposal_posts": 0, "last_post": None, "request_count": 0,
          "seen": []}   # every forged request path (test audit)
 
 
+# TF11: the real forge 400s malformed ids on EVERY proposal/build route
+# (ID_PATH); bad tool names fall through to 404 there. Same rule here.
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _bad_id(*ids):
+    for v in ids:
+        if not ID_RE.fullmatch(str(v or "")):
+            return JSONResponse({"error": "bad id"}, status_code=400)
+    return None
+
+
 def _manifest(name: str) -> dict:
     t = TOOL_POOL[name]
     return {"name": name, "version": 1, "description": t["description"],
@@ -217,8 +230,10 @@ def _secrets_map(name: str, declared: list) -> dict:
 
 def _settings_map(name: str, declared: list) -> dict:
     stored = STATE["tool_settings"].get(name) or {}
-    # settings are plain VISIBLE owner values (TF9): values, not {set:}
-    return {s: stored.get(s) for s in declared}
+    # settings are plain VISIBLE owner values (TF9): values, not {set:}.
+    # TF11 shape match with the real forge: never-set -> "" (the real
+    # tool_settings default), explicitly cleared -> None (a stored null).
+    return {s: stored.get(s, "") for s in declared}
 
 
 def _assessment(need: str) -> dict:
@@ -238,7 +253,8 @@ def _assessment(need: str) -> dict:
                       "port": 993, "access": "read",
                       "tls": "insecure-lan",
                       "note": "Proton Bridge on the LAN"}],
-                 "settings": ["MAIL_HOST"],
+                 # TF11: the real sanitizer stores settings as [{name}]
+                 "settings": [{"name": "MAIL_HOST"}],
                  "secrets": ["MAIL_USER", "MAIL_PASS"],
                  "owner_setup": "Expose Proton Bridge on the LAN and "
                                 "note its address.",
@@ -259,6 +275,14 @@ def _assessment(need: str) -> dict:
 def _run_assess(pid: str) -> None:
     """Apply the scripted assess outcome (the real forge's step 0.5)."""
     p = STATE["proposals"][pid]
+    # TF11: the real worker spends the cap HERE — an over-cap assessment
+    # never counts, it fails the proposal with "daily assessment cap ..."
+    cap = int(STATE["config"]["caps"].get("assessments_per_day") or 0)
+    if STATE["assessments_today"] >= cap:
+        p["state"] = "assess_failed"
+        p["error"] = (f"daily assessment cap reached "
+                      f"({cap} per day)")
+        return
     STATE["assessments_today"] += 1
     outcome = str(STATE.get("assess_result") or "")
     if outcome == "pending":
@@ -270,7 +294,7 @@ def _run_assess(pid: str) -> None:
         return
     p["state"] = "assessed"
     p["assessment"] = _assessment(p["body"]["need"])
-    p.pop("error", None)
+    p["error"] = None          # real store row keeps the null column
 
 
 # ── the MCP endpoint (real streamable-HTTP, mcp SDK) ─────────────────────
@@ -438,12 +462,15 @@ def build_app(key: str) -> FastAPI:
                      "persona": str((body or {}).get("persona") or ""),
                      "existing_tool_names": list(
                          (body or {}).get("existing_tool_names") or [])},
-            "build_id": None}
+            "build_id": None,
+            # TF11: the real store row always carries these columns
+            "assessment": None, "error": None, "option": None}
         # TF9 step 0.5: the assess job is queued ahead of builds; the fake
         # runs it instantly (the hook decides assessed / assessing / failed)
         _run_assess(pid)
-        return JSONResponse({"id": pid,
-                             "state": STATE["proposals"][pid]["state"]},
+        # TF11: the real forge queues the assess worker and answers the
+        # PRE-worker state; the row reaches assessed/assess_failed later
+        return JSONResponse({"id": pid, "state": "proposed"},
                             status_code=201)
 
     @app.get("/proposals")
@@ -457,12 +484,18 @@ def build_app(key: str) -> FastAPI:
 
     @app.get("/proposals/{pid}")
     async def get_proposal(pid: str):
+        _i = _bad_id(pid)
+        if _i:
+            return _i
         p = STATE["proposals"].get(pid)
         return p or JSONResponse({"error": "no such proposal"},
                                  status_code=404)
 
     @app.post("/proposals/{pid}/assess")
     async def assess(pid: str):
+        _i = _bad_id(pid)
+        if _i:
+            return _i
         p = STATE["proposals"].get(pid)
         if not p:
             return JSONResponse({"error": "no such proposal"},
@@ -471,16 +504,20 @@ def build_app(key: str) -> FastAPI:
             return JSONResponse({"error": "only an assess_failed proposal "
                                           "can be re-assessed"},
                                 status_code=409)
-        cap = int(STATE["config"]["caps"].get("assessments_per_day") or 0)
-        if STATE["assessments_today"] >= cap:
-            return JSONResponse(
-                {"error": f"at most {cap} assessments today"},
-                status_code=429)
+        # TF11: the real route only checks the state, queues the worker
+        # and answers 202 {state:<pre>, assess:"queued"}; the per-day cap
+        # is spent in the worker — an over-cap retry lands assess_failed
+        # with "daily assessment cap" in the row's error (202 either way).
+        before = p["state"]
         _run_assess(pid)
-        return {"id": pid, "state": p["state"]}
+        return JSONResponse({"id": pid, "state": before, "assess": "queued"},
+                            status_code=202)
 
     @app.post("/proposals/{pid}/approve")
     async def approve(pid: str, request: Request):
+        _i = _bad_id(pid)
+        if _i:
+            return _i
         p = STATE["proposals"].get(pid)
         # TF9: the owner approves by PICKING an option, and only after the
         # feasibility check answered (409 unless assessed)
@@ -507,12 +544,12 @@ def build_app(key: str) -> FastAPI:
                                 status_code=400)
         if note:
             p["body"]["need"] = str(note)
-        p["approved_option"] = opt_id
+        p["option"] = opt_id      # real store: the picked option id
         if str(opt.get("kind") or "") != "forge_tool":
             # hub_builtin / manual: hand the brief to the developer, no
             # build and no cost (owner decision 8)
             p["state"] = "handoff"
-            return {"id": pid, "state": "handoff"}
+            return {"id": pid, "state": "handoff", "option": opt}
         STATE["seq"] += 1
         bid = f"b{STATE['seq']:06d}"
         tool = str(STATE.get("build_tool") or "weather_report")
@@ -537,6 +574,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.post("/proposals/{pid}/reject")
     async def reject(pid: str):
+        _i = _bad_id(pid)
+        if _i:
+            return _i
         p = STATE["proposals"].get(pid)
         if not p or p["state"] not in ("proposed", "assessing", "assessed",
                                        "assess_failed"):
@@ -547,6 +587,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.get("/builds/{bid}")
     async def get_build(bid: str):
+        _i = _bad_id(bid)
+        if _i:
+            return _i
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
@@ -554,6 +597,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.get("/builds/{bid}/log")
     async def build_log(bid: str):
+        _i = _bad_id(bid)
+        if _i:
+            return _i
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
@@ -564,6 +610,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.get("/builds/{bid}/files")
     async def build_files(bid: str):
+        _i = _bad_id(bid)
+        if _i:
+            return _i
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
@@ -582,6 +631,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.post("/builds/{bid}/deploy")
     async def deploy(bid: str):
+        _i = _bad_id(bid)
+        if _i:
+            return _i
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
@@ -592,13 +644,19 @@ def build_app(key: str) -> FastAPI:
         tname = manifest["name"]
         missing = [s for s in (manifest.get("secrets") or [])
                    if not (STATE["tool_secrets"].get(tname) or {}).get(s)]
-        # TF9: settings gate the deploy exactly like secrets do
-        missing += [s for s in (manifest.get("settings") or [])
-                    if not str((STATE["tool_settings"].get(tname) or {})
-                               .get(s) or "")]
-        if missing:
-            return JSONResponse({"error": "secrets/settings not set",
-                                 "missing": missing}, status_code=409)
+        # TF9: settings gate the deploy exactly like secrets do. TF11:
+        # BOTH lists ride the same 409 like the real forge — `missing`
+        # (secrets) + `missing_set` (settings).
+        missing_set = [s for s in (manifest.get("settings") or [])
+                       if not str((STATE["tool_settings"].get(tname) or {})
+                                  .get(s) or "").strip()]
+        if missing or missing_set:
+            gate = ("secrets and settings not set" if missing and missing_set
+                    else "secrets not set" if missing
+                    else "settings not set")
+            return JSONResponse({"error": gate, "missing": missing,
+                                 "missing_set": missing_set},
+                                status_code=409)
         name = manifest["name"]
         version = int(STATE["tool_version"].get(name, 0)) + (
             1 if name in STATE["tool_version"] else int(
@@ -618,6 +676,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.post("/builds/{bid}/cancel")
     async def cancel(bid: str):
+        _i = _bad_id(bid)
+        if _i:
+            return _i
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
@@ -630,6 +691,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.put("/builds/{bid}/secrets")
     async def build_secrets(bid: str, request: Request):
+        _i = _bad_id(bid)
+        if _i:
+            return _i
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
@@ -652,6 +716,9 @@ def build_app(key: str) -> FastAPI:
 
     @app.put("/builds/{bid}/settings")
     async def build_settings(bid: str, request: Request):
+        _i = _bad_id(bid)
+        if _i:
+            return _i
         b = STATE["builds"].get(bid)
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
@@ -667,13 +734,16 @@ def build_app(key: str) -> FastAPI:
                     {"error": f"manifest declares no setting {k!r}"},
                     status_code=400)
             if v is None:
-                STATE["tool_settings"].setdefault(tname, {}).pop(k, None)
+                # TF11: a cleared setting stores None (the real forge
+                # keeps the null); never-set reads back ""
+                STATE["tool_settings"].setdefault(tname, {})[k] = None
             elif isinstance(v, str):
                 STATE["tool_settings"].setdefault(tname, {})[k] = v.strip()
             else:
                 return JSONResponse(
                     {"error": f"setting {k!r} must be a string or null"},
                     status_code=400)
+        # TF11: the real forge answers exactly {ok} here
         return {"ok": True}
 
     @app.get("/tools")
@@ -734,7 +804,7 @@ def build_app(key: str) -> FastAPI:
                         {"error": f"tool {name} declares no setting {k!r}"},
                         status_code=400)
                 if v is None:
-                    STATE["tool_settings"].setdefault(name, {}).pop(k, None)
+                    STATE["tool_settings"].setdefault(name, {})[k] = None
                 elif isinstance(v, str):
                     STATE["tool_settings"].setdefault(name, {})[k] = v.strip()
                 else:
