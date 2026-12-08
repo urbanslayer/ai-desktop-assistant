@@ -311,3 +311,44 @@ Acceptance:
 - [ ] TF1 forge service
 - [ ] TF2 hub side
 - [ ] cross-system probe, deploy, owner setup
+
+### TF2 notes
+
+- `scripts/fake_forge.py` is **contract-built**: it implements the "Forge API"
+  table exactly (auth, status/config/proposals/builds/tools routes, `/mcp`
+  as a real streamable-HTTP MCP server with `readOnlyHint = risk=="read"`).
+  Only its `/__test/*` hooks are outside the contract. The real forge (TF1)
+  may replace it without touching the hub.
+- The hub masks the config's two secret slots (`openai.key`,
+  `claude_code.token`) as `{set: bool}` on every read, and deliberately does
+  NOT run the generic mask over `GET /tools` rows: `api_key` is a legal
+  *input-schema property name* and the generic mask would corrupt schemas.
+- `find_tools` hook (narrow, `hub/tools/registry.py`): the no-match hint and
+  the `propose_tool` offer also fire when candidates exist but none fits
+  (zero lexical overlap AND, with an embedder ready, every cosine below the
+  CB1 floor). The floor check is only consulted when the turn may propose
+  (forge configured, person source, not a fired timer); plain CB1 behaviour
+  is untouched otherwise. A no-fit result keeps the near-miss signatures
+  visible and offers them *plus* `propose_tool` (append-only).
+- The one stable line lives in the **system prompt**, not the tools array,
+  so the pinned always-set tool-char bound in `tests/test_hub_tool_budget.py`
+  (5100) needed **no change**: measured always-set is 3614 chars byte-identical
+  with the forge off, 0 live tools, and 20 max-size live tools. The stable
+  prefix grows by exactly the one line: 1352 -> 1431 chars (+79 incl. the
+  join; line is 77 chars, limit 120).
+- Poll loop is a daemon thread (`ForgePoller.run_forever`), 60 s default,
+  `forge_poller_defaults {"interval_s": …}` for tests; hub-side
+  deploy/retire/permission routes call `poller.wake()`. `forge_update`
+  events fire only on a real proposal/build state change; the MCP reconnect
+  only on `tools_version` change.
+- Per-tool permission is stored as an explicit entry in the tools settings
+  map (`tools.permissions["mcp_forge__<name>"]`), which the standard
+  `permission_for` priority already puts above the server's
+  `default_permission: "ask"` and above the `readOnlyHint` rule.
+- Route discipline: ids are validated `^[A-Za-z0-9_-]{1,64}$` before any
+  upstream call (encoded-slash ids fall into a catch-all that answers 400 —
+  the fake's request log proves nothing left the hub); no redirects followed;
+  response size and content-type capped; bodies never logged; no forge secret
+  ever reaches the hub DB (asserted by scanning the hub data dir).
+- The approval chain has **no chat tool**: approve/reject/deploy/cancel/retire
+  exist only as `/api/forge/*` routes behind the owner page.
