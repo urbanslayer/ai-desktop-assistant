@@ -167,7 +167,10 @@ def approve_build_deploy(need, want_state="awaiting_owner"):
         return None, "no build id after approve"
     bld = wait_build(bid, want_state)
     if not bld or bld.get("state") != want_state:
-        return None, f"build {bid} not {want_state}: {bld and bld.get('state')}"
+        why = f"build {bid} not {want_state}: {bld and bld.get('state')}"
+        if bld and bld.get("error"):
+            why += f" — {str(bld['error'])[:240]}"
+        return None, why
     return (pid, bid), "ok"
 
 
@@ -201,7 +204,19 @@ def main():
     global KEY
     KEY = key()
     SHARE_DIR.mkdir(exist_ok=True)
-    (SHARE_DIR / "notes.txt").write_text(SMB_MARKER + "\n")
+    try:
+        (SHARE_DIR / "notes.txt").write_text(SMB_MARKER + "\n")
+    except PermissionError:
+        # dockerd owns the dir if a stray compose up recreated it — try a
+        # clean re-make, else stop with actionable advice
+        import shutil
+        shutil.rmtree(SHARE_DIR, ignore_errors=True)
+        try:
+            SHARE_DIR.mkdir(exist_ok=True)
+            (SHARE_DIR / "notes.txt").write_text(SMB_MARKER + "\n")
+        except PermissionError:
+            sys.exit(f"forge/checks/tf9share is root-owned and not "
+                     f"replaceable — run: sudo rm -rf {SHARE_DIR} && retry")
 
     print(f"== TF9 container check ({PROJECT} @ {BASE}) ==")
     compose("down", "-v", "--remove-orphans", check=False)
@@ -215,6 +230,13 @@ def main():
         else:
             raise SystemExit("forge-api never became healthy")
         step("stack up + health", True)
+
+        # this check runs 5 scripted builds + 7 assessments in one UTC day;
+        # raise the caps so we exercise the FLOW, not the default quotas
+        st, _, _ = req("/config", "PUT", {"caps": {"builds_per_day": 8,
+                                                   "open_proposals": 4,
+                                                   "assessments_per_day": 20}})
+        step("caps raised for the check run", st == 200, f"HTTP {st}")
 
         step("seed greenmail mail", seed_mail())
 
@@ -235,8 +257,7 @@ def main():
             st, _, _ = req(f"/builds/{bid}/deploy", "POST", {})
             step("imap deploy refused while secrets missing", st == 409)
             st, _, _ = req(f"/builds/{bid}/secrets", "PUT",
-                           {"secrets": {"IMAP_USER": MAIL_USER,
-                                        "IMAP_PASS": MAIL_PW}})
+                           {"IMAP_USER": MAIL_USER, "IMAP_PASS": MAIL_PW})
             ok = st == 200
             if ok:
                 st, b, _ = req(f"/builds/{bid}/deploy", "POST", {})
@@ -260,8 +281,7 @@ def main():
             pid, bid = r
             step("smtp propose -> assessed -> approve -> build", True)
             st, _, _ = req(f"/builds/{bid}/secrets", "PUT",
-                           {"secrets": {"SMTP_USER": MAIL_USER,
-                                        "SMTP_PASS": MAIL_PW}})
+                           {"SMTP_USER": MAIL_USER, "SMTP_PASS": MAIL_PW})
             st, b, _ = req(f"/builds/{bid}/deploy", "POST", {})
             step("smtp secrets + deploy (write endpoint)", st == 200,
                  "" if st == 200 else str(b))
@@ -291,18 +311,17 @@ def main():
             pid, bid = r
             step("ssh propose -> assessed -> approve -> build", True)
             st, _, _ = req(f"/builds/{bid}/secrets", "PUT",
-                           {"secrets": {"SSH_USER": SSH_USER,
-                                        "SSH_PASS": SSH_PW}})
+                           {"SSH_USER": SSH_USER, "SSH_PASS": SSH_PW})
             st, _, _ = req(f"/builds/{bid}/deploy", "POST", {})
             ok = st == 409
             detail = ""
             if ok:
                 _, b, _ = req(f"/builds/{bid}/deploy", "POST", {})
-                detail = str(b.get("missing_set"))
+                detail = str(b.get("missing"))
                 ok = "SSH_HOST" in detail
             step("ssh deploy blocked until SSH_HOST setting set", ok, detail)
             st, _, _ = req(f"/builds/{bid}/settings", "PUT",
-                           {"settings": {"SSH_HOST": "openssh"}})
+                           {"SSH_HOST": "openssh"})
             if st == 200:
                 st, b, _ = req(f"/builds/{bid}/deploy", "POST", {})
             step("ssh settings + deploy (host key pinned)", st == 200,
@@ -323,21 +342,36 @@ def main():
             except Exception as exc:
                 step("ssh command off the allowlist refused",
                      "allowlist" in str(exc).lower(), str(exc)[:120])
-            # swap the host key: drop the server keys, restart -> new key
-            compose("exec", "-T", "openssh", "bash", "-c",
-                    "rm -f /config/ssh/ssh_host_*", check=False)
+            # swap the host key. NOTE: this image does NOT regenerate
+            # /config/ssh_host_keys on restart, and the keys are NOT under
+            # /config/ssh — we must REPLACE the key files with fresh ones.
+            rot = compose("exec", "-T", "openssh", "bash", "-c",
+                          "rm -f /config/ssh_host_keys/ssh_host_* && "
+                          "ssh-keygen -q -t ed25519 -N '' "
+                          "-f /config/ssh_host_keys/ssh_host_ed25519_key "
+                          "&& chown -R 1000:1000 /config/ssh_host_keys "
+                          "&& echo KEY-ROTATED", check=False)
+            step("openssh host key replaced on disk",
+                 "KEY-ROTATED" in rot.stdout,
+                 (rot.stdout + rot.stderr).strip()[:120])
             compose("restart", "-t", "5", "openssh", check=False)
-            time.sleep(12)
-            mcp = probe.Mcp(BASE, KEY)
-            mcp.init()
-            try:
-                res, text = mcp_call(mcp, "box_uptime", {"cmd": "uptime"})
-                ok = ("MISMATCH" in text or "mismatch" in text.lower()) \
-                    and res.get("isError")
-                step("swapped ssh host key refused", bool(ok), text[:120])
-            except Exception as exc:
-                step("swapped ssh host key refused", "MISMATCH" in str(exc),
-                     str(exc)[:120])
+            time.sleep(15)
+            ok, shown = False, ""
+            for _ in range(4):  # tolerate sshd warm-up
+                mcp = probe.Mcp(BASE, KEY)
+                mcp.init()
+                try:
+                    res, text = mcp_call(mcp, "box_uptime", {"cmd": "uptime"})
+                    ok = bool(res.get("isError")) \
+                        and "mismatch" in text.lower()
+                    shown = text[:120]
+                except Exception as exc:
+                    ok = "mismatch" in str(exc).lower()
+                    shown = str(exc)[:120]
+                if ok:
+                    break
+                time.sleep(10)
+            step("swapped ssh host key refused", ok, shown)
             # fresh build + deploy re-pins TOFU-style
             r2, why2 = approve_build_deploy(
                 "TF9SSH re-pin after the key rotation please")
@@ -346,8 +380,7 @@ def main():
             else:
                 pid2, bid2 = r2
                 req(f"/builds/{bid2}/secrets", "PUT",
-                    {"secrets": {"SSH_USER": SSH_USER,
-                                 "SSH_PASS": SSH_PW}})
+                    {"SSH_USER": SSH_USER, "SSH_PASS": SSH_PW})
                 st, b, _ = req(f"/builds/{bid2}/deploy", "POST", {})
                 ok = st == 200
                 if ok:
@@ -369,7 +402,7 @@ def main():
             pid, bid = r
             step("smb propose -> assessed -> approve -> build", True)
             req(f"/builds/{bid}/secrets", "PUT",
-                {"secrets": {"SMB_USER": SMB_USER, "SMB_PASS": SMB_PW}})
+                {"SMB_USER": SMB_USER, "SMB_PASS": SMB_PW})
             st, b, _ = req(f"/builds/{bid}/deploy", "POST", {})
             step("smb secrets + deploy", st == 200,
                  "" if st == 200 else str(b))

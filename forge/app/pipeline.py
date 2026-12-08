@@ -543,9 +543,12 @@ class Pipeline:
                 if errs:
                     raise SpecError("plan diverged from the approved option: "
                                     + "; ".join(errs)[:300])
-            if self.store.get_tool(manifest["name"]) or \
-                    manifest["name"] in data.get("existing_tool_names", []):
-                raise SpecError(f"tool name {manifest['name']!r} already exists")
+            # TF9: a plan that reuses an EXISTING tool name is an upgrade —
+            # deploy writes version+1 and re-pins SSH host keys (TOFU). Only
+            # names the caller explicitly declared as taken are refused.
+            if manifest["name"] in data.get("existing_tool_names", []):
+                raise SpecError(f"tool name {manifest['name']!r} already "
+                                "exists")
             test_py = str(plan.get("test_tool_py") or "")
             if not test_py.strip():
                 raise SpecError("plan returned no frozen tests")

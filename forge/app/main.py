@@ -491,9 +491,10 @@ class ForgeService:
             return JSONResponse({"error": "secrets not set",
                                  "missing": missing}, status_code=409)
         # TF9 settings gate: owner-filled non-secret endpoint values
+        # (manifest settings are plain UPPER_SNAKE NAMES — spec v2)
         tool_settings = self.store.tool_settings(manifest["name"])
-        missing_set = [s["name"] for s in manifest.get("settings", [])
-                       if not str(tool_settings.get(s["name"]) or "").strip()]
+        missing_set = [s for s in manifest.get("settings", [])
+                       if not str(tool_settings.get(s) or "").strip()]
         if missing_set:
             return JSONResponse({"error": "settings not set",
                                  "missing": missing_set}, status_code=409)
@@ -594,7 +595,7 @@ class ForgeService:
         if not b:
             return JSONResponse({"error": "no such build"}, status_code=404)
         manifest = b["data"].get("manifest") or {}
-        allowed = {s["name"] for s in manifest.get("settings", [])}
+        allowed = set(manifest.get("settings") or [])
         body, err = await self._json(request)
         if err:
             return err
@@ -660,8 +661,8 @@ class ForgeService:
                             ((lambda d: [(k, d.get(k)) for k in manifest["secrets"]])(
                                 self.store.tool_secrets(t["name"])))},
                 # TF9 settings are plain owner data — values may be shown
-                "settings": {s["name"]: self.store.tool_settings(
-                    t["name"]).get(s["name"], "")
+                "settings": {s: self.store.tool_settings(
+                    t["name"]).get(s, "")
                     for s in manifest.get("settings", [])},
             })
         return JSONResponse({"tools": out, "tools_version": self.store.tools_version()})
@@ -695,7 +696,7 @@ class ForgeService:
             if not isinstance(settings, dict):
                 return JSONResponse({"error": "settings must be an object"},
                                     status_code=400)
-            allowed_s = {s["name"] for s in t["manifest"].get("settings", [])}
+            allowed_s = set(t["manifest"].get("settings") or [])
             for k, v in settings.items():
                 if k not in allowed_s:
                     return JSONResponse({"error": f"tool {name} declares no "

@@ -531,6 +531,63 @@ def test_spec_manifest_risk_vocab_only_read_act():
     assert validate_manifest(man)["risk"] == "act"
 
 
+def test_option_binds_setting_ref_host_case_sensitive():
+    # $SETTING refs are UPPER_SNAKE; a lowercased option host must NOT bind
+    # (this exact case killed the TF9 container-check ssh build)
+    m = {"endpoints": [{"id": "box", "proto": "ssh", "host": "$SSH_HOST",
+                        "port": 2222, "access": "write"}],
+         "settings": ["SSH_HOST"]}
+    assert not option_binds({"endpoints": [{"id": "box", "proto": "ssh",
+                                            "host": "$SSH_HOST",
+                                            "port": 2222}],
+                             "settings": ["SSH_HOST"]}, m)
+    assert option_binds({"endpoints": [{"id": "box", "proto": "ssh",
+                                        "host": "$ssh_host", "port": 2222}],
+                         "settings": ["SSH_HOST"]}, m)
+    # plain hostnames stay case-insensitive
+    m2 = {"endpoints": [{"id": "m", "proto": "imap", "host": "mail.local",
+                         "port": 143, "access": "read"}], "settings": []}
+    assert not option_binds({"endpoints": [{"id": "m", "host": "Mail.Local",
+                                            "port": 143}],
+                             "settings": []}, m2)
+
+
+def test_settings_routes_and_deploy_gate(tmp_path):
+    # regression: settings are plain NAME strings (spec v2) and the
+    # build-level PUT bodies are FLAT maps — a non-empty settings list
+    # must not break the deploy gate or the tool list
+    plan = json.loads(json.dumps(PLAN_OK))
+    plan["manifest"].update({"settings": ["MAIL_TO"]})
+    script = [{"__assess__": assess_reply(
+        [assess_opt("a", settings=["MAIL_TO"])])}, plan, REVIEW_PASS]
+    with ForgeServer(tmp_path, cloud=ScriptedCloud(script),
+                     local=ScriptedLocal([CODE_OK])) as s:
+        pid = s.propose()
+        assert s.wait_proposal(pid) == "assessed"
+        r = s.post(f"/proposals/{pid}/approve", {"option": "a"})
+        bid = r.json()["build_id"]
+        assert s.wait_state(bid) == "awaiting_owner"
+        r = s.post(f"/builds/{bid}/deploy")
+        assert r.status_code == 409 and r.json()["missing"] == ["MAIL_TO"]
+        assert s.put(f"/builds/{bid}/settings",
+                     {"NOPE": "x"}).status_code == 400
+        assert s.put(f"/builds/{bid}/settings",
+                     {"MAIL_TO": 5}).status_code == 400
+        assert s.put(f"/builds/{bid}/settings",
+                     {"MAIL_TO": "owner@example.local"}).status_code == 200
+        r = s.post(f"/builds/{bid}/deploy")
+        assert r.status_code == 200, r.text
+        row = [t for t in s.get("/tools").json()["tools"]
+               if t["manifest"]["name"] == "tiny_sum"][0]
+        assert row["settings"] == {"MAIL_TO": "owner@example.local"}
+        # tool-level update body is WRAPPED {settings: {NAME: value}}
+        assert s.put("/tools/tiny_sum", {"settings": {
+            "MAIL_TO": "b@example.local"}}).status_code == 200
+        row = [t for t in s.get("/tools").json()["tools"]
+               if t["manifest"]["name"] == "tiny_sum"][0]
+        assert row["settings"]["MAIL_TO"] == "b@example.local"
+
+
 def test_fake_backend_plans_use_correct_risk_vocab():
     from forge.app.cloud import FakeCloudFromEnv
     # write endpoint (ssh/smtp are always access:write) -> manifest "act"

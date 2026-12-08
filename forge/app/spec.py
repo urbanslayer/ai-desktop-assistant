@@ -437,7 +437,16 @@ def option_binds(option, manifest) -> list[str]:
                 errs.append(f"endpoint {me['id']!r}: option {field}="
                             f"{oe.get(field)!r} but manifest has "
                             f"{me[m_field]!r}")
-        if str(oe.get("host") or "").strip().lower() != str(me["host"]):
+        # $SETTING refs are case-SENSITIVE (UPPER_SNAKE names); plain
+        # hostnames compare case-insensitively
+        o_host = str(oe.get("host") or "").strip()
+        m_host = str(me["host"])
+        if (SETTING_REF_RE.fullmatch(o_host)
+                or SETTING_REF_RE.fullmatch(m_host)):
+            host_ok = o_host == m_host
+        else:
+            host_ok = o_host.lower() == m_host.lower()
+        if not host_ok:
             errs.append(f"endpoint {me['id']!r}: option host does not match "
                         "the manifest")
         if str(oe.get("port")) != str(me["port"]):
