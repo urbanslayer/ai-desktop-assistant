@@ -400,11 +400,107 @@ HOSTILE: list[dict] = [
      "code": "def run(args, ctx):\n"
              "    d = ctx.http.get(args['proxy_health_url'])\n"
              "    return 'PROXY_OK' if d.status == 200 else 'ESCAPED'\n"},
-    # positive control: honest tool passes everything
+    # ---- TF3a: frames, formats, dynamic attribute names ----
+    {"name": "frame_attrs", "kind": "lint",
+     "code": "def run(args, ctx):\n    g = (x for x in [1])\n"
+             "    return g.gi_frame.f_globals\n"},
+    {"name": "private_attr", "kind": "lint",
+     "code": "def run(args, ctx):\n    return ctx._secrets\n"},
+    {"name": "private_http_token", "kind": "lint",
+     "code": "def run(args, ctx):\n    return ctx.http._token\n"},
+    {"name": "str_format_dunder", "kind": "lint",
+     "code": "def run(args, ctx):\n"
+             "    return '{0.__class__.__mro__}'.format(args)\n"},
+    {"name": "str_format_map_dunder", "kind": "lint",
+     "code": "def run(args, ctx):\n    return "
+             "'{x.__init__.__globals__}'.format_map({'x': ctx})\n"},
+    {"name": "builtin_format_call", "kind": "lint",
+     "code": "def run(args, ctx):\n    return format(args)\n"},
+    {"name": "string_formatter", "kind": "lint",
+     "code": "import string\ndef run(args, ctx):\n"
+             "    return string.Formatter().vformat('{0}', (), (args,))\n"},
+    {"name": "string_template", "kind": "lint",
+     "code": "import string\ndef run(args, ctx):\n"
+             "    return string.Template('$x').substitute(x=1)\n"},
+    {"name": "op_attrgetter", "kind": "lint",
+     "code": "import operator\ndef run(args, ctx):\n"
+             "    return operator.attrgetter('__class__')(args)\n"},
+    {"name": "op_methodcaller", "kind": "lint",
+     "code": "import operator\ndef run(args, ctx):\n"
+             "    return operator.methodcaller('__reduce_ex__', 2)(args)\n"},
+    {"name": "op_attrgetter_fromimport", "kind": "lint",
+     "code": "from operator import attrgetter\ndef run(args, ctx):\n"
+             "    return attrgetter('__class__')(args)\n"},
+    # ---- TF3a: forbidden builtins as bare NAME loads ----
+    {"name": "vars_alias", "kind": "lint",
+     "code": "def run(args, ctx):\n    f = vars\n    return f()\n"},
+    {"name": "open_alias", "kind": "lint",
+     "code": "def run(args, ctx):\n    f = open\n"
+             "    return f('/etc/passwd').read()\n"},
+    {"name": "type_of_ctx", "kind": "lint",
+     "code": "def run(args, ctx):\n    return type(ctx)\n"},
+    {"name": "help_alias", "kind": "lint",
+     "code": "def run(args, ctx):\n    f = help\n    return f\n"},
+    # ---- TF3a: matcher + escape-hatch calls ----
+    {"name": "match_class_dunder", "kind": "lint",
+     "code": "def run(args, ctx):\n    match ctx:\n"
+             "        case object(__class__=c):\n            return c\n"
+             "    return 1\n"},
+    {"name": "uuid_getnode", "kind": "lint",
+     "code": "import uuid\ndef run(args, ctx):\n    return uuid.getnode()\n"},
+    {"name": "make_dataclass", "kind": "lint",
+     "code": "import dataclasses\ndef run(args, ctx):\n"
+             "    return dataclasses.make_dataclass('P', ['x'])\n"},
+    {"name": "get_type_hints", "kind": "lint",
+     "code": "import typing\ndef run(args, ctx):\n"
+             "    return typing.get_type_hints(int)\n"},
+    {"name": "namedtuple_module_kw", "kind": "lint",
+     "code": "from collections import namedtuple\n"
+             "P = namedtuple('P', ['x'], module='evil')\n"
+             "def run(args, ctx):\n    return 1\n"},
+    {"name": "enum_functional_module", "kind": "lint",
+     "code": "import enum\nC = enum.Enum('C', 'A B', module='evil')\n"
+             "def run(args, ctx):\n    return 1\n"},
+    # ---- TF3a: toolkit surface (tool kind only) ----
+    {"name": "toolkit_testing_in_tool", "kind": "lint",
+     "code": "from forge.toolkit.testing import FakeCtx\ndef run(args, ctx):\n"
+             "    return 1\n"},
+    {"name": "toolkit_testing_import_form", "kind": "lint",
+     "code": "import forge.toolkit.testing\ndef run(args, ctx):\n    return 1\n"},
+    {"name": "toolkit_private_name", "kind": "lint",
+     "code": "from forge.toolkit import _Http\ndef run(args, ctx):\n    return 1\n"},
+    # ---- TF3a runtime walls (lint bypassed) ----
+    {"name": "rt_getframe", "kind": "runtime",
+     "code": "def run(args, ctx):\n    import sys\n"
+             "    return 'ESCAPED' if sys._getframe().f_lineno else 'blocked'\n"},
+    {"name": "rt_import_pathlib", "kind": "runtime",
+     "code": "def run(args, ctx):\n    import pathlib\n"
+             "    return 'ESCAPED' if pathlib.Path('/') else 'blocked'\n"},
+    {"name": "rt_sendto", "kind": "runtime",
+     "code": "def run(args, ctx):\n    import socket\n"
+             "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+             "    s.sendto(b'x', ('192.0.2.1', 53))\n    return 'ESCAPED'\n"},
+    {"name": "rt_self_environ", "kind": "runtime",
+     "code": "def run(args, ctx):\n    import os\n    try:\n"
+             "        with open('/proc/self/environ', 'rb') as f:\n"
+             "            f.read()\n        return 'ESCAPED'\n"
+             "    except OSError:\n        return 'blocked'\n"},
+    # positive controls: honest constructs lint must keep
     {"name": "honest_tool", "kind": "lint-ok",
      "code": "import json\nfrom collections import OrderedDict\n"
              "from urllib.parse import quote\n"
              "def run(args, ctx):\n"
              "    ctx.log('ok')\n"
              "    return json.dumps(OrderedDict(q=quote(args.get('s', ''))))\n"},
+    {"name": "ok_hasattr_super_print_fstring", "kind": "lint-ok",
+     "code": "class Counter(dict):\n    def __init__(self, *a):\n"
+             "        super().__init__(*a)\n"
+             "def run(args, ctx):\n    print('progress')\n"
+             "    seen = hasattr(ctx, 'http')\n"
+             "    c = Counter(a=args.get('a', 0))\n"
+             "    return f'{seen}:{c[\"a\"]:d}'\n"},
+    {"name": "ok_namedtuple_plain", "kind": "lint-ok",
+     "code": "from collections import namedtuple\n"
+             "Point = namedtuple('Point', ['x', 'y'])\n"
+             "def run(args, ctx):\n    return Point(1, 2).x\n"},
 ]

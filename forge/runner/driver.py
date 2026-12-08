@@ -1,17 +1,26 @@
 """forge-runner sandbox driver: one tool call per process (docs/TOOL_FORGE.md).
 
 Launched by the runner daemon as ``python -I -S driver.py <app_root>`` with
-FORGE_JOB=<request.json> in its environment. Order matters: the request file
-is read with os.open/read (no audit events, no size limits), THEN rlimits
-are lowered, THEN the audit hook goes up, THEN the tool module is exec'd and
-``run(args, ctx)`` called. Nothing is written to disk; the result goes to
-stdout as one JSON line.
+the request JSON on STDIN (TF3a: no job file on /tmp — concurrent calls share
+the uid and could read each other's request). Order matters: read stdin
+(no audit events, no limits), make the process non-dumpable (prctl, so peer
+drivers with the same uid can't read /proc/<pid>/{environ,mem,fd}), resolve
+the proxy, dup the real stdout to a private fd and point fd 1 at /dev/null
+(a tool print/os.write can no longer forge the result line), lower rlimits,
+import the toolkit, snapshot sys.modules, THEN the audit hook goes up, THEN
+the tool module is exec'd and ``run(args, ctx)`` called. Secrets live only
+in this process's memory (ctx reads them from the Ctx object, never from
+os.environ). The result goes to the private stdout fd as one JSON line.
 
 Audit-hook refusals (before the operation runs): subprocess.Popen (covers
-os.popen), os.exec*/os.spawn*/os.fork, ctypes, socket.connect to anything but
-the egress proxy, and open() for writing. fork-based paths (os.system) die on
-RLIMIT_NPROC=0. Lint already refuses all of these statically; the runtime is
-the second wall.
+os.popen), os.system/exec/spawn/fork/kill, file mutations (remove/rename/
+mkdir/rmdir/chmod/link/symlink/truncate), ctypes, socket.connect/sendto/
+sendmsg to anything but the egress proxy, socket.bind, sys._getframe,
+code/function re-creation, open()/os.open() for writing, and any import of
+a module the toolkit/driver did not already load (allowlist + CPython
+internals + measured support modules) — the import event makes imports a
+second wall behind the lint. Lint already refuses all of these statically;
+the runtime is the second wall.
 """
 import json
 import os
@@ -19,35 +28,63 @@ import resource
 import sys
 import types
 
-JOB = os.environ.get("FORGE_JOB", "")
+OUT_FD = 1  # main() replaces this with the dup of the real stdout
+
+# Support modules that the contract-allowlisted modules import lazily, after
+# the hook is up (measured per-module on this interpreter): not lint-visible
+# escapes — the lint still refuses importing them directly — they just keep
+# honest ``import statistics``/``import uuid`` calls working under the wall.
+_EXTRA_SUPPORT = frozenset({
+    "numbers", "copy", "threading", "platform", "sysconfig",
+    "importlib", "importlib.machinery", "importlib.util",
+    "ast", "dis", "opcode", "inspect", "linecache", "token", "tokenize",
+})
+
+# audit events for "the file system may change" / "processes may die"
+_FS_EVENTS = ("os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.chmod",
+              "os.link", "os.symlink", "os.truncate", "os.kill")
 
 
 def _read_request():
-    fd = os.open(JOB, os.O_RDONLY)
     chunks = []
     while True:
-        b = os.read(fd, 65536)
+        b = os.read(0, 65536)
         if not b:
             break
         chunks.append(b)
-    os.close(fd)
     return json.loads(b"".join(chunks))
 
 
 def _emit(payload):
-    os.write(1, (json.dumps(payload, ensure_ascii=False, default=str) + "\n").encode())
+    os.write(OUT_FD, (json.dumps(payload, ensure_ascii=False, default=str)
+                      + "\n").encode())
+
+
+def _set_non_dumpable():
+    """prctl(PR_SET_DUMPABLE, 0) BEFORE the audit hook goes up: peers with
+    the same uid can then no longer read this driver's
+    /proc/<pid>/{environ,mem,fd}. A failure is logged, never fatal."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(4, 0, 0, 0, 0) != 0:  # 4 = PR_SET_DUMPABLE
+            raise OSError(ctypes.get_errno(), "prctl returned non-zero")
+    except Exception as exc:
+        sys.stderr.write("forge-driver: prctl(PR_SET_DUMPABLE,0) failed: "
+                         f"{type(exc).__name__}\n")
 
 
 def main():
-    req = _read_request()
+    global OUT_FD
+    req = _read_request()          # stdin pipe: nothing lands on disk
+    _set_non_dumpable()
     timeout_s = float(req.get("timeout_s") or 10)
     max_out = int(req.get("max_output_chars") or 2000)
     app_root = sys.argv[1] if len(sys.argv) > 1 else "/app"
 
-    # secrets arrive in the request body and live only in THIS subprocess env
+    # secrets live only in THIS process's memory (TF3a: never os.environ —
+    # /proc/*/environ is another same-uid process's reading material)
     secrets = {str(k): str(v) for k, v in (req.get("secrets") or {}).items()}
-    for k, v in secrets.items():
-        os.environ[f"FORGE_SECRET_{k}"] = v
 
     # resolve the proxy endpoint BEFORE rlimits/hook so the audit hook knows
     # the one address this process may dial ("" = no egress permission)
@@ -61,6 +98,14 @@ def main():
         proxy_ip = socket.gethostbyname(u.hostname or "")
         proxy_port = u.port or (443 if u.scheme == "https" else 80)
 
+    # stdout protocol: the result goes on the duped private fd; fd 1 (what a
+    # tool sees as print()) points at /dev/null, so a forged result line
+    # written by the tool is discarded, not parsed by the daemon.
+    OUT_FD = os.dup(1)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.close(devnull)
+
     cpu = int(max(1, timeout_s))
     try:
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
@@ -71,29 +116,66 @@ def main():
     except (ValueError, OSError):
         pass  # e.g. a test harness without permission to lower a limit
 
+    sys.path.insert(0, app_root)
+    from forge.toolkit import Ctx, ToolError
+    from forge.app.lint import ALLOWED_MODULES
+
+    # everything importable at runtime is already in this snapshot (or in
+    # _EXTRA_SUPPORT / the lint allowlist / CPython "_"-internals)
+    boot_modules = frozenset(sys.modules)
+
+    def _import_ok(module):
+        if module in boot_modules or module in sys.modules:
+            return True  # already loaded by driver/toolkit/a prior allowed import
+        top = module.split(".", 1)[0]
+        if top.startswith("_") or top == "forge":
+            return True
+        if top in ALLOWED_MODULES or module == "urllib.parse":
+            return True
+        return module in _EXTRA_SUPPORT or top in _EXTRA_SUPPORT
+
+    def _addr_ok(args):
+        # audit args carry the socket object first, then the address tuple
+        addr = next((a for a in args[1:] if isinstance(a, tuple)), None)
+        return bool(proxy_ip and isinstance(addr, tuple) and len(addr) >= 2
+                    and str(addr[0]) == proxy_ip and int(addr[1]) == proxy_port)
+
     def audit(event, args):
         if event == "subprocess.Popen":
             raise RuntimeError("runtime guard: subprocesses are forbidden")
-        if event in ("os.system", "os.exec", "os.spawn", "os.fork"):
+        if event in ("os.system", "os.exec", "os.spawn", "os.fork") \
+                or event in _FS_EVENTS:
             raise RuntimeError(f"runtime guard: {event} is forbidden")
         if event.startswith("ctypes"):
             raise RuntimeError("runtime guard: ctypes is forbidden")
-        if event == "socket.connect":
-            # audit args are (socket_object, address); the address is the
-            # first tuple in the argument list (measured on 3.12)
-            addr = next((a for a in args[1:] if isinstance(a, tuple)), None)
-            if not (proxy_ip and isinstance(addr, tuple) and len(addr) >= 2
-                    and str(addr[0]) == proxy_ip and int(addr[1]) == proxy_port):
+        if event == "socket.connect" or event in ("socket.sendto", "socket.sendmsg"):
+            # UDP sendto/sendmsg to a foreign peer is as good as connect()
+            if not _addr_ok(args):
                 raise RuntimeError("runtime guard: only the egress proxy may be dialed")
+        if event == "socket.bind":
+            raise RuntimeError("runtime guard: socket.bind is forbidden")
+        if event == "sys._getframe":
+            raise RuntimeError("runtime guard: frame introspection is forbidden")
+        if event in ("code.__new__", "function.__new__"):
+            raise RuntimeError(f"runtime guard: {event} is forbidden")
         if event == "open":
-            mode = str(args[1]) if len(args) > 1 else ""
+            # io.open fires (path, mode, flags); os.open fires (path, None,
+            # flags) — the int flags arg covers both shapes; refuse ANY
+            # write-ish flag, not just mode strings.
+            mode = next((a for a in args[1:] if isinstance(a, str)), "")
             if any(c in mode for c in "wax+A+"):
                 raise RuntimeError("runtime guard: file writing is forbidden")
+            writey = (os.O_WRONLY | os.O_RDWR | os.O_CREAT
+                      | os.O_APPEND | os.O_TRUNC)
+            for a in args[1:]:
+                if isinstance(a, int) and ((a & os.O_ACCMODE) != os.O_RDONLY
+                                           or a & writey):
+                    raise RuntimeError("runtime guard: file writing is forbidden")
+        if event == "import":
+            if not _import_ok(str(args[0])):
+                raise RuntimeError(f"runtime guard: import {args[0]!r} is forbidden")
 
     sys.addaudithook(audit)
-    sys.path.insert(0, app_root)
-
-    from forge.toolkit import Ctx, ToolError
 
     mod = types.ModuleType("tool")
     mod.__dict__["__name__"] = "tool"

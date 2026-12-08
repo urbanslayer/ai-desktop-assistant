@@ -23,6 +23,14 @@ class RunnerClient:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 return json.loads(r.read(1024 * 1024))
         except urllib.error.HTTPError as exc:
+            # 503 busy and similar runner-side errors come back as JSON
+            try:
+                body = json.loads(exc.read(64 * 1024))
+                if isinstance(body, dict) and (body.get("error")
+                                               or body.get("busy")):
+                    return body
+            except Exception:
+                pass
             raise RunnerError(f"runner returned {exc.code}") from None
         except Exception as exc:
             raise RunnerError(f"runner unreachable: {type(exc).__name__}") from None

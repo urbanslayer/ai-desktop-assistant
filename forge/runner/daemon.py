@@ -13,6 +13,13 @@ rest — everything arrives per request):
 
 ``allow_skip_lint`` (RIKO_FORGE_ALLOW_FAKE=1 / tests) honours "skip_lint":
 true so adversarial probes can reach the runtime wall with lint bypassed.
+
+TF3a (cross-tool secret leak): the request goes to the driver over STDIN —
+no job file on /tmp, no secrets in the driver's environment. Sandbox jobs
+(tool calls AND build pytest runs) run strictly one at a time on a slot
+lock: the queue waits at most the call's own timeout, then answers 503
+{busy}. With dumpable=0 in the driver, peer processes cannot read
+/proc/<pid>/{environ,mem,fd} either.
 """
 from __future__ import annotations
 
@@ -25,6 +32,10 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# one sandbox job at a time (TF3a-A): concurrent calls share the uid, and a
+# hostile tool must never get a chance to peek at another call's live driver
+_SLOT = threading.Lock()
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 APP_ROOT = os.path.dirname(os.path.dirname(_HERE))  # repo/image root with forge/
 sys.path.insert(0, APP_ROOT)
@@ -36,57 +47,68 @@ TEST_TIMEOUT = 120
 OUT_CAP = 4000
 
 
-def run_lint(code: str) -> dict:
+def run_lint(code: str, kind: str = "tool") -> dict:
     try:
-        lint_source(code)
+        lint_source(code, kind=kind)
         return {"ok": True, "error": ""}
     except LintError as exc:
         return {"ok": False, "error": str(exc)}
 
 
+def _busy():
+    return {"ok": False, "busy": True,
+            "error": "runner busy: another sandbox job is still running"}
+
+
 def run_pytest(tool_py: str, test_py: str, timeout: float = TEST_TIMEOUT) -> dict:
-    workdir = tempfile.mkdtemp(prefix="forge-test-")
+    cap = max(5, min(float(timeout), TEST_TIMEOUT))
+    if not _SLOT.acquire(timeout=cap):  # builds carry no secrets; still serialized
+        return _busy()
     try:
-        with open(os.path.join(workdir, "tool.py"), "w") as f:
-            f.write(tool_py)
-        with open(os.path.join(workdir, "test_tool.py"), "w") as f:
-            f.write(test_py)
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("FORGE_SECRET_", "RIKO_"))}
-        env["PYTHONPATH"] = APP_ROOT
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-             "test_tool.py"],
-            cwd=workdir, env=env, capture_output=True, text=True,
-            timeout=max(5, min(float(timeout), TEST_TIMEOUT)))
-        out = (proc.stdout + "\n" + proc.stderr)[-OUT_CAP:]
-        return {"ok": proc.returncode == 0, "output": out,
-                "returncode": proc.returncode}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "output": f"pytest timed out after {TEST_TIMEOUT}s"}
-    except FileNotFoundError:
-        return {"ok": False, "output": "pytest is not installed in the runner"}
+        workdir = tempfile.mkdtemp(prefix="forge-test-")
+        try:
+            with open(os.path.join(workdir, "tool.py"), "w") as f:
+                f.write(tool_py)
+            with open(os.path.join(workdir, "test_tool.py"), "w") as f:
+                f.write(test_py)
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("FORGE_SECRET_", "RIKO_"))}
+            env["PYTHONPATH"] = APP_ROOT
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                 "test_tool.py"],
+                cwd=workdir, env=env, capture_output=True, text=True,
+                timeout=cap)
+            out = (proc.stdout + "\n" + proc.stderr)[-OUT_CAP:]
+            return {"ok": proc.returncode == 0, "output": out,
+                    "returncode": proc.returncode}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "output": f"pytest timed out after {TEST_TIMEOUT}s"}
+        except FileNotFoundError:
+            return {"ok": False, "output": "pytest is not installed in the runner"}
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        _SLOT.release()
 
 
 def run_call(req: dict) -> dict:
-    """One tool call in a fresh python -I -S subprocess (the driver)."""
+    """One tool call in a fresh python -I -S subprocess (the driver). The
+    request goes over stdin (no /tmp job file); the slot is held at most
+    `timeout_s` waiting for the previous call, then the daemon answers busy."""
     timeout = float(req.get("timeout_s") or 10)
-    fd, job_path = tempfile.mkstemp(prefix="forge-job-",
-                                    dir=tempfile.gettempdir())
+    if not _SLOT.acquire(timeout=timeout):
+        return _busy()
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(req, f)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("FORGE_SECRET_", "RIKO_", "PYTHON"))}
-        env["FORGE_JOB"] = job_path
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-S", os.path.join(_HERE, "driver.py"),
                  APP_ROOT],
-                env=env, capture_output=True, text=True,
+                env=env, input=json.dumps(req, ensure_ascii=False),
+                capture_output=True, text=True,
                 timeout=timeout + 5)
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": f"call timed out after {timeout}s"}
@@ -98,7 +120,7 @@ def run_call(req: dict) -> dict:
         except json.JSONDecodeError:
             return {"ok": False, "error": "runner returned malformed result"}
     finally:
-        os.unlink(job_path)
+        _SLOT.release()
 
 
 def make_handler(allow_skip_lint: bool = False):
@@ -128,7 +150,9 @@ def make_handler(allow_skip_lint: bool = False):
                 return self._send({"error": "body must be an object"}, 400)
             path = self.path.split("?")[0]
             if path == "/lint":
-                return self._send(run_lint(str(req.get("code") or "")))
+                kind = str(req.get("kind") or "tool")
+                return self._send(run_lint(str(req.get("code") or ""),
+                                           kind=kind))
             if path == "/tests":
                 if req.get("skip_lint") and not allow_skip_lint:
                     return self._send({"error": "skip_lint is test-only"}, 403)
@@ -137,10 +161,11 @@ def make_handler(allow_skip_lint: bool = False):
                     if not verdict["ok"]:
                         return self._send({"ok": False,
                                            "output": f"lint: {verdict['error']}"[:OUT_CAP]})
-                return self._send(run_pytest(str(req.get("tool_py") or ""),
-                                             str(req.get("test_py") or ""),
-                                             float(req.get("pytest_timeout")
-                                                 or TEST_TIMEOUT)))
+                tp = run_pytest(str(req.get("tool_py") or ""),
+                                str(req.get("test_py") or ""),
+                                float(req.get("pytest_timeout")
+                                    or TEST_TIMEOUT))
+                return self._send(tp, 503 if tp.get("busy") else 200)
             if path == "/call":
                 if req.get("skip_lint") and not allow_skip_lint:
                     return self._send({"error": "skip_lint is test-only"}, 403)
@@ -149,7 +174,8 @@ def make_handler(allow_skip_lint: bool = False):
                     if not verdict["ok"]:
                         return self._send({"ok": False,
                                            "error": f"lint: {verdict['error']}"})
-                return self._send(run_call(req))
+                out = run_call(req)
+                return self._send(out, 503 if out.get("busy") else 200)
             self._send({"error": "not found"}, 404)
 
         def log_message(self, *args):
@@ -169,6 +195,18 @@ def main():
     host = os.environ.get("RIKO_FORGE_RUNNER_HOST", "0.0.0.0")
     port = int(os.environ.get("RIKO_FORGE_RUNNER_PORT", DEFAULT_PORT))
     allow = os.environ.get("RIKO_FORGE_ALLOW_FAKE", "") == "1"
+    # TF3a: the daemon holds each request (with its secrets) in memory while
+    # it queues; make its /proc/<pid>/{environ,mem,fd} unreadable to the
+    # same-uid driver processes too (standalone only — tests embed the
+    # handler in their own process and must stay debuggable).
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(4, 0, 0, 0, 0) != 0:  # 4 = PR_SET_DUMPABLE
+            raise OSError(ctypes.get_errno(), "prctl returned non-zero")
+    except Exception as exc:
+        print(f"forge-runner: prctl(PR_SET_DUMPABLE,0) failed: "
+              f"{type(exc).__name__}", flush=True)
     srv = make_server(host, port, allow_skip_lint=allow)
     print(f"forge-runner listening on {host}:{port} (app_root={APP_ROOT})",
           flush=True)
