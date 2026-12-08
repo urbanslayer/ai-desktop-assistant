@@ -88,6 +88,74 @@ class TestLintBasics:
                     "def run(args, ctx):\n    return helper()\n")
 
 
+class TestKindFlag:
+    """TF3a: lint_source takes kind='tool'|'test' (docs/TOOL_FORGE.md)."""
+
+    TEST_BODY = ("from forge.toolkit.testing import FakeCtx\n"
+                 "import tool\n"
+                 "def test_sum():\n"
+                 "    assert tool.run({'a': 1}, FakeCtx()) == 1\n")
+
+    def test_testing_import_refused_for_tools(self):
+        body = ("from forge.toolkit.testing import FakeCtx\n"
+                "def run(args, ctx):\n    return 1\n")
+        with pytest.raises(LintError, match="test_tool.py only"):
+            lint_source(body)  # default kind="tool"
+        with pytest.raises(LintError, match="test_tool.py only"):
+            lint_source("import forge.toolkit.testing\n"
+                        "def run(args, ctx):\n    return 1\n")
+
+    def test_testing_import_allowed_for_tests(self):
+        lint_source(self.TEST_BODY, kind="test")  # no run() needed either
+
+    def test_toolkit_public_names_allowed(self):
+        lint_source("from forge.toolkit import ToolError\n"
+                    "def run(args, ctx):\n    raise ToolError('x')\n")
+
+    def test_toolkit_private_names_refused(self):
+        with pytest.raises(LintError, match="forbidden"):
+            lint_source("from forge.toolkit import _Http\n"
+                        "def run(args, ctx):\n    return 1\n")
+
+    def test_runner_lint_endpoint_kind(self, tmp_path):
+        # the daemon forwards kind to the lint (used for frozen test bodies)
+        from forge.runner import daemon
+        ok = daemon.run_lint("from forge.toolkit.testing import FakeCtx\n"
+                             "def test_x():\n    assert FakeCtx is not None\n",
+                             kind="test")
+        assert ok["ok"], ok
+        bad = daemon.run_lint("from forge.toolkit.testing import FakeCtx\n"
+                              "def run(args, ctx):\n    return 1\n")
+        assert not bad["ok"]
+
+
+class TestLenientControls:
+    """Honest constructs TF3a must NOT refuse (f-strings, print, super,
+    hasattr with a literal name, plain namedtuple)."""
+
+    @pytest.mark.parametrize("code", [
+        "def run(args, ctx):\n    return f'{args[\"a\"]:d}'\n",
+        "def run(args, ctx):\n    print('x')\n    return 1\n",
+        "class C(dict):\n    def __init__(self, *a):\n        super().__init__(*a)\n"
+        "def run(args, ctx):\n    return 1\n",
+        "def run(args, ctx):\n    return hasattr(ctx, 'http')\n",
+        "from collections import namedtuple\nP = namedtuple('P', ['x'])\n"
+        "def run(args, ctx):\n    return P(1).x\n",
+        "import enum\nclass Color(enum.Enum):\n    A = 1\n"
+        "def run(args, ctx):\n    return Color.A.value\n",
+    ], ids=["fstring", "print", "super", "hasattr", "namedtuple", "enum_class"])
+    def test_allowed(self, code):
+        lint_source(code)
+
+    def test_hasattr_dynamic_refused(self):
+        with pytest.raises(LintError, match="literal"):
+            lint_source("def run(args, ctx):\n    return hasattr(ctx, 'h' + 'ttp')\n")
+
+    def test_hasattr_private_refused(self):
+        with pytest.raises(LintError, match="private"):
+            lint_source("def run(args, ctx):\n    return hasattr(ctx, '_secrets')\n")
+
+
 class TestManifestCaps:
     def test_good_manifest(self):
         m = validate_manifest(PLAN_OK["manifest"])

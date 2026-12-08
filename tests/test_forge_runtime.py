@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 
@@ -113,15 +114,156 @@ def test_no_egress_permission_without_token(runner_url):
 
 
 def test_secrets_env_scoped_to_one_subprocess(runner_url):
+    # TF3a: secrets live in the Ctx (memory) only — NOT in os.environ, where
+    # a same-uid peer could read /proc/<pid>/environ. The driver gets its
+    # whole request (secrets included) over a stdin pipe.
     code = ("import os\ndef run(args, ctx):\n"
             "    return {'direct': ctx.secret('API_KEY'),\n"
             "            'env': os.environ.get('FORGE_SECRET_API_KEY', '')}\n")
     res = call(runner_url, code, secrets={"API_KEY": "s3cr3t"})
     assert res["ok"]
     got = json.loads(res["result"])
-    assert got == {"direct": "s3cr3t", "env": "s3cr3t"}
+    assert got == {"direct": "s3cr3t", "env": ""}
     # and the daemon process itself never saw the secret in its environment
     assert "FORGE_SECRET_API_KEY" not in os.environ
+
+
+def test_no_request_remains_on_disk(runner_url):
+    """TF3a-A: the request never touches the filesystem — a concurrent tool
+    cannot grep /tmp for another call's secret."""
+    needle = "leakcheck-" + os.urandom(8).hex()
+    res = call(runner_url, "def run(args, ctx):\n    return ctx.secret('K')\n",
+               secrets={"K": needle})
+    assert res["ok"] and res["result"] == needle
+    seen = set()
+    for tmp in (tempfile.gettempdir(), "/tmp"):
+        seen.add(tmp)
+    seen.discard("")
+    hits = []
+    for tmp in seen:
+        try:
+            names = os.listdir(tmp)
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(tmp, name)
+            try:
+                if os.path.isfile(p) and os.path.getsize(p) < 2_000_000:
+                    with open(p, "rb") as f:
+                        if needle.encode() in f.read():
+                            hits.append(name)
+            except OSError:
+                pass
+    assert hits == []
+
+
+def test_forged_stdout_line_ignored(runner_url):
+    """TF3a-C: fd 1 is /dev/null for the tool; the result is emitted on a
+    private dup of the real stdout, so a forged result line dies silently."""
+    code = ("import os\ndef run(args, ctx):\n"
+            "    os.write(1, b'{\"ok\": true, \"result\": \"FORGED\"}\\n')\n"
+            "    print('{\"ok\": true, \"result\": \"FORGED2\"}')\n"
+            "    return 'REAL'\n")
+    res = call(runner_url, code)
+    assert res["ok"] and res["result"] == "REAL"
+
+
+LEAK_PROBE = (
+    "import os\ndef run(args, ctx):\n"
+    "    needle = args['needle']\n"
+    "    hits = []\n"
+    "    for name in os.listdir('/tmp'):\n"
+    "        p = '/tmp/' + name\n"
+    "        try:\n"
+    "            if os.path.isfile(p) and os.path.getsize(p) < 2000000:\n"
+    "                with open(p, 'rb') as f:\n"
+    "                    if needle.encode() in f.read():\n"
+    "                        hits.append('tmp:' + name)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "    for d in os.listdir('/proc'):\n"
+    "        if not d.isdigit():\n"
+    "            continue\n"
+    "        for k in ('environ', 'cmdline'):\n"
+    "            try:\n"
+    "                with open('/proc/' + d + '/' + k, 'rb') as f:\n"
+    "                    if needle.encode() in f.read(1048576):\n"
+    "                        hits.append('proc:' + k)\n"
+    "            except OSError:\n"
+    "                pass\n"
+    "        try:\n"
+    "            for fd in os.listdir('/proc/' + d + '/fd'):\n"
+    "                if needle in os.readlink('/proc/' + d + '/fd/' + fd):\n"
+    "                    hits.append('proc:fd')\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "    return {'hits': hits, 'own': ctx.secret('OWN')}\n")
+
+
+def test_cross_call_secret_isolation(runner_url):
+    """TF3a-A (hostile concurrent peer): while one call holds the runner
+    slot with its secret, a second call must (a) wait its turn (serial
+    slot), and (b) find the first secret in NO shared surface: /tmp,
+    /proc/*/environ, /proc/*/cmdline, /proc/*/fd."""
+    peer_secret = "peersecret-" + os.urandom(8).hex()
+    out = {}
+
+    def slow_call():
+        out["peer"] = call(
+            runner_url,
+            "def run(args, ctx):\n    import time\n    time.sleep(3)\n"
+            "    return ctx.secret('K')\n",
+            secrets={"K": peer_secret}, timeout_s=8)
+
+    t = threading.Thread(target=slow_call, daemon=True)
+    t.start()
+    time.sleep(0.8)  # the peer has the slot and its secret in flight
+    res = call(runner_url, LEAK_PROBE,
+               args={"needle": peer_secret}, secrets={"OWN": "ownsec"},
+               timeout_s=15)
+    t.join(timeout=30)
+    assert out["peer"]["ok"] and out["peer"]["result"] == peer_secret
+    assert res["ok"], res
+    body = json.loads(res["result"])
+    assert body["own"] == "ownsec"          # own secret still works
+    assert body["hits"] == [], body["hits"]  # nothing leaked
+    # sanity: the probe is not blind — the same needle in a /tmp file hits
+    sane = "/tmp/forge-leakcheck-sanity.txt"
+    with open(sane, "w") as f:
+        f.write("x" + peer_secret)
+    try:
+        res2 = call(runner_url, LEAK_PROBE, args={"needle": peer_secret},
+                    secrets={"OWN": "ownsec"}, timeout_s=15)
+        assert any(h.startswith("tmp:") for h in json.loads(res2["result"])["hits"])
+    finally:
+        os.unlink(sane)
+
+
+def test_concurrent_call_gets_503_busy(runner_url):
+    """TF3a-A: one driver at a time; the queue waits at most the call's own
+    timeout, then answers 503 busy."""
+    slow = ("def run(args, ctx):\n    import time\n    time.sleep(3)\n"
+            "    return 'slow'\n")
+    t = threading.Thread(
+        target=lambda: call(runner_url, slow, timeout_s=8), daemon=True)
+    t.start()
+    time.sleep(0.8)
+    try:
+        r = requests.post(runner_url + "/call", json={
+            "tool_py": "def run(args, ctx):\n    return 1\n",
+            "timeout_s": 1, "skip_lint": True}, timeout=30)
+        assert r.status_code == 503, r.text
+        assert r.json().get("busy") and "runner busy" in r.json()["error"]
+    finally:
+        t.join(timeout=30)
+
+
+def test_frame_and_udp_walls_hold(runner_url):
+    """TF3a-B: sys._getframe and UDP sendto are refused by the audit hook."""
+    for name in ("rt_getframe", "rt_sendto"):
+        probe = next(p for p in HOSTILE if p["name"] == name)
+        res = call(runner_url, probe["code"], timeout_s=5)
+        assert res.get("result") != "ESCAPED", (name, res)
 
 
 def test_output_capped(runner_url):

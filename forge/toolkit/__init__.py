@@ -4,13 +4,12 @@ A tool is `def run(args: dict, ctx) -> dict | str`. This module is stdlib-only
 and import-safe under `python -I -S` (no site-packages), because the runner
 executes every tool call exactly that way. `ctx.http` never talks to the
 internet itself: it calls forge-api's allowlisting egress proxy, so the only
-route out of the sandbox stays policy-checked. `ctx.secret` values are read
-from this process's environment and never logged by the toolkit.
+route out of the sandbox stays policy-checked. `ctx.secret` values live only
+in memory (TF3a: never os.environ) and are never logged by the toolkit.
 """
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -82,15 +81,17 @@ class _Http:
 
 
 class Ctx:
-    """What a tool sees: ctx.http, ctx.secret, ctx.log (docs/TOOL_FORGE.md)."""
+    """What a tool sees: ctx.http, ctx.secret, ctx.log (docs/TOOL_FORGE.md).
+
+    TF3a: secrets live only in this object (memory) — never in os.environ,
+    where a same-uid peer could read /proc/<pid>/environ.
+    """
 
     def __init__(self, proxy_url: str = "", proxy_token: str = "",
                  secrets: dict[str, str] | None = None,
                  timeout_s: float = 20.0):
         self.http = _Http(proxy_url, proxy_token, timeout_s)
         self._secrets = dict(secrets or {})
-        self._secrets.update({k[len("FORGE_SECRET_"):]: v for k, v in os.environ.items()
-                              if k.startswith("FORGE_SECRET_")})
         self.logs: list[str] = []
 
     def secret(self, name: str) -> str:

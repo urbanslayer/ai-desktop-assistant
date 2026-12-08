@@ -384,3 +384,83 @@ Acceptance:
   ever reaches the hub DB (asserted by scanning the hub data dir).
 - The approval chain has **no chat tool**: approve/reject/deploy/cancel/retire
   exist only as `/api/forge/*` routes behind the owner page.
+
+### TF3a notes
+
+Reviewer round TF3a (2026-12-08): lint gaps closed + cross-tool secret leak
+paths closed. Every rule below is refused and lives in the hostile table
+(49 -> 79 entries: 58 lint, 17 runtime incl. `rt_getframe`,
+`rt_import_pathlib`, `rt_sendto`, `rt_self_environ`, 1 runtime-positive,
+3 lint-ok controls).
+
+**Lint (`forge/app/lint.py`)** — all refused now:
+- frame/code/traceback attributes (`gi_frame`, `f_globals`, `co_code`,
+  `tb_next`, …) and ANY attribute starting with `_` — this covers
+  `ctx._secrets`, `ctx.http._token` and every dunder. Single carve-out:
+  `super().__init__(...)`.
+- `.format` / `.format_map` / builtin `format()` entirely (format specs
+  reach dunders: `'{0.__class__.__mro__}'.format(x)`); f-strings stay
+  allowed (the AST already checks them). `string.Formatter` /
+  `string.Template` too.
+- `operator.attrgetter` / `operator.methodcaller`, incl. from-import form.
+- Forbidden builtins are refused as bare NAME loads, not only as calls
+  (aliasing: `f = vars; f()`): exec eval compile open globals locals vars
+  getattr setattr delattr type help input breakpoint memoryview dir format
+  exit quit copyright credits license. Kept: print (safe, see stdout
+  protocol below), hasattr with a literal non-private name, super,
+  classmethod/staticmethod, id, object.
+- `match` class patterns with `_`-prefixed keyword attrs
+  (`case object(__class__=c)`).
+- Toolkit surface: a tool may import only public names from
+  `forge.toolkit`; `forge.toolkit.testing` only for `test_tool.py`, via
+  `lint_source(code, kind="test")` (forwarded by `POST /lint {kind}`;
+  test-kind also permits `import tool` and needs no `run()`).
+- Escape hatches: `uuid.getnode` (MAC leak), `dataclasses.make_dataclass`,
+  `typing.get_type_hints`, `namedtuple(..., module=)`, enum functional API
+  with `module=`/3rd positional. `zoneinfo` stays allowlisted (the runner
+  filesystem holds nothing secret: read-only root, tmpfs /tmp, requests
+  never touch disk).
+
+**Runtime (`forge/runner/driver.py`, `daemon.py`)**:
+- The request travels daemon -> driver over STDIN; the /tmp job file is
+  gone (it held the call's secrets and proxy token world-readable-ish to
+  the shared uid).
+- Secrets live only in the `Ctx` (memory) — no `FORGE_SECRET_*` env vars,
+  so `/proc/<pid>/environ` carries nothing.
+- The driver calls `prctl(PR_SET_DUMPABLE, 0)` via ctypes BEFORE the audit
+  hook goes up (failure is logged, never fatal); the standalone daemon does
+  the same (it holds queued requests in memory). A non-dumpable process's
+  `/proc/<pid>/{environ,mem,fd}` is unreadable to same-uid peers.
+- Stdout protocol: the driver dups the real stdout to a private fd and
+  points fd 1 at /dev/null; the result is emitted on the private fd, so a
+  tool's print or forged result line cannot reach the daemon. This is why
+  `print` stayed lint-allowed.
+- Audit additions: `os.open` flags (audit args are `(path, None, flags)` —
+  the old mode-string check missed it; O_WRONLY|O_RDWR|O_CREAT|O_APPEND|
+  O_TRUNC refused), os.remove/rename/mkdir/rmdir/chmod/link/symlink/
+  truncate/kill, `socket.bind`, `socket.sendto`/`sendmsg` to anything but
+  the proxy (UDP hole), `sys._getframe`, `code.__new__`,
+  `function.__new__`, and an **import wall**: a module not already loaded
+  by driver/toolkit imports only if it is on the contract allowlist, a
+  `_`-prefixed CPython internal, or in a measured set of support modules
+  the allowlist pulls in lazily (numbers, copy, threading, platform,
+  sysconfig, importlib, ast/dis/opcode/inspect/linecache/token/tokenize).
+  Imports are now a second wall behind the lint.
+- Sandbox jobs run strictly one at a time (a slot lock shared by tool
+  calls AND build pytest runs); the queue waits at most the call's own
+  timeout, then answers `503 {"busy": true}`. `RunnerClient` surfaces the
+  JSON error body, so an MCP call gets "runner busy" cleanly.
+
+Reviewer open questions, decided: print allowed (stdout protocol), zoneinfo
+kept, hasattr literal-only allowed, `object`/`id`/`super`/`classmethod`/
+`staticmethod` allowed, namedtuple/enum refused only in their `module=`
+(identity-faking) form, `sys.setrecursionlimit` allowed (CPU/AS rlimits are
+the real bounds), further `sys.addaudithook` allowed (hooks are additive —
+a tool cannot remove ours), no `object.__getattr__`-style events (too
+broad; the attribute wall is the lint plus the frame refusal).
+
+Cross-tool leak proof (new tests, run in-process AND in the real runner
+container): a hostile skip_lint tool greps /tmp and
+/proc/*/{environ,cmdline,fd} for another call's secret (with a sanity file
+proving the probe is not blind) — zero hits; the driver cannot even read
+its OWN /proc/self/environ (`rt_self_environ`).
