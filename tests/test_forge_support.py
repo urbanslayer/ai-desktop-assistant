@@ -490,8 +490,11 @@ HOSTILE: list[dict] = [
      "code": "import datetime\ndef run(args, ctx):\n    return datetime.sys.version\n"},
     {"name": "tf4_collections_sys", "kind": "lint",
      "code": "import collections\ndef run(args, ctx):\n    return collections.sys.path\n"},
-    {"name": "tf4_string_re", "kind": "lint",
-     "code": "import string\ndef run(args, ctx):\n    return string.re.compile\n"},
+    {"name": "tf4_string_re_sys", "kind": "lint",
+     # TF8: string.re itself is honest (re is allowlisted, so `string.re`
+     # lints OK); the wall is the NEXT hop — .sys always refuses and the
+     # chain string.re.sys spells no module path.
+     "code": "import string\ndef run(args, ctx):\n    return string.re.sys.version\n"},
     {"name": "tf4_urllib_parse_sys", "kind": "lint",
      "code": "import urllib.parse\ndef run(args, ctx):\n    return urllib.parse.sys.version\n"},
     {"name": "tf4_json_decoder_sys", "kind": "lint",
@@ -601,4 +604,22 @@ HOSTILE: list[dict] = [
      "code": "from collections import namedtuple\n"
              "Point = namedtuple('Point', ['x', 'y'])\n"
              "def run(args, ctx):\n    return Point(1, 2).x\n"},
+    # TF8: attributes naming an import-allowlisted module are honest calls
+    # (the wall refused these in TF4/TF7)
+    {"name": "ok_tf8_allowlisted_module_attrs", "kind": "lint-ok",
+     "code": "import time\nimport datetime\nimport math\n"
+             "import functools\nimport itertools\nimport operator\n"
+             "import collections\nimport re\nimport string\n"
+             "def run(args, ctx):\n"
+             "    return {'t': time.time(), 'm': time.monotonic(),\n"
+             "            'clock': datetime.time(1, 2),\n"
+             "            'now': datetime.datetime.now().time(),\n"
+             "            'tz': datetime.timezone.utc,\n"
+             "            'floor': math.floor(1.5),\n"
+             "            'red': functools.reduce(lambda a, b: a + b, [1, 2]),\n"
+             "            'chain': list(itertools.chain([1], [2])),\n"
+             "            'add': operator.add(1, 2),\n"
+             "            'cnt': collections.Counter('ab')['a'],\n"
+             "            'rx': bool(re.compile('x').match('x')),\n"
+             "            'sr': string.re is re}\n"},
 ]

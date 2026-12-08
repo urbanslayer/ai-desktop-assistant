@@ -747,3 +747,59 @@ stay allowed regardless of the chain rules. No allowlist, builtin or hostile
 table entry changed: every hostile body is still refused and every lint-ok
 body accepted on both interpreters. `tests/test_forge_*`: 317 passed on
 CPython 3.12.0 and on 3.14.10.
+
+**TF8 — reviewer round (2026-12-08): the wall refused honest code.**
+Reproduced finding: `time.time()`, `datetime.time(1, 2)` and
+`datetime.datetime.now().time()` all failed with "attribute .time is
+forbidden (module-attribute wall)" — the TF4/TF7 table denied every name that
+is module-valued ANYWHERE, including names that point AT modules on the
+import allowlist. The same false-positive class hit every such entry
+(`collections`, `enum`, `functools`, `itertools`, `math`, `operator`, `re`,
+`time`, and more), yet reaching an allowlisted module through an attribute
+exposes nothing the tool could not `import` directly, and the next hop is
+still walled.
+
+- **Rule (TF8).** A module-valued attribute NAME is denied only if it can
+  point at a module the contract could NOT import (`lint._target_importable`:
+  target root on the allowlist, submodules included, or exactly
+  `urllib.parse`). `_walk_module_attrs` now collects `{name: every target
+  __name__}` and filters through `lint.denyable_attr_names`; pruning is
+  conservative — ONE non-importable target sighting on any supported
+  interpreter denies the name everywhere. So `bltns` (→ builtins) and `abc`
+  (→ bare `abc` on `dataclasses`, even though `collections.abc` is
+  importable) stay denied; `re`, `time`, `enum`, `math`, `functools`,
+  `itertools`, `operator`, `collections`, `decoder`/`encoder`/`scanner`
+  (→ `json.*`), `parser` (→ `html.parser`), `entities` (→ `html.entities`),
+  `templatelib` (→ `string.templatelib`), `tool` (→ `json.tool`),
+  `stdlib_re` (→ `re`) are pruned. `_DENY_EXCEPTIONS` (json/parse/copy) and
+  the TF4 extras (`file_digest`, `ForwardRef`, `evaluate_forward_ref`) are
+  untouched; `_ALWAYS_DENY` is untouched. Static attr table: 39 → 22 names;
+  `DENY_ATTRS`: 48 → 32. `_STATIC_MODULE_PATHS` (35) unchanged, so the TF7
+  chain pass is identical.
+- **Escape stays closed.** The rule only prunes names whose TARGET is
+  importable, so one hop later the wall is still there: `string.re` is OK
+  but `string.re.sys` refuses; `typing.sys`, `re.enum.sys.modules`,
+  `json.decoder.sys`, `datetime.sys`, `decoder.JSONDecoder.sys` all still
+  refuse via `_ALWAYS_DENY` + the not-a-module-path chain rule; alias
+  dodges (`x = datetime; x.sys`, `d.sys`) unchanged.
+- **Generator.** `gen_deny_attrs.py` merges the already-pruned walk and also
+  prunes stale committed entries whose targets THIS interpreter proves
+  importable (names it never walks stay), so per-version regeneration
+  converges on the pruned union and is idempotent (`+0/-0/+0` verified on
+  3.12.0 and 3.14.10).
+- **Tests.** New `TestTF8AllowlistedModuleAttrs`: the 11 honest bodies
+  (`time.time()`, `time.monotonic()`, `datetime.time(1, 2)`,
+  `datetime.datetime.now().time()`, `datetime.timezone.utc`, `math.floor`,
+  `functools.reduce`, `itertools.chain`, `operator.add`,
+  `collections.Counter`, `re.compile`) pass, plus the `string.re` OK /
+  `string.re.sys` refused pair and the four gut-chain refusals. HOSTILE:
+  `ok_tf8_allowlisted_module_attrs` lint-ok probe added; `tf4_string_re`
+  (`string.re.compile`) became honest under the rule and was re-pointed at
+  the actual escape (`tf4_string_re_sys`: `string.re.sys.version`). Deny-set
+  pins updated (`time`/`re`/`enum`/`decoder`/`scanner` now ALLOWED, `abc`,
+  `urllib`, `bltns`, `testing` denied); drift pins are now
+  `annotationlib` (3.14) and `contextlib`/`platform` (3.12) denied on both,
+  with `time`/`templatelib`/`stdlib_re` pinned uniformly ALLOWED — their
+  exposure still drifts between versions, the verdict no longer does.
+  `tests/test_forge_*`: 334 passed on CPython 3.12.0 and on 3.14.10; full
+  suite 4080 passed, 8 skipped.

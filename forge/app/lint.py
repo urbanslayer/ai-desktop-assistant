@@ -33,7 +33,10 @@ TF4 hardening (see docs/TOOL_FORGE.md "TF4 notes"):
   ctypes io types inspect gc codecs warnings) plus the escape-hatch helpers
   (file_digest, ForwardRef, …) plus the COMMITTED static table of every
   attribute name whose value is a module object on any allowlisted module,
-  its public submodules, or the toolkit (TF7, see below). The only exception:
+  its public submodules, or the toolkit (TF7, see below) — MINUS the names
+  that can only ever point at an import-allowlisted module (TF8 rule:
+  ``time.time()`` and ``string.re`` expose nothing a tool could not import
+  directly; see the TF8 block above). The only exception:
   the full dotted chain spells out an allowlisted module path (``urllib.parse``,
   ``collections.abc``, ``json.decoder`` as an intermediate), which the
   contract imports allow anyway. Two module-valued names stay allowed as
@@ -61,6 +64,24 @@ TF7 hardening (see docs/TOOL_FORGE.md "TF7 notes"):
   import statement never passes: ``x = collections; x.abc`` stays refused —
   after the assignment ``x`` can be rebound to anything, so the chain proves
   nothing about the object (same reasoning keeps ``d.sys`` refused).
+
+TF8 hardening (see docs/TOOL_FORGE.md "TF7 notes", TF8 block):
+- the wall refused honest code: ``time.time()``, ``datetime.time(1, 2)`` and
+  ``datetime.datetime.now().time()`` all hit the module-attribute wall because
+  the TF4/TF7 table denied every module-valued NAME, including names that
+  themselves point AT an allowlisted module (time, re, enum, math, ...).
+- principled rule now: a module-valued attribute name is denied only when it
+  can point at a module the contract could NOT import directly
+  (_target_importable: root on the allowlist, or urllib.parse). Reaching an
+  importable module through an attribute exposes nothing the tool couldn't
+  have imported anyway, and the NEXT hop is still walled: ``string.re`` is
+  now OK but ``string.re.sys`` stays refused, and every sys/os/builtins/
+  modules chain (``typing.sys``, ``re.enum.sys.modules``, ``json.decoder.sys``,
+  ``datetime.sys``) keeps refusing via _ALWAYS_DENY.
+- the static table therefore stores the PRUNED union: gen_deny_attrs.py drops
+  walked names whose every observed target module is importable (and prunes
+  stale committed entries the same way), so regeneration stays consistent
+  with the rule on every supported interpreter.
 """
 from __future__ import annotations
 
@@ -161,8 +182,9 @@ _ALWAYS_DENY = frozenset({
 })
 # Module-valued names we deliberately do NOT deny: they double as ordinary,
 # commonly needed member names, and walking INTO them cannot escape (the
-# attributes that leak out of json/urllib.parse/copy — sys, re, types … —
-# stay denied, so an exception is a convenience, never a hole).
+# attributes that leak out of json/urllib.parse/copy — sys, types, codecs … —
+# stay denied, and by the TF8 rule any that point at an importable module are
+# harmless anyway, so an exception is a convenience, never a hole).
 # ``json``: the toolkit's response facade exposes ``.json()`` and every HTTP
 # tool calls it; ``parse``: the tail of every honest ``urllib.parse`` /
 # ``html.parser`` chain the import rules allow; ``copy``: ``dict.copy()`` /
@@ -170,8 +192,38 @@ _ALWAYS_DENY = frozenset({
 _DENY_EXCEPTIONS = frozenset({"json", "parse", "copy"})
 
 
+def _target_importable(dotted: str) -> bool:
+    """TF8: True iff an allowed tool could IMPORT module ``dotted`` directly.
+
+    This is what makes a module-valued attribute harmless: if the object the
+    attribute hands out is itself on the import allowlist (root on the list,
+    submodules included, or exactly urllib.parse), exposing it via attribute
+    adds nothing the tool could not ``import``, and the attributes that leak
+    OUT of it (sys, os, codecs …) stay denied one hop later.
+    """
+    if dotted == "urllib.parse":
+        return True
+    return dotted.split(".", 1)[0] in _TOP_LEVELS
+
+
+def denyable_attr_names(targets: dict) -> set:
+    """Names from a ``{name: {target module dotted names}}`` mapping that the
+    wall must deny: those that can point at a module the contract cannot
+    import. A name is pruned only if EVERY observed target is importable
+    (conservative: one non-importable sighting on any interpreter denies it
+    everywhere)."""
+    return {name for name, tg in targets.items()
+            if any(not _target_importable(t) for t in tg)}
+
+
 def _walk_module_attrs():
-    """(deny_names, walked_module_paths) on the RUNNING interpreter.
+    """(deny_names, walked_module_paths, targets) on the RUNNING interpreter.
+
+    targets maps each public module-valued attribute name to every module
+    ``__name__`` it was found bound to. deny_names is ALREADY pruned by the
+    TF8 rule (denyable_attr_names), so the result only contains names the
+    wall must refuse. The generator uses the raw mapping to prune stale
+    committed entries the same way (see gen_deny_attrs.py).
 
     Diagnostic/generator input only (TF7) — nothing calls this at import time.
     Two passes so results never depend on import order: first import the
@@ -201,15 +253,15 @@ def _walk_module_attrs():
             except Exception:
                 subs = []
             queue.extend(f"{name}.{s}" for s in subs)
-    deny: set[str] = set()
+    targets: dict[str, set[str]] = {}
     for name in seen:
         mod = importlib.import_module(name)
         for attr_name, value in list(vars(mod).items()):
             if attr_name.startswith("_"):
                 continue
             if isinstance(value, _types.ModuleType):
-                deny.add(attr_name)
-    return deny, frozenset(seen)
+                targets.setdefault(attr_name, set()).add(value.__name__)
+    return denyable_attr_names(targets), frozenset(seen), targets
 
 
 # BEGIN GENERATED (forge/app/gen_deny_attrs.py)
@@ -223,36 +275,19 @@ _STATIC_MODULE_ATTRS = (
     "binascii",
     "bltns",
     "codecs",
-    "collections",
     "contextlib",
     "copy",
     "copyreg",
-    "decoder",
-    "encoder",
-    "entities",
-    "enum",
-    "functools",
     "inspect",
     "ipaddress",
-    "itertools",
-    "json",
     "keyword",
-    "math",
     "numbers",
-    "operator",
     "os",
-    "parser",
     "platform",
     "random",
-    "re",
-    "scanner",
-    "stdlib_re",
     "struct",
     "sys",
-    "templatelib",
     "testing",
-    "time",
-    "tool",
     "types",
     "urllib",
     "warnings",

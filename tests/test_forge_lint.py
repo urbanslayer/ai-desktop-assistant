@@ -166,22 +166,30 @@ class TestTF4ModuleAttrWall:
         for name in ("sys", "os", "modules", "builtins", "importlib",
                      "subprocess", "socket", "ctypes", "io", "types",
                      "inspect", "gc", "codecs", "warnings",
-                     # module-valued attrs found by the generic walk
-                     "re", "enum", "decoder", "scanner",
+                     # module-valued attrs whose target the contract cannot
+                     # import (TF8 rule) — including aliases (bltns -> builtins)
+                     "abc", "urllib", "bltns", "testing",
                      # TF7: version-drift names — denied on EVERY interpreter
-                     # now (3.14 exposed abc/annotationlib/templatelib/time as
-                     # module attrs, 3.12 exposed contextlib/platform/stdlib_re)
-                     "abc", "annotationlib", "templatelib", "time",
-                     "contextlib", "platform", "stdlib_re",
+                     # now (3.14 exposed annotationlib; 3.12 exposed
+                     # contextlib/platform as module attrs)
+                     "annotationlib", "contextlib", "platform",
                      # escape-hatch helpers
                      "file_digest", "ForwardRef", "evaluate_forward_ref"):
             assert name in d, f"{name} must stay denied"
         # documented exceptions (see _DENY_EXCEPTIONS): .json() is the
         # toolkit response API, .parse the honest urllib.parse/html.parser
         # tail, .copy() a basic dict/list method
+        # TF8: names that only ever point AT an import-allowlisted module are
+        # allowed everywhere — reaching the module by attribute exposes
+        # nothing the tool could not import (the next hop stays walled).
         for name in ("get", "post", "json", "loads", "now", "parse", "copy",
                      "dumps", "feed", "rawdata", "partial", "starmap",
-                     "dataclass", "asdict", "mean"):
+                     "dataclass", "asdict", "mean",
+                     # TF8-pruned module-valued names
+                     "time", "re", "enum", "math", "functools", "itertools",
+                     "operator", "collections", "decoder", "scanner",
+                     "parser", "entities", "templatelib", "tool",
+                     "stdlib_re"):
             assert name not in d, f"{name} must stay allowed"
 
     def test_deny_set_is_static(self):
@@ -196,8 +204,7 @@ class TestTF4ModuleAttrWall:
         assert "collections.abc" in lint._STATIC_MODULE_PATHS
         assert "urllib.parse" in lint._STATIC_MODULE_PATHS
         assert "json.decoder" in lint._STATIC_MODULE_PATHS
-        again, paths = lint._walk_module_attrs()
-        assert lint._walk_module_attrs() == (again, paths)  # walk is stable
+        assert lint._walk_module_attrs() == lint._walk_module_attrs()  # stable
 
     def test_alias_cannot_dodge_the_wall(self):
         # the wall is name-based: what the base object actually is, is moot
@@ -231,15 +238,16 @@ class TestTF7StaticTables:
     """TF7: version-independent wall + import-rooted exact module paths."""
 
     def test_current_interpreter_stays_inside_tables(self):
-        # a future Python that EXPOSES a new module-valued attribute (or a
-        # new walkable submodule) fails HERE loudly; fix = rerun
+        # a future Python that EXPOSES a new denyable module-valued attribute
+        # (one whose target the contract cannot import; TF8) or a new walkable
+        # submodule fails HERE loudly; fix = rerun
         # forge/app/gen_deny_attrs.py per interpreter and commit the merge.
         from forge.app import lint
-        attrs, paths = lint._walk_module_attrs()
+        attrs, paths, _ = lint._walk_module_attrs()
         new_attrs = (attrs - lint._DENY_EXCEPTIONS) - lint.DENY_ATTRS
         assert not new_attrs, (
-            f"interpreter exposes module-valued attrs missing from the "
-            f"committed table: {sorted(new_attrs)} — regenerate "
+            f"interpreter exposes denyable module-valued attrs missing from "
+            f"the committed table: {sorted(new_attrs)} — regenerate "
             f"forge/app/gen_deny_attrs.py tables")
         new_paths = paths - lint._STATIC_MODULE_PATHS_F
         assert not new_paths, (
@@ -269,10 +277,11 @@ class TestTF7StaticTables:
     def test_dotted_path_beyond_a_module_is_refused(self):
         # rebasing does not open a back door: json.decoder is a module path,
         # json.decoder.JSONDecoder is not one, so a denied leaf on it refuses
+        # (TF8: "re" itself is allowed now, "sys" still is not)
         with pytest.raises(LintError, match="module-attribute"):
             lint_source("from json import decoder\n"
                         "def run(args, ctx):\n"
-                        "    return decoder.JSONDecoder.re\n")
+                        "    return decoder.JSONDecoder.sys\n")
 
     def test_deny_derives_from_committed_tables_only(self):
         # byte-for-byte version independence: the final set is exactly
@@ -281,11 +290,68 @@ class TestTF7StaticTables:
         assert lint.DENY_ATTRS == (
             (lint._ALWAYS_DENY | frozenset(lint._STATIC_MODULE_ATTRS))
             - lint._DENY_EXCEPTIONS)
-        # documented drift: names only ONE interpreter exposes must still be
-        # in the static table (union), never left version-dependent
-        on_314_only = {"abc", "annotationlib", "templatelib", "time"}
-        on_312_only = {"contextlib", "platform", "stdlib_re"}
+        # documented drift: DENYABLE names only ONE interpreter exposes must
+        # still be in the static table (union), never left version-dependent
+        on_314_only = {"annotationlib"}
+        on_312_only = {"contextlib", "platform"}
         assert (on_314_only | on_312_only) <= set(lint._STATIC_MODULE_ATTRS)
+        # TF8: module-valued drift names whose target IS allowlisted are the
+        # mirror image — version-dependent EXPOSURE, uniform ALLOW (a name one
+        # interpreter exposes as module attr must not lint differently; it is
+        # pruned on every interpreter)
+        pruned_drift = {"time", "templatelib", "stdlib_re"}
+        assert not pruned_drift & lint.DENY_ATTRS
+
+
+class TestTF8AllowlistedModuleAttrs:
+    """TF8 (reviewer finding): the module-attribute wall must not refuse
+    honest code. A module-valued attr name is denied only when its target
+    module is NOT on the import allowlist; reaching an allowlisted module by
+    attribute exposes nothing the tool could not import directly — and the
+    next hop is still walled."""
+
+    @pytest.mark.parametrize("code", [
+        "import time\ndef run(args, ctx):\n    return time.time()\n",
+        "import time\ndef run(args, ctx):\n    return time.monotonic()\n",
+        "import datetime\ndef run(args, ctx):\n    return datetime.time(1, 2).hour\n",
+        "import datetime\ndef run(args, ctx):\n"
+        "    return datetime.datetime.now().time().minute\n",
+        "import datetime\ndef run(args, ctx):\n    return datetime.timezone.utc\n",
+        "import math\ndef run(args, ctx):\n    return math.floor(1.5)\n",
+        "import functools\ndef run(args, ctx):\n"
+        "    return functools.reduce(lambda a, b: a + b, [1, 2])\n",
+        "import itertools\ndef run(args, ctx):\n"
+        "    return list(itertools.chain([1], [2]))\n",
+        "import operator\ndef run(args, ctx):\n    return operator.add(1, 2)\n",
+        "import collections\ndef run(args, ctx):\n"
+        "    return collections.Counter('ab')['a']\n",
+        "import re\ndef run(args, ctx):\n    return re.compile('x').match('x')\n",
+    ], ids=["time_time", "time_monotonic", "datetime_time",
+            "datetime_now_time", "datetime_timezone", "math_floor",
+            "functools_reduce", "itertools_chain", "operator_add",
+            "collections_Counter", "re_compile"])
+    def test_honest_module_attrs_pass(self, code):
+        lint_source(code)
+
+    def test_string_re_ok_but_next_hop_walled(self):
+        # re is allowlisted: string.re exposes nothing string couldn't
+        # import — but .sys on it is still the wall
+        lint_source("import string\ndef run(args, ctx):\n"
+                    "    return string.re.compile\n")
+        with pytest.raises(LintError, match="module-attribute"):
+            lint_source("import string\ndef run(args, ctx):\n"
+                        "    return string.re.sys.version\n")
+
+    @pytest.mark.parametrize("code", [
+        "import typing\ndef run(args, ctx):\n    return typing.sys\n",
+        "import re\ndef run(args, ctx):\n    return re.enum.sys.modules\n",
+        "import json\ndef run(args, ctx):\n    return json.decoder.sys\n",
+        "import datetime\ndef run(args, ctx):\n    return datetime.sys\n",
+    ], ids=["typing_sys", "re_enum_sys_modules", "json_decoder_sys",
+            "datetime_sys"])
+    def test_gut_chains_stay_refused(self, code):
+        with pytest.raises(LintError, match="module-attribute"):
+            lint_source(code)
 
 
 class TestTF4ImportRules:
