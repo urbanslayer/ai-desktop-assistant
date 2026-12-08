@@ -1047,3 +1047,62 @@ implemented; nothing was deployed this round.
   server with host-key pin/swap checks; SMB faked at the smbclient layer —
   real cross-machine proof is the container check). Redaction is asserted on
   every protocol result.
+
+**TF9 addendum (builder 2, finish round).** No deploy. Bugs found and
+fixed since the first commit, each with a pinning test:
+
+- **Risk vocabularies** (the known bug): the fake-backend `_plan_for`
+  wrote manifest `risk: "write"` — the OPTION vocabulary. Manifest risk
+  is `read|act` (spec). Now: any `access:write` endpoint → manifest
+  `"act"`; the canned assess reply maps the same fact to option
+  `"write"`. Pinned by `test_write_option_plan_yields_manifest_risk_act`
+  (end-to-end approve→build, manifest validates) plus the existing
+  vocabulary test for the canned plans.
+- **Settings shape (spec v2 = plain UPPER_SNAKE names).** The API
+  handlers assumed `{name, description}` dicts (`s["name"]`), which
+  500'd/400'd the deploy gate and both settings routes once a manifest
+  declared any setting; all four sites now use plain names and flat
+  `{NAME: value}` bodies. The doc line `PUT /builds/{bid}/settings
+  {settings:{NAME:value}}` describes a wrapped body — the ACTUAL
+  contract (docs table aside, this is what main.py enforces) is a flat
+  object; flagged, not silently changed elsewhere.
+- **`option_binds` lowercased option hosts**, so a `$SETTING` ref host
+  (`$SSH_HOST`, UPPER_SNAKE) never matched its manifest and EVERY
+  settings-based endpoint died with "plan diverged from the approved
+  option". `SETTING_REF_RE` hosts compare case-sensitively now; plain
+  hostnames stay case-insensitive
+  (`test_option_binds_setting_ref_host_case_sensitive`).
+- **Same-name builds are upgrades.** The plan step refused any name an
+  existing tool held, which made the deploy version-bump path (and the
+  `version == 2` half of `test_version_bump_on_redeploy`, and ssh
+  re-pin after a host-key rotation) unreachable. Only names the caller
+  declares in `existing_tool_names` are refused now.
+- **Container check** (`forge/checks/tf9_container_check.py`) fixes
+  found by running it, not by reading it: raise caps first (default
+  `builds_per_day=3` killed the 4th scripted build — quota, not flow);
+  flat secret PUT bodies; the openssh image keeps host keys in
+  `/config/ssh_host_keys` (NOT `/config/ssh/…`) and does NOT
+  regenerate them on restart, so the swap step replaces the key with a
+  fresh `ssh-keygen` ed25519 pair and retries through sshd warm-up;
+  failed builds now report the stored build error; `down
+  -v --remove-orphans` and the leftover assert also checks networks;
+  a stray root-owned `forge/checks/tf9share` (dockerd re-created it
+  once) self-heals or stops with advice. `tf9share/` is a runtime
+  artifact — gitignored, not committed.
+- **Tests.** `tests/test_forge_tf9.py` now collects 65 (adds the
+  manifest-vs-option risk vocabulary pin — write-endpoint plan →
+  `risk:"act"` end to end — the settings routes + deploy gate on a
+  non-empty settings list, and `$SETTING` option-host binding; the
+  earlier "58 tests" note line is stale).
+- **Gate 2 transcript (all PASS, exit 0, zero leftovers):** stack up +
+  caps; greenmail seed; IMAP list+read via MCP returns
+  `SUBJ:tf9 hello mail|FROM:sender@example.com`; SMTP send →
+  `SENT:owner@mail.local`, non-allowed recipient refused by the
+  endpoint allowlist; SSH deploy blocked until `SSH_HOST` set, then
+  pinned-host-key run returns uptime, off-allowlist `id` refused,
+  swapped host key refused (`MISMATCH — refused (possible
+  man-in-the-middle)`), re-deploy re-pins and works; SMB list+read
+  returns the marker file; TF9BAD (metadata IP) and TF9SELF (forge's
+  own network) both `assess_failed` with illegal endpoints; runner has
+  no greenmail route, no internet route, reaches forge-api only;
+  containers/volumes/networks all empty after `down -v`.
