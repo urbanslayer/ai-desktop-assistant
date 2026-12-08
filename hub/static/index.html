@@ -2747,9 +2747,12 @@ function fErr(m) { $("ferr").textContent = m || ""; }
 
 function fhud(st) {
   const s = st.status || {};
-  $("fbadge").textContent = !st.configured ? "not configured"
+  let chip = !st.configured ? "not configured"
     : (!st.reachable ? "forge unreachable"
        : (s.backend_ready ? "forge ready" : "forge: backend not ready"));
+  const wait = (st.proposals_awaiting || 0) + (st.builds_awaiting || 0);
+  if (st.configured && wait) chip += " · " + wait + " awaiting owner";
+  $("fbadge").textContent = chip;
   $("fstrip").textContent = st.error || "";
   $("fkick").hidden = !!st.configured;
   $("fbody").hidden = !st.configured;
