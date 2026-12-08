@@ -9,7 +9,10 @@ then proves end to end:
 
   imap  propose -> assessed -> approve(option) -> scripted build ->
         secrets -> deploy -> MCP tools/call returns the seeded greenmail mail
+  smtp  same flow; send to the endpoint's allowed recipient succeeds,
+        send to a NON-allowed recipient is refused by the broker allowlist
   ssh   same flow; host key pinned at deploy; SWAPPED host key refused;
+        command off the endpoint's allowlist refused;
         re-build + re-deploy re-pins and works; settings gate proven
         (deploy 409 until owner sets SSH_HOST)
   smb   list + read of a share file through the broker
@@ -58,6 +61,7 @@ SSH_USER = "forge" + "ssh"
 SSH_PW = "tf9" + "ssh" + "Pass7"
 SMB_USER = "forge" + "smb"
 SMB_PW = "tf9" + "smb" + "Pass7"
+MAIL_ALLOWED = "owner" + "@mail.local"   # the TF9SMTP endpoint allowlist
 SHARE_DIR = HERE / "tf9share"
 SMB_MARKER = "tf9-smb-marker-42"
 MAIL_SUBJECT = "tf9 hello mail"
@@ -106,7 +110,10 @@ def compose(*args, check=True, env_extra=None):
 
 
 def req(path, method="GET", body=None, timeout=60):
-    return probe.req(BASE, path, KEY, method, body, timeout=timeout)
+    try:
+        return probe.req(BASE, path, KEY, method, body, timeout=timeout)
+    except Exception as exc:              # connection refused etc.
+        return 0, {"error": type(exc).__name__}, {}
 
 
 def wait_proposal(pid, states, timeout=240):
@@ -148,7 +155,7 @@ def approve_build_deploy(need, want_state="awaiting_owner"):
         return None, f"assessment not feasible: {a.get('verdict')}"
     st, _, _ = req(f"/proposals/{pid}/approve", "POST",
                    {"option": a["options"][0]["id"]})
-    if st != 202:
+    if st not in (200, 202):
         return None, f"approve HTTP {st}"
     p = wait_proposal(pid, ("approved", "planning"), timeout=30) or {}
     bid = p.get("build_id")
@@ -197,7 +204,7 @@ def main():
     (SHARE_DIR / "notes.txt").write_text(SMB_MARKER + "\n")
 
     print(f"== TF9 container check ({PROJECT} @ {BASE}) ==")
-    compose("down", "-v", check=False)
+    compose("down", "-v", "--remove-orphans", check=False)
     compose("up", "-d", "--build")
     try:
         for _ in range(120):
@@ -245,6 +252,37 @@ def main():
                 step("imap MCP tools/call returns greenmail mail", False,
                      str(exc))
 
+        # ---- SMTP tool ------------------------------------------------
+        r, why = approve_build_deploy("TF9SMTP send a note to the owner")
+        if not r:
+            step("smtp propose/build", False, why)
+        else:
+            pid, bid = r
+            step("smtp propose -> assessed -> approve -> build", True)
+            st, _, _ = req(f"/builds/{bid}/secrets", "PUT",
+                           {"secrets": {"SMTP_USER": MAIL_USER,
+                                        "SMTP_PASS": MAIL_PW}})
+            st, b, _ = req(f"/builds/{bid}/deploy", "POST", {})
+            step("smtp secrets + deploy (write endpoint)", st == 200,
+                 "" if st == 200 else str(b))
+            mcp = probe.Mcp(BASE, KEY)
+            mcp.init()
+            try:
+                res, text = mcp_call(mcp, "mail_send", {"to": MAIL_ALLOWED})
+                ok = "SENT:" in text and not res.get("isError")
+                step("smtp send to allowed recipient", ok, text[:80])
+            except Exception as exc:
+                step("smtp send to allowed recipient", False, str(exc)[:120])
+            try:
+                res, text = mcp_call(mcp, "mail_send",
+                                     {"to": "stranger@mail.local"})
+                ok = res.get("isError") and "allowlist" in text.lower()
+                step("smtp send to non-allowed recipient refused", ok,
+                     text[:120])
+            except Exception as exc:
+                step("smtp send to non-allowed recipient refused",
+                     "allowlist" in str(exc).lower(), str(exc)[:120])
+
         # ---- SSH tool -------------------------------------------------
         r, why = approve_build_deploy("TF9SSH run uptime on my server box")
         if not r:
@@ -277,6 +315,14 @@ def main():
                 step("ssh MCP tools/call runs uptime", ok, text[:80])
             except Exception as exc:
                 step("ssh MCP tools/call runs uptime", False, str(exc))
+            # command allowlist: 'id' is not a prefix of the endpoint's list
+            try:
+                res, text = mcp_call(mcp, "box_uptime", {"cmd": "id"})
+                ok = res.get("isError") and "allowlist" in text.lower()
+                step("ssh command off the allowlist refused", ok, text[:120])
+            except Exception as exc:
+                step("ssh command off the allowlist refused",
+                     "allowlist" in str(exc).lower(), str(exc)[:120])
             # swap the host key: drop the server keys, restart -> new key
             compose("exec", "-T", "openssh", "bash", "-c",
                     "rm -f /config/ssh/ssh_host_*", check=False)
@@ -382,7 +428,7 @@ def main():
         step("runner still reaches forge-api only", "200" in jail.stdout,
              jail.stdout.strip())
     finally:
-        compose("down", "-v", check=False)
+        compose("down", "-v", "--remove-orphans", check=False)
         import shutil
         shutil.rmtree(SHARE_DIR, ignore_errors=True)
         ps = subprocess.run(["docker", "ps", "-a", "--format",
@@ -391,8 +437,12 @@ def main():
         vl = subprocess.run(["docker", "volume", "ls", "--format",
                              "{{.Name}}"], capture_output=True, text=True)
         vleft = [v for v in vl.stdout.split() if v.startswith(PROJECT)]
-        step("no leftovers after down -v", not left and not vleft,
-             f"containers={left} volumes={vleft}")
+        nl = subprocess.run(["docker", "network", "ls", "--format",
+                             "{{.Name}}"], capture_output=True, text=True)
+        nleft = [n for n in nl.stdout.split() if n.startswith(PROJECT)]
+        step("no leftovers after down -v",
+             not left and not vleft and not nleft,
+             f"containers={left} volumes={vleft} networks={nleft}")
 
     print("ALL PASS" if not FAILS else f"FAILURES: {FAILS}")
     return 0 if not FAILS else 1

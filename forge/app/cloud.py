@@ -27,6 +27,10 @@ import time
 import urllib.error
 import urllib.request
 
+# scratch-only fake recipient for the TF9SMTP fake plan (public-repo rule:
+# test address space only; the container check sends to this exact address)
+MAIL_ALLOWED_TO = "owner" + "@mail.local"
+
 CLAUDE_CLI = "claude"
 # pinned in forge/Dockerfile; kept here for the argv-pinning test message
 CLAUDE_VERSION = "2.1.337"
@@ -370,7 +374,8 @@ class ScriptedLocal:
 class FakeCloudFromEnv:
     """Deterministic cloud for the container check (fake backends switch):
     plans a fixed `echo_back` tool, always reviews pass unless the tool code
-    says REVIEW_FAIL. TF9: requests tagged TF9IMAP / TF9SSH / TF9SMB get the
+    says REVIEW_FAIL. TF9: requests tagged TF9IMAP / TF9SMTP / TF9SSH /
+    TF9SMB get the
     matching brokered-protocol plan (endpoints + settings + secrets), and a
     feasibility-assess call answers with the canned feasible assessment
     derived from the plan the request will get."""
@@ -405,6 +410,36 @@ class FakeCloudFromEnv:
     _PARAMS_EMPTY = {"type": "object", "properties": {}, "required": []}
 
     PLAN_TF9 = {
+        "TF9BAD": {
+            "name": "meta_probe",
+            "description": "Probe: endpoint at the metadata address.",
+            "keywords": ["probe", "metadata"],
+            "endpoints": [{
+                "id": "mail", "proto": "imap", "host": "169.254.169.254",
+                "port": 143, "access": "read", "tls": "insecure-lan",
+                "user_secret": "IMAP_USER", "pass_secret": "IMAP_PASS",
+                "note": "always-refused class"}],
+            "settings": [], "secrets": ["IMAP_USER", "IMAP_PASS"],
+            "test_tool_py": (
+                "import tool\n"
+                "def test_never():\n"
+                "    assert True\n"),
+        },
+        "TF9SELF": {
+            "name": "self_probe",
+            "description": "Probe: endpoint at forge-api's own address.",
+            "keywords": ["probe", "self"],
+            "endpoints": [{
+                "id": "mail", "proto": "imap", "host": "forge-api",
+                "port": 3143, "access": "read", "tls": "insecure-lan",
+                "user_secret": "IMAP_USER", "pass_secret": "IMAP_PASS",
+                "note": "forge-internal address"}],
+            "settings": [], "secrets": ["IMAP_USER", "IMAP_PASS"],
+            "test_tool_py": (
+                "import tool\n"
+                "def test_never():\n"
+                "    assert True\n"),
+        },
         "TF9IMAP": {
             "name": "mail_latest",
             "description": "Latest subject from the fake IMAP mailbox.",
@@ -424,6 +459,30 @@ class FakeCloudFromEnv:
                 "    out = tool.run({}, ctx)\n"
                 "    assert out == 'SUBJ:s|FROM:f@x'\n"),
         },
+        "TF9SMTP": {
+            "name": "mail_send",
+            "description": "Send a short note to the owner's allowed address.",
+            "keywords": ["mail", "send", "smtp"],
+            "parameters": {
+                "type": "object",
+                "properties": {"to": {"type": "string"},
+                               "body": {"type": "string"}},
+                "required": ["to"]},
+            "endpoints": [{
+                "id": "relay", "proto": "smtp", "host": "greenmail",
+                "port": 3025, "access": "write", "tls": "insecure-lan",
+                "user_secret": "SMTP_USER", "pass_secret": "SMTP_PASS",
+                "allowed_recipients": [MAIL_ALLOWED_TO],
+                "note": "greenmail on the scratch network"}],
+            "settings": [], "secrets": ["SMTP_USER", "SMTP_PASS"],
+            "test_tool_py": (
+                "from forge.toolkit.testing import FakeCtx\n"
+                "import tool\n"
+                "def test_send():\n"
+                "    ctx = FakeCtx(smtp={'relay': {'send': {'ok': True}}})\n"
+                "    out = tool.run({'to': 'owner@mail.local'}, ctx)\n"
+                "    assert out == 'SENT:owner@mail.local'\n"),
+        },
         "TF9SSH": {
             "name": "box_uptime",
             "description": "Run uptime on the ssh box and return stdout.",
@@ -437,7 +496,7 @@ class FakeCloudFromEnv:
                 "port": 2222, "access": "write", "commands": ["uptime"],
                 "user_secret": "SSH_USER", "pass_secret": "SSH_PASS",
                 "note": "openssh on the scratch network"}],
-            "settings": [{"name": "SSH_HOST", "description": "ssh host"}],
+            "settings": ["SSH_HOST"],
             "secrets": ["SSH_USER", "SSH_PASS"],
             "test_tool_py": (
                 "from forge.toolkit.testing import FakeCtx\n"
@@ -476,13 +535,15 @@ class FakeCloudFromEnv:
                     "description": spec["description"],
                     "keywords": spec["keywords"],
                     "parameters": spec.get("parameters", cls._PARAMS_EMPTY),
-                    "risk": "write" if any(
+                    # manifest vocabulary: read|act (option vocabulary is
+                    # read|write — do not mix the two)
+                    "risk": "act" if any(
                         e.get("access") == "write" for e in
                         spec["endpoints"]) else "read",
                     "endpoints": spec["endpoints"],
                     "settings": spec["settings"],
                     "secrets": spec["secrets"],
-                    "timeout_s": 30, "max_output_chars": 500,
+                    "timeout_s": 20, "max_output_chars": 500,
                 }
                 return {"feasible": True, "manifest": man,
                         "test_tool_py": spec["test_tool_py"],
@@ -507,7 +568,11 @@ class FakeCloudFromEnv:
                                                "settings", [])],
                               "secrets": plan["manifest"].get("secrets", []),
                               "owner_setup": "",
-                              "risk": plan["manifest"].get("risk", "read"),
+                              # ASSESS option vocabulary is read|write;
+                              # manifest risk is read|act — map explicitly.
+                              "risk": "write" if any(
+                                  e.get("access") == "write"
+                                  for e in eps) else "read",
                               "est_cost_usd": 0.2}],
                  "questions": []}, cost=0.0)
         if "verdict" in json.dumps(schema):
@@ -536,6 +601,13 @@ class FakeLocalFromEnv:
             "    res = ctx.ssh('box').run(command=str(args.get('cmd') or "
             "'uptime'))\n"
             "    return str(res.get('stdout', ''))\n"),
+        "mail_send": (
+            "def run(args, ctx):\n"
+            "    to = str(args.get('to') or '')\n"
+            "    ctx.smtp('relay').send(to=[to], subject='tf9 note',\n"
+            "                           text=str(args.get('body') or 'hi')"
+            ")\n"
+            "    return 'SENT:' + to\n"),
         "share_peek": (
             "def run(args, ctx):\n"
             "    lst = ctx.smb('files').list(share='public', path='')\n"

@@ -473,6 +473,87 @@ class TestAssessFlow:
 
 
 # ---------------------------------------------------------------------------
+# TF9 risk vocabularies: ASSESS option `risk` is read|write; tool MANIFEST
+# `risk` is read|act (spec). A plan bound to an option whose endpoints carry
+# write access must produce a manifest that PASSES validate_manifest with
+# risk "act" — and "write" in a manifest is a spec error.
+# ---------------------------------------------------------------------------
+
+
+def test_write_option_plan_yields_manifest_risk_act(tmp_path):
+    ssh = {"id": "box", "proto": "ssh", "host": "ai.home.arpa",
+           "port": 22, "access": "write"}
+    plan = json.loads(json.dumps(PLAN_OK))
+    plan["manifest"].update({"risk": "act", "endpoints": [ssh],
+                             "settings": [], "secrets": []})
+    script = [{"__assess__": assess_reply(
+        [assess_opt("a", eps=[ssh], risk="write")])}, plan, REVIEW_PASS]
+    with ForgeServer(tmp_path, cloud=ScriptedCloud(script),
+                     local=ScriptedLocal([CODE_OK])) as s:
+        pid = s.propose()
+        assert s.wait_proposal(pid) == "assessed"
+        p = s.get(f"/proposals/{pid}").json()
+        # the OPTION keeps the read|write vocabulary
+        assert p["assessment"]["options"][0]["risk"] == "write"
+        r = s.post(f"/proposals/{pid}/approve", {"option": "a"})
+        bid = r.json()["build_id"]
+        # the plan (manifest risk "act") passes spec validation + option
+        # binding; a manifest carrying risk "write" would fail the build
+        assert s.wait_state(bid) == "awaiting_owner"
+        m = s.get(f"/builds/{bid}/files").json()["manifest"]
+        assert m["risk"] == "act"
+
+
+def test_plan_risk_write_in_manifest_fails_build(tmp_path):
+    ssh = {"id": "box", "proto": "ssh", "host": "ai.home.arpa",
+           "port": 22, "access": "write"}
+    plan = json.loads(json.dumps(PLAN_OK))
+    plan["manifest"].update({"risk": "write", "endpoints": [ssh],
+                             "settings": [], "secrets": []})
+    script = [{"__assess__": assess_reply(
+        [assess_opt("a", eps=[ssh], risk="write")])}, plan, REVIEW_PASS]
+    with ForgeServer(tmp_path, cloud=ScriptedCloud(script),
+                     local=ScriptedLocal([CODE_OK])) as s:
+        pid = s.propose()
+        assert s.wait_proposal(pid) == "assessed"
+        r = s.post(f"/proposals/{pid}/approve", {"option": "a"})
+        bid = r.json()["build_id"]
+        assert s.wait_state(bid) == "failed"
+        assert "risk" in (s.get(f"/builds/{bid}").json()["error"] or "")
+
+
+def test_spec_manifest_risk_vocab_only_read_act():
+    man = json.loads(json.dumps(PLAN_OK["manifest"]))
+    man["risk"] = "write"
+    with pytest.raises(SpecError):
+        validate_manifest(man)
+    man["risk"] = "act"
+    assert validate_manifest(man)["risk"] == "act"
+
+
+def test_fake_backend_plans_use_correct_risk_vocab():
+    from forge.app.cloud import FakeCloudFromEnv
+    # write endpoint (ssh/smtp are always access:write) -> manifest "act"
+    for marker in ("TF9SSH", "TF9SMTP"):
+        plan = FakeCloudFromEnv._plan_for(f"{marker} do the thing")
+        m = validate_manifest(plan["manifest"])
+        assert m["risk"] == "act", marker
+    # read-only endpoints -> manifest "read"
+    for marker in ("TF9IMAP", "TF9SMB"):
+        plan = FakeCloudFromEnv._plan_for(f"{marker} do the thing")
+        m = validate_manifest(plan["manifest"])
+        assert m["risk"] == "read", marker
+    # the canned ASSESS reply answers with the OPTION vocabulary
+    f = FakeCloudFromEnv()
+    assess_schema = {"required": ["verdict", "summary", "options",
+                                  "questions"]}
+    for marker, want in (("TF9SSH", "write"), ("TF9IMAP", "read")):
+        opt = f.complete("s", f"{marker} x", assess_schema) \
+            .data["options"][0]
+        assert opt["risk"] == want, marker
+
+
+# ---------------------------------------------------------------------------
 # live brokers against in-process servers on 127.0.0.1
 # (the RIKO_FORGE_ALLOW_FAKE loopback switch; secret values stay in forge-api)
 # ---------------------------------------------------------------------------
