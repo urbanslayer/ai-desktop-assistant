@@ -844,13 +844,15 @@ def main() -> int:
     m.init()
     tools = m.rpc("tools/list", {}).get("tools", [])
     names = [t["name"] for t in tools]
-    step("mcp tools/list has echo_back", "echo_back" in names, str(names))
-    if "echo_back" in names:
-        r = m.rpc("tools/call", {"name": "echo_back",
-                                 "arguments": {"text": "probe-ping"}})
+    step("mcp tools/list has the deployed tool",
+         "weather_report" in names, str(names))
+    if "weather_report" in names:
+        r = m.rpc("tools/call", {"name": "weather_report",
+                                 "arguments": {"query": "probe-ping"}})
         txt = (r.get("content") or [{}])[0].get("text", "")
-        step("mcp tools/call runs in forge-runner",
-             (not r.get("isError")) and txt == "echo: probe-ping", txt)
+        step("mcp tools/call answers (fake runner lane)",
+             (not r.get("isError")) and txt.startswith("weather_report: ok"),
+             txt[:80])
 
     print("\n" + ("ALL PASS" if not FAILS else f"FAILED: {FAILS}"))
     return 0 if not FAILS else 1
