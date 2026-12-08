@@ -91,7 +91,19 @@ class Store:
                 if name not in have:
                     self.db.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
-        # (2) manifests: builds + tools
+        # (2) manifests: proposals (body) + builds + tools
+        for pid, raw in self.db.execute(
+                "SELECT id, body FROM proposals").fetchall():
+            try:
+                d = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(d, dict) and isinstance(d.get("manifest"), dict) \
+                    and "hosts" in d["manifest"] \
+                    and "endpoints" not in d["manifest"]:
+                d["manifest"] = migrate_manifest(d["manifest"])
+                self.db.execute("UPDATE proposals SET body=? WHERE id=?",
+                                (json.dumps(d), pid))
         for bid, raw in self.db.execute(
                 "SELECT id, data FROM builds").fetchall():
             d = json.loads(raw)

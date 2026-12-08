@@ -950,3 +950,100 @@ still walled.
   exposure still drifts between versions, the verdict no longer does.
   `tests/test_forge_*`: 334 passed on CPython 3.12.0 and on 3.14.10; full
   suite 4080 passed, 8 skipped.
+
+### TF9 notes
+
+**TF9 — standard-protocol egress (2026-12-08).** Owner decisions 6-8 are
+implemented; nothing was deployed this round.
+
+- **Manifest v2 (`spec.py`).** `hosts` is replaced by `endpoints` (max 5) +
+  `settings` (max 5, plain owner values, NOT secrets). Endpoint = `{id, proto:
+  https|imap|smtp|ssh|smb, host (name or IP or $SETTING), port, access:
+  read|write, tls?, user/user_setting/user_secret/pass_secret/key_secret,
+  allowed_recipients (smtp), commands (ssh allowlist prefixes), note}`; smtp/
+  ssh are forced `access:write`. `$SETTING` refs are validated against the
+  declared `settings` at plan time and substituted at call time by
+  `resolve_endpoints` (missing/non-numeric setting = hard error). v1
+  manifests (`hosts` list, no `endpoints`) load through a ONE-WAY migration:
+  every old host becomes an `https/read/443` endpoint (`h1..hN`, host:port
+  preserved); `validate_manifest` runs the migration inline and `Store`
+  rewrites stored proposal/build/tool manifests once at startup, so v1 shape
+  is never re-converted. A stored proposal whose build FAILED now reads as
+  `failed` (the live eve DB's p000001 + b000001 flips to `failed` on first
+  open — covered by `test_store_migration_approved_plus_failed_build`).
+  `hosts` survives only as a DERIVED read-only view of the https endpoints.
+- **Address rules (`addrrule.py`).** Always refused for every protocol,
+  re-checked after DNS: loopback (v4/v6; in tests only under
+  `RIKO_FORGE_ALLOW_FAKE=1`), link-local incl. the 169.254.169.254 metadata
+  address, the forge's own docker networks + api/runner URLs + docker gateway
+  (detected at startup or injected via `deny_ips` for tests), multicast,
+  broadcast, unspecified. `https`: public-only, IP literals refused (TF1 rule,
+  now via the shared checker). `imap/smtp/ssh/smb`: private/LAN space is
+  allowed ONLY for the exact host+port of an owner-approved endpoint bound on
+  the call token; a generic connect (no endpoint) into private space is
+  refused. Every table class is exercised in
+  `tests/test_forge_tf9.py::test_address_rule_table` (25 cases).
+- **Brokered clients.** The runner container keeps NO network and the lint
+  import allowlist did NOT grow. Tools call `ctx.imap/smtp/ssh/smb(endpoint_id)
+  .<op>(...)` (`forge/toolkit/__init__.py` `CLIENT_OPS` — single source of
+  truth, ops: imap `folders|search|fetch|set_seen|move`, smtp `send`, ssh
+  `run|sftp_list|sftp_read|sftp_write`, smb `list|read|write|delete`; ops
+  tagged read/write, write ops need `access:write` endpoints). Each op POSTs
+  `{op, endpoint, args}` to `/broker/<token>` on forge-api with the SAME
+  per-call token the egress proxy uses. `forge/app/brokers.py` (`BrokerHub`)
+  opens the connection: re-checks the endpoint against the token binding,
+  runs `AddressRules` after DNS and pins the socket to the checked IP (EHLO/
+  SNI/cert still use the endpoint hostname), enforces a 20-protocol-ops +
+  call-deadline budget, per-op byte caps (64 KiB result, 20 000-char smtp
+  text, 1 MiB write payload), the smtp recipient allowlist (max 1 recipient per
+  send), IMAP/SMTP STARTTLS-required unless the endpoint declares
+  `tls:"insecure-lan"`, SSH host-key pinning (mismatch = refused), and TF5
+  secret redaction on every result. Secret VALUES never enter the runner for
+  brokered protocols; `paramiko`/`smbprotocol` are lazy imports inside
+  forge-api only (pinned in `forge/requirements.txt`; no-network import wall
+  pinned by `test_brokers_module_imports_nothing_heavy`). SSH host keys are
+  pinned TOFU-style at owner-initiated deploy (`pin_ssh_host_key` →
+  kv `sshkey:{tool}:{ep_id}`); a swapped key is refused until re-deploy.
+  `FakeCtx` serves canned per-endpoint replies and records `broker_calls`.
+- **Feasibility assessment (pre-approval).** Proposal states are now
+  `proposed → assessing → assessed → approved → …` with terminal
+  `assess_failed | rejected | failed | cancelled | retired | handoff`.
+  `POST /proposals` auto-enqueues the assess step (own lane: a 90 s-capped
+  call on the assessor backend, cap `assessments_per_day`, default 10); the
+  reply is schema-checked (`ASSESS_SCHEMA`) and sanitised: verdict enum,
+  summary ≤300 chars, ≤3 options (each with kind `forge_tool|hub_builtin|
+  external_service|manual`, exact endpoints/settings/secrets/owner_setup/risk/
+  est_cost_usd), ≤3 questions; every option endpoint is validated against the
+  address rules + spec and ILLEGAL options are dropped (logged); if a reply
+  carried forge_tool options but all were illegal the assessment FAILS rather
+  than promising the impossible. The prompt embeds `capability_sheet()` —
+  GENERATED from `CLIENT_OPS`, spec limits and `REFUSED_CLASSES` so it cannot
+  drift; `test_capability_sheet_covers_every_toolkit_method` pins that every
+  toolkit method + every refused address class appears in it. `POST
+  /proposals/{pid}/approve` now REQUIRES `{option: <id>}` and state
+  `assessed` (409 otherwise; approving a non-`forge_tool` option = `handoff`);
+  the approved option is stored and the plan step must build exactly it
+  (`option_binds` — divergence fails the build). `POST /proposals/{pid}/assess`
+  (owner, only from `assess_failed`) re-queues. A failed build drags its
+  linked proposal to `failed`. Status exposes `assessments_today`.
+- **Settings on the owner surface.** `PUT /builds/{bid}/settings
+  {settings:{NAME:value}}` before first deploy, `PUT /tools/{name}` accepts
+  `settings`; tool list/status expose settings as plain values while secrets
+  stay `{set: true|false}`; deploy refuses while any declared setting or
+  secret is missing (`missing` / `missing_set` in the 409).
+- **Broker wire (for the hub side).** `POST /broker/{token}` body
+  `{"op":"imap.search","endpoint":"mail","args":{...}}` →
+  `{"ok":true,"data":{...}}` or `{"error":"..."}` (token errors:
+  `{"error":"invalid or expired broker token"}`). Ops mirror `CLIENT_OPS`
+  names exactly. IMAP search args: `folder,since(YYYY-MM-DD),from_contains,
+  subject_contains,limit`; fetch: `uid,folder`; ssh run: `command,timeout`;
+  smb/sftp list: `share|path`, read/write: `share|path|text`.
+- **Tests.** New `tests/test_forge_tf9.py`: 58 tests — the full address-rule
+  table, manifest v2 + migration (incl. store-level p000001 case), option
+  binding, capability-sheet coverage, the assess lane end-to-end on the
+  harness (valid / invalid / oversized / illegal-endpoint replies, daily cap,
+  re-assess, approve gating), and live brokers against real in-process
+  servers on 127.0.0.1 (stdlib-socket fake IMAP + SMTP, a paramiko SSH
+  server with host-key pin/swap checks; SMB faked at the smbclient layer —
+  real cross-machine proof is the container check). Redaction is asserted on
+  every protocol result.

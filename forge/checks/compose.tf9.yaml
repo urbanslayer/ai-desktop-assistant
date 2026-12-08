@@ -1,0 +1,44 @@
+# TF9 container check additions (docs/TOOL_FORGE.md "TF9 notes").
+# Scratch-only compose overlay: real IMAP/SMTP (greenmail), SSH
+# (linuxserver/openssh-server) and SMB (dperson/samba) targets on the
+# forge stack's default network, so forge-api's brokers reach them by name
+# and the private-LAN endpoint rule runs against REAL containers.
+# Credentials come from the environment (set by
+# forge/checks/tf9_container_check.py); nothing secret is committed here.
+services:
+  greenmail:
+    image: greenmail/standalone:2.1.9
+    environment:
+      GREENMAIL_USERS: "${TF9_MAIL_USER}:${TF9_MAIL_PW}"
+      GREENMAIL_AUTH_TYPE: DbUsers
+    ports:
+      # host-side seeding only (scratch range 18000-18999)
+      - "${TF9_SEED_SMTP_PORT:-18025}:3025"
+    networks: [default]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3143"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+
+  openssh:
+    image: lscr.io/linuxserver/openssh-server:latest
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      PASSWORD_ACCESS: "true"
+      USER_NAME: "${TF9_SSH_USER}"
+      USER_PASSWORD: "${TF9_SSH_PW}"
+      SUDO_ACCESS: "false"
+    networks: [default]
+
+  samba:
+    image: dperson/samba:latest
+    command:
+      - "-u"
+      - "${TF9_SMB_USER};${TF9_SMB_PW}"
+      - "-s"
+      - "public;/share;yes;no;no;${TF9_SMB_USER}"
+    volumes:
+      - ${TF9_SHARE_DIR:-./tf9share}:/share:ro
+    networks: [default]

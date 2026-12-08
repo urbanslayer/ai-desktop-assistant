@@ -34,6 +34,17 @@ class AddressDenied(Exception):
     pass
 
 
+# Real private space (LAN + CGNAT + ULA). RFC5737 documentation ranges are
+# deliberately NOT here: they stand in for public addresses in the tests.
+_PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+    "fc00::/7"))
+
+
+def _is_private_space(a) -> bool:
+    return any(a in n for n in _PRIVATE_NETS)
+
+
 def is_ip_literal(host: str) -> bool:
     h = host.strip().strip("[]")
     if _V4.match(h):
@@ -60,6 +71,8 @@ def always_refused(ip: str) -> str:
     if a.is_loopback:
         return "loopback"
     if a.is_link_local or (v4 and a in ipaddress.ip_network("169.254.0.0/16")):
+        if v4 and str(a) == "169.254.169.254":
+            return "link-local (metadata)"
         return "link-local"           # incl. 169.254.169.254 metadata
     if a.is_multicast:
         return "multicast"
@@ -170,7 +183,10 @@ class AddressRules:
                                     "forge-internal address (api/runner/"
                                     "docker gateway)")
             a = ipaddress.ip_address(ip)
-            private_like = a.is_private or a.is_reserved
+            # real private space only — the RFC5737 documentation ranges
+            # (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) are our test
+            # stand-ins for PUBLIC addresses and must not count as private.
+            private_like = _is_private_space(a) or a.is_reserved
             if private_like and proto == "https":
                 raise AddressDenied(f"{host} resolves to {ip}: https is "
                                     "public-only")

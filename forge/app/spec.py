@@ -205,7 +205,9 @@ def validate_endpoints(endpoints, settings, secrets):
                                         "declared setting")
                 elif not RECIPIENT_RE.fullmatch(r.lower()):
                     raise SpecError(f"endpoint {ep_id}: bad recipient {r!r}")
-            ep["allowed_recipients"] = [r.lower() for r in recips]
+            ep["allowed_recipients"] = [
+                r if SETTING_REF_RE.fullmatch(r) else r.lower()
+                for r in recips]
         out.append(ep)
     return out
 
@@ -253,7 +255,9 @@ def endpoints_hosts(endpoints) -> list[str]:
     for ep in endpoints or []:
         if ep.get("proto") != "https":
             continue
-        h = str(ep.get("host", "")).lower()
+        h = str(ep.get("host", ""))
+        if not SETTING_REF_RE.fullmatch(h):
+            h = h.lower()
         port = ep.get("port", 443)
         out.append(h if port == 443 else f"{h}:{port}")
     return out
@@ -439,9 +443,16 @@ def option_binds(option, manifest) -> list[str]:
         if str(oe.get("port")) != str(me["port"]):
             errs.append(f"endpoint {me['id']!r}: option port does not match "
                         "the manifest")
-    m_set = {str(s["name"]) for s in manifest.get("settings", [])}
-    o_set = {str(s.get("name")) for s in (option or {}).get("settings", [])
-             if isinstance(s, dict)}
+    def _names(seq):
+        out = set()
+        for s in seq or []:
+            if isinstance(s, str):
+                out.add(s)
+            elif isinstance(s, dict) and s.get("name"):
+                out.add(str(s["name"]))
+        return out
+    m_set = _names(manifest.get("settings"))
+    o_set = _names((option or {}).get("settings"))
     for missing in sorted(m_set - o_set):
         errs.append(f"option does not cover setting {missing!r}")
     return errs

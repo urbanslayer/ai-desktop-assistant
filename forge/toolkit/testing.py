@@ -86,14 +86,14 @@ class FakeCtx:
                         self.broker_calls.append((_p, _ep, op, dict(args)))
                         spec = _ops.get(op, _c.get(op))
                         if spec is None:
-                            raise AssertionError(
+                            raise ToolError(
                                 f"FakeCtx: unexpected {_p}.{op} on endpoint "
                                 f"{_ep!r} (canned: {sorted(_c)})")
                         if callable(spec):
                             return spec(args)
                         if isinstance(spec, list):
                             if not spec:
-                                raise AssertionError(
+                                raise ToolError(
                                     f"FakeCtx: ran out of canned {_p}.{op}")
                             spec = spec.pop(0)
                         return spec if isinstance(spec, dict) else {"data": spec}

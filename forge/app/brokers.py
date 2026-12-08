@@ -282,7 +282,8 @@ class BrokerHub:
                         flags = imaplib.ParseFlags(raw.encode())
                         line = rest
                     parts = line.split('"')
-                    name = parts[1] if len(parts) >= 2 else line.strip()
+                    quoted = [p for p in parts[1:] if p]
+                    name = quoted[-1] if quoted else line.strip()
                     out.append({"name": name, "flags": [f.lstrip("\\") for f in flags]})
             return {"folders": out[:200]}
         finally:
