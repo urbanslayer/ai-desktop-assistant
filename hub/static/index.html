@@ -463,7 +463,31 @@
         <input id="fcc_model" autocomplete="off">
         <label>claude_code token (write-only)</label>
         <input id="fcc_token" type="password" autocomplete="new-password" placeholder="not set">
-        <p class="hint" id="fcaps"></p>
+        <!-- TF6: caps + openai prices are EDITABLE (docs/TOOL_FORGE.md owner
+             decision 5). min/max mirror forge/app/config.py ranges; only
+             changed numeric values are PUT, under caps / openai. -->
+        <label>caps</label>
+        <div class="row">
+          <div><label>open proposals</label><input id="fcap_open_proposals" type="number" min="1" max="50" step="1"></div>
+          <div><label>builds / day</label><input id="fcap_builds_per_day" type="number" min="1" max="50" step="1"></div>
+          <div><label>per-build USD</label><input id="fcap_per_build_usd" type="number" min="0" max="10000" step="0.01"></div>
+          <div><label>month USD</label><input id="fcap_month_usd" type="number" min="0" max="100000" step="0.01"></div>
+        </div>
+        <div class="row">
+          <div><label>build timeout (min)</label><input id="fcap_build_timeout_min" type="number" min="0.01" max="240" step="1"></div>
+          <div><label>max tools</label><input id="fcap_max_tools" type="number" min="1" max="100" step="1"></div>
+          <div><label>monthly calls (cost unknown)</label><input id="fcap_max_calls_unknown_price" type="number" min="1" max="10000" step="1"></div>
+        </div>
+        <p class="hint">per-build and monthly USD caps are enforced only on paid API backends;
+          claude code is a subscription — its per-build cap is passed to the CLI as
+          <code>--max-budget-usd</code> and its cost is logged as notional only. With both
+          openai prices at 0 the cost is unknown and every call counts against
+          <b>monthly calls (cost unknown)</b>.</p>
+        <label>openai prices (USD per 1M tokens, 0 = cost unknown)</label>
+        <div class="row">
+          <div><label>price_in</label><input id="fprice_in" type="number" min="0" max="10000" step="0.01"></div>
+          <div><label>price_out</label><input id="fprice_out" type="number" min="0" max="10000" step="0.01"></div>
+        </div>
         <p>
           <button class="btn small" id="ftest">Test</button>
           <button class="btn primary" id="fsave" disabled>Save</button>
@@ -3047,6 +3071,12 @@ function renderFBuildSecrets(b) {
 
 const FCFG = [["fbackend", "backend"], ["fo_model", "openai.model"],
   ["fo_base", "openai.base_url"], ["fcc_model", "claude_code.model"]];
+// TF6: every key must exist in forge DEFAULT_CAPS (test_hub_forge_caps fails
+// if the forge adds a cap the page has no field for).
+const FCAPS = ["open_proposals", "builds_per_day", "per_build_usd",
+  "month_usd", "build_timeout_min", "max_tools", "max_calls_unknown_price"];
+const FPRICE = [["fprice_in", "openai.price_in"],
+  ["fprice_out", "openai.price_out"]];
 const fget = (o, path) => path.split(".").reduce(
   (x, k) => (x || {})[k], o);
 const fput = (o, path, v) => {
@@ -3066,8 +3096,8 @@ async function loadFConfig() {
     $(id).value = "";                       // write-only: never round-trip
     $(id).placeholder = k.set ? "*** stored" : "not set";
   }
-  $("fcaps").textContent = "caps: " + Object.entries(fsnap.caps || {})
-    .map(([k, v]) => k + " " + v).join(" · ");
+  for (const k of FCAPS) $("fcap_" + k).value = (fsnap.caps || {})[k] ?? "";
+  for (const [id, key] of FPRICE) $(id).value = fget(fsnap, key) ?? "";
 }
 
 $("fsave").onclick = async () => {
@@ -3083,6 +3113,22 @@ $("fsave").onclick = async () => {
     const raw = $(id).value.trim();
     if (raw) fput(body, path, raw);         // blank = keep stored secret
   }
+  const caps = {};                          // TF6: numbers, only changed
+  for (const k of FCAPS) {
+    const raw = $("fcap_" + k).value.trim();
+    if (raw === "") continue;
+    const num = Number(raw);
+    if (Number.isFinite(num) && num !== Number((fsnap.caps || {})[k]))
+      caps[k] = num;
+  }
+  if (Object.keys(caps).length) body.caps = caps;
+  for (const [id, key] of FPRICE) {
+    const raw = $(id).value.trim();
+    if (raw === "") continue;
+    const num = Number(raw);
+    if (Number.isFinite(num) && num !== Number(fget(fsnap, key) ?? 0))
+      fput(body, key, num);
+  }
   if (!Object.keys(body).length) { $("fok").textContent = "nothing changed."; return; }
   try {
     await api("/api/forge/config", { method: "PUT", json: body });
@@ -3095,8 +3141,13 @@ $("ftest").onclick = async () => {
   fErr("");
   try {
     const out = await api("/api/forge/config/test", { method: "POST", json: {} });
-    $("fok").textContent = out && out.ok ? "forge reachable."
-      : "test failed: " + JSON.stringify(out || {});
+    // TF6: the REAL backend verdict (ok + latency/error), not a flat label
+    if (out && out.ok)
+      $("fok").textContent = "backend ok ("
+        + (Number.isFinite(out.latency_ms) ? out.latency_ms : "?") + " ms)";
+    else
+      $("fok").textContent = "backend test failed: "
+        + (((out || {}).error) || "no reply");
   } catch (e) { $("fok").textContent = ""; fErr(e.message); }
 };
 $("freload").onclick = loadForge;
