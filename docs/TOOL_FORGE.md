@@ -457,8 +457,9 @@ real cross-system probe (`--integration`) extended with assess → approve(optio
 - [x] TF2 hub side (+ TF3b: owner secrets on the page, real cross-system probe 23/23)
 - [x] deployed 2026-12-08: forge on :8006, hub reconnected (`forge` MCP server ready); prewarm prompt 4120 → 4139 tok (+19 = the one stable line), tools array unchanged (11)
 - [x] owner setup: claude-code backend, model opus; first proposal p000001 (Proton mail watcher) failed at planning: HTTPS-only egress
-- [ ] TF9 forge: standard protocols (IMAP/SMTP/SSH/SMB) + feasibility check
-- [ ] TF10 hub: assessment options on the page, settings, write badges
+- [x] TF9 forge: standard protocols (IMAP/SMTP/SSH/SMB) + feasibility check (container check 29/29 vs greenmail/openssh/samba)
+- [x] TF10 hub: assessment options on the page, settings, write badges
+- [x] TF11 seam: fake_forge == real forge contract test; real probe 37/37; deployed 2026-12-08 (p000001 migrated to failed)
 
 ### TF1 notes
 
