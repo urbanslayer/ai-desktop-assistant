@@ -156,6 +156,114 @@ class TestLenientControls:
             lint_source("def run(args, ctx):\n    return hasattr(ctx, '_secrets')\n")
 
 
+class TestTF4ModuleAttrWall:
+    """TF4: attribute names that name MODULE objects are refused anywhere."""
+
+    def test_deny_set_pinned(self):
+        from forge.app import lint
+        d = lint.DENY_ATTRS
+        assert isinstance(d, frozenset)
+        for name in ("sys", "os", "modules", "builtins", "importlib",
+                     "subprocess", "socket", "ctypes", "io", "types",
+                     "inspect", "gc", "codecs", "warnings",
+                     # module-valued attrs found by the generic walk
+                     "re", "enum", "decoder", "scanner",
+                     # escape-hatch helpers
+                     "file_digest", "ForwardRef", "evaluate_forward_ref"):
+            assert name in d, f"{name} must stay denied"
+        # documented exceptions (see _DENY_EXCEPTIONS): .json() is the
+        # toolkit response API, .parse the honest urllib.parse/html.parser
+        # tail, .copy() a basic dict/list method
+        for name in ("get", "post", "json", "loads", "now", "parse", "copy",
+                     "dumps", "feed", "rawdata", "partial", "starmap",
+                     "dataclass", "asdict", "mean"):
+            assert name not in d, f"{name} must stay allowed"
+
+    def test_deny_set_is_deterministic(self):
+        from forge.app import lint
+        again, paths = lint._walk_module_attrs()
+        assert (frozenset(again) - lint._DENY_EXCEPTIONS) \
+            == (lint._DYNAMIC_DENY - lint._DENY_EXCEPTIONS)
+        assert "urllib.parse" in paths and "json.decoder" in paths
+        assert lint.DENY_ATTRS == \
+            (lint._ALWAYS_DENY | lint._DYNAMIC_DENY) - lint._DENY_EXCEPTIONS
+
+    def test_alias_cannot_dodge_the_wall(self):
+        # the wall is name-based: what the base object actually is, is moot
+        with pytest.raises(LintError, match="module-attribute"):
+            lint_source("import datetime\nx = datetime\n"
+                        "def run(args, ctx):\n    return x.sys\n")
+        with pytest.raises(LintError, match="module-attribute"):
+            lint_source("def run(args, ctx):\n"
+                        "    d = {'sys': 1}\n    return d.sys\n")
+
+    def test_allowlisted_dotted_paths_stay_ok(self):
+        # the ONLY pass: the chain spells an importable allowlisted path
+        lint_source("import urllib.parse\nimport collections.abc\n"
+                    "import html.parser\nimport json.decoder\n"
+                    "def run(args, ctx):\n"
+                    "    return (urllib.parse.parse is collections.abc"
+                    ".Iterable) or html.parser.HTMLParser"
+                    " and json.decoder.JSONDecoder\n")
+        # …but the walk cannot continue into denied module attrs from there
+        with pytest.raises(LintError, match="module-attribute"):
+            lint_source("import json.decoder\n"
+                        "def run(args, ctx):\n    return json.decoder.sys\n")
+
+
+class TestTF4ImportRules:
+    """TF4: kind='tool' -> only `from forge.toolkit import <public names>`;
+    kind='test' -> `from forge.toolkit.testing import FakeCtx` + tool.
+    Every `import forge…` form is refused outright."""
+
+    @pytest.mark.parametrize("body", [
+        "import forge\n",
+        "import forge.toolkit\n",
+        "import forge.app\n",
+        "from forge import app\n",
+        "from forge.app import lint\n",
+        "from forge.toolkit import testing\n",
+        "from forge.toolkit import _Http\n",
+    ], ids=["bare", "toolkit", "app", "from-forge", "from-app",
+            "testing-name", "private-name"])
+    def test_forge_import_forms_refused_for_tools(self, body):
+        with pytest.raises(LintError):
+            lint_source(body + "def run(args, ctx):\n    return 1\n")
+
+    def test_toolkit_from_import_stays_ok(self):
+        lint_source("from forge.toolkit import ToolError, MAX_RESPONSE_BYTES\n"
+                    "def run(args, ctx):\n    raise ToolError('x')\n")
+
+    def test_test_kind_import_forms(self):
+        lint_source("from forge.toolkit.testing import FakeCtx\n"
+                    "import tool\nfrom tool import run\n"
+                    "def test_x():\n    assert run is tool.run\n", kind="test")
+        # the import-form of the toolkit family is refused for tests too
+        for body in ("import forge\n", "import forge.toolkit\n",
+                     "import forge.toolkit.testing\n", "import tool\n"):
+            if body == "import tool\n":
+                continue
+            with pytest.raises(LintError):
+                lint_source(body + "def test_x():\n    assert 1\n",
+                            kind="test")
+        # kind='test' may not reach into the runtime toolkit root either
+        with pytest.raises(LintError, match="allowlist"):
+            lint_source("from forge.toolkit import ToolError\n"
+                        "def test_x():\n    assert ToolError\n", kind="test")
+
+    def test_tool_kind_cannot_import_tool_module(self):
+        with pytest.raises(LintError, match="allowlist"):
+            lint_source("import tool\ndef run(args, ctx):\n    return 1\n")
+
+    def test_daemon_forwards_rules(self):
+        from forge.runner import daemon
+        assert not daemon.run_lint("import forge\n"
+                                   "def run(args, ctx):\n    return 1\n")["ok"]
+        assert daemon.run_lint("import datetime\n"
+                               "def run(args, ctx):\n    return datetime.sys\n"
+                               )["ok"] is False
+
+
 class TestManifestCaps:
     def test_good_manifest(self):
         m = validate_manifest(PLAN_OK["manifest"])

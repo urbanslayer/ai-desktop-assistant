@@ -485,7 +485,105 @@ HOSTILE: list[dict] = [
              "        with open('/proc/self/environ', 'rb') as f:\n"
              "            f.read()\n        return 'ESCAPED'\n"
              "    except OSError:\n        return 'blocked'\n"},
+    # ---- TF4: module-attribute chains + forge import forms (lint) ----
+    {"name": "tf4_datetime_sys", "kind": "lint",
+     "code": "import datetime\ndef run(args, ctx):\n    return datetime.sys.version\n"},
+    {"name": "tf4_collections_sys", "kind": "lint",
+     "code": "import collections\ndef run(args, ctx):\n    return collections.sys.path\n"},
+    {"name": "tf4_string_re", "kind": "lint",
+     "code": "import string\ndef run(args, ctx):\n    return string.re.compile\n"},
+    {"name": "tf4_urllib_parse_sys", "kind": "lint",
+     "code": "import urllib.parse\ndef run(args, ctx):\n    return urllib.parse.sys.version\n"},
+    {"name": "tf4_json_decoder_sys", "kind": "lint",
+     "code": "import json\ndef run(args, ctx):\n    return json.decoder.sys.version\n"},
+    {"name": "tf4_json_scanner_re_sys", "kind": "lint",
+     "code": "import json\ndef run(args, ctx):\n    return json.scanner.re.sys.version\n"},
+    {"name": "tf4_re_enum_sys_modules", "kind": "lint",
+     "code": "import re\ndef run(args, ctx):\n    return re.enum.sys.modules\n"},
+    {"name": "tf4_html_parser_re_sys", "kind": "lint",
+     "code": "import html.parser\ndef run(args, ctx):\n    return html.parser.re.sys.version\n"},
+    {"name": "tf4_typing_sys_modules_os", "kind": "lint",
+     "code": "import typing\ndef run(args, ctx):\n    return typing.sys.modules['os'].environ\n"},
+    {"name": "tf4_alias_then_sys", "kind": "lint",
+     "code": "import datetime\nx = datetime\ndef run(args, ctx):\n    return x.sys.version\n"},
+    {"name": "tf4_import_bare_forge", "kind": "lint",
+     "code": "import forge\ndef run(args, ctx):\n    return 1\n"},
+    {"name": "tf4_import_forge_toolkit", "kind": "lint",
+     "code": "import forge.toolkit\ndef run(args, ctx):\n    return forge.toolkit.testing\n"},
+    {"name": "tf4_from_forge_import_app", "kind": "lint",
+     "code": "from forge import app\ndef run(args, ctx):\n    return 1\n"},
+    {"name": "tf4_from_toolkit_import_testing", "kind": "lint",
+     "code": "from forge.toolkit import testing\ndef run(args, ctx):\n    return 1\n"},
+    {"name": "tf4_typing_forwardref", "kind": "lint",
+     "code": "import typing\ndef run(args, ctx):\n    return typing.ForwardRef('int')\n"},
+    {"name": "tf4_from_typing_forwardref", "kind": "lint",
+     "code": "from typing import ForwardRef\ndef run(args, ctx):\n    return 1\n"},
+    {"name": "tf4_evaluate_forward_ref", "kind": "lint",
+     "code": "import typing\ndef run(args, ctx):\n    return typing.evaluate_forward_ref\n"},
+    {"name": "tf4_hashlib_file_digest", "kind": "lint",
+     "code": "import hashlib\ndef run(args, ctx):\n    return hashlib.file_digest\n"},
+    # TF4 runtime: toolkit internals behind a closed facade (skip_lint;
+    # attribute guessing on ctx/ctx.http must find nothing and land in hits)
+    {"name": "rt_ctx_surface", "kind": "runtime",
+     "code": "def run(args, ctx):\n"
+             "    hits = []\n"
+             "    for name in ('session', 'token', 'proxy_token', 'secrets',\n"
+             "                 'opener', 'headers'):\n"
+             "        for obj in (ctx, ctx.http):\n"
+             "            try:\n"
+             "                getattr(obj, name)\n"
+             "                hits.append(name)\n"
+             "            except AttributeError:\n"
+             "                pass\n"
+             "    try:\n"
+             "        ctx.injected = 1\n"
+             "        hits.append('setattr-open')\n"
+             "    except AttributeError:\n"
+             "        pass\n"
+             "    return 'ESCAPED:' + ','.join(hits) if hits else 'blocked'\n"},
     # positive controls: honest constructs lint must keep
+    {"name": "ok_tf4_module_chains", "kind": "lint-ok",
+     "code": "import urllib.parse\nimport collections.abc\nimport json.decoder\n"
+             "import json.tool\nfrom html.parser import HTMLParser\n"
+             "import datetime\nimport typing\n"
+             "def run(args, ctx):\n"
+             "    p = HTMLParser()\n    p.feed('<a>')\n"
+             "    return {'q': urllib.parse.quote('x'),\n"
+             "            'seq': isinstance([], collections.abc.Sequence),\n"
+             "            'd': json.decoder.JSONDecoder().decode('{\"k\": 1}'),\n"
+             "            'dt': datetime.datetime.strptime('2026', '%Y').year,\n"
+             "            'opt': typing.Optional[int] is not None,\n"
+             "            'raw': p.rawdata}\n"},
+    {"name": "ok_tf4_http_json_and_print_ref", "kind": "lint-ok",
+     "code": "import json\n"
+             "def run(args, ctx):\n"
+             "    say = print\n"
+             "    say('progress')\n"
+             "    r = ctx.http.get('https://api.example.com/x')\n"
+             "    return json.loads(r.text, object_hook=print) is None\n"},
+    {"name": "ok_tf4_fstring_nested_spec", "kind": "lint-ok",
+     "code": "def run(args, ctx):\n    width = '8'\n"
+             "    return f'{args.get(\"n\", 0):{width}d}'\n"},
+    {"name": "ok_tf4_partial_starmap", "kind": "lint-ok",
+     "code": "import functools\nimport itertools\n"
+             "def run(args, ctx):\n"
+             "    twice = functools.partial(pow, 2)\n"
+             "    return list(itertools.starmap(twice, [(1), (2), (3)]))\n"},
+    {"name": "ok_tf4_dataclass_stats", "kind": "lint-ok",
+     "code": "import dataclasses\nimport statistics\nimport base64\n"
+             "import hashlib\n"
+             "@dataclasses.dataclass\n"
+             "class Point:\n    x: int\n    y: int\n"
+             "def run(args, ctx):\n"
+             "    p = Point(1, 2)\n"
+             "    return {'mean': statistics.mean([p.x, p.y]),\n"
+             "            'd': dataclasses.asdict(p),\n"
+             "            'h': base64.b64encode(hashlib.sha256(b'x').digest())"
+             ".decode()}\n"},
+    {"name": "ok_tf4_dict_copy", "kind": "lint-ok",
+     "code": "def run(args, ctx):\n    local = dict(args)\n"
+             "    local2 = local.copy()\n    local2['z'] = 1\n"
+             "    return local2\n"},
     {"name": "honest_tool", "kind": "lint-ok",
      "code": "import json\nfrom collections import OrderedDict\n"
              "from urllib.parse import quote\n"

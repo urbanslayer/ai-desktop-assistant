@@ -55,7 +55,11 @@ fractions statistics string textwrap unicodedata html html.parser urllib.parse \
 base64 hashlib hmac uuid collections itertools functools operator dataclasses \
 typing enum forge.toolkit. FORBIDDEN: os sys subprocess socket ctypes importlib \
 pickle marshal threading multiprocessing exec eval compile open globals locals \
-vars getattr/setattr(non-literal) dunder attributes input breakpoint.
+vars getattr/setattr(non-literal) dunder attributes input breakpoint. Also \
+forbidden: module-attribute chains (datetime.sys, typing.sys.modules, \
+json.decoder.sys — a module attr reaches foreign modules) and `import forge` \
+(use `from forge.toolkit import <public names>` only; never forge.toolkit.\
+testing in tool.py).
 - manifest caps: description<=160 chars one imperative line, keywords<=8, \
 parameters JSON Schema <=6 properties and <=600 serialized chars, risk read|act, \
 hosts<=5 hostnames (no IPs, https/443), secrets<=3 UPPER_SNAKE, timeout_s<=20, \

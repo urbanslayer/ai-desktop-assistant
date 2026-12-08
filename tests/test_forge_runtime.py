@@ -280,6 +280,58 @@ def test_cpu_timeout_kills(runner_url, tmp_path):
     assert time.time() - t0 < 30  # killed by rlimit, not left running
 
 
+def test_real_ctx_exposes_only_documented_names():
+    """TF4 closed surface: ctx/ctx.http are __slots__ facades over closures —
+    public-sounding attribute guesses hit AttributeError, and there is no
+    attribute-set surface to inject into."""
+    from forge.toolkit import Ctx
+    ctx = Ctx(proxy_url="http://127.0.0.1:9", proxy_token="t",
+              secrets={"A": "b"}, timeout_s=1)
+    for name in ("session", "token", "proxy_token", "secrets", "opener",
+                 "headers"):
+        with pytest.raises(AttributeError):
+            getattr(ctx, name)
+        with pytest.raises(AttributeError):
+            getattr(ctx.http, name)
+    with pytest.raises(AttributeError):
+        setattr(ctx, "injected", 1)  # noqa: B010 — the closed surface IS the test
+    with pytest.raises(AttributeError):
+        setattr(ctx.http, "injected", 1)
+    # the documented API works
+    assert ctx.secret("A") == "b"
+    ctx.log("m")
+    assert ctx.logs == ["m"]
+
+
+def test_ctx_guessing_blocked_in_sandbox(runner_url):
+    probe = next(p for p in HOSTILE if p["name"] == "rt_ctx_surface")
+    res = call(runner_url, probe["code"], timeout_s=10)
+    assert res["ok"] and res["result"] == "blocked", res
+
+
+def test_first_call_on_tree_without_bytecode(tmp_path, monkeypatch):
+    """TF4 runtime fix: a fresh checkout has no forge/** __pycache__; the
+    FIRST /call must still succeed (the driver never attempts .pyc writes
+    under the audit hook — sys.dont_write_bytecode + image precompile)."""
+    import shutil
+
+    src = os.path.join(daemon.APP_ROOT, "forge")
+    dst = tmp_path / "app"
+    shutil.copytree(src, str(dst / "forge"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    assert not list(dst.rglob("__pycache__"))
+    monkeypatch.setattr(daemon, "APP_ROOT", str(dst))
+    res = daemon.run_call({
+        "tool_py": "from forge.toolkit import ToolError\ndef run(args, ctx):\n"
+                   "    return ctx.secret('K')\n",
+        "args": {}, "secrets": {"K": "v"}, "timeout_s": 10,
+        "skip_lint": True})
+    assert res.get("ok"), res
+    assert res.get("result") == "v"
+    # and nothing was written: the driver ran with dont_write_bytecode
+    assert not list(dst.rglob("__pycache__"))
+
+
 def test_bad_result_type_refused(runner_url):
     res = call(runner_url, "def run(args, ctx):\n    return [1, 2]\n")
     assert not res["ok"] and "dict or str" in res["error"]

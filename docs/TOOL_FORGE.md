@@ -529,3 +529,98 @@ driven through hub routes only. Findings from the first real run:
   tool.py itself (reply field `tool_py`) — stubs must answer that schema.
 - tool ctx secret API is `ctx.secret(NAME)` (raises when unset), not a
   dict — frozen tests built with `FakeCtx(secrets={…})` must use it too.
+
+### TF4 notes
+
+Reviewer round TF4 (2026-12-08): module-attribute-chain escapes, forge import
+forms, a closed ctx surface, and the first-call `.pyc` death. Hostile table
+104 entries (76 lint, 18 runtime, 1 runtime-positive, 9 lint-ok controls);
+`tests/test_forge_*`: 303 passed.
+
+**Lint (`forge/app/lint.py`)** — all refused now:
+- **Module-attribute wall.** At lint import time the contract's allowlisted
+  modules, their public submodules (via `pkgutil`, sorted) and the forge
+  toolkit are imported once; every public attribute whose value is a MODULE
+  object contributes its name to a deny set (`re`, `enum`, `decoder`,
+  `scanner`, `urllib`, `copy`, …), merged with a fixed list
+  (sys os modules builtins importlib subprocess socket ctypes io types
+  inspect gc codecs warnings + the escape helpers file_digest, ForwardRef,
+  evaluate_forward_ref; get_type_hints already banned). ANY Attribute node
+  whose attr is in `DENY_ATTRS` is refused regardless of the base object, so
+  `datetime.sys`, `collections.sys`, `string.re`, `urllib.parse.sys`,
+  `json.decoder.sys`, `json.scanner.re.sys`, `re.enum.sys.modules`,
+  `html.parser.re.sys`, `typing.sys.modules['os'].environ` and the aliasing
+  form (`x = datetime; x.sys`) all die. One carve-out: the chain spells an
+  allowlisted module path the walk imported (`urllib.parse`,
+  `collections.abc`, `html.parser`, `json.decoder` as intermediates) — the
+  walk cannot continue from there into denied names (`json.decoder.sys`
+  refused). Documented exceptions (module-valued but kept, see
+  `_DENY_EXCEPTIONS`): `json` (`resp.json()` is toolkit API), `parse`
+  (honest urllib.parse/html.parser tails), `copy` (`dict.copy()`); walking
+  INTO them re-hits the wall at sys/re/types, so they are convenience, not
+  holes. Final deny-set size on the 3.12 runner image: **45** names
+  (17 always + dynamic, minus the 3 exceptions); pinned by
+  `TestTF4ModuleAttrWall` (membership + determinism + exceptions).
+- **forge imports:** `import forge`, `import forge.toolkit`,
+  `import forge.toolkit.testing`, `from forge import app` — every
+  module-object-binding form is refused (the message names the allowed
+  form). kind="tool": only `from forge.toolkit import <public names>` (and
+  `testing` as a name is refused); kind="test": only
+  `from forge.toolkit.testing import …`, `import tool`,
+  `from tool import run` — no `from forge.toolkit import` at all.
+- Escape helpers refused as attributes AND from-import names:
+  `hashlib.file_digest` (takes a file object — an `open()` alias),
+  `typing.ForwardRef` / `evaluate_forward_ref` (lazy string eval).
+  Kept allowed by design (lint-ok table): print refs, nested f-string
+  format specs (`f'{a:{x}}'`), `json.loads(..., object_hook=print)`,
+  `functools.partial`, `itertools.starmap`, `dataclasses.dataclass` +
+  `asdict`, `statistics.mean`, `base64`+`hashlib` hashing,
+  `HTMLParser().rawdata`, `.json()` on toolkit responses.
+- The plan prompt (`PLAN_SYSTEM`) gained the same rules so the cloud stops
+  writing refused code.
+
+**Toolkit (`forge/toolkit/__init__.py`)** — closed surface: `Ctx` and the
+`ctx.http` facade are `__slots__` objects exposing ONLY the documented
+members (`http`, `logs`, `secret`, `log` / `get`, `post`); secrets, the proxy
+URL/token and the timeout live in closures. `ctx.secrets`, `ctx.http.token`,
+`ctx.http.session`, `ctx.opener`, `ctx.headers`, … raise AttributeError, and
+attribute injection (`ctx.x = 1`) is refused (`__slots__`). Proven in-process
+and in the real sandbox (`rt_ctx_surface` with skip_lint). `FakeCtx`
+(test-only) unchanged.
+
+**Runtime (`forge/runner/driver.py`, `Dockerfile.runner`)**:
+- TF3b finding fixed: the driver sets `sys.dont_write_bytecode = True` as the
+  first thing in `main()` (before the audit hook and the toolkit import), and
+  `Dockerfile.runner` precompiles `/app/forge` at build time, so the FIRST
+  `/call` on a tree without bytecode succeeds (new test copies the forge
+  tree with no `__pycache__`, points `APP_ROOT` at it, one call — green, and
+  the tree stays bytecode-free). Note: the death did not reproduce on this
+  dev host's 3.12/3.14 (the toolkit import happens before the hook, so the
+  pyc write predates it — likely an interpreter/version quirk in the TF3b
+  run); the fix removes the whole failure class and the test pins the
+  contract.
+- The lint's import-time walk now pulls ~100 stdlib modules into the driver
+  before the hook; since `import X` for an already-imported X fires NO audit
+  event, the driver snapshots `boot_modules` BEFORE importing
+  `forge.app.lint` and then drops everything the lint pulled from
+  `sys.modules` (except `forge.*`) — the import wall stays exactly
+  boot ∪ allowlist ∪ `_EXTRA_SUPPORT` (rt_import_pathlib still refuses
+  `import pathlib` at runtime). `_import_ok` no longer trusts a bare
+  `sys.modules` hit.
+- `_EXTRA_SUPPORT` gained `encodings`/`encodings.idna`/`stringprep`: the
+  first non-ASCII hostname lazily imports them INSIDE the toolkit after the
+  hook (measured; TF3a would have refused them too — latent honest-tool bug,
+  fixed here).
+
+**Container check (TF4 re-run)** — scratch project on host port 18006,
+fake-backend switches on: build (runner image now carries `__pycache__`
+from the new `compileall` step — verified inside the container), API
+`/health` OK, runner `NET-BLOCKED` on the internal net, scripted
+propose→approve→build(awaiting_owner)→deploy→MCP `tools/call` executed in
+forge-runner: **ALL PASS**, `down -v` clean. `--integration` probe (real
+hub+forge+daemon on scratch ports): **ALL PASS**. Pitfall: a fresh
+worktree has no `forge/.env` (compose `env_file` is `required: false`) —
+without `RIKO_FORGE_KEY` the API restart-loops and every authed route
+answers `unauthorized`; `cp forge/.env.example forge/.env` and fill one
+key, and make sure the check script READS that key from `forge/.env`
+instead of exporting a different one.
