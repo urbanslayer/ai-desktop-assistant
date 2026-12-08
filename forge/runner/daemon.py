@@ -5,11 +5,16 @@ rest — everything arrives per request):
 
   GET  /health  -> {ok, version}
   POST /lint    -> {code} -> {ok, error}
-  POST /tests   -> {tool_py, test_py, pytest_timeout?} -> {ok, output(<=4000)}
+  POST /tests   -> {tool_py, test_py, pytest_timeout?, secrets?} -> {ok, output(<=4000)}
                   lint first, then `pytest -q test_tool.py` with the proxy env
-                  stripped (no egress during tests).
+                  stripped (no egress during tests). TF5: any `secrets` values
+                  given are redacted from the output ([secret NAME], before
+                  the cap) and the result is marked `redacted: true` — builds
+                  normally carry none, the path stays generic.
   POST /call    -> {tool_py, args, secrets, proxy_url, proxy_token, timeout_s,
                     max_output_chars} -> driver result {ok, result, logs, error}
+                    (TF5: secret values are redacted from result/error/logs
+                    before truncation; `redacted: true` when replaced)
 
 ``allow_skip_lint`` (RIKO_FORGE_ALLOW_FAKE=1 / tests) honours "skip_lint":
 true so adversarial probes can reach the runtime wall with lint bypassed.
@@ -41,6 +46,7 @@ APP_ROOT = os.path.dirname(os.path.dirname(_HERE))  # repo/image root with forge
 sys.path.insert(0, APP_ROOT)
 
 from forge.app.lint import LintError, lint_source  # noqa: E402
+from forge.runner.driver import make_secret_redactor  # noqa: E402
 
 DEFAULT_PORT = 8100
 TEST_TIMEOUT = 120
@@ -60,11 +66,18 @@ def _busy():
             "error": "runner busy: another sandbox job is still running"}
 
 
-def run_pytest(tool_py: str, test_py: str, timeout: float = TEST_TIMEOUT) -> dict:
+def run_pytest(tool_py: str, test_py: str, timeout: float = TEST_TIMEOUT,
+               secrets: dict | None = None) -> dict:
+    """Build-time pytest run. TF5: builds carry no secrets, but the output
+    travels to the hub/LLM like any other runner text, so the SAME redactor
+    the driver uses scrubs any secret values the caller did pass. Redaction
+    runs on the FULL output, before the OUT_CAP tail slice — a cap that cut
+    a secret in half must not leave an unredacted prefix."""
     cap = max(5, min(float(timeout), TEST_TIMEOUT))
     if not _SLOT.acquire(timeout=cap):  # builds carry no secrets; still serialized
         return _busy()
     try:
+        redact = make_secret_redactor(secrets if isinstance(secrets, dict) else {})
         workdir = tempfile.mkdtemp(prefix="forge-test-")
         try:
             with open(os.path.join(workdir, "tool.py"), "w") as f:
@@ -80,9 +93,12 @@ def run_pytest(tool_py: str, test_py: str, timeout: float = TEST_TIMEOUT) -> dic
                  "test_tool.py"],
                 cwd=workdir, env=env, capture_output=True, text=True,
                 timeout=cap)
-            out = (proc.stdout + "\n" + proc.stderr)[-OUT_CAP:]
-            return {"ok": proc.returncode == 0, "output": out,
-                    "returncode": proc.returncode}
+            out, changed = redact(proc.stdout + "\n" + proc.stderr)
+            result = {"ok": proc.returncode == 0, "output": out[-OUT_CAP:],
+                      "returncode": proc.returncode}
+            if changed:
+                result["redacted"] = True
+            return result
         except subprocess.TimeoutExpired:
             return {"ok": False, "output": f"pytest timed out after {TEST_TIMEOUT}s"}
         except FileNotFoundError:
@@ -164,7 +180,8 @@ def make_handler(allow_skip_lint: bool = False):
                 tp = run_pytest(str(req.get("tool_py") or ""),
                                 str(req.get("test_py") or ""),
                                 float(req.get("pytest_timeout")
-                                    or TEST_TIMEOUT))
+                                    or TEST_TIMEOUT),
+                                secrets=req.get("secrets"))
                 return self._send(tp, 503 if tp.get("busy") else 200)
             if path == "/call":
                 if req.get("skip_lint") and not allow_skip_lint:

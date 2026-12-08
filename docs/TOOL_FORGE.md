@@ -624,3 +624,63 @@ without `RIKO_FORGE_KEY` the API restart-loops and every authed route
 answers `unauthorized`; `cp forge/.env.example forge/.env` and fill one
 key, and make sure the check script READS that key from `forge/.env`
 instead of exporting a different one.
+
+### TF5 notes
+
+Reviewer round TF5 (2026-12-08): secret VALUES cannot ride out in emitted
+text. TF3a made secrets unreadable from shared surfaces (stdin pipe, memory
+only, non-dumpable); a tool can still *push* one out — `return
+ctx.secret('K')` (result), `raise ValueError(ctx.secret('K'))` (error text)
+or `ctx.log(ctx.secret('K'))` (logs) — and all three travel to forge-api,
+then the hub/LLM and the build logs.
+
+**Driver (`forge/runner/driver.py`)** — every emitted payload is scrubbed
+before it leaves the sandbox:
+
+- Each secret VALUE (per its own NAME) and its encodings are replaced by the
+  literal marker `[secret NAME]` in the result text, the error text and
+  every log line. Variants covered (`_secret_variants`): the literal,
+  standard base64, urlsafe base64, `urllib.parse.quote(value, safe='')` and
+  `quote_plus(value)` — plus lowercase percent-hex spellings, since some
+  encoders emit `%2f` where CPython emits `%2F`. These are exactly the
+  encodings a tool can build from the lint-allowlisted modules.
+- Longest variant is replaced first, so an overlapping shorter variant
+  cannot survive inside an already-replaced longer one.
+- **Documented trade-off:** values shorter than `MIN_REDACT_LEN = 4` are
+  NOT redacted — a ≤3-char "secret" is statistically ordinary text and
+  scrubbing it would shred honest output (`abc` in every sentence). The
+  test pins both sides (3-char untouched, 4-char redacted).
+- **Redaction runs BEFORE truncation, always.** `max_output_chars` is now
+  applied inside `_emit` on the already-scrubbed text (test: secret
+  straddling the cap → the cut lands mid-*marker*, never mid-secret). Same
+  ordering for the error's 400-char `ERROR_CAP` (moved inline caps in
+  `main()` out of the emit path).
+- The payload carries `redacted: true` only when at least one replacement
+  actually happened (untouched payloads are byte-identical to TF4 minus the
+  new flag — nothing else gained a key).
+- `base64`/`urllib.parse` are imported at driver top (pre-hook, hence boot
+  modules); both were already lint-allowlisted, so the import wall did not
+  grow.
+- Residual, documented: `ctx.log` caps each line at 500 chars *inside the
+  toolkit* before the driver can see it, so a secret straddling THAT cap can
+  still leave a ≤500-char prefix. The driver cannot fix what it never
+  receives; the driver-side caps are all redact-then-cut.
+
+**Build pytest output (`forge/runner/daemon.py` `/tests`)** — builds carry
+no secrets today, but the path is kept generic: `run_pytest` accepts an
+optional `secrets` map (forwarded by the handler) and scrubs it from the
+FULL captured output before the `OUT_CAP` tail slice, using the same
+`make_secret_redactor` as the driver, marking the result `redacted: true`.
+The pipeline does not pass secrets to `/tests`, so real builds are
+unchanged.
+
+**Contract updates** (tests in `tests/test_forge_runtime.py`, through the
+real daemon + `python -I -S` driver subprocess): a call that returns/logs/
+raises its secret now comes back as `[secret NAME]` — `ctx.secret()` is a
+USE surface (send it where the tool needs it), not a READ surface; the tool
+may confirm presence, not exfiltrate value through its own output. Tests:
+error/log/result paths each redacted; b64 + urlsafe-b64 + quote + quote_plus
+variants; short secret documented-untouched; non-secret text byte-identical
+with no flag; truncation-after-redaction for both `max_output_chars` and the
+error cap; `/tests` output redacted when secrets are passed and untouched
+when not. `tests/test_forge_*`: 312 passed.

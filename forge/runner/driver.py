@@ -12,6 +12,17 @@ the tool module is exec'd and ``run(args, ctx)`` called. Secrets live only
 in this process's memory (ctx reads them from the Ctx object, never from
 os.environ). The result goes to the private stdout fd as one JSON line.
 
+TF5 (secret leak via output): a tool can still push a secret VALUE out —
+``raise ValueError(ctx.secret('K'))`` (error text), ``ctx.log(ctx.secret('K'))``
+(logs) or ``return ctx.secret('K')`` (result) — and that text travels to
+forge-api, the hub/LLM and the build logs. So every emitted payload has each
+secret value replaced by ``[secret NAME]`` in result, error and every log
+line, before ANY truncation (a cap that cuts a secret in half must not leave
+an unredacted prefix behind). Values shorter than ``MIN_REDACT_LEN`` are not
+redacted (see the constant), and the encodings a tool can build from the
+allowlisted modules (base64, urlsafe base64, url-quoting) are redacted too.
+``redacted: true`` marks any payload where something was replaced.
+
 Audit-hook refusals (before the operation runs): subprocess.Popen (covers
 os.popen), os.system/exec/spawn/fork/kill, file mutations (remove/rename/
 mkdir/rmdir/chmod/link/symlink/truncate), ctypes, socket.connect/sendto/
@@ -22,13 +33,24 @@ internals + measured support modules) — the import event makes imports a
 second wall behind the lint. Lint already refuses all of these statically;
 the runtime is the second wall.
 """
+import base64
 import json
 import os
 import resource
 import sys
 import types
+import urllib.parse
 
 OUT_FD = 1  # main() replaces this with the dup of the real stdout
+
+# TF5: a secret value shorter than this is statistically ordinary text
+# ("id", "key", "v1"…); replacing it would shred honest output, so short
+# secrets are deliberately NOT redacted (see MIN_REDACT_LEN in
+# tests/test_forge_runtime.py, test_short_secret_is_not_redacted_documented).
+MIN_REDACT_LEN = 4
+
+# cap for error text (TF5: applied AFTER redaction, inside _emit)
+ERROR_CAP = 400
 
 # Support modules that the contract-allowlisted modules import lazily, after
 # the hook is up (measured per-module on this interpreter): not lint-visible
@@ -59,7 +81,86 @@ def _read_request():
     return json.loads(b"".join(chunks))
 
 
-def _emit(payload):
+def _secret_variants(value):
+    """The literal value plus every encoding a tool can build from the
+    lint-allowlisted modules: standard/urlsafe base64 and url-quoting
+    (percent-hex also in lowercase — some encoders emit it)."""
+    vs = {value,
+          base64.b64encode(value.encode()).decode(),
+          base64.urlsafe_b64encode(value.encode()).decode()}
+    for quoted in (urllib.parse.quote(value, safe=""),
+                   urllib.parse.quote_plus(value)):
+        vs.add(quoted)
+        if "%" in quoted:
+            vs.add(quoted.lower())
+    return {v for v in vs if len(v) >= MIN_REDACT_LEN}
+
+
+def make_secret_redactor(secrets):
+    """TF5: return ``redact(text) -> (text, changed)`` replacing every
+    occurrence of each secret value (and its base64/url-quoted forms, see
+    _secret_variants) with ``[secret NAME]``. Values shorter than
+    MIN_REDACT_LEN are skipped (documented trade-off). Longest variants are
+    replaced first so an overlapping shorter variant can never survive
+    inside an already-replaced longer one. Shared with the daemon's /tests
+    (build pytest output) — generic, although builds carry no secrets."""
+    terms = []
+    for name, value in (secrets or {}).items():
+        name, value = str(name), str(value)
+        if len(value) < MIN_REDACT_LEN:
+            continue
+        marker = f"[secret {name}]"
+        terms.extend((v, marker) for v in _secret_variants(value))
+    terms.sort(key=lambda t: -len(t[0]))
+
+    def redact(text):
+        changed = False
+        for variant, marker in terms:
+            if variant in text:
+                text = text.replace(variant, marker)
+                changed = True
+        return text, changed
+
+    return redact
+
+
+# per-process, bound from the request in main(); identity until then
+def _no_redaction(text):
+    return text, False
+
+
+_redact = _no_redaction
+
+
+def _emit(payload, max_out=None):
+    """One JSON line out. TF5 order matters: redact secret values in
+    result/error/every log line FIRST, then apply caps (error ERROR_CAP,
+    result max_out) — a cap that cut a secret in half would otherwise leave
+    an unredacted prefix. ``redacted: true`` whenever anything was replaced."""
+    changed = False
+    for key in ("result", "error"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            value, ch = _redact(value)
+            changed = changed or ch
+            if key == "error":
+                value = value[:ERROR_CAP]
+            payload[key] = value
+    logs = payload.get("logs")
+    if isinstance(logs, list):
+        out_logs = []
+        for line in logs:
+            if isinstance(line, str):
+                line, ch = _redact(line)
+                changed = changed or ch
+            out_logs.append(line)
+        payload["logs"] = out_logs
+    if max_out is not None and isinstance(payload.get("result"), str):
+        text = payload["result"]
+        payload["truncated"] = len(text) > max_out
+        payload["result"] = text[:max_out]
+    if changed:
+        payload["redacted"] = True
     os.write(OUT_FD, (json.dumps(payload, ensure_ascii=False, default=str)
                       + "\n").encode())
 
@@ -79,7 +180,7 @@ def _set_non_dumpable():
 
 
 def main():
-    global OUT_FD
+    global OUT_FD, _redact
     # TF4: a fresh checkout has no forge/** bytecode; letting the interpreter
     # write .pyc files around/after the audit hook goes up died on the FIRST
     # /call ("file writing is forbidden" while importing forge.toolkit —
@@ -95,6 +196,9 @@ def main():
     # secrets live only in THIS process's memory (TF3a: never os.environ —
     # /proc/*/environ is another same-uid process's reading material)
     secrets = {str(k): str(v) for k, v in (req.get("secrets") or {}).items()}
+    # TF5: everything we emit (result/error/logs) is scrubbed of these
+    # values — a tool can otherwise print a secret via return/log/raise.
+    _redact = make_secret_redactor(secrets)
 
     # resolve the proxy endpoint BEFORE rlimits/hook so the audit hook knows
     # the one address this process may dial ("" = no egress permission)
@@ -219,10 +323,12 @@ def main():
     try:
         result = run(req.get("args") or {}, ctx)
     except ToolError as exc:
-        _emit({"ok": False, "error": str(exc)[:400], "logs": ctx.logs})
+        # TF5: full text to _emit — redaction happens BEFORE the ERROR_CAP
+        # cut, so a straddling secret cannot survive as a prefix.
+        _emit({"ok": False, "error": str(exc), "logs": ctx.logs})
         return
     except Exception as exc:
-        _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:400],
+        _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}",
                "logs": ctx.logs})
         return
     if not isinstance(result, (dict, str)):
@@ -230,9 +336,8 @@ def main():
                "must be dict or str", "logs": ctx.logs})
         return
     text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-    truncated = len(text) > max_out
-    _emit({"ok": True, "result": text[:max_out], "truncated": truncated,
-           "logs": ctx.logs})
+    # TF5: redaction-then-truncation lives in _emit(max_out=...)
+    _emit({"ok": True, "result": text, "logs": ctx.logs}, max_out=max_out)
 
 
 if __name__ == "__main__":

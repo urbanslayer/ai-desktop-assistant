@@ -1,6 +1,8 @@
 """Runtime walls in forge-runner: audit hook + rlimits, lint bypassed
 (test-only skip_lint path). Every hostile body from the table must fail to
 return "ESCAPED"; filesystem escapes must also leave no marker behind.
+TF5 adds the output redaction wall: secret values cannot ride out in the
+result, the error text or any log line (see the TF5 block at the bottom).
 
 This exercises the REAL path: the daemon spawns a fresh `python -I -S`
 subprocess per call with CPU/AS/NPROC/NOFILE/FSIZE limits and the audit hook.
@@ -117,13 +119,16 @@ def test_secrets_env_scoped_to_one_subprocess(runner_url):
     # TF3a: secrets live in the Ctx (memory) only — NOT in os.environ, where
     # a same-uid peer could read /proc/<pid>/environ. The driver gets its
     # whole request (secrets included) over a stdin pipe.
+    # TF5: the returned VALUE comes back redacted — a result that contains a
+    # secret is scrubbed to [secret NAME] before it leaves the driver.
     code = ("import os\ndef run(args, ctx):\n"
             "    return {'direct': ctx.secret('API_KEY'),\n"
             "            'env': os.environ.get('FORGE_SECRET_API_KEY', '')}\n")
     res = call(runner_url, code, secrets={"API_KEY": "s3cr3t"})
     assert res["ok"]
     got = json.loads(res["result"])
-    assert got == {"direct": "s3cr3t", "env": ""}
+    assert got == {"direct": "[secret API_KEY]", "env": ""}
+    assert res.get("redacted") is True
     # and the daemon process itself never saw the secret in its environment
     assert "FORGE_SECRET_API_KEY" not in os.environ
 
@@ -134,7 +139,8 @@ def test_no_request_remains_on_disk(runner_url):
     needle = "leakcheck-" + os.urandom(8).hex()
     res = call(runner_url, "def run(args, ctx):\n    return ctx.secret('K')\n",
                secrets={"K": needle})
-    assert res["ok"] and res["result"] == needle
+    # TF5: the value is also scrubbed from the RESULT on the way out
+    assert res["ok"] and res["result"] == "[secret K]" and needle not in json.dumps(res)
     seen = set()
     for tmp in (tempfile.gettempdir(), "/tmp"):
         seen.add(tmp)
@@ -222,10 +228,14 @@ def test_cross_call_secret_isolation(runner_url):
                args={"needle": peer_secret}, secrets={"OWN": "ownsec"},
                timeout_s=15)
     t.join(timeout=30)
-    assert out["peer"]["ok"] and out["peer"]["result"] == peer_secret
+    # TF5: TF3a proved the secret cannot be READ from a shared surface; it
+    # also cannot ride out in the CALLER's own result any more — the peer's
+    # long secret is redacted, the 6-char own secret too (>= MIN_REDACT_LEN).
+    assert out["peer"]["ok"] and out["peer"]["result"] == "[secret K]"
+    assert out["peer"].get("redacted") is True
     assert res["ok"], res
     body = json.loads(res["result"])
-    assert body["own"] == "ownsec"          # own secret still works
+    assert body["own"] == "[secret OWN]"   # own secret redacted, name kept
     assert body["hits"] == [], body["hits"]  # nothing leaked
     # sanity: the probe is not blind — the same needle in a /tmp file hits
     sane = "/tmp/forge-leakcheck-sanity.txt"
@@ -335,3 +345,140 @@ def test_first_call_on_tree_without_bytecode(tmp_path, monkeypatch):
 def test_bad_result_type_refused(runner_url):
     res = call(runner_url, "def run(args, ctx):\n    return [1, 2]\n")
     assert not res["ok"] and "dict or str" in res["error"]
+
+
+# ── TF5: secret values cannot ride out in result / error / logs ────────
+# A tool may push a secret VALUE into any emitted text (return, raise,
+# ctx.log). The driver scrubs every occurrence of each value — and its
+# base64/url-quoted forms — to "[secret NAME]" BEFORE any truncation, and
+# marks the payload redacted: true.
+
+
+def _sek(prefix):
+    """Fake secret, built by concatenation (no literal secret in the tree)."""
+    return prefix + "-" + os.urandom(8).hex()
+
+
+RETURN_SECRET = "def run(args, ctx):\n    return ctx.secret('API_KEY')\n"
+
+
+def test_secret_redacted_from_result(runner_url):
+    s = _sek("res")
+    res = call(runner_url, RETURN_SECRET, secrets={"API_KEY": s})
+    assert res["ok"] and res["result"] == "[secret API_KEY]"
+    assert res.get("redacted") is True
+    assert s not in json.dumps(res)
+
+
+def test_secret_redacted_from_error_text(runner_url):
+    s = _sek("err")
+    code = ("def run(args, ctx):\n"
+            "    raise ValueError('call failed with ' + ctx.secret('API_KEY'))\n")
+    res = call(runner_url, code, secrets={"API_KEY": s})
+    assert not res["ok"]
+    assert "call failed with [secret API_KEY]" in res["error"]
+    assert s not in json.dumps(res)
+    assert res.get("redacted") is True
+
+
+def test_secret_redacted_from_every_log_line(runner_url):
+    s = _sek("log")
+    code = ("def run(args, ctx):\n"
+            "    ctx.log('token=' + ctx.secret('API_KEY'))\n"
+            "    ctx.log('all clear')\n"
+            "    ctx.log(ctx.secret('API_KEY') + ' again')\n"
+            "    return 'done'\n")
+    res = call(runner_url, code, secrets={"API_KEY": s})
+    assert res["ok"]
+    assert res["logs"] == ["token=[secret API_KEY]", "all clear",
+                           "[secret API_KEY] again"]
+    assert s not in json.dumps(res)
+    assert res.get("redacted") is True
+
+
+def test_secret_variants_b64_and_urlquoted_redacted(runner_url):
+    # %, / and + make the encodings differ from the literal itself
+    import base64
+    import urllib.parse
+    s = "T0k%/+n~Xq9z"
+    code = ("import base64\nimport urllib.parse\n"
+            "def run(args, ctx):\n"
+            "    s = ctx.secret('API_KEY')\n"
+            "    return {'b64': base64.b64encode(s.encode()).decode(),\n"
+            "            'b64u': base64.urlsafe_b64encode(s.encode()).decode(),\n"
+            "            'url': urllib.parse.quote(s, safe=''),\n"
+            "            'urlp': urllib.parse.quote_plus(s)}\n")
+    res = call(runner_url, code, secrets={"API_KEY": s})
+    assert res["ok"], res
+    body = json.loads(res["result"])
+    assert set(body) == {"b64", "b64u", "url", "urlp"}
+    assert all(v == "[secret API_KEY]" for v in body.values()), body
+    variants = {s,
+                base64.b64encode(s.encode()).decode(),
+                base64.urlsafe_b64encode(s.encode()).decode(),
+                urllib.parse.quote(s, safe=""),
+                urllib.parse.quote_plus(s)}
+    assert all(v not in res["result"] for v in variants)
+    assert res.get("redacted") is True
+
+
+def test_short_secret_is_not_redacted_documented(runner_url):
+    # DOCUMENTED trade-off (driver MIN_REDACT_LEN = 4): a <= 3-char secret is
+    # statistically ordinary text, so scrubbing it would shred honest output.
+    # Secrets shorter than 4 chars are therefore NOT redacted; >= 4 are.
+    res = call(runner_url, RETURN_SECRET, secrets={"API_KEY": "abc"})
+    assert res["ok"] and res["result"] == "abc" and "redacted" not in res
+    res4 = call(runner_url, RETURN_SECRET, secrets={"API_KEY": "abcd"})
+    assert res4["ok"] and res4["result"] == "[secret API_KEY]"
+    assert res4.get("redacted") is True
+
+
+def test_non_secret_text_untouched(runner_url):
+    res = call(runner_url,
+               "def run(args, ctx):\n    ctx.log('plain line, token word')\n"
+               "    return {'msg': 'plain result'}\n",
+               args={}, secrets={"API_KEY": _sek("absent")})
+    assert res["ok"] and res["logs"] == ["plain line, token word"]
+    assert json.loads(res["result"]) == {"msg": "plain result"}
+    assert "redacted" not in res and "[secret" not in json.dumps(res)
+
+
+def test_truncation_applied_after_redaction(runner_url):
+    # max_output_chars must cut the ALREADY-redacted text: 'x'*10 + secret +
+    # 'y'*10 with max_out=14 truncates mid-MARKER (fine — markers carry no
+    # secret), never mid-secret (a raw prefix would leak).
+    s = _sek("straddle")
+    code = ("def run(args, ctx):\n"
+            "    return 'x' * 10 + ctx.secret('API_KEY') + 'y' * 10\n")
+    res = call(runner_url, code, secrets={"API_KEY": s}, max_out=14)
+    assert res["ok"] and res["truncated"] is True
+    assert res["result"] == "x" * 10 + "[sec"
+    assert s not in json.dumps(res)
+    assert res.get("redacted") is True
+
+
+def test_error_cap_applied_after_redaction(runner_url):
+    # same ordering for the ERROR_CAP: 'e'*397 + secret overflows the 400-char
+    # error cap; the cut may not leave a raw secret prefix behind.
+    s = _sek("errcap")
+    code = ("def run(args, ctx):\n"
+            "    raise ValueError('e' * 397 + ctx.secret('API_KEY'))\n")
+    res = call(runner_url, code, secrets={"API_KEY": s})
+    assert not res["ok"] and len(res["error"]) == 400
+    assert s[:6] not in res["error"] and s[-6:] not in res["error"]
+    assert res.get("redacted") is True
+
+
+def test_build_pytest_output_secret_redacted():
+    # /tests builds carry no secrets today, but the path is generic: values
+    # passed in are scrubbed from the pytest output (redaction BEFORE the
+    # OUT_CAP tail slice), and the payload is marked redacted.
+    s = _sek("bld")
+    tool = "def run(args, ctx):\n    return 1\n"
+    test_py = f"def test_x():\n    assert False, 'got {s} here'\n"
+    out = daemon.run_pytest(tool, test_py, timeout=60, secrets={"API_KEY": s})
+    assert not out["ok"] and out.get("redacted") is True
+    assert "[secret API_KEY]" in out["output"] and s not in out["output"]
+    # without secrets the output is untouched and carries no flag
+    out2 = daemon.run_pytest(tool, test_py, timeout=60)
+    assert not out2["ok"] and "redacted" not in out2 and s in out2["output"]
