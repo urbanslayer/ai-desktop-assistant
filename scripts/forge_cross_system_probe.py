@@ -570,7 +570,10 @@ def run_integration(keep: bool) -> int:
         while time.time() < deadline and noted_at < 0:
             n_before = len(stub.hub_requests)
             req(cbase, "/api/chat", HUB_KEY, "POST",
-                {"text": f"anything new about the probe tool? {n}",
+                # keyword-neutral: 'probe'/'echo' are the deployed tool's
+                # manifest keywords — in the last 3 user messages they
+                # OFFER the pack and the find_tools gate check lies
+                {"text": f"anything new? {n}",
                  "source": "probe", "speak": False}, timeout=120)
             for i in range(n_before, len(stub.hub_requests)):
                 sysm = [m.get("content") or ""
@@ -704,11 +707,15 @@ def run_integration(keep: bool) -> int:
 
         # ── 8. find_tools returns it; a chat call hits the runner ─────────
         # NOTE: find_tools ranks the tools the gate GATED OUT this turn
-        # (hub/tools/registry.py) — so the turn text must NOT carry the
-        # keywords; the QUERY does the matching.
+        # (hub/tools/registry.py) — so neither THIS turn's text nor the
+        # last 3 messages may carry the keywords (the gate reads them);
+        # the QUERY does the matching.
         stub.hub_script = [
             tool_call("c3", "find_tools", {"query": "probe echo"}),
-            {"content": "found it"}]
+            # a found tool is callable for the rest of THIS turn
+            tool_call("c3b", "mcp_forge__probe_secret_echo",
+                      {"text": "probe-early-7d1"}),
+            {"content": "found it and used it"}]
         st, chat, _ = req(cbase, "/api/chat", HUB_KEY, "POST",
                           {"text": "which of your tools could help me here?",
                            "source": "probe", "speak": False}, timeout=120)
@@ -727,6 +734,9 @@ def run_integration(keep: bool) -> int:
         step("find_tools result lists mcp_forge__probe_secret_echo",
              "mcp_forge__probe_secret_echo" in outs,
              hub_tail() if "mcp_forge__probe_secret_echo" not in outs else "")
+        step("a find_tools-found tool is callable in the same turn",
+             "echo: probe-early-7d1 [key]" in outs,
+             hub_tail() if "echo: probe-early-7d1 [key]" not in outs else "")
 
         stub.hub_script = [
             tool_call("c4", "mcp_forge__probe_secret_echo",

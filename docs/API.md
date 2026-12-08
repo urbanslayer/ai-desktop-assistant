@@ -3594,16 +3594,21 @@ GET  /api/forge/proposals?state=proposed  # list (state filter: proposed|
                                       # failed; hub-normalized FLAT rows:
                                       # {id, state, created, need, examples,
                                       # tools, build_id, build_state?,
-                                      # assessment?, error?} — the real
+                                      # assessment?, error?, option?} — the
+                                      # real
                                       # forge nests the text under `body`
                                       # and omits build_state; the hub
                                       # flattens, enriches rows with their
                                       # build's state, and keeps the TF10
-                                      # assessment as-is: {verdict, summary,
+                                      # assessment as-is: {verdict:
+                                      # feasible|feasible_with_changes|
+                                      # not_feasible|unclear, summary,
                                       # options: [{id, kind: forge_tool|
                                       # hub_builtin|manual, title, summary,
-                                      # settings?, secrets?, owner_setup?,
-                                      # risk?, est_cost_usd?, questions?}]};
+                                      # settings?: [{name: NAME}] (the real
+                                      # sanitizer's shape), secrets?,
+                                      # owner_setup?, risk?,
+                                      # est_cost_usd?, questions?}]};
                                       # `error` carries the assess_failed /
                                       # failed reason for the page)
 GET  /api/forge/proposals/{id}        # one proposal (same normalized row)
@@ -3612,28 +3617,48 @@ POST /api/forge/proposals/{id}/approve   # {option: <assessment option id>,
                                       # SELECTED option (hub 400 on a
                                       # missing/bad `option` before any
                                       # request); forge_tool → starts a
-                                      # build; hub_builtin/manual → the
-                                      # forge answers {state: "handoff"}
-                                      # (labelled "Hand off to developer",
-                                      # no build, no cost)
+                                      # build {id, state:"approved",
+                                      # build_id}; hub_builtin/manual → the
+                                      # forge answers {id, state:"handoff",
+                                      # option} (the picked option echoes
+                                      # back; TF11) — labelled "Hand off
+                                      # to developer", no build, no cost
 POST /api/forge/proposals/{id}/reject
 POST /api/forge/proposals/{id}/assess    # TF10 Retry assessment; forge
-                                      # 409s any state but assess_failed
-                                      # and caps it with assessments_per_day
-                                      # (429 passes through)
+                                      # 409s any state but assess_failed.
+                                      # TF11: a valid retry QUEUES a worker
+                                      # and answers 202 {id, state:<pre>,
+                                      # assess:"queued"} (the hub flattens
+                                      # to 200 + the forge body); the
+                                      # assessments_per_day cap is spent in
+                                      # the WORKER — an over-cap retry also
+                                      # queues and lands back on
+                                      # assess_failed with the cap reason
+                                      # in the row's `error` (no 429)
 GET  /api/forge/builds/{id}           # state (approved|planning|
                                       # implementing|testing|reviewing|
                                       # awaiting_owner|live|failed|
                                       # cancelled), manifest, tests_ok +
                                       # test_output, review verdict, cost
 GET  /api/forge/builds/{id}/log       # {build_id, log: [{ts, line}]}
-GET  /api/forge/builds/{id}/files     # {manifest, tool_py, test_tool_py}
+GET  /api/forge/builds/{id}/files     # {manifest, tool_py, test_tool_py,
+                                      # endpoints (manifest v2 list),
+                                      # ssh_host_keys: {ep_id: fingerprint}
+                                      # for ssh endpoints once deployed
+                                      # (TOFU pins; {} before that)}
 POST /api/forge/builds/{id}/deploy    # owner action; re-syncs the pack.
-                                      # 409 {"error": "secrets not set:
-                                      # NAME…", "missing": [NAMES]} while
-                                      # a declared tool secret is unset;
-                                      # TF10: declared SETTINGS count the
-                                      # same gate (missing lists both)
+                                      # 409 while declared inputs are
+                                      # unset; TF11: BOTH gates evaluate
+                                      # together and BOTH lists ride the
+                                      # answer — {"error": "secrets and
+                                      # settings not set|secrets not set|
+                                      # settings not set", "missing":
+                                      # [SECRETS], "missing_set":
+                                      # [SETTINGS]}; the hub forwards both
+                                      # lists and words `error`/`detail`
+                                      # ("secrets not set: NAME…; settings
+                                      # not set: NAME…") so the page shows
+                                      # both hint lines
 POST /api/forge/builds/{id}/cancel    # owner action
 PUT  /api/forge/builds/{id}/secrets   # owner sets declared tool secrets
                                       # BEFORE the first deploy. Page body
