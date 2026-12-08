@@ -1,0 +1,26 @@
+# riko-forge: forge-runner (docs/TOOL_FORGE.md). The sandbox.
+#
+# No secrets at rest, stdlib daemon + pytest only. The compose file adds the
+# hard limits: read_only root, tmpfs /tmp, cap_drop ALL, no-new-privileges,
+# pids_limit 64, 512 MB, and it sits ONLY on the internal docker network
+# (no route to the internet; egress goes through forge-api's proxy).
+
+FROM python:3.12-slim-bookworm
+
+# pytest for the build-time test runs (the frozen test_tool.py files)
+RUN pip install --no-cache-dir pytest==9.2.0
+
+# non-root sandbox user
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin forge
+
+COPY . /app/forge
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    RIKO_FORGE_RUNNER_HOST=0.0.0.0 \
+    RIKO_FORGE_RUNNER_PORT=8100 \
+    HOME=/tmp
+EXPOSE 8100
+USER 10001:10001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+  CMD python3 -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8100/health',timeout=3)" || exit 1
+ENTRYPOINT ["python3", "/app/forge/runner/daemon.py"]

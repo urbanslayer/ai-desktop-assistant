@@ -311,3 +311,35 @@ Acceptance:
 - [ ] TF1 forge service
 - [ ] TF2 hub side
 - [ ] cross-system probe, deploy, owner setup
+
+### TF1 notes
+
+- **Pre-deploy secrets route added**: the route table only exposes
+  `PUT /tools/{name}`, which 404s before the first deploy, but deploy gates on
+  the manifest secrets being set. TF1 adds owner-only
+  `PUT /builds/{bid}/secrets {NAME: value|null}` (names validated against the
+  build's manifest; values write-only). TF2's review-card secret fields should
+  call this route pre-deploy and `PUT /tools/{name}` after.
+- **`getattr` is banned wholesale by the lint** (contract bans the dynamic
+  form). AST-detecting literal-constant attribute names is brittle and honest
+  tools never need it; the ban is documented in the lint module and tested.
+- **Claude fixture is contract-built**: no `CLAUDE_CODE_OAUTH_TOKEN` existed on
+  the dev host, so the `claude -p --output-format json --json-schema …` json
+  envelope fixture was assembled from the CLI's documented fields (v2.1.x) and
+  the argv is pinned by tests. The reviewer re-probes with the real CLI
+  (owner's subscription) — TF1 never ran it.
+- **mcp SDK 2.3.0**: snake_case model fields (`input_schema`,
+  `annotations.read_only_hint`), `MCPError`, client import path
+  `mcp.client.streamable_http.streamable_http_client`. `GET /mcp` replies 405
+  (stateless mode) — expected per spec, clients tolerate it.
+- **Egress loopback**: IP literals and hosts resolving to loopback/private/
+  link-local are refused; tests enable them only via `RIKO_FORGE_ALLOW_FAKE=1`
+  (same switch as the fake backends and runner `skip_lint`). Note TEST-NET
+  addresses (203.0.113.x) count as private in modern `ipaddress`; the tests
+  use a genuinely public fake IP.
+- **Local model rule implemented as in MODEL_AUTO.md**: `auto` picks the first
+  resident chat-capable entry of `/v1/models`, sticks to it across a build,
+  never loads a parked model (waiting 60 s steps is the pipeline's job),
+  explicit model names bypass discovery.
+- Contract concerns: none blocking. One wording gap (pre-deploy secrets route,
+  above). `docs/API.md`/hub surfaces untouched (TF2 territory).
