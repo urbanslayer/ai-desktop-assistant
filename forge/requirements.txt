@@ -4,3 +4,8 @@ mcp==2.3.0
 mcp-types==2.3.0
 uvicorn==0.54.0
 starlette==1.10.0
+
+# TF9 brokered clients (forge/app/brokers.py imports these lazily inside
+# forge-api: SSH + SMB. Exact pins, same policy as above.)
+paramiko==5.1.0
+smbprotocol==1.17.0

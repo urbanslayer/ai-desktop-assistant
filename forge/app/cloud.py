@@ -17,6 +17,7 @@ implements under the frozen tests; it never triggers a model load.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -272,7 +273,15 @@ class OpenAIBackend:
 
 class ScriptedCloud:
     """Cloud stub replaying a list of replies; each item is a dict (data), a
-    CloudReply, or a CloudError instance (raised). Records every prompt."""
+    CloudReply, or a CloudError instance (raised). Records every prompt.
+
+    TF9: assess-schema calls (feasibility check) do NOT consume the build
+    script and land in .assess_calls, so every pre-TF9 test's script and
+    .calls indices stay valid. To script an assess reply explicitly, put
+    ``{"__assess__": {...reply...}}`` at the needed position — assess calls
+    pop those in order. Otherwise a canned feasible reply is derived from
+    the next scripted plan item (its validated manifest), so the approved
+    option always matches what the plan will build."""
 
     name = "fake"
     paid = True
@@ -280,8 +289,54 @@ class ScriptedCloud:
     def __init__(self, script: list):
         self.script = list(script)
         self.calls: list[dict] = []
+        self.assess_calls: list[dict] = []
+
+    @staticmethod
+    def _is_assess(schema) -> bool:
+        return isinstance(schema, dict) and schema.get("required") == [
+            "verdict", "summary", "options", "questions"]
+
+    def _canned_assess(self) -> dict:
+        from .spec import SpecError, validate_manifest
+        eps, setnames, secretnames = [], [], []
+        for item in self.script:
+            if isinstance(item, dict) and "__assess__" not in item \
+                    and isinstance(item.get("manifest"), dict):
+                try:
+                    m = validate_manifest(copy.deepcopy(item["manifest"]))
+                    eps = m["endpoints"]
+                    setnames = [s["name"] for s in m["settings"]]
+                    secretnames = list(m["secrets"])
+                except SpecError:
+                    pass
+                break
+        risk = "write" if any(e.get("access") == "write" for e in eps) \
+            else "read"
+        return {"verdict": "feasible",
+                "summary": "scripted default assessment",
+                "options": [{"id": "a", "kind": "forge_tool",
+                             "title": "build the tool",
+                             "summary": "scripted", "endpoints": eps,
+                             "settings": setnames, "secrets": secretnames,
+                             "owner_setup": "", "risk": risk,
+                             "est_cost_usd": 0.3}],
+                "questions": []}
 
     def complete(self, system, user, schema, budget_left=None) -> CloudReply:
+        if self._is_assess(schema):
+            self.assess_calls.append({"system": system, "user": user,
+                                      "schema": schema,
+                                      "budget_left": budget_left})
+            if self.script and isinstance(self.script[0], dict) \
+                    and "__assess__" in self.script[0]:
+                item = self.script.pop(0)["__assess__"]
+            else:
+                item = self._canned_assess()
+            if isinstance(item, CloudError):
+                raise item
+            if isinstance(item, CloudReply):
+                return item
+            return CloudReply(item, cost=0.0, notional_cost=0.0)
         self.calls.append({"system": system, "user": user, "schema": schema,
                            "budget_left": budget_left})
         if not self.script:

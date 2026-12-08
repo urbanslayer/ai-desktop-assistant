@@ -35,6 +35,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from .. import __version__
+from ..runner.driver import make_secret_redactor
+from .addrrule import AddressRules
+from .brokers import BrokerHub
 from .cloud import (ClaudeCodeBackend, CloudError, FakeCloudFromEnv,
                     FakeLocalFromEnv, OpenAIBackend)
 from .config import mask_config
@@ -43,7 +46,8 @@ from .lint import LintError, lint_source
 from .mcp_ep import ForgeMcp
 from .pipeline import Pipeline
 from .runner_client import RunnerClient
-from .spec import ID_RE, SpecError, validate_manifest, validate_proposal
+from .spec import (ID_RE, SpecError, option_binds, resolve_endpoints,
+                   validate_manifest, validate_proposal)
 from .store import Store, now_iso
 
 logger = logging.getLogger("riko-forge")
@@ -67,6 +71,8 @@ class ForgeService:
         self._fake_backends = (os.environ.get("RIKO_FORGE_FAKE_BACKENDS", "") == "1"
                                and self.allow_fake)
         self.egress = EgressProxy(allow_loopback=self.allow_fake)
+        self.rules = AddressRules(allow_loopback=self.allow_fake)
+        self.brokers = BrokerHub(self.egress, self.rules)
         self.runner = runner or RunnerClient(
             os.environ.get("RIKO_FORGE_RUNNER_URL", "http://forge-runner:8100"))
         self._cloud_override = cloud
@@ -123,7 +129,8 @@ class ForgeService:
         if scope["type"] != "http":
             return
         path = scope.get("path", "")
-        if not (path == "/health" or path.startswith("/egress/")):
+        if not (path == "/health" or path.startswith("/egress/")
+                or path.startswith("/broker/")):
             if not self._authorized(scope):
                 await JSONResponse({"error": "unauthorized"},
                                    status_code=401)(scope, receive, send)
@@ -187,16 +194,19 @@ class ForgeService:
             R("/proposals/{pid}", self.h_proposal_get, methods=["GET"]),
             R("/proposals/{pid}/approve", self.h_approve, methods=["POST"]),
             R("/proposals/{pid}/reject", self.h_reject, methods=["POST"]),
+            R("/proposals/{pid}/assess", self.h_assess, methods=["POST"]),
             R("/builds/{bid}", self.h_build_get, methods=["GET"]),
             R("/builds/{bid}/log", self.h_build_log, methods=["GET"]),
             R("/builds/{bid}/files", self.h_build_files, methods=["GET"]),
             R("/builds/{bid}/deploy", self.h_deploy, methods=["POST"]),
             R("/builds/{bid}/cancel", self.h_cancel, methods=["POST"]),
             R("/builds/{bid}/secrets", self.h_build_secrets, methods=["PUT"]),
+            R("/builds/{bid}/settings", self.h_build_settings, methods=["PUT"]),
             R("/tools", self.h_tools_get, methods=["GET"]),
             R("/tools/{name}", self.h_tool_put, methods=["PUT"]),
             R("/tools/{name}", self.h_tool_delete, methods=["DELETE"]),
             R("/egress/{token}", self.h_egress, methods=["POST"]),
+            R("/broker/{token}", self.h_broker, methods=["POST"]),
         ])
 
     async def h_health(self, request):
@@ -229,6 +239,7 @@ class ForgeService:
             "live_tools": len(self.store.list_tools()),
             "open_proposals": self.store.open_proposal_count(),
             "builds_today": self.store.builds_today(),
+            "assessments_today": self.store.assessments_today(),
             "spend_month_usd": round(self.store.spend_month_usd(), 4),
             "caps": cfg["caps"],
             "queue": {"running": len([b for b in self.store.queued_builds()]),
@@ -285,6 +296,9 @@ class ForgeService:
             return JSONResponse({"error": f"at most {caps['max_tools']} self-made "
                                           "tools"}, status_code=429)
         pid = self.store.create_proposal(data)
+        # TF9: a new proposal is feasibility-assessed BEFORE anyone can
+        # approve it (assess runs ahead of builds in the worker queue).
+        self.pipeline.enqueue_assess(pid)
         return JSONResponse({"id": pid, "state": "proposed"}, status_code=201)
 
     def _tool_slot_count(self) -> int:
@@ -320,16 +334,52 @@ class ForgeService:
         return JSONResponse(p) if p else JSONResponse({"error": "no such proposal"},
                                                       status_code=404)
 
+    async def h_assess(self, request):
+        """Owner-initiated (re-)assessment of a failed assessment."""
+        pid = request.path_params.get("pid", "")
+        if not ID_PATH.fullmatch(pid):
+            return JSONResponse({"error": "bad id"}, status_code=400)
+        p = self.store.get_proposal(pid)
+        if not p:
+            return JSONResponse({"error": "no such proposal"}, status_code=404)
+        if p["state"] != "assess_failed":
+            return JSONResponse({"error": f"proposal is {p['state']}, only "
+                                          "assess_failed can be re-assessed"},
+                                status_code=409)
+        self.pipeline.enqueue_assess(pid)
+        return JSONResponse({"id": pid, "state": p["state"],
+                             "assess": "queued"}, status_code=202)
+
     async def h_approve(self, request):
         pid = request.path_params.get("pid", "")
         if not ID_PATH.fullmatch(pid):
             return JSONResponse({"error": "bad id"}, status_code=400)
         p = self.store.get_proposal(pid)
-        if not p or p["state"] != "proposed":
-            return JSONResponse({"error": "not a proposed proposal"}, status_code=409)
+        if not p or p["state"] != "assessed":
+            return JSONResponse({"error": f"proposal is {p['state']}, not "
+                                          "assessed — approve needs a "
+                                          "feasibility assessment first"},
+                                status_code=409)
         body, err = await self._json(request)
         if err:
             return err
+        # TF9: approval names the assessed option it approves.
+        opt_id = str(body.get("option") or "").strip().lower()
+        assessment = p.get("assessment") or {}
+        options = assessment.get("options") or []
+        option = next((o for o in options
+                       if str(o.get("id", "")).lower() == opt_id), None)
+        if not opt_id or option is None:
+            return JSONResponse({"error": f"option {opt_id!r} is not one of "
+                                          f"the assessed options "
+                                          f"({[o.get('id') for o in options]})"},
+                                status_code=400)
+        if option.get("kind") != "forge_tool":
+            # hub_builtin / manual: nothing to build here — hub owns the
+            # follow-through; forge just records the owner's decision.
+            self.store.set_proposal(pid, state="handoff", option=option)
+            return JSONResponse({"id": pid, "state": "handoff",
+                                 "option": option})
         need = p["body"]["need"]
         if isinstance(body.get("need"), str) and 0 < len(body["need"].strip()) <= 400:
             need = body["need"].strip()
@@ -344,8 +394,10 @@ class ForgeService:
                                           "(prices unknown)"}, status_code=429)
         data = dict(p["body"])
         data["need"] = need
+        data["option"] = option      # plan must build exactly this option
         bid = self.store.create_build(pid, data)
-        self.store.set_proposal(pid, state="approved", build_id=bid)
+        self.store.set_proposal(pid, state="approved", build_id=bid,
+                                option=option)
         self.pipeline.enqueue(bid)
         return JSONResponse({"id": pid, "state": "approved", "build_id": bid},
                             status_code=200)
@@ -355,8 +407,9 @@ class ForgeService:
         if not ID_PATH.fullmatch(pid):
             return JSONResponse({"error": "bad id"}, status_code=400)
         p = self.store.get_proposal(pid)
-        if not p or p["state"] != "proposed":
-            return JSONResponse({"error": "not a proposed proposal"}, status_code=409)
+        if not p or p["state"] not in ("proposed", "assessing", "assessed",
+                                       "assess_failed"):
+            return JSONResponse({"error": "not an open proposal"}, status_code=409)
         self.store.set_proposal(pid, state="rejected")
         return JSONResponse({"id": pid, "state": "rejected"})
 
@@ -431,6 +484,29 @@ class ForgeService:
         if missing:
             return JSONResponse({"error": "secrets not set",
                                  "missing": missing}, status_code=409)
+        # TF9 settings gate: owner-filled non-secret endpoint values
+        tool_settings = self.store.tool_settings(manifest["name"])
+        missing_set = [s["name"] for s in manifest.get("settings", [])
+                       if not str(tool_settings.get(s["name"]) or "").strip()]
+        if missing_set:
+            return JSONResponse({"error": "settings not set",
+                                 "missing": missing_set}, status_code=409)
+        # TF9: the stored manifest must still match the approved option
+        option = d.get("option")
+        if option:
+            errs = option_binds(option, manifest)
+            if errs:
+                return JSONResponse({"error": "manifest diverged from the "
+                                              "approved option: "
+                                              + "; ".join(errs)[:300]},
+                                    status_code=409)
+        # TF9: endpoint $SETTING references must resolve with current values
+        try:
+            resolved = resolve_endpoints(manifest.get("endpoints", []),
+                                         tool_settings)
+        except SpecError as exc:
+            return JSONResponse({"error": f"endpoints unresolvable: {exc}"},
+                                status_code=409)
         # re-run lint + the frozen tests on the stored files
         try:
             lint_source(tool_py)
@@ -446,6 +522,20 @@ class ForgeService:
         prev = self.store.get_tool(name)
         version = (int(prev["version"]) + 1) if prev else int(manifest["version"] or 1)
         manifest["version"] = version
+        # TF9: SSH host keys are pinned NOW (owner-initiated deploy is the
+        # TOFU moment); every later call refuses a different key.
+        secrets_map = self.store.tool_secrets(name)
+        for ep in resolved:
+            if ep["proto"] != "ssh":
+                continue
+            try:
+                fp = await asyncio.to_thread(self.brokers.pin_ssh_host_key,
+                                             ep, secrets_map)
+            except Exception as exc:
+                return JSONResponse(
+                    {"error": f"ssh endpoint {ep['id']}: host key pin "
+                              f"failed: {str(exc)[:200]}"}, status_code=409)
+            self.store.kv_set(f"sshkey:{name}:{ep['id']}", fp)
         vdir = os.path.join(self.store.tools_dir, name, f"v{version}")
         os.makedirs(vdir, exist_ok=True)
         files = {"manifest.json": json.dumps(manifest, indent=1),
@@ -487,6 +577,51 @@ class ForgeService:
                 self.store.set_tool_secret(manifest["name"], k, v.strip())
         return JSONResponse({"ok": True})
 
+    async def h_build_settings(self, request):
+        """Owner sets the tool's declared settings before the first deploy
+        (plain non-secret values: folder names, share names, recipient
+        allowlists...; VALUES stay in forge-api, visible to the owner)."""
+        bid = self._bid(request)
+        if isinstance(bid, JSONResponse):
+            return bid
+        b = self.store.get_build(bid)
+        if not b:
+            return JSONResponse({"error": "no such build"}, status_code=404)
+        manifest = b["data"].get("manifest") or {}
+        allowed = {s["name"] for s in manifest.get("settings", [])}
+        body, err = await self._json(request)
+        if err:
+            return err
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"},
+                                status_code=400)
+        for k, v in body.items():
+            if k not in allowed:
+                return JSONResponse({"error": f"manifest declares no "
+                                              f"setting {k!r}"},
+                                    status_code=400)
+            if v is None:
+                self.store.set_tool_setting(manifest["name"], k, None)
+            elif isinstance(v, str):
+                self.store.set_tool_setting(manifest["name"], k, v.strip()[:512])
+            else:
+                return JSONResponse({"error": f"setting {k!r} must be a "
+                                              "string"}, status_code=400)
+        return JSONResponse({"ok": True})
+
+    # -- TF9 protocol broker (runner tool calls; per-call token) -----------
+    async def h_broker(self, request):
+        body, err = await self._json(request, limit=2 * 1024 * 1024)
+        if err:
+            return err
+        token = request.path_params.get("token", "")
+        result = await asyncio.to_thread(self.brokers.handle, token, body)
+        if result.get("error"):
+            return JSONResponse({"error": result["error"]}, status_code=403
+                                if "refused" in result["error"]
+                                or "token" in result["error"] else 502)
+        return JSONResponse(result)
+
     async def h_cancel(self, request):
         bid = self._bid(request)
         if isinstance(bid, JSONResponse):
@@ -518,6 +653,10 @@ class ForgeService:
                 "secrets": {s: {"set": bool(v)} for s, v in
                             ((lambda d: [(k, d.get(k)) for k in manifest["secrets"]])(
                                 self.store.tool_secrets(t["name"])))},
+                # TF9 settings are plain owner data — values may be shown
+                "settings": {s["name"]: self.store.tool_settings(
+                    t["name"]).get(s["name"], "")
+                    for s in manifest.get("settings", [])},
             })
         return JSONResponse({"tools": out, "tools_version": self.store.tools_version()})
 
@@ -545,6 +684,24 @@ class ForgeService:
                     self.store.set_tool_secret(name, k, None)
                 elif isinstance(v, str) and v.strip():
                     self.store.set_tool_secret(name, k, v.strip())
+        settings = body.get("settings")
+        if settings is not None:
+            if not isinstance(settings, dict):
+                return JSONResponse({"error": "settings must be an object"},
+                                    status_code=400)
+            allowed_s = {s["name"] for s in t["manifest"].get("settings", [])}
+            for k, v in settings.items():
+                if k not in allowed_s:
+                    return JSONResponse({"error": f"tool {name} declares no "
+                                                  f"setting {k!r}"},
+                                        status_code=400)
+                if v is None:
+                    self.store.set_tool_setting(name, k, None)
+                elif isinstance(v, str):
+                    self.store.set_tool_setting(name, k, v.strip()[:512])
+                else:
+                    return JSONResponse({"error": f"setting {k!r} must be a "
+                                                  "string"}, status_code=400)
         return JSONResponse({"ok": True, "enabled": bool(
             self.store.get_tool(name)["enabled"])})
 
@@ -582,8 +739,26 @@ class ForgeService:
                 tool_py = f.read()
         except OSError:
             return {"ok": False, "error": "tool files missing on disk"}
+        # TF9: one token carries BOTH the https egress allowlist and the
+        # resolved brokered endpoints; secret VALUES stay in this process.
+        secrets = self.store.tool_secrets(name)
+        try:
+            resolved = resolve_endpoints(manifest.get("endpoints", []),
+                                         self.store.tool_settings(name))
+        except SpecError:
+            resolved = []    # per-op broker error names the missing setting
+        broker_eps = {e["id"]: e for e in resolved
+                      if e.get("proto") in ("imap", "smtp", "ssh", "smb")}
+        ssh_keys = {e["id"]: self.store.kv_get(f"sshkey:{name}:{e['id']}")
+                    for e in resolved if e.get("proto") == "ssh"}
+        red = make_secret_redactor(secrets)
         token = self.egress.mint(name, manifest["hosts"],
-                                 ttl_s=manifest["timeout_s"] + 60)
+                                 ttl_s=manifest["timeout_s"] + 60,
+                                 endpoints=broker_eps, secrets=secrets,
+                                 redact=lambda s: red(s)[0],
+                                 ssh_keys=ssh_keys,
+                                 deadline=time.time() + manifest["timeout_s"]
+                                 + 30.0)
         try:
             res = await asyncio.to_thread(
                 self.runner.call, tool_py=tool_py, args=args,

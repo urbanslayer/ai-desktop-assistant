@@ -43,6 +43,10 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest",
+    # TF9: forge tests drive real protocol clients (SSH broker) and import
+    # the SMB client layer — exact pins, same policy as forge/requirements.txt.
+    "paramiko==5.1.0",
+    "smbprotocol==1.17.0",
 ]
 
 [tool.pytest.ini_options]

@@ -70,7 +70,13 @@ class EgressProxy:
         self._tokens: dict[str, dict] = {}
 
     # -- per-call tokens ---------------------------------------------------
-    def mint(self, tool: str, hosts: list[str], ttl_s: float = 3600.0) -> str:
+    def mint(self, tool: str, hosts: list[str], ttl_s: float = 3600.0,
+             *, endpoints: dict | None = None, secrets: dict | None = None,
+             redact=None, ssh_keys: dict | None = None,
+             ops_limit: int = 20, deadline: float | None = None) -> str:
+        """TF9: the same token gates /egress/<token> (https hosts) AND
+        /broker/<token> (protocol endpoints bound below). extra fields are
+        optional so TF1-era callers keep working."""
         token = _secrets.token_urlsafe(24)
         with self._lock:
             now = time.time()
@@ -78,7 +84,14 @@ class EgressProxy:
                 self._tokens.pop(k, None)
             self._tokens[token] = {"tool": tool,
                                    "hosts": {h.lower() for h in hosts},
-                                   "exp": now + ttl_s}
+                                   "exp": now + ttl_s,
+                                   "endpoints": endpoints or {},
+                                   "secrets": secrets or {},
+                                   "redact": redact,
+                                   "ssh_keys": ssh_keys,
+                                   "ops_limit": int(ops_limit),
+                                   "ops_used": 0,
+                                   "deadline": deadline or (now + ttl_s)}
         return token
 
     def revoke(self, token: str):
