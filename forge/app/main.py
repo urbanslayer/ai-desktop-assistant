@@ -355,7 +355,10 @@ class ForgeService:
         if not ID_PATH.fullmatch(pid):
             return JSONResponse({"error": "bad id"}, status_code=400)
         p = self.store.get_proposal(pid)
-        if not p or p["state"] != "assessed":
+        if not p:
+            return JSONResponse({"error": "no such proposal to approve"},
+                                status_code=409)
+        if p["state"] != "assessed":
             return JSONResponse({"error": f"proposal is {p['state']}, not "
                                           "assessed — approve needs a "
                                           "feasibility assessment first"},
