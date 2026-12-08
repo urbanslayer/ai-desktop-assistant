@@ -389,9 +389,9 @@ Acceptance:
 
 Reviewer round TF3a (2026-12-08): lint gaps closed + cross-tool secret leak
 paths closed. Every rule below is refused and lives in the hostile table
-(49 -> 80 entries: 57 lint, 17 runtime incl. `rt_getframe`,
+(49 -> 79 entries: 58 lint, 17 runtime incl. `rt_getframe`,
 `rt_import_pathlib`, `rt_sendto`, `rt_self_environ`, 1 runtime-positive,
-5 lint-ok controls).
+3 lint-ok controls).
 
 **Lint (`forge/app/lint.py`)** — all refused now:
 - frame/code/traceback attributes (`gi_frame`, `f_globals`, `co_code`,
