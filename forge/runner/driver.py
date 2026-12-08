@@ -38,6 +38,10 @@ _EXTRA_SUPPORT = frozenset({
     "numbers", "copy", "threading", "platform", "sysconfig",
     "importlib", "importlib.machinery", "importlib.util",
     "ast", "dis", "opcode", "inspect", "linecache", "token", "tokenize",
+    # TF4: a first non-ASCII hostname triggers these lazily INSIDE the
+    # toolkit (urllib idna handling) after the hook is up; pure helpers,
+    # no escape surface
+    "encodings", "encodings.idna", "stringprep",
 })
 
 # audit events for "the file system may change" / "processes may die"
@@ -76,6 +80,12 @@ def _set_non_dumpable():
 
 def main():
     global OUT_FD
+    # TF4: a fresh checkout has no forge/** bytecode; letting the interpreter
+    # write .pyc files around/after the audit hook goes up died on the FIRST
+    # /call ("file writing is forbidden" while importing forge.toolkit —
+    # TF3b probe finding). Never write bytecode from this process; the runner
+    # image precompiles everything at build time (Dockerfile.runner).
+    sys.dont_write_bytecode = True
     req = _read_request()          # stdin pipe: nothing lands on disk
     _set_non_dumpable()
     timeout_s = float(req.get("timeout_s") or 10)
@@ -118,15 +128,32 @@ def main():
 
     sys.path.insert(0, app_root)
     from forge.toolkit import Ctx, ToolError
-    from forge.app.lint import ALLOWED_MODULES
 
     # everything importable at runtime is already in this snapshot (or in
-    # _EXTRA_SUPPORT / the lint allowlist / CPython "_"-internals)
+    # _EXTRA_SUPPORT / the lint allowlist / CPython "_"-internals). TF4:
+    # snapshot BEFORE importing forge.app.lint — the lint's import-time
+    # module-attribute walk pulls in many more stdlib modules (pathlib,
+    # argparse, random, …), and the wall must not silently grow because of
+    # that (rt_import_pathlib).
     boot_modules = frozenset(sys.modules)
 
+    from forge.app.lint import ALLOWED_MODULES
+    # TF4: importing lint runs its module-attribute walk, which pulls many
+    # more stdlib modules into sys.modules (pathlib, argparse, random, …).
+    # `import X` for an X already in sys.modules fires NO audit event, so
+    # the wall could not refuse them — drop everything the toolkit did not
+    # load itself; the importable universe stays boot ∪ allowlist ∪ extras.
+    # (rt_import_pathlib pins this.)
+    for _leaked in [m for m in sys.modules
+                    if m not in boot_modules and not m.startswith("forge")]:
+        del sys.modules[_leaked]
+
     def _import_ok(module):
-        if module in boot_modules or module in sys.modules:
-            return True  # already loaded by driver/toolkit/a prior allowed import
+        # TF4: only the BOOT snapshot counts for "already loaded" — a plain
+        # `module in sys.modules` check would let the lint's import-time
+        # walk (or any earlier wall-less phase) smuggle modules in.
+        if module in boot_modules:
+            return True
         top = module.split(".", 1)[0]
         if top.startswith("_") or top == "forge":
             return True
