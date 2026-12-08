@@ -306,12 +306,159 @@ Acceptance:
 5. Owner steps: run `claude setup-token` on the PC and paste the token into the Forge tab (or enter an
    OpenRouter key and model), set the caps, and try a first proposal.
 
+## Rounds TF9 + TF10: standard protocols and a feasibility check (owner decisions, 2026-12-08 evening)
+
+The first real proposal (a Proton Bridge mail watcher) failed at planning: HTTPS-only egress can't
+speak IMAP, and the owner only learned that after approving. Owner decisions:
+
+6. **Egress widens to standard protocols:** IMAP, SMTP, SSH (exec + SFTP) and SMB/CIFS, in addition
+   to HTTPS. LAN hosts are allowed for these, **only as explicit owner-approved endpoints**.
+7. **Feasibility check before approval:** forge asks the cloud model to assess every proposal *before*
+   the owner sees the Approve button, and the assessment offers options. The owner approves by picking
+   one option.
+8. **A built-in hub tool is an allowed outcome.** When the right answer is "the hub should have this
+   built in", the assessment says so as an option, and approving it hands the proposal to the developer
+   (no build).
+
+### Endpoints (manifest v2, replaces `hosts`)
+
+`endpoints: [{id, proto, host, port, access, note}]` (≤ 5). `proto` ∈ `https | imap | smtp | ssh |
+smb`. `access` ∈ `read | write` (`ssh` is always `write`, `smtp` is always `write`; `imap`
+`write` = may set flags/move mail; `smb` `write` = may write/delete files; `https` `write` = may POST).
+`host` is a DNS name or IP, or `$SETTING` referring to an owner-set **setting**; `port` an int or
+`$SETTING`. Old manifests' `hosts` load as `https`/`read`/443 endpoints (one-way migration, tested).
+
+`settings: [NAME]` (≤ 5, UPPER_SNAKE) are plain, non-secret owner values (host names, user names,
+share names, folder names). Set and shown on the review card and live-tool row, like secrets but
+visible. Deploy answers 409 `{error, missing:[…]}` while a setting or secret is unset.
+
+**Address rules** (checked at deploy, again at every connect after DNS resolution, and again for any
+redirect): `https` keeps the TF1 rules (public only). The other protocols may resolve to private/LAN
+addresses (RFC 1918, ULA) **only when the resolved address matches the endpoint the owner approved**.
+Always refused for every protocol: loopback, link-local (incl. 169.254.169.254 metadata), the forge's
+own docker networks (forge-api, runner), multicast/broadcast/unspecified, and the docker-host gateway
+address. Port must equal the endpoint's port.
+
+### Brokered clients (the tool never gets a socket)
+
+The runner keeps **no network at all** and the lint is unchanged (no `imaplib`, `smtplib`, `socket`,
+`paramiko` imports). Each protocol is a client **inside forge-api** that the tool drives through the
+runner→api broker (the same token-gated channel as `ctx.http`, minted per call with the tool's endpoint
+list). The tool passes an endpoint `id` and **secret NAMES**; forge-api resolves the secret values
+itself, so protocol credentials never enter the runner process. Toolkit API (closed facade, like
+`ctx.http`):
+
+- `ctx.imap(ep)`: `folders()`, `search(folder, since?, from_contains?, subject_contains?, unseen?,
+  limit≤50)` → `[{uid, date, from, subject, size}]`, `fetch(folder, uid, part="headers"|"text",
+  max_bytes≤64 KB)`, and with `access:write` only: `set_seen(folder, uid, bool)`, `move(folder, uid,
+  dest)`. IMAPS (993) or STARTTLS (143) as the endpoint says; `login` from secrets named in the
+  endpoint (`user_secret`/`user_setting`, `pass_secret`). TLS verification on by default; an endpoint
+  may set `tls: "insecure-lan"` for a LAN self-signed cert (shown in red on the card).
+- `ctx.smtp(ep)`: `send(to≤5, subject≤200, text≤20 KB)`; recipients must match the endpoint's
+  `allowed_recipients` setting or list (no open relay from a prompt). STARTTLS/SMTPS.
+- `ctx.ssh(ep)`: `run(command≤1000 chars, timeout≤20)` → `{exit, stdout≤64 KB, stderr≤16 KB}`;
+  `sftp_list(path)`, `sftp_read(path, max_bytes≤1 MB)`, `sftp_write(path, data≤1 MB)`. Key or password
+  from secrets. **Host key pinned**: the deploy step connects once, records the host key fingerprint
+  and shows it on the review card; later mismatch = refused. Optional `commands: [prefix…]` allowlist on
+  the endpoint (when present, `run` refuses anything not starting with one of them).
+- `ctx.smb(ep)`: `list(share, path)`, `read(share, path, max_bytes≤1 MB)`, and with write access
+  `write(share, path, data≤1 MB)`, `delete(share, path)`. SMB2/3 only (no SMBv1), signing required
+  where the server offers it.
+
+Every broker call: per-call timeout ≤ the tool's `timeout_s`, ≤ 20 protocol operations per tool call,
+one connection per call (no persistent sessions in v1), bytes capped as above, all results
+secret-redacted (TF5 redactor) before they reach the runner. Libraries: stdlib `imaplib`/`smtplib`,
+`paramiko` and `smbprotocol`, **exact pins** in `forge/requirements.txt` and the root dev group.
+
+Tests the cloud writes use `FakeCtx` fakes for each client (canned responses, call recording). No
+network in build tests, as before.
+
+**Permissions:** a tool with any `write` endpoint is badged **write** on the card. It deploys with `ask`
+like every tool; relaxing it to `always` on the page needs a second confirm that names the write
+endpoints.
+
+### Feasibility check (pipeline step 0.5)
+
+States gain `assessing` and `assessed` before `approved`, and `handoff` (terminal for the hub-builtin
+option). On `POST /proposals` forge queues one **assess** job (same worker queue, ahead of builds; ≤ 90 s;
+cap `assessments_per_day`, default 10; cost logged like a build step, but not counted as a build).
+
+The assess call gets a **capability sheet** generated from code (the toolkit API above, the address
+rules, caps, the lint allowlist, and the limits: tools run only when called, no background watchers or
+schedules; the hub has timers that can call a tool later; no access to the owner's PC; ≤ 20 s per call),
+the need + examples + persona + existing tool names. Never chat history. Structured reply (schema
+validated, every string size-capped):
+
+```json
+{"verdict": "feasible" | "feasible_with_changes" | "not_feasible",
+ "summary": "≤ 300 chars",
+ "options": [{"id": "a", "kind": "forge_tool" | "hub_builtin" | "manual",
+              "title": "≤ 80", "summary": "≤ 400",
+              "endpoints": [...], "settings": [...], "secrets": [...],
+              "owner_setup": "≤ 300 (things the owner must do, e.g. expose Bridge on the LAN)",
+              "risk": "read" | "write", "est_cost_usd": 0.0}],
+ "questions": ["≤ 3 × ≤ 200 chars"]}
+```
+
+≤ 3 options. A `forge_tool` option must respect the capability sheet (forge re-validates its endpoints
+with the manifest rules; an invalid option is dropped with a log line). Assess failure → `assess_failed`
+with the error; the owner may `POST /proposals/{id}/assess` to retry (counts against the daily cap).
+
+**Approve** becomes `POST /proposals/{id}/approve {option: "a", need?: edited}` and is refused (409)
+unless the proposal is `assessed`. Approving a `forge_tool` option starts the build with the option as
+**binding input** to the plan step (the plan may not add endpoints, settings or secrets beyond the option;
+forge checks). Approving a `hub_builtin` or `manual` option sets `handoff` (no build, no cost) and keeps
+the assessment as the developer brief (`GET /proposals/{id}` shows it).
+
+A build that fails sets its proposal's state to `failed` too (today it stays `approved`), with the
+reason on both.
+
+New/changed forge routes: `POST /proposals/{id}/assess`, `approve {option}`, `PUT /builds/{id}/settings`
+and `PUT /tools/{name}` `{settings?}` (same shape as secrets, values visible), `GET /builds/{id}/files`
+also returns `endpoints` + pinned `ssh_host_keys`, `GET /status` gains `assessments_today`, caps gain
+`assessments_per_day`.
+
+### Hub side (TF10)
+
+- `propose_tool` result line becomes: `"Proposal sent. Forge is checking whether it can be built; the
+  owner will see options on the hub page's Forge tab."`
+- The poller publishes `forge_update` on `assessed`/`assess_failed`/`handoff`/`failed` too. When a
+  proposal Riko made reaches `assessed`, the hub queues **one** short system note for that persona's next
+  person-originated turn (not a new turn by itself): `"Forge checked your proposal '<title>':
+  <summary>. Options are on the Forge tab."` (≤ 300 chars, never more than one per proposal, never on
+  timer turns). Riko may then explain the options in chat; she still can't approve.
+- Page: proposal cards show `assessing…`, then verdict, summary, options (radio list with kind badge,
+  endpoints with proto/host/port/access, settings, secrets, owner_setup, risk, est. cost) and questions.
+  Approve needs a selected option; `hub_builtin`/`manual` options approve as "Hand off to developer".
+  Retry-assessment button on `assess_failed`. Failed builds show `failed: <reason>` on the proposal and
+  build cards. Review card and live rows gain settings fields (visible values) and endpoint list, SSH host
+  key fingerprints, the **write** badge, `tls: insecure-lan` in red, and the second confirm when relaxing
+  a write tool to `always`. Caps editor gains `assessments_per_day`.
+- `/api/forge/*` proxies: the new routes, same rules as TF2.
+
+### Round TF9 (forge, owner of `forge/**`, `tests/test_forge_*.py`)
+
+Endpoints + settings (manifest v2, migration), address rules, the four brokered clients + FakeCtx fakes,
+toolkit facades, the assess step + states + routes, the binding option on plan, failed-proposal state,
+capability sheet generator, and the planning/review prompts updated for endpoints. Tests: unit tests
+per broker against **real in-process servers** where practical (an `aiosmtpd`-style or stdlib-socket fake
+IMAP/SMTP server on 127.0.0.1 with `RIKO_FORGE_ALLOW_FAKE=1`, paramiko's own server class for SSH), address
+rule table (every refused class), and a container check that runs real `greenmail` (IMAP+SMTP),
+`linuxserver/openssh-server` and a Samba container on the scratch compose network.
+
+### Round TF10 (hub, owner of `hub/**`, `tests/test_hub_forge*.py`, `scripts/fake_forge.py`, `docs/API.md`)
+
+Everything in "Hub side (TF10)" against `scripts/fake_forge.py` updated to this contract; then the
+real cross-system probe (`--integration`) extended with assess → approve(option) → settings → deploy.
+
 ## Status
 
 - [x] TF1 forge service (+ TF3a/TF4/TF5 hardening: lint wall, stdin jobs, serialized runner, closed ctx facade, secret redaction)
 - [x] TF2 hub side (+ TF3b: owner secrets on the page, real cross-system probe 23/23)
 - [x] deployed 2026-12-08: forge on :8006, hub reconnected (`forge` MCP server ready); prewarm prompt 4120 → 4139 tok (+19 = the one stable line), tools array unchanged (11)
-- [ ] owner setup: cloud backend (Claude Code token or OpenAI-compatible key/model) in the Forge tab, first proposal
+- [x] owner setup: claude-code backend, model opus; first proposal p000001 (Proton mail watcher) failed at planning: HTTPS-only egress
+- [ ] TF9 forge: standard protocols (IMAP/SMTP/SSH/SMB) + feasibility check
+- [ ] TF10 hub: assessment options on the page, settings, write badges
 
 ### TF1 notes
 
