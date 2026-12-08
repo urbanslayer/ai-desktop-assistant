@@ -31,6 +31,16 @@ def step(name, ok, detail=""):
         FAILS.append(name)
 
 
+def _loads(raw):
+    """JSON body, or the `data:` frame of a single-message SSE body."""
+    if raw.lstrip().startswith((b"event:", b"data:")):
+        for line in raw.decode("utf-8", "replace").splitlines():
+            if line.startswith("data:"):
+                return json.loads(line[5:].strip())
+        return None
+    return json.loads(raw) if raw else None
+
+
 def req(base, path, key=None, method="GET", body=None, headers=None, timeout=30):
     h = {"content-type": "application/json"}
     if key:
@@ -42,7 +52,7 @@ def req(base, path, key=None, method="GET", body=None, headers=None, timeout=30)
     try:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
             raw = resp.read()
-            return resp.status, (json.loads(raw) if raw else None), dict(resp.headers)
+            return resp.status, _loads(raw), dict(resp.headers)
     except urllib.error.HTTPError as e:
         raw = e.read()
         try:
