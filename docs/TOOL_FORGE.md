@@ -384,3 +384,68 @@ Acceptance:
   ever reaches the hub DB (asserted by scanning the hub data dir).
 - The approval chain has **no chat tool**: approve/reject/deploy/cancel/retire
   exist only as `/api/forge/*` routes behind the owner page.
+
+### TF3b notes (hub side, round 3): owner secrets + real cross-system probe
+
+Owner secrets (finding TF3b-1):
+- New hub route `PUT /api/forge/builds/{bid}/secrets` proxies to the real
+  forge's FLAT `PUT /builds/{bid}/secrets` body `{NAME: "value" | null}`;
+  the page sends `{"secrets": {...}}` and the hub unwraps it. Plaintext
+  values are forwarded untouched (the masking belt applies to RESPONSES
+  only, never to owner-sent request bodies), the body is never logged, and
+  nothing secret is stored hub-side; the hub re-masks the answer to
+  `{ok, secrets: {NAME: {set}}}` before the page sees it.
+- `PUT /api/forge/tools/{name}` now forwards plaintext
+  `{enabled?, secrets: {NAME: value|null}}` for live tools (blank field =
+  unchanged in the page UI; the Clear button sends `null`). Unknown secret
+  names are validated forge-side per that tool's manifest; forge's 400
+  passes through.
+- The deploy route passes forge's secrets gate through as HTTP 409 with
+  the `missing: [NAME…]` list from the forge error body (`ForgeError` now
+  carries the parsed payload); the Forge tab shows the missing names and
+  points at the write-only password fields (review card before deploy,
+  live tool rows after).
+- Status-code rule (TF3b): forge statuses a human drove (400/404/409/422/
+  429) pass through with the forge message; only not-configured /
+  unreachable / transport errors become 503/502.
+
+Real-vs-fake contract alignment (fixed `scripts/fake_forge.py` to match
+the REAL forge; the hub accepts BOTH shapes where the fake ever differed):
+- proposals: real wraps `{"proposals":[…]}` with the text NESTED under
+  `body` and NO `build_state`; hub flattens rows + enriches approved rows
+  with their build's state. States `proposed|approved|live|rejected`.
+- `POST /proposals` body field is `existing_tool_names` (not `tools`).
+- tools: real wraps `{"tools":[…]}` with the manifest NESTED per row and
+  `secrets: {NAME:{set}}`; hub flattens rows. Deploy 409 body
+  `{error:"secrets not set: …", missing:[…]}`.
+- build secrets body is FLAT (no `{"secrets":…}` wrapper) and only accepts
+  names the build's manifest declares.
+- `/tools/{name}` PUT answer `{ok, enabled}`; enabled reflects
+  `tool_disabled` state. 429 wording counts `open proposals`.
+
+Real-stack probe (finding TF3b-2), `scripts/forge_cross_system_probe.py
+--integration` (also `tests/test_hub_forge_integration.py`, skipped unless
+`RIKO_FORGE_INTEGRATION=1`): starts the REAL runner daemon (plain
+subprocess sandbox — docker not needed), the REAL forge-api and the REAL
+hub (`python -m hub.server`; `uvicorn hub.server:app` does NOT work) on
+scratch ports 18xxx, with a stdlib scripted OpenAI-compatible stub behind
+the REAL OpenAIBackend/LocalLLM clients and the hub brain; everything is
+driven through hub routes only. Findings from the first real run:
+- forge-runner local run: the driver's audit hook refuses `.pyc` writes,
+  so the FIRST `/call` on a fresh checkout dies as
+  `runner: RuntimeError` ("file writing is forbidden" while importing
+  `forge.toolkit`). The probe pre-compiles `forge/toolkit` bytecode with
+  the venv interpreter as a workaround; the clean forge-side fix is
+  `sys.dont_write_bytecode = True` in the driver (or `-B` on the daemon's
+  driver argv) — forge/** territory, not fixed here.
+- the hub's webchat second listener defaults to :8005 — always set
+  `RIKO_CHAT_PORT` on a scratch port when running the hub headless.
+- `find_tools` ranks the tools the gate GATED OUT this turn: a turn whose
+  text already carries the manifest keywords has the forge pack offered,
+  so find_tools legitimately answers `found:false` there. Discovery turns
+  must phrase the need WITHOUT the keywords and put them in the query.
+- hub tool log route is `/api/tools/log` → `{"entries":[…]}`.
+- takeover path: when local implement fails lint twice the CLOUD writes
+  tool.py itself (reply field `tool_py`) — stubs must answer that schema.
+- tool ctx secret API is `ctx.secret(NAME)` (raises when unset), not a
+  dict — frozen tests built with `FakeCtx(secrets={…})` must use it too.
