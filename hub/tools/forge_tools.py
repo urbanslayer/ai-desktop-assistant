@@ -18,11 +18,13 @@ deploy are the owner's, on the hub page's Forge tab.
 """
 from __future__ import annotations
 
-try:  # dual import (house script-mode style)
-    from .registry import ToolSpec
-    from .. import tool_gate as _tg
-except (ImportError, SystemError):  # standalone: hub/ is on sys.path
-    from registry import ToolSpec
+try:  # dual import (house script-mode style): `tools` may be the top-level
+    from .registry import ToolSpec      # package (hub.server) or a bare path
+except ImportError:                     # (server.py run as a script, where
+    from registry import ToolSpec       # hub/ — not hub/tools — is on sys.path)
+try:
+    from .. import tool_gate as _tg     # same two worlds (registry.py does
+except (ImportError, SystemError):      # this inside its functions)
     import tool_gate as _tg  # type: ignore[no-redef]
 
 PROPOSE_TOOL_NAME = "propose_tool"
