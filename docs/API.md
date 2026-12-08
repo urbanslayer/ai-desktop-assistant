@@ -3502,6 +3502,100 @@ Settings) is the editor for all of this: blank secret = keep, secrets are
 write-only (the placeholder shows set/not set), Save is disabled until the
 config loaded and sends only changed fields.
 
+## Tool forge — riko-forge (`RIKO_FORGE_URL` + `RIKO_FORGE_KEY`, docs/TOOL_FORGE.md round TF2)
+
+`RIKO_FORGE_URL` is the base URL of the **riko-forge** service on eve
+(repo `forge/`, e.g. `http://192.0.2.11:8006`); `RIKO_FORGE_KEY` is its
+bearer token. Both set = **configured**. The forge grows self-made tools
+for the companion; the hub is only its client, its gated-MCP consumer and
+its owner page — the forge's own secrets (LLM key, workbench config) live
+**only in riko-forge**; the hub forwards writes, never stores, logs or
+returns a secret, never follows upstream redirects, caps response size and
+content type, and validates every id against `^[A-Za-z0-9_-]{1,64}$`
+**before** a request leaves the hub (a bad id never reaches the forge).
+
+When configured the hub adds the **env-default MCP server** `forge`
+(same mechanism as the homelab servers above):
+
+```json
+{"name": "forge", "transport": "http", "enabled": true,
+ "url": "<RIKO_FORGE_URL>/mcp",
+ "headers": {"Authorization": "Bearer ${RIKO_FORGE_KEY}"},
+ "gating": "relevant", "default_permission": "ask"}
+```
+
+Tools surface as `mcp_forge__<name>`. **Every forge tool defaults to
+`ask` whatever its `readOnlyHint` says** (owner decision 3); the owner can
+set a single tool to `always`/`never` on the Forge tab (stored in the
+tools settings map, `PUT /api/forge/tools/{name}/permission`). The pack is
+**never always-set**: it enters the tools array only on a manifest-keyword
+hit or a `find_tools` match, appended at the END (CB1); the always-set of a
+"hello" turn is byte-identical with 0 and with 20 max-size forge tools. The
+hub polls `GET /status` every 60 s (and right after a deploy/retire
+through its own routes) and reconnects the server only when
+`tools_version` changes; `forge_update` events publish only on real state
+changes. Hub-side revalidation drops any live tool whose schema breaks the
+manifest caps (description > 160 chars, > 6 parameters, schema JSON > 600
+chars) — it stays un-offered and the reason shows on the page. Forge tool
+results are capped at `min(manifest.max_output_chars, 2000)` before the
+CB2 shaper. The stable prefix gains at most one short line (≤ 120 chars)
+while configured.
+
+`propose_tool` costs **zero always-on bytes**: its spec is never in the
+array — `find_tools` with no fit adds the hint "No tool does that. If the
+owner needs it often, you may call propose_tool." and offers it (appended
+at the END) on person chat turns only, never on timer-fired turns. A strong
+existing match (≥ CB1 floor + 0.1) sends **no POST** and returns
+`{proposed: false, use_instead: [signatures]}`; otherwise the hub POSTs one
+proposal `{need, examples, persona, tools}` and the tool answers one plain
+line. Approval, review, deploy and retire are **owner actions on the page**
+— no chat tool can do them, and one bad proposal can never crowd out
+install: the forge caps installs at 40 tools and 5 builds/day.
+
+Routes (hub key required; ids per above; not configured → `503
+{"error": "forge not configured (RIKO_FORGE_URL/RIKO_FORGE_KEY)"}`; forge
+unreachable → `502 {"error": "forge unreachable"}`; a forge
+`400/404/409/422` passes through with its message):
+
+```
+GET  /api/forge/status
+# {"configured": bool, "reachable": bool, "error": "",
+#  "status": …forge GET /status (backend, tools_version, caps, queue)…}
+# always 200 when configured (reachable:false + error when the forge is
+# down); when not configured 200 with configured:false.
+
+GET  /api/forge/config                # forge config, secrets re-masked
+                                      # defensively: every secret is
+                                      # {"set": true|false}
+PUT  /api/forge/config                # deep-merge forwarded (secret "" or
+                                      # absent = unchanged, null = clear)
+POST /api/forge/config/test           # → {ok, latency_ms, error}
+GET  /api/forge/proposals?state=open  # list (state filter optional)
+GET  /api/forge/proposals/{id}        # one proposal incl. build id/state
+POST /api/forge/proposals/{id}/approve   # {need?} → starts a build
+POST /api/forge/proposals/{id}/reject
+GET  /api/forge/builds/{id}           # state, manifest, test output,
+                                      # review verdict, cost
+GET  /api/forge/builds/{id}/log       # build log text
+GET  /api/forge/builds/{id}/files     # {manifest, tool_py, test_tool_py}
+POST /api/forge/builds/{id}/deploy    # owner action; re-syncs the pack
+POST /api/forge/builds/{id}/cancel    # owner action
+GET  /api/forge/tools                 # live tools + hub columns: current
+                                      # permission ("" = default ask) and
+                                      # schema_violation (why not offered)
+PUT  /api/forge/tools/{name}          # forge-side enable etc. (passthrough)
+DELETE /api/forge/tools/{name}        # retire (owner); re-syncs the pack
+PUT  /api/forge/tools/{name}/permission  # {"permission": "ask|always|never"}
+                                      # → hub setting for mcp_forge__<name>
+```
+
+The web page's **Forge** tab (between Homelab and Settings) is the owner
+hand: proposals with approve/reject, the build's review verdict and code
+(rendered with `textContent`, never injected), deploy/cancel/retire, the
+per-tool permission selects, and the write-only forge config fields (blank
+= keep stored, Save disabled until the config loaded, only changed fields
+sent). `forge_update` events refresh the tab while it is open.
+
 ## Motion service (`RIKO_MOTION_URL` + `RIKO_MOTION_KEY`, docs/SELF_ANIMATION.md Round M2)
 
 `RIKO_MOTION_URL` is the base URL of the `riko-motion` server (MoMask

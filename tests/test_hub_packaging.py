@@ -328,6 +328,17 @@ def test_compose_forwards_the_homelab_env():
     assert "RIKO_OPS_URL=" in env_example and "RIKO_OPS_KEY=" in env_example
 
 
+def test_compose_forwards_the_forge_env():
+    """docs/TOOL_FORGE.md round TF2: RIKO_FORGE_URL/RIKO_FORGE_KEY reach the
+    hub container blank-by-default under `environment:`, and .env.example
+    explains them (same pattern as the homelab block)."""
+    svc = COMPOSE["services"]["hub"]
+    assert svc["environment"]["RIKO_FORGE_URL"] == "${RIKO_FORGE_URL:-}"
+    assert svc["environment"]["RIKO_FORGE_KEY"] == "${RIKO_FORGE_KEY:-}"
+    env_example = (HUB / ".env.example").read_text(encoding="utf-8")
+    assert "RIKO_FORGE_URL=" in env_example and "RIKO_FORGE_KEY=" in env_example
+
+
 def test_compose_publishes_the_web_chat_port():
     """docs/WEBCHAT.md "The second port": the chat listener's container port
     8005 is published (host side follows RIKO_CHAT_PORT), the in-container

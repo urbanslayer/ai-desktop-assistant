@@ -119,6 +119,7 @@
     <button data-tab="timers">Timers</button>
     <button data-tab="animations">Animations</button>
     <button data-tab="homelab">Homelab</button>
+    <button data-tab="forge">Forge</button>
     <button data-tab="settings">Settings</button>
     <button data-tab="chat">Chat test</button>
   </nav>
@@ -399,6 +400,75 @@
       desktop app's <b>run_command</b> does them over SSH with the hosts from
       <code>commands.hosts</code> in <code>character_config.local.yaml</code>, and every
       action asks the owner first.</p>
+  </section>
+
+  <!-- ──────────────────────────── forge ── -->
+  <!-- Tool forge (docs/TOOL_FORGE.md TF2). Everything here is the OWNER's
+       hand: proposals get approved/dismissed, code reviewed (shown via
+       textContent — forge-authored text never touches innerHTML), deploys
+       and retires. A chat message can never do any of it: the hub has no
+       approve/deploy tool. Secret fields are write-only (blank = keep the
+       stored value, which the forge reports as ***) and Save sends only
+       the fields that changed. -->
+  <section id="tab-forge" hidden>
+    <div class="card">
+      <h2>Tool forge <span class="chip" id="fbadge">…</span>
+        <button class="btn small" id="freload" style="float:right">Reload</button></h2>
+      <p class="hint" id="fstrip"></p>
+      <div class="err" id="ferr"></div>
+      <p class="hint" id="fkick" hidden>The tool forge is not configured on this hub: put
+        <code>RIKO_FORGE_URL</code> (e.g. <code>http://192.0.2.11:8006</code>) and
+        <code>RIKO_FORGE_KEY</code> in the hub's <code>.env</code> on eve (see
+        <code>hub/.env.example</code>) and restart the hub container.</p>
+    </div>
+    <div id="fbody" hidden>
+      <div class="card">
+        <h2>Proposals</h2>
+        <table class="tbl" id="fprops"></table>
+        <p class="hint">She proposes only when <b>find_tools</b> found nothing. Approval starts
+          a build; review verdicts come from the forge's independent reviewer. Deploy and retire
+          run on the forge (eve) — never from a chat message.</p>
+      </div>
+      <div class="card" id="fdetail" hidden>
+        <h2 id="ftitle"></h2>
+        <p class="hint" id="fmeta"></p>
+        <p id="faction"></p>
+        <div class="err" id="fderr"></div>
+        <label>review</label>
+        <p class="hint" id="fverdict"></p>
+        <label>code (what the forge wrote — text only)</label>
+        <pre id="fcode" style="white-space:pre-wrap;word-break:break-word;max-height:420px;overflow:auto;background:var(--bg);padding:10px;border-radius:8px"></pre>
+      </div>
+      <div class="card">
+        <h2>Installed tools <span class="hint" style="font-weight:normal;font-size:12px">(gated pack — never in the always-set prompt; every tool asks by default, whatever its readOnlyHint says)</span></h2>
+        <table class="tbl" id="ftools"></table>
+      </div>
+      <details class="card">
+        <summary>Advanced — forge settings (held by the forge, not the hub)</summary>
+        <div class="row">
+          <div><label>backend</label><select id="fbackend">
+            <option value="openai">openai</option>
+            <option value="claude_code">claude code</option></select></div>
+          <div><label>openai model</label><input id="fo_model" autocomplete="off"></div>
+        </div>
+        <label>openai base_url</label>
+        <input id="fo_base" autocomplete="off">
+        <label>openai key (write-only)</label>
+        <input id="fo_key" type="password" autocomplete="new-password" placeholder="not set">
+        <label>claude_code model</label>
+        <input id="fcc_model" autocomplete="off">
+        <label>claude_code token (write-only)</label>
+        <input id="fcc_token" type="password" autocomplete="new-password" placeholder="not set">
+        <p class="hint" id="fcaps"></p>
+        <p>
+          <button class="btn small" id="ftest">Test</button>
+          <button class="btn primary" id="fsave" disabled>Save</button>
+          <span class="hint" id="fok"></span>
+        </p>
+        <p class="hint">Secrets live only in riko-forge; the hub forwards and never logs bodies,
+          and a stored secret reads back as <code>{set: true}</code>.</p>
+      </details>
+    </div>
   </section>
 
   <!-- ──────────────────────────── settings ── -->
@@ -829,6 +899,7 @@ function show(tab) {
   if (tab === "timers") loadTimers();
   if (tab === "animations") loadAnimations();
   if (tab === "homelab") loadHomelab();
+  if (tab === "forge") loadForge();
   if (tab === "chat") eventsLoop();  // restart if it died (key set later, hub was down)
 }
 
@@ -2085,6 +2156,8 @@ function applyEvent(e) {
   }
   if (e.type === "animations_changed" && !$("tab-animations").hidden)
     loadAnimations();                             // docs/SELF_ANIMATION.md
+  if (e.type === "forge_update" && !$("tab-forge").hidden)
+    loadForge();                                  // docs/TOOL_FORGE.md
   if ($("tab-chat").hidden) return;
   if (e.type === "turn_finished" && e.origin === "timer") {
     // a timer fired while this page was watching: her proactive reply
@@ -2660,6 +2733,231 @@ $("oadvsave").onclick = async () => {
     renderHomelab(osnap);
   } catch (e) { oErr(e.message); }
 };
+
+/* ── forge (docs/TOOL_FORGE.md Part B: hub tab for riko-forge) ────────
+   The hub proxies the forge admin API under /api/forge/*; the owner-only
+   controls (approve / deploy / retire) live HERE — a chat message can
+   never approve or deploy. llm_key is write-only (blank = unchanged;
+   stored secrets read back masked), Save stays disabled until the config
+   loaded and sends only the fields that changed, and the generated code
+   is shown with textContent — never innerHTML. */
+let fsnap = null;        // last loaded masked config (change detection)
+
+function fErr(m) { $("ferr").textContent = m || ""; }
+
+function fhud(st) {
+  const s = st.status || {};
+  let chip = !st.configured ? "not configured"
+    : (!st.reachable ? "forge unreachable"
+       : (s.backend_ready ? "forge ready" : "forge: backend not ready"));
+  const wait = (st.proposals_awaiting || 0) + (st.builds_awaiting || 0);
+  if (st.configured && wait) chip += " · " + wait + " awaiting owner";
+  $("fbadge").textContent = chip;
+  $("fstrip").textContent = st.error || "";
+  $("fkick").hidden = !!st.configured;
+  $("fbody").hidden = !st.configured;
+}
+
+async function loadForge() {
+  fErr("");
+  let st;
+  try { st = await api("/api/forge/status"); }
+  catch (e) { fhud({ configured: false, error: e.message }); return; }
+  fhud(st);
+  if (!st.configured) return;
+  try {
+    const [props, tools] = await Promise.all([
+      api("/api/forge/proposals"), api("/api/forge/tools")]);
+    renderFProps(props);
+    renderFTools(tools);
+  } catch (e) { fErr(e.message); }
+  loadFConfig();
+}
+
+function renderFProps(rows) {
+  const tb = $("fprops");
+  tb.innerHTML = "";
+  if (!rows.length) {
+    tb.innerHTML = `<tr><td class="hint" colspan="4">no proposals yet — ` +
+      `find_tools raises one only when nothing fits</td></tr>`;
+    return;
+  }
+  for (const p of rows) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${esc(p.id)}</td>` +
+      `<td>${esc((p.need || "").slice(0, 80))}</td>` +
+      `<td><span class="chip">${esc(p.build_state || p.state)}</span></td>` +
+      `<td><button class="btn small">open</button></td>`;
+    tr.querySelector("button").onclick = () => openFDetail(p.id);
+    tb.appendChild(tr);
+  }
+}
+
+function renderFTools(rows) {
+  const tb = $("ftools");
+  tb.innerHTML = "";
+  if (!rows.length) {
+    tb.innerHTML = `<tr><td class="hint" colspan="4">no self-made tools yet` +
+      `</td></tr>`;
+    return;
+  }
+  for (const t of rows) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td><b>${esc(t.name)}</b></td>` +
+      `<td class="hint">${esc((t.description || "").slice(0, 90))}</td>` +
+      `<td><span class="chip">${esc(t.state || "live")}</span>` +
+      (t.schema_violation
+        ? ` <span class="chip">not offered: ${esc(t.schema_violation)}</span>`
+        : "") + `</td>` +
+      `<td><select>${["", "ask", "always", "never"].map((v) =>
+        `<option value="${v}"${(t.permission || "") === v ? " selected" : ""}>` +
+        `${v || "default (ask)"}</option>`).join("")}</select>` +
+      (t.state === "retired" ? "" : ` <button class="btn small">retire</button>`) +
+      `</td>`;
+    const sel = tr.querySelector("select");
+    sel.onchange = async () => {
+      try {
+        await api(`/api/forge/tools/${encodeURIComponent(t.name)}/permission`,
+          { method: "PUT", json: { permission: sel.value || "ask" } });
+        fErr("");
+      } catch (e) { fErr(e.message); }
+    };
+    const rb = tr.querySelector("button");
+    if (rb) rb.onclick = async () => {
+      try {
+        await api(`/api/forge/tools/${encodeURIComponent(t.name)}`,
+          { method: "DELETE" });
+        loadForge();
+      } catch (e) { fErr(e.message); }
+    };
+    tb.appendChild(tr);
+  }
+}
+
+async function openFDetail(pid) {
+  $("fdetail").hidden = false;
+  $("fcode").textContent = "";
+  $("fderr").textContent = "";
+  $("faction").innerHTML = "";
+  $("fverdict").textContent = "";
+  let p, b = null;
+  try {
+    p = await api(`/api/forge/proposals/${encodeURIComponent(pid)}`);
+    if (p.build_id) {
+      b = await api(`/api/forge/builds/${encodeURIComponent(p.build_id)}`)
+        .catch(() => null);
+    }
+  } catch (e) { $("fderr").textContent = e.message; return; }
+  $("ftitle").textContent = "proposal " + pid;
+  $("fmeta").textContent = (p.need || "") +
+    ((p.examples || []).length ? " — e.g. " + p.examples.join(" / ") : "");
+  const rv = b && b.review;
+  $("fverdict").textContent = b
+    ? (rv ? (rv.verdict || "") + (rv.notes ? " — " + rv.notes : "") : b.state || "")
+    : "no build yet";
+  if (b && b.state === "review_passed") {
+    try {
+      const files = await api(
+        `/api/forge/builds/${encodeURIComponent(p.build_id)}/files`);
+      $("fcode").textContent = Object.entries(files || {})
+        .map(([k, v]) => "### " + k + "\n" + v).join("\n\n");
+    } catch (e) { $("fcode").textContent = "(code not available)"; }
+  }
+  const act = (fn, txt) => {
+    const x = document.createElement("button");
+    x.className = "btn primary small";
+    x.textContent = txt;
+    x.style.marginRight = "8px";
+    x.onclick = async (ev) => {
+      ev.target.disabled = true;
+      try { await fn(); } catch (e) { $("fderr").textContent = e.message; }
+      ev.target.disabled = false;
+    };
+    $("faction").appendChild(x);
+  };
+  const re = () => { loadForge(); openFDetail(pid); };
+  if (p.state === "open") {
+    act(async () => {
+      await api(`/api/forge/proposals/${encodeURIComponent(pid)}/approve`,
+        { method: "POST", json: {} });
+      re();
+    }, "approve & build");
+    act(async () => {
+      await api(`/api/forge/proposals/${encodeURIComponent(pid)}/reject`,
+        { method: "POST", json: {} });
+      $("fdetail").hidden = true;
+      loadForge();
+    }, "reject");
+  }
+  if (b && ["queued", "building"].includes(b.state))
+    act(async () => {
+      await api(`/api/forge/builds/${encodeURIComponent(p.build_id)}/cancel`,
+        { method: "POST", json: {} });
+      re();
+    }, "cancel build");
+  if (b && b.state === "review_passed")
+    act(async () => {
+      await api(`/api/forge/builds/${encodeURIComponent(p.build_id)}/deploy`,
+        { method: "POST", json: {} });
+      re();
+    }, "deploy");
+}
+
+const FCFG = [["fbackend", "backend"], ["fo_model", "openai.model"],
+  ["fo_base", "openai.base_url"], ["fcc_model", "claude_code.model"]];
+const fget = (o, path) => path.split(".").reduce(
+  (x, k) => (x || {})[k], o);
+const fput = (o, path, v) => {
+  const ks = path.split(".");
+  const last = ks.pop();
+  ks.reduce((x, k) => (x[k] = x[k] || {}), o)[last] = v;
+};
+
+async function loadFConfig() {
+  try { fsnap = await api("/api/forge/config"); }
+  catch (e) { fsnap = null; $("fsave").disabled = true; return; }
+  $("fsave").disabled = false;
+  for (const [id, key] of FCFG) $(id).value = fget(fsnap, key) ?? "";
+  for (const [id, path] of [["fo_key", "openai.key"],
+    ["fcc_token", "claude_code.token"]]) {
+    const k = fget(fsnap, path) || {};
+    $(id).value = "";                       // write-only: never round-trip
+    $(id).placeholder = k.set ? "*** stored" : "not set";
+  }
+  $("fcaps").textContent = "caps: " + Object.entries(fsnap.caps || {})
+    .map(([k, v]) => k + " " + v).join(" · ");
+}
+
+$("fsave").onclick = async () => {
+  $("fok").textContent = "";
+  fErr("");
+  const body = {};                          // only changed fields
+  for (const [id, key] of FCFG) {
+    const raw = $(id).value.trim();
+    if (raw !== "" && raw !== String(fget(fsnap, key) ?? "")) fput(body, key, raw);
+  }
+  for (const [id, path] of [["fo_key", "openai.key"],
+    ["fcc_token", "claude_code.token"]]) {
+    const raw = $(id).value.trim();
+    if (raw) fput(body, path, raw);         // blank = keep stored secret
+  }
+  if (!Object.keys(body).length) { $("fok").textContent = "nothing changed."; return; }
+  try {
+    await api("/api/forge/config", { method: "PUT", json: body });
+    $("fok").textContent = "saved.";
+    await loadFConfig();
+  } catch (e) { fErr(e.message); }
+};
+$("ftest").onclick = async () => {
+  $("fok").textContent = "testing…";
+  fErr("");
+  try {
+    const out = await api("/api/forge/config/test", { method: "POST", json: {} });
+    $("fok").textContent = out && out.ok ? "forge reachable."
+      : "test failed: " + JSON.stringify(out || {});
+  } catch (e) { $("fok").textContent = ""; fErr(e.message); }
+};
+$("freload").onclick = loadForge;
 
 /* ── dashboard tiles panel (settings tab, docs/API.md "Dashboard") ──
    Pin Home Assistant entities for the Android kiosk: search/pick from

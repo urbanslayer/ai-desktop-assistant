@@ -226,7 +226,9 @@ def test_homelab_tab_controls():
         assert token in html, f"homelab UI token {token!r} missing"
     tabs = re.findall(r'data-tab="([a-z]+)"', html)
     assert tabs.index("homelab") == tabs.index("animations") + 1
-    assert tabs.index("settings") == tabs.index("homelab") + 1
+    # TF2: the Forge tab sits between Homelab and Settings
+    assert tabs.index("forge") == tabs.index("homelab") + 1
+    assert tabs.index("settings") == tabs.index("forge") + 1
     calls, _ = page_calls()
     pairs = {(m, p) for m, p, _ in calls}
     assert ("GET", "/api/homelab/status") in pairs
@@ -234,6 +236,43 @@ def test_homelab_tab_controls():
     assert ("PUT", "/api/homelab/config") in pairs
     assert ("GET", "/api/homelab/ssh-key") in pairs
     assert ("POST", "/api/homelab/test/{p}") in pairs   # backend + per-host Test
+
+
+def test_forge_tab_controls():
+    """The Forge tab (docs/TOOL_FORGE.md round TF2) sits between Homelab
+    and Settings, keeps secrets write-only, and every api() call hits a
+    real /api/forge/* route (the audit test above proves they exist)."""
+    html = PAGE.read_text(encoding="utf-8")
+    for el in ("tab-forge", "fbadge", "fstrip", "fprops", "fdetail",
+               "fverdict", "fcode", "ftools", "fo_key", "fcc_token",
+               "fsave"):
+        assert f'id="{el}"' in html, f"forge control {el} missing"
+    for token in ("approve & build", "deploy", "retire", "default (ask)",
+                  "*** stored", "forge_update"):
+        assert token in html, f"forge UI token {token!r} missing"
+    # owner hand only: code shown via textContent, never innerHTML, and
+    # there is NO chat-visible tool that approves or deploys
+    assert '$("fcode").textContent' in html
+    assert '$("fcode").innerHTML = "<' not in html
+    script = page_script(html)
+    assert "PROPOSE" not in script   # the page never forges proposals
+    calls, _ = page_calls()
+    pairs = {(m, p) for m, p, _ in calls}
+    for pair in (("GET", "/api/forge/status"), ("GET", "/api/forge/config"),
+                 ("PUT", "/api/forge/config"),
+                 ("POST", "/api/forge/config/test"),
+                 ("GET", "/api/forge/proposals"),
+                 ("GET", "/api/forge/proposals/{p}"),
+                 ("POST", "/api/forge/proposals/{p}/approve"),
+                 ("POST", "/api/forge/proposals/{p}/reject"),
+                 ("GET", "/api/forge/builds/{p}"),
+                 ("GET", "/api/forge/builds/{p}/files"),
+                 ("POST", "/api/forge/builds/{p}/deploy"),
+                 ("POST", "/api/forge/builds/{p}/cancel"),
+                 ("GET", "/api/forge/tools"),
+                 ("DELETE", "/api/forge/tools/{p}"),
+                 ("PUT", "/api/forge/tools/{p}/permission")):
+        assert pair in pairs, pair
 
 
 def test_dashboard_tile_picker_controls():
