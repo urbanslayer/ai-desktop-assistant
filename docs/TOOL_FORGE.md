@@ -1,6 +1,6 @@
 # Tool forge: Riko builds her own tools, with guardrails (rounds TF1 + TF2)
 
-Status: **contract written 2026-12-08; TF1 (forge service) + TF2 (hub side) dispatched in parallel.**
+Status: **deployed 2026-12-08 (TF1–TF5); waiting on owner cloud-backend setup.**
 
 Owner request (2026-12-08): when Riko finds she lacks a tool, she may *propose* one. Nothing is built
 without the owner's approval. An approved proposal goes to a configured **cloud model acting as the
@@ -308,9 +308,10 @@ Acceptance:
 
 ## Status
 
-- [ ] TF1 forge service
-- [ ] TF2 hub side
-- [ ] cross-system probe, deploy, owner setup
+- [x] TF1 forge service (+ TF3a/TF4/TF5 hardening: lint wall, stdin jobs, serialized runner, closed ctx facade, secret redaction)
+- [x] TF2 hub side (+ TF3b: owner secrets on the page, real cross-system probe 23/23)
+- [x] deployed 2026-12-08: forge on :8006, hub reconnected (`forge` MCP server ready); prewarm prompt 4120 → 4139 tok (+19 = the one stable line), tools array unchanged (11)
+- [ ] owner setup: cloud backend (Claude Code token or OpenAI-compatible key/model) in the Forge tab, first proposal
 
 ### TF1 notes
 
