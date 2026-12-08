@@ -17,7 +17,9 @@ import queue
 import re
 import threading
 import time
+from typing import Any
 
+from .addrrule import AddressDenied
 from .capabilities import capability_sheet
 from .lint import LintError, lint_source
 from .spec import (SpecError, option_binds, validate_endpoints,
@@ -162,6 +164,9 @@ class Pipeline:
         self.runner = runner                # forge.app.runner_client.RunnerClient
         self.wait_step_s = wait_step_s      # resident-model wait (60 s in prod)
         self.on_change = on_change or (lambda: None)
+        self.rules: Any = None          # forge.app.addrrule.AddressRules
+        #   (set by Service once created): when present, the feasibility
+        #   sanitizer enforces them and drops options with illegal endpoints.
         self._q: queue.Queue = queue.Queue()      # builds (one at a time)
         self._aq: queue.Queue = queue.Queue()     # TF9 assessments (own lane:
         self._thread: threading.Thread | None = None   # a long build must not
@@ -402,8 +407,31 @@ class Pipeline:
                        f"cost ${cost:.4f})")
         return reply.data
 
-    @staticmethod
-    def _sanitize_assessment(raw: dict) -> tuple[dict, list[str]]:
+    def _illegal_endpoint(self, eps: list[dict]) -> str:
+        """Address-rule legality of a proposed option's endpoints (TF9).
+        A host that does not resolve HERE is not proven illegal — DNS at
+        assessment time is not the authority; the broker re-checks on every
+        call. Only a definitive refusal drops the option."""
+        if self.rules is None:
+            return ""
+        for e in eps:
+            host = str(e.get("host") or "")
+            if host.startswith("$"):
+                continue          # owner setting: resolved + checked per call
+            try:
+                self.rules._resolver(host, int(e.get("port") or 0))
+            except Exception:
+                continue          # unresolvable now: defer, do not drop
+            try:
+                self.rules.check(host, int(e.get("port") or 0),
+                                 proto=e.get("proto") or "https", endpoint=e)
+            except AddressDenied as exc:
+                return f"{e.get('id')}: {exc}"
+            except Exception as exc:      # bad port etc: spec already caught
+                return f"{e.get('id')}: {type(exc).__name__}"
+        return ""
+
+    def _sanitize_assessment(self, raw: dict) -> tuple[dict, list[str]]:
         """Schema-checked already; now enforce the ENDPOINT rules option by
         option — an option carrying an illegal endpoint is DROPPED (with a
         log note), not a hard failure."""
@@ -438,6 +466,10 @@ class Pipeline:
                     continue
                 # NOTE: an empty endpoint list is legal — a tool with no
                 # network at all (pure computation) declares no endpoints.
+                bad_ep = self._illegal_endpoint(eps)
+                if bad_ep:
+                    dropped.append(f"{o_id}: illegal endpoint — {bad_ep}")
+                    continue
             else:
                 eps = []
             risk = o.get("risk") if o.get("risk") in ("read", "write") \

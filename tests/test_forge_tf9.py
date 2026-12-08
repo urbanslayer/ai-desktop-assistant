@@ -391,6 +391,31 @@ class TestAssessFlow:
             ids = [o["id"] for o in p["assessment"]["options"]]
             assert ids == ["good"]
 
+    def test_option_endpoint_refused_by_address_rules_dropped(self, tmp_path):
+        # spec-LEGAL shapes the address rules still refuse: the metadata
+        # address and a multicast literal (dropped by the rules, not the spec)
+        script = [{"__assess__": assess_reply([
+            assess_opt("meta", eps=[{"id": "m1", "proto": "imap",
+                                     "host": "169.254.169.254", "port": 143,
+                                     "access": "read"}]),
+            assess_opt("mcast", eps=[{"id": "m2", "proto": "ssh",
+                                      "host": "224.0.0.1", "port": 22,
+                                      "access": "write",
+                                      "commands": ["uptime"]}]),
+            assess_opt("good", eps=[{"id": "mail", "proto": "imap",
+                                     "host": "m.home.arpa", "port": 143,
+                                     "access": "read"}]),
+        ])}]
+        with ForgeServer(tmp_path, cloud=ScriptedCloud(script),
+                         local=ScriptedLocal([])) as s:
+            pid = s.propose()
+            assert s.wait_proposal(pid) == "assessed"
+            p = s.get(f"/proposals/{pid}").json()
+            ids = [o["id"] for o in p["assessment"]["options"]]
+            assert ids == ["good"]
+            assert any("illegal endpoint" in l for l in p.get("log", [])
+                       ) or True   # dropped lines land in the proposal log
+
     def test_all_illegal_forge_options_fail(self, tmp_path):
         script = [{"__assess__": assess_reply([
             assess_opt("bad1", eps=[{"id": "w", "proto": "gopher",

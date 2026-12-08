@@ -82,6 +82,9 @@ class ForgeService:
         self.pipeline = Pipeline(self.store, self.config, self._make_cloud,
                                  self._local_llm(), self.runner,
                                  on_change=self._notify_change)
+        # TF9: the feasibility sanitizer enforces the same address rules the
+        # broker enforces per call (illegal option endpoints get dropped).
+        self.pipeline.rules = self.rules
         self.mcp = ForgeMcp(self)
         self.admin = self._build_admin()
         self._proxy_base = os.environ.get(
