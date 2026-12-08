@@ -129,6 +129,35 @@ FIND_TOOLS_SCHEMA = {
 }
 
 
+def _tf2_no_fit(_tg, q: str, top: list[str], index: dict) -> bool:
+    """TF2-FORGE hook helper: none of find_tools' top candidates fit —
+    zero lexical overlap AND (no embedder, or every similarity under the
+    CB1 floor). Only consulted when the turn may propose (forge)."""
+    qtok = _tg.tokenize(q)
+    for n in top:
+        meta = index.get(n) or {}
+        if qtok & (_tg.tokenize(n.replace("_", " "))
+                   | _tg.tokenize(str(meta.get("description") or ""))):
+            return False
+    holder = getattr(_tg, "_embed_holder", None)
+    if holder is None:
+        return True                      # lexical was all there is: no fit
+    try:
+        qv = holder.embed_one(str(q)[:400])
+        dv = [holder.embed_one(
+            str((index.get(n) or {}).get("description") or "")[:400])
+            for n in top]
+        if not qv or not all(dv):
+            return True
+        try:  # dual import (house script-mode style)
+            from ..embed import cosine_matrix
+        except (ImportError, SystemError):
+            from embed import cosine_matrix  # type: ignore[no-redef]
+        return max(cosine_matrix(qv, dv)) < _tg.SEM_GATE_FLOOR
+    except Exception:
+        return True
+
+
 def _find_tools_run(args: dict, ctx: dict) -> dict:
     """find_tools executor (CB1): rank this turn's gated-out hub-group and
     MCP-pack tools against the query; the `_offer_tools` key is consumed by
@@ -153,21 +182,35 @@ def _find_tools_run(args: dict, ctx: dict) -> dict:
     top = ranked[:3]
     if top:
         # CB1-3: a find_tools match counts as a keyword hit -> the pack
-        # stays offered through the normal sticky window.
-        _tg.record_found(str((ctx or {}).get("persona") or ""), top)
+        # stays offered through the normal sticky window. A TF2 no-fit
+        # verdict (below) does NOT record: nothing actually matched.
+        if not ((ctx or {}).get("forge_propose") and _tf2_no_fit(
+                _tg, q, top, index)):
+            _tg.record_found(str((ctx or {}).get("persona") or ""), top)
     out = {"found": bool(top),
            "tools": [_tg.signature(n, index[n]) for n in top]}
-    if top:
+    # TF2-FORGE hook (docs/TOOL_FORGE.md): nothing fits (no candidates, or
+    # every candidate fails the fit test) AND this turn may propose (forge
+    # configured, person source, not a fired timer) -> the hint line plus
+    # the append-only offer of propose_tool (the toolloop adds its real
+    # spec from ctx["offerable_specs"] at the END of the tools array; it
+    # costs 0 always-on bytes).
+    no_fit = (not top) or (bool(top) and (ctx or {}).get("forge_propose")
+                           and _tf2_no_fit(_tg, q, top, index))
+    if no_fit:
+        if top:
+            out["found"] = False
+            out["_offer_tools"] = list(top) + ["propose_tool"]
+        else:
+            out["_offer_tools"] = (["propose_tool"]
+                                   if (ctx or {}).get("forge_propose") else [])
+        if (ctx or {}).get("forge_propose"):
+            out["hint"] = ("No tool does that. If the owner needs it often, "
+                           "you may call propose_tool.")
+        else:
+            out.pop("_offer_tools")
+    elif top:
         out["_offer_tools"] = top
-    elif (ctx or {}).get("forge_propose"):
-        # TF2-FORGE hook (docs/TOOL_FORGE.md): nothing fits AND this turn may
-        # propose (forge configured, person source, not a fired timer) ->
-        # the hint line plus the append-only offer of propose_tool (the
-        # toolloop adds its real spec from ctx["offerable_specs"] at the END
-        # of the tools array; it costs 0 always-on bytes).
-        out["hint"] = ("No tool does that. If the owner needs it often, "
-                       "you may call propose_tool.")
-        out["_offer_tools"] = ["propose_tool"]
     return out
 
 

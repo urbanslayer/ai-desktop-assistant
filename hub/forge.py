@@ -82,6 +82,28 @@ class ForgeError(Exception):
         self.status = status
 
 
+def _mask_forge_config(cfg):
+    """Belt on the forge config view: the two secret slots (openai.key,
+    claude_code.token) can only ever leave the hub as {set: bool}. Targeted
+    (not the generic mask) because config-carrying schemas use arbitrary
+    property names."""
+    if not isinstance(cfg, dict):
+        return cfg
+    out = dict(cfg)
+    for sec in ("openai", "claude_code"):
+        s = out.get(sec)
+        if not isinstance(s, dict):
+            continue
+        s = dict(s)
+        for k in ("key", "token"):
+            if k in s:
+                v = s[k]
+                s[k] = ({"set": bool(v.get("set"))} if isinstance(v, dict)
+                        else {"set": bool(str(v or "").strip())})
+        out[sec] = s
+    return out
+
+
 def mask_secrets(obj: object) -> object:
     """Deep re-mask (belt, like hub/homelab.py): secret-shaped keys holding
     a real string become {set: true|false}; a stray plaintext secret can
@@ -90,7 +112,7 @@ def mask_secrets(obj: object) -> object:
         out = {}
         for k, v in obj.items():
             if isinstance(k, str) and re.search(
-                    r"(secret|password|passwd|token|api_?key|apikey"
+                    r"(secret|password|passwd|token|api_?key|apikey|key"
                     r"|credential|authorization)s?$", k, re.IGNORECASE):
                 if isinstance(v, dict) and "set" in v:
                     out[k] = {"set": bool(v["set"])}
@@ -193,10 +215,10 @@ class ForgeClient:
         return self._call("GET", "/status")
 
     def get_config(self):
-        return mask_secrets(self._call("GET", "/config"))
+        return _mask_forge_config(self._call("GET", "/config"))
 
     def put_config(self, body: dict):
-        return mask_secrets(self._call("PUT", "/config", body))
+        return _mask_forge_config(self._call("PUT", "/config", body))
 
     def test_config(self, body: dict | None = None) -> dict:
         return self._call("POST", "/config/test", body, TEST_TIMEOUT_S)
@@ -230,6 +252,9 @@ class ForgeClient:
         return self._call("POST", f"/builds/{bid}/cancel")
 
     def list_tools(self) -> list:
+        # NOTE: rows carry arbitrary input_schema property names ("api_key"
+        # is a legal *parameter* name), so the generic mask stays OFF here;
+        # forge rows only ever hold {NAME: {set}} secret markers.
         return self._call("GET", "/tools")
 
     def put_tool(self, name: str, body: dict):
