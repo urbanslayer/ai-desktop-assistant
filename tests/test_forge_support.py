@@ -32,15 +32,30 @@ def bearer(key=KEY):
     return {"Authorization": f"Bearer {key}"}
 
 
+_ALLOCATED_PORTS: set = set()
+
+
 def free_port() -> int:
+    # The bind-probe is released immediately, so consecutive calls would hand
+    # out the SAME port; reserve every returned port until release_port().
+    # SO_REUSEADDR mirrors uvicorn's bind semantics: TIME_WAIT sockets (from
+    # just-stopped test servers) are bindable, an active LISTEN is not.
     for port in range(18000, 19000):
+        if port in _ALLOCATED_PORTS:
+            continue
         with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind(("127.0.0.1", port))
-                return port
             except OSError:
                 continue
+        _ALLOCATED_PORTS.add(port)
+        return port
     raise AssertionError("no free port in 18000-18999")
+
+
+def release_port(port: int) -> None:
+    _ALLOCATED_PORTS.discard(port)
 
 
 PLAN_OK = {
@@ -58,10 +73,12 @@ PLAN_OK = {
         "import tool\n"
         "from forge.toolkit.testing import FakeCtx\n"
         "def test_sum():\n"
-        "    assert tool.run({'a': 2, 'b': 3}, FakeCtx()) == 5\n"),
-    "implementation_notes": "Return args['a'] + args['b'].",
+        "    assert tool.run({'a': 2, 'b': 3}, FakeCtx()) == {'sum': 5}\n"),
+    "implementation_notes": "Return {'sum': args['a'] + args['b']} "
+                            "(dict per the run() contract).",
 }
-CODE_OK = "def run(args, ctx):\n    return args['a'] + args['b']\n"
+CODE_OK = ("def run(args, ctx):\n"
+           "    return {'sum': args['a'] + args['b']}\n")
 REVIEW_PASS = {"verdict": "pass", "findings": [], "risk_notes": "",
                "host_justification": "no hosts"}
 REVIEW_FAIL = {"verdict": "fail", "findings": ["wrong result"], "risk_notes": "",
@@ -154,7 +171,8 @@ class ForgeServer:
     def start(self):
         import uvicorn
         cfg = uvicorn.Config(self.svc, host="127.0.0.1", port=self.port,
-                             log_level="warning", lifespan="on")
+                             log_level="warning", lifespan="on",
+                             timeout_graceful_shutdown=2)
         self._uv = uvicorn.Server(cfg)
         self._thread = threading.Thread(target=self._uv.run, daemon=True)
         self._thread.start()
@@ -170,6 +188,8 @@ class ForgeServer:
             self._thread.join(timeout=10)
         self.runner_srv.shutdown()
         self.runner_srv.server_close()
+        release_port(self.port)
+        release_port(self.runner_port)
 
     def __enter__(self):
         return self.start()

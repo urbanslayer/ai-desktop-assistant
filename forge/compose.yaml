@@ -20,6 +20,11 @@ services:
     environment:
       RIKO_FORGE_RUNNER_URL: http://forge-runner:8100
       RIKO_FORGE_EGRESS_URL: http://forge-api:8006
+      # container check only: scripted fake backends + loopback egress.
+      # Both are no-ops unless set to 1, and RIKO_FORGE_FAKE_BACKENDS is
+      # honoured only while RIKO_FORGE_ALLOW_FAKE=1.
+      RIKO_FORGE_ALLOW_FAKE: ${RIKO_FORGE_ALLOW_FAKE:-}
+      RIKO_FORGE_FAKE_BACKENDS: ${RIKO_FORGE_FAKE_BACKENDS:-}
     volumes:
       - riko-forge-data:/data
     mem_limit: 1g
@@ -43,6 +48,8 @@ services:
     pids_limit: 64
     user: "10001:10001"
     mem_limit: 512m
+    environment:
+      RIKO_FORGE_ALLOW_FAKE: ${RIKO_FORGE_ALLOW_FAKE:-}
     # NO ports: the runner is reachable only from forge-api on the internal
     # network (internal: true => no default gateway, no internet route).
     networks: [forge-internal]

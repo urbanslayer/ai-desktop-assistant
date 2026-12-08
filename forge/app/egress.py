@@ -108,7 +108,8 @@ class EgressProxy:
         if u.scheme == "http" and not self.allow_loopback:
             raise EgressDenied("plain http refused (https only)")
         if _is_ip_literal(host):
-            raise EgressDenied("IP literals are refused")
+            if not self.allow_loopback:
+                raise EgressDenied("IP literals are refused")
         allow_key = host if port is None else f"{host}:{port}"
         if allow_key not in allowed_hosts and host not in allowed_hosts:
             raise EgressDenied(f"host {allow_key!r} is not on the tool allowlist")
@@ -116,14 +117,15 @@ class EgressProxy:
             port = 443 if u.scheme == "https" else 80
         if port != 443 and f"{host}:{port}" not in allowed_hosts:
             raise EgressDenied(f"port {port} requires the host to declare it")
-        try:
-            answers = self._resolver(host, port)
-        except Exception:
-            raise EgressDenied(f"host {host!r} does not resolve") from None
-        for fam, _t, _p, _c, addr in answers:
-            ip = addr[0]
-            if _is_private_ip(ip) and not self.allow_loopback:
-                raise EgressDenied(f"host {host!r} resolves to a private address")
+        if not _is_ip_literal(host):
+            try:
+                answers = self._resolver(host, port)
+            except Exception:
+                raise EgressDenied(f"host {host!r} does not resolve") from None
+            for fam, _t, _p, _c, addr in answers:
+                ip = addr[0]
+                if _is_private_ip(ip) and not self.allow_loopback:
+                    raise EgressDenied(f"host {host!r} resolves to a private address")
         path = u.path or "/"
         if u.query:
             path += "?" + u.query

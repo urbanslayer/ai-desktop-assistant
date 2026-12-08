@@ -157,12 +157,21 @@ class ForgeService:
                 await cm.__aexit__(None, None, None)
 
     async def _lifespan(self, scope, receive, send):
-        async with self._main_lifespan():
-            while True:
-                message = await receive()
-                if message["type"] == "lifespan.shutdown":
-                    await send({"type": "lifespan.shutdown.complete"})
-                    return
+        message = await receive()
+        if message["type"] != "lifespan.startup":
+            return
+        cm = self._main_lifespan()
+        try:
+            await cm.__aenter__()
+            await send({"type": "lifespan.startup.complete"})
+        except Exception:
+            await send({"type": "lifespan.startup.failed"})
+            return
+        message = await receive()
+        if message["type"] == "lifespan.shutdown":
+            with contextlib.suppress(Exception):
+                await cm.__aexit__(None, None, None)
+            await send({"type": "lifespan.shutdown.complete"})
 
     # -- admin API -----------------------------------------------------------
     def _build_admin(self) -> Starlette:
@@ -183,6 +192,7 @@ class ForgeService:
             R("/builds/{bid}/files", self.h_build_files, methods=["GET"]),
             R("/builds/{bid}/deploy", self.h_deploy, methods=["POST"]),
             R("/builds/{bid}/cancel", self.h_cancel, methods=["POST"]),
+            R("/builds/{bid}/secrets", self.h_build_secrets, methods=["PUT"]),
             R("/tools", self.h_tools_get, methods=["GET"]),
             R("/tools/{name}", self.h_tool_put, methods=["PUT"]),
             R("/tools/{name}", self.h_tool_delete, methods=["DELETE"]),
@@ -449,6 +459,33 @@ class ForgeService:
         self._notify_change()
         return JSONResponse({"ok": True, "name": name, "version": version,
                              "tools_version": self.store.tools_version()})
+
+    async def h_build_secrets(self, request):
+        """Owner sets the tool's required secrets before the first deploy
+        (the tool row may not exist yet — deploy gates on these being set)."""
+        bid = self._bid(request)
+        if isinstance(bid, JSONResponse):
+            return bid
+        b = self.store.get_build(bid)
+        if not b:
+            return JSONResponse({"error": "no such build"}, status_code=404)
+        manifest = b["data"].get("manifest") or {}
+        allowed = set(manifest.get("secrets") or [])
+        body, err = await self._json(request)
+        if err:
+            return err
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "body must be an object"},
+                                status_code=400)
+        for k, v in body.items():
+            if k not in allowed:
+                return JSONResponse({"error": f"manifest declares no secret {k!r}"},
+                                    status_code=400)
+            if v is None:
+                self.store.set_tool_secret(manifest["name"], k, None)
+            elif isinstance(v, str) and v.strip():
+                self.store.set_tool_secret(manifest["name"], k, v.strip())
+        return JSONResponse({"ok": True})
 
     async def h_cancel(self, request):
         bid = self._bid(request)

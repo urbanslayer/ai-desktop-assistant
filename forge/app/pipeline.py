@@ -316,6 +316,7 @@ class Pipeline:
                                + (f" ({'; '.join(findings)})" if findings else ""))
                 if verdict == "pass" and tests_ok:
                     timeout_check()
+                    self._check_cancel(bid)
                     self._state(bid, "awaiting_owner")
                     self._log(bid, "awaiting owner approval")
                     return

@@ -115,7 +115,11 @@ class Store:
         with self._lock:
             row = self.db.execute(
                 "SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        d = dict(row)
+        d["body"] = json.loads(d["body"])
+        return d
 
     def list_proposals(self, state: str | None = None):
         q = "SELECT * FROM proposals"
