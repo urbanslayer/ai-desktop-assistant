@@ -79,7 +79,9 @@ def main():
         if event.startswith("ctypes"):
             raise RuntimeError("runtime guard: ctypes is forbidden")
         if event == "socket.connect":
-            addr = args[0] if args else None
+            # audit args are (socket_object, address); the address is the
+            # first tuple in the argument list (measured on 3.12)
+            addr = next((a for a in args[1:] if isinstance(a, tuple)), None)
             if not (proxy_ip and isinstance(addr, tuple) and len(addr) >= 2
                     and str(addr[0]) == proxy_ip and int(addr[1]) == proxy_port):
                 raise RuntimeError("runtime guard: only the egress proxy may be dialed")

@@ -1,0 +1,64 @@
+# riko-forge — self-made tools: API + sandbox runner (docs/TOOL_FORGE.md).
+# Run from forge/. The runner is reachable ONLY on the internal network;
+# forge-api is the single door (API on 8006, egress proxy for the runner).
+services:
+  forge-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      # scratch runs may override the host side (RIKO_FORGE_HOST_PORT=18006);
+      # production stays 8006:8006.
+      - "${RIKO_FORGE_HOST_PORT:-8006}:8006"
+    env_file:
+      # `cp .env.example .env` before `docker compose up`; compose config
+      # stays valid without it (required: false), the app itself refuses to
+      # start when RIKO_FORGE_KEY ends up empty.
+      - path: .env
+        required: false
+    environment:
+      RIKO_FORGE_RUNNER_URL: http://forge-runner:8100
+      RIKO_FORGE_EGRESS_URL: http://forge-api:8006
+    volumes:
+      - riko-forge-data:/data
+    mem_limit: 1g
+    networks: [default, forge-internal]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8006/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+
+  forge-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    user: "10001:10001"
+    mem_limit: 512m
+    # NO ports: the runner is reachable only from forge-api on the internal
+    # network (internal: true => no default gateway, no internet route).
+    networks: [forge-internal]
+    depends_on:
+      - forge-api
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8100/health',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+
+networks:
+  default:
+  forge-internal:
+    internal: true
+
+volumes:
+  riko-forge-data:
