@@ -1,11 +1,13 @@
-"""Tool-forge hub-side tests (docs/TOOL_FORGE.md round TF2).
+"""Tool-forge hub-side tests (docs/TOOL_FORGE.md rounds TF2 + TF3b).
 
-The fake forge (scripts/fake_forge.py, CONTRACT-BUILT from the "Forge API"
-table — not the real TF1 forge) runs as a real subprocess; its /mcp is a
-REAL streamable-HTTP MCP server (mcp SDK), so the hub connects through the
-Bearer ${RIKO_FORGE_KEY} template for real. Ports come from an ephemeral
-bind (never the owner's live ports). Secret values are built by string
-concatenation so masking transports cannot corrupt them.
+The fake forge (scripts/fake_forge.py) runs as a real subprocess; since
+TF3b it is ALIGNED WITH THE REAL TF1 forge (forge/app/main.py) — wrapped
+{proposals}/{tools}/{config:} answers, real proposal/build state machines,
+flat pre-deploy secrets bodies — and the hub normalizes those shapes. Its
+/mcp is a REAL streamable-HTTP MCP server (mcp SDK), so the hub connects
+through the Bearer ${RIKO_FORGE_KEY} template for real. Ports come from an
+ephemeral bind (never the owner's live ports). Secret values are built by
+string concatenation so masking transports cannot corrupt them.
 """
 import time
 from pathlib import Path
@@ -340,7 +342,8 @@ def test_propose_strong_match_zero_posts(forge, monkeypatch):
     assert forge["stats"]()["proposal_posts"] == 1
     last = forge["stats"]()["last_post"]
     assert last["persona"] == "riko"
-    assert "mcp_forge__weather_report" in last["tools"]
+    # the real validate_proposal field name (TF3b): existing_tool_names
+    assert "mcp_forge__weather_report" in last["existing_tool_names"]
 
 
 def test_propose_unreachable_and_429(forge):
@@ -354,7 +357,9 @@ def test_propose_unreachable_and_429(forge):
     live = ForgeClient(forge["base"], FKEY)
     spec2 = forge_tools.build_propose_spec(live, "riko", {"a": {}})
     out2 = spec2.run({"need": "rename the moon"}, {})
-    assert out2["proposed"] is False and "cap" in out2["message"]
+    # the REAL forge's 429 wording ("at most N open proposals right now")
+    # passes through untouched — no hub-side invention
+    assert out2["proposed"] is False and "open proposals" in out2["message"]
     forge["state"](fail="")
 
 
@@ -381,7 +386,7 @@ def test_propose_e2e_person_turn(tmp_path, forge):
     assert st["proposal_posts"] == 1
     assert st["last_post"]["need"] == "check the fish pond oxygen level"
     assert st["last_post"]["examples"] == ["how is the pond?"]
-    assert "find_tools" in st["last_post"]["tools"]
+    assert "find_tools" in st["last_post"]["existing_tool_names"]
     tool_res = [m["content"] for m in llm.chat_requests[2]["messages"]
                 if m["role"] == "tool"]
     assert any("Proposal sent. The owner can approve it on the hub page's "
@@ -480,15 +485,17 @@ def test_poller_reconnect_only_on_version_change(tmp_path, forge):
 def test_deploy_and_retire_routes_resync(tmp_path, forge):
     client, _ = hub(tmp_path, forge["defaults"])
     # full owner chain over the hub routes only (no chat tool for this):
-    rq.post(forge["base"] + "/proposals",
-            json={"need": "x", "persona": "riko", "tools": []},
-            headers={"Authorization": "Bear" + f"er {FKEY}"}, timeout=5)
-    ap = client.post("/api/forge/proposals/p0001/approve", json={})
+    pid = rq.post(forge["base"] + "/proposals",
+                  json={"need": "x", "persona": "riko",
+                        "existing_tool_names": []},
+                  headers={"Authorization": "Bear" + f"er {FKEY}"},
+                  timeout=5).json()["id"]   # real id shape: p000001
+    ap = client.post(f"/api/forge/proposals/{pid}/approve", json={})
     assert ap.status_code == 200
     bid = ap.json()["build_id"]
     assert client.get(f"/api/forge/builds/{bid}/files").json()["tool_py"]
     r = client.post(f"/api/forge/builds/{bid}/deploy")
-    assert r.status_code == 200
+    assert r.status_code == 200, r.text
     # the deploy bumped tools_version: the poller (wake()'d by the route)
     # reconnects and the live tool shows up
     wait_mcp(client)
@@ -507,6 +514,7 @@ def test_deploy_and_retire_routes_resync(tmp_path, forge):
 
 
 # ── units: result caps + revalidation helpers ──────────────────────────────
+
 
 def test_filter_specs_caps_results_and_drops_violators():
     from hub.tools.registry import ToolSpec
@@ -536,3 +544,115 @@ def test_filter_specs_caps_results_and_drops_violators():
     t2 = got["bigcap"].run({})["text"]
     assert t1.startswith("y" * 1500) and "capped at 1500 chars" in t1
     assert t2.startswith("y" * 2000) and "capped at 2000 chars" in t2
+
+
+# ── TF3b: owner sets tool secrets over the hub routes ─────────────────────
+
+API_KEY_VAL = "kitten-" + "secret-value"     # concat: maskers can't eat it
+
+
+def _propose_approve(client, forge, tool="api_pinger"):
+    """Direct forge POST (approve/deploy have no chat tool by design), then
+    approve over the HUB route. Returns (pid, bid)."""
+    h = {"Authorization": "Bear" + f"er {FKEY}"}
+    pid = rq.post(forge["base"] + "/proposals",
+                  json={"need": "ping my api", "persona": "riko",
+                        "existing_tool_names": []}, headers=h,
+                  timeout=5).json()["id"]
+    forge["state"](build_tool=tool)
+    ap = client.post(f"/api/forge/proposals/{pid}/approve", json={})
+    assert ap.status_code == 200, ap.text
+    return pid, ap.json()["build_id"]
+
+
+def test_build_secrets_deploy_gate_and_masking(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    pid, bid = _propose_approve(client, forge)
+    # the real forge gates deploy on declared-but-unset secrets: the hub
+    # passes the 409 through WITH the missing names (page shows them)
+    r = client.post(f"/api/forge/builds/{bid}/deploy")
+    assert r.status_code == 409, r.text
+    assert r.json()["missing"] == ["API_KEY"]
+    assert "secrets" in r.json()["error"].lower()
+    # owner sets the secret over the hub route (page body shape)
+    r = client.put(f"/api/forge/builds/{bid}/secrets",
+                   json={"secrets": {"API_KEY": API_KEY_VAL}})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "secrets": {"API_KEY": {"set": True}}}
+    assert API_KEY_VAL not in r.text          # plaintext NEVER comes back
+    assert f"/builds/{bid}/secrets" in forge["stats"]()["seen"]
+    # deploy now passes the gate
+    r = client.post(f"/api/forge/builds/{bid}/deploy")
+    assert r.status_code == 200, r.text
+    assert r.json()["name"] == "api_pinger"
+    # and the live row exposes only {NAME: {set: true}}
+    r = client.get("/api/forge/tools")
+    assert r.status_code == 200
+    row = [x for x in r.json() if x["name"] == "api_pinger"][0]
+    assert row["secrets"] == {"API_KEY": {"set": True}}
+    assert API_KEY_VAL not in r.text
+
+
+def test_build_secrets_validation(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    _, bid = _propose_approve(client, forge)
+    assert client.put("/api/forge/builds/bad id/secrets",
+                      json={"secrets": {}}).status_code == 400  # hub id gate
+    assert client.put(f"/api/forge/builds/{bid}/secrets",
+                      json={"nope": {}}).status_code == 422
+    assert client.put(f"/api/forge/builds/{bid}/secrets",
+                      json={"secrets": {"API_KEY": 7}}).status_code == 422
+    assert client.put(f"/api/forge/builds/{bid}/secrets",
+                      json={"secrets": {"NOT_DECLARED": "v"}}
+                      ).status_code == 400      # the real forge's 400
+    assert client.put(f"/api/forge/builds/zz/secrets",
+                      json={"secrets": {"API_KEY": "v"}}
+                      ).status_code == 404
+
+
+def test_tool_secrets_passthrough_never_stored(tmp_path, forge):
+    forge["state"](live=["api_pinger"])
+    client, _ = hub(tmp_path, forge["defaults"])
+    r = client.put("/api/forge/tools/api_pinger",
+                   json={"secrets": {"API_KEY": API_KEY_VAL}})
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True
+    assert API_KEY_VAL not in r.text
+    rows = client.get("/api/forge/tools").json()
+    assert [x for x in rows if x["name"] == "api_pinger"][0]["secrets"] == {
+        "API_KEY": {"set": True}}
+    # null clears, blank leaves unchanged (the real forge's rules)
+    assert client.put("/api/forge/tools/api_pinger",
+                      json={"secrets": {"API_KEY": ""}}).status_code == 200
+    rows = client.get("/api/forge/tools").json()
+    assert [x for x in rows if x["name"] == "api_pinger"][0]["secrets"] == {
+        "API_KEY": {"set": True}}
+    assert client.put("/api/forge/tools/api_pinger",
+                      json={"secrets": {"API_KEY": None}}).status_code == 200
+    rows = client.get("/api/forge/tools").json()
+    assert [x for x in rows if x["name"] == "api_pinger"][0]["secrets"] == {
+        "API_KEY": {"set": False}}
+    assert client.put("/api/forge/tools/api_pinger",
+                      json={"secrets": {"NOPE": "v"}}).status_code == 400
+    assert client.put("/api/forge/tools/api_pinger",
+                      json={"secrets": "plaintext"}).status_code == 422
+
+
+def test_proposals_normalized_to_flat_page_rows(tmp_path, forge):
+    client, _ = hub(tmp_path, forge["defaults"])
+    h = {"Authorization": "Bear" + f"er {FKEY}"}
+    rq.post(forge["base"] + "/proposals",
+            json={"need": "measure pond oxygen", "persona": "riko",
+                  "examples": ["how is the pond?"],
+                  "existing_tool_names": ["get_time"]}, headers=h, timeout=5)
+    rows = client.get("/api/forge/proposals").json()
+    assert isinstance(rows, list) and rows
+    p = rows[0]
+    # the real forge nests the text under body; the hub flattens it so the
+    # page keeps reading p.need / p.examples / p.tools
+    assert p["need"] == "measure pond oxygen"
+    assert p["examples"] == ["how is the pond?"]
+    assert p["tools"] == ["get_time"]
+    assert p["state"] == "proposed"
+    one = client.get(f"/api/forge/proposals/{p['id']}").json()
+    assert one["need"] == "measure pond oxygen"

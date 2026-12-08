@@ -73,13 +73,16 @@ class ForgeError(Exception):
     """A forge failure the routes map to HTTP honestly.
     kind: 'not_configured' (503) | 'unreachable' (502, includes redirects,
     oversize and non-JSON answers) | 'rejected' (forge's own 4xx passthrough).
-    `status` is forge's HTTP status when it answered."""
+    `status` is forge's HTTP status when it answered; `payload` is forge's
+    own JSON error body (e.g. deploy's {error, missing: [names]})."""
 
-    def __init__(self, kind: str, message: str, status: int = 0):
+    def __init__(self, kind: str, message: str, status: int = 0,
+                 payload: dict | None = None):
         super().__init__(message)
         self.kind = kind
         self.message = message
         self.status = status
+        self.payload = payload if isinstance(payload, dict) else {}
 
 
 def _mask_forge_config(cfg):
@@ -153,6 +156,84 @@ def _tool_row_violation(row: dict) -> str:
     return schema_violation(m.get("description", ""), schema, text)
 
 
+def _rows_of(raw, key: str) -> list:
+    """Accept BOTH answer shapes: a bare JSON list (the TF2 fake) and the
+    real forge's {"<key>": [...]} wrapper. The real forge wins; the hub
+    normalizes so the page and the poller always see one plain list."""
+    if isinstance(raw, dict):
+        raw = raw.get(key)
+    return raw if isinstance(raw, list) else []
+
+
+def _norm_proposal(row) -> dict:
+    """One proposal row -> the FLAT shape the page and _diff_states read:
+    the real forge nests the proposal text under `body` ({need, examples,
+    persona, existing_tool_names}) and carries only {id, state, created,
+    build_id} at the top level. `tools` mirrors existing_tool_names (the
+    TF2 page/test name)."""
+    if not isinstance(row, dict):
+        return {}
+    out = dict(row)
+    body = out.pop("body", None)
+    if isinstance(body, dict):
+        for k in ("need", "examples", "persona"):
+            out.setdefault(k, body.get(k))
+        if "existing_tool_names" in body:
+            out.setdefault("tools", body.get("existing_tool_names"))
+    for k in ("need", "persona"):
+        if not isinstance(out.get(k), str):
+            out[k] = ""
+    ex = out.get("examples")
+    out["examples"] = ex if isinstance(ex, list) else []
+    tl = out.get("tools")
+    out["tools"] = tl if isinstance(tl, list) else []
+    return out
+
+
+_BUILD_STATE_FETCH_MAX = 25   # page/poller lists are small; never fan out
+
+
+def _with_build_states(client, rows: list) -> list:
+    """The real GET /proposals rows carry NO build_state (builds are a
+    separate resource) — fetch it for the proposals whose build is still
+    moving (state 'approved'); everything else is terminal anyway."""
+    budget = _BUILD_STATE_FETCH_MAX
+    for p in rows:
+        bid = str(p.get("build_id") or "")
+        if not bid or p.get("build_state") is not None or budget <= 0:
+            continue
+        budget -= 1
+        if str(p.get("state") or "") != "approved":
+            continue
+        try:
+            p["build_state"] = str(client.get_build(bid).get("state") or "")
+        except ForgeError:
+            p["build_state"] = ""
+    return rows
+
+
+def _norm_tool_row(row) -> dict:
+    """One live-tool row -> the FLAT shape the page reads. The real forge
+    wraps its manifest: {manifest:{name,description,…,secrets:[names]},
+    version, enabled, calls, last_error, secrets:{NAME:{set}}}. Flatten the
+    manifest to the top level but KEEP `manifest`, and keep the row-level
+    secrets map (the set-flags) — it must not be clobbered by the manifest's
+    secrets NAME list."""
+    if not isinstance(row, dict):
+        return {}
+    m = row.get("manifest")
+    if not isinstance(m, dict):
+        return dict(row)
+    out = dict(m)
+    out["manifest"] = m
+    out.setdefault("name", str(m.get("name") or ""))
+    for k in ("version", "enabled", "calls", "last_error"):
+        out[k] = row.get(k)
+    sec = row.get("secrets")
+    out["secrets"] = sec if isinstance(sec, dict) else {}
+    return out
+
+
 class ForgeClient:
     """One configured-or-not forge. Blocking calls run on FastAPI threadpool
     threads; the poller runs on its own daemon thread. `sync` is the hub's
@@ -192,15 +273,18 @@ class ForgeClient:
             raise ForgeError("unreachable", UNREACHABLE_MSG)
         if r.status_code >= 400:
             detail = ""
+            payload: dict = {}
             try:
-                payload = r.json()
-                detail = str(payload.get("error") or payload.get("detail")
-                             or "")[:200]
+                parsed = r.json()
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    detail = str(payload.get("error") or payload.get("detail")
+                                 or "")[:200]
             except Exception:
                 pass
             raise ForgeError("rejected", f"forge answered HTTP {r.status_code}"
                                f"{': ' + detail if detail else ''}"[:300],
-                             status=r.status_code)
+                             status=r.status_code, payload=payload)
         ctype = str(r.headers.get("content-type") or "")
         if "json" not in ctype.lower():
             raise ForgeError("unreachable", UNREACHABLE_MSG)
@@ -218,17 +302,25 @@ class ForgeClient:
         return _mask_forge_config(self._call("GET", "/config"))
 
     def put_config(self, body: dict):
-        return _mask_forge_config(self._call("PUT", "/config", body))
+        # the real forge answers {"config": {...}}; the TF2 fake answered bare
+        raw = self._call("PUT", "/config", body)
+        if isinstance(raw, dict) and isinstance(raw.get("config"), dict):
+            raw = raw["config"]
+        return _mask_forge_config(raw)
 
     def test_config(self, body: dict | None = None) -> dict:
         return self._call("POST", "/config/test", body, TEST_TIMEOUT_S)
 
     def list_proposals(self, state: str = "") -> list:
         q = f"?state={state}" if valid_id(state) else ""
-        return self._call("GET", "/proposals" + q)
+        rows = [_norm_proposal(p)
+                for p in _rows_of(self._call("GET", "/proposals" + q),
+                                  "proposals")]
+        return _with_build_states(self, rows)
 
     def get_proposal(self, pid: str):
-        return self._call("GET", f"/proposals/{pid}")
+        return _with_build_states(
+            self, [_norm_proposal(self._call("GET", f"/proposals/{pid}"))])[0]
 
     def approve_proposal(self, pid: str, body: dict | None = None):
         return self._call("POST", f"/proposals/{pid}/approve", body)
@@ -255,10 +347,21 @@ class ForgeClient:
         # NOTE: rows carry arbitrary input_schema property names ("api_key"
         # is a legal *parameter* name), so the generic mask stays OFF here;
         # forge rows only ever hold {NAME: {set}} secret markers.
-        return self._call("GET", "/tools")
+        return [_norm_tool_row(r)
+                for r in _rows_of(self._call("GET", "/tools"), "tools")]
 
     def put_tool(self, name: str, body: dict):
+        # Owner-authored REQUEST body: plaintext secret VALUES under
+        # "secrets" are forwarded untouched (the masking belt only ever
+        # applies to RESPONSES — masking a request would refuse the very
+        # write the owner just made).
         return self._call("PUT", f"/tools/{name}", body)
+
+    def put_build_secrets(self, name: str, secrets: dict):
+        """PUT /builds/{bid}/secrets — the REAL forge takes a FLAT body
+        {NAME: "value" | null} (blank/absent = unchanged, null = clear),
+        not the page's {"secrets": {...}} wrapper."""
+        return self._call("PUT", f"/builds/{name}/secrets", secrets)
 
     def retire_tool(self, name: str):
         return self._call("DELETE", f"/tools/{name}")
@@ -274,7 +377,11 @@ class ForgeClient:
         try:
             out = self._call("POST", "/proposals", {
                 "need": need, "examples": examples, "persona": persona,
-                "tools": list(tool_names)[:512]}, timeout=ADMIN_TIMEOUT_S)
+                # the real field name (validate_proposal); the TF2 fake
+                # ignored it and read "tools" — fake aligned TF3b onward
+                "existing_tool_names": [str(n) for n in tool_names
+                                        if valid_id(n)][:512]},
+                timeout=ADMIN_TIMEOUT_S)
         except ForgeError as e:
             if e.kind == "rejected" and e.status == 429:
                 return {"ok": False, "error": e.message or "forge cap reached",
@@ -516,9 +623,12 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
 
     def fail(e: ForgeError):
         from fastapi.responses import JSONResponse
+        # the real forge answers 400 (bad body / unknown secret name) and
+        # 409 (state gates: deploy without secrets, approve twice) — both
+        # are owner-facing and pass through with the forge's own message
         code = (503 if e.kind == "not_configured"
                 else 502 if e.kind == "unreachable"
-                else e.status if e.status in (404, 422, 429)
+                else e.status if e.status in (400, 404, 409, 422, 429)
                 else 502)
         return JSONResponse({"error": e.message, "detail": e.message},
                             status_code=code)
@@ -575,22 +685,28 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
         try:
             status = forge.status()
             try:
-                tools = forge.list_tools()
+                _tools = forge.list_tools()   # noqa: F841 — reachability too
             except ForgeError:
-                tools = []
+                pass
         except ForgeError as e:
             return {"configured": True, "reachable": False,
                     "error": e.message, "status": {},
                     "proposals_awaiting": 0, "builds_awaiting": 0,
                     "violations": dict(forge.violations), "mcp": mcp_rows}
-        awaiting_p = sum(1 for t in tools if isinstance(t, dict)
-                         and str((t.get("manifest") or {}).get("state")
-                                 or t.get("state") or "") == "awaiting_owner")
+        # the REAL forge: proposals carry the awaiting state, live tool rows
+        # do not (TF2 counted a manifest.state that only the fake had).
+        # builds_awaiting = an approved proposal whose build sits in
+        # awaiting_owner (owner-decision gate before deploy).
+        awaiting_p = 0
         open_p = 0
         try:
             for p in forge.list_proposals():
-                if isinstance(p, dict) and str(p.get("state") or "") == "open":
+                pst = str(p.get("state") or "")
+                if pst == "proposed":
                     open_p += 1
+                elif (pst == "approved"
+                      and str(p.get("build_state") or "") == "awaiting_owner"):
+                    awaiting_p += 1
         except ForgeError:
             pass
         return {"configured": True, "reachable": True, "error": "",
@@ -717,9 +833,54 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
         try:
             out = forge.deploy_build(bid)
         except ForgeError as e:
+            if e.status == 409 and isinstance(e.payload.get("missing"), list):
+                # the real forge's secrets gate: {error: "secrets not set",
+                # missing: [NAMES]} — the page shows exactly which ones
+                miss = [str(m)[:64] for m in e.payload["missing"]][:32]
+                base_msg = e.message or "secrets not set"
+                msg = base_msg + (": " + ", ".join(miss) if miss else "")
+                from fastapi.responses import JSONResponse
+                return JSONResponse({"error": msg, "detail": msg,
+                                     "missing": miss}, status_code=409)
             return fail(e)
         poller.wake()      # deploy changes tools_version: apply it now
         return out
+
+    @app.put("/api/forge/builds/{bid}/secrets")
+    async def forge_build_secrets(bid: str, request: Request):
+        """Owner sets a build's declared tool secrets BEFORE the first
+        deploy (docs/TOOL_FORGE.md TF1 'pre-deploy secrets route' gap,
+        TF3b). Page body {secrets: {NAME: "value" | null}}; the real forge
+        takes the FLAT map. Values are write-only: forwarded once, never
+        logged, never stored hub-side; the response re-masks to
+        {NAME: {set}} so the plaintext never comes back."""
+        if bad_id(bid):
+            return bad_id(bid)
+        try:
+            body = await request.json()
+        except Exception:
+            return err(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return err(422, "body must be a JSON object")
+        secrets = body.get("secrets")
+        if not isinstance(secrets, dict):
+            return err(422, "secrets must be an object")
+        flat: dict[str, object] = {}
+        for k, v in secrets.items():
+            if not valid_id(k):
+                return err(422, "secret names must match "
+                                "^[A-Za-z0-9_-]{1,64}$")
+            if v is not None and not isinstance(v, str):
+                return err(422, "secret values must be strings or null")
+            flat[k] = v
+        try:
+            forge.put_build_secrets(bid, flat)
+        except ForgeError as e:
+            return fail(e)
+        poller.wake()      # deployability changed; refresh the page state
+        return {"ok": True,
+                "secrets": {k: {"set": v is not None and str(v).strip() != ""}
+                            for k, v in flat.items()}}
 
     @app.post("/api/forge/builds/{bid}/cancel")
     def forge_cancel(bid: str):
@@ -751,8 +912,12 @@ def register_routes(app, forge: ForgeClient, poller: ForgePoller, *,
         if not isinstance(body, dict):
             return err(422, "body must be a JSON object")
         secrets = body.get("secrets")
-        if secrets is not None and not isinstance(secrets, dict):
-            return err(422, "secrets must be an object")
+        if secrets is not None:
+            if not isinstance(secrets, dict):
+                return err(422, "secrets must be an object")
+            for v in secrets.values():
+                if v is not None and not isinstance(v, str):
+                    return err(422, "secret values must be strings or null")
         try:
             out = forge.put_tool(name, body)
         except ForgeError as e:

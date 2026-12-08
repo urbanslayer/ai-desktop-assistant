@@ -3547,10 +3547,12 @@ owner needs it often, you may call propose_tool." and offers it (appended
 at the END) on person chat turns only, never on timer-fired turns. A strong
 existing match (≥ CB1 floor + 0.1) sends **no POST** and returns
 `{proposed: false, use_instead: [signatures]}`; otherwise the hub POSTs one
-proposal `{need, examples, persona, tools}` and the tool answers one plain
+proposal `{need, examples, persona, existing_tool_names}` (the real
+`validate_proposal` field, TF3b) and the tool answers one plain
 line. Approval, review, deploy and retire are **owner actions on the page**
 — no chat tool can do them, and one bad proposal can never crowd out
-install: the forge caps installs at 40 tools and 5 builds/day.
+install: the forge's config caps bound it (defaults: 2 open proposals,
+3 builds/day, 20 live tools — `caps` in `GET /status`).
 
 Routes (hub key required; ids per above; not configured → `503
 {"error": "forge not configured (RIKO_FORGE_URL/RIKO_FORGE_KEY)"}`; forge
@@ -3570,20 +3572,55 @@ GET  /api/forge/config                # forge config, secrets re-masked
 PUT  /api/forge/config                # deep-merge forwarded (secret "" or
                                       # absent = unchanged, null = clear)
 POST /api/forge/config/test           # → {ok, latency_ms, error}
-GET  /api/forge/proposals?state=open  # list (state filter optional)
-GET  /api/forge/proposals/{id}        # one proposal incl. build id/state
+GET  /api/forge/proposals?state=proposed  # list (state: proposed|approved|
+                                      # live|rejected; hub-normalized FLAT
+                                      # rows: {id, state, created, need,
+                                      # examples, tools, build_id,
+                                      # build_state?} — the real forge
+                                      # nests the text under `body` and
+                                      # omits build_state; the hub
+                                      # flattens and enriches approved
+                                      # rows with their build's state)
+GET  /api/forge/proposals/{id}        # one proposal (same normalized row)
 POST /api/forge/proposals/{id}/approve   # {need?} → starts a build
 POST /api/forge/proposals/{id}/reject
-GET  /api/forge/builds/{id}           # state, manifest, test output,
-                                      # review verdict, cost
-GET  /api/forge/builds/{id}/log       # build log text
+GET  /api/forge/builds/{id}           # state (approved|planning|
+                                      # implementing|testing|reviewing|
+                                      # awaiting_owner|live|failed|
+                                      # cancelled), manifest, tests_ok +
+                                      # test_output, review verdict, cost
+GET  /api/forge/builds/{id}/log       # {build_id, log: [{ts, line}]}
 GET  /api/forge/builds/{id}/files     # {manifest, tool_py, test_tool_py}
-POST /api/forge/builds/{id}/deploy    # owner action; re-syncs the pack
+POST /api/forge/builds/{id}/deploy    # owner action; re-syncs the pack.
+                                      # 409 {"error": "secrets not set:
+                                      # NAME…", "missing": [NAMES]} while
+                                      # a declared tool secret is unset
 POST /api/forge/builds/{id}/cancel    # owner action
+PUT  /api/forge/builds/{id}/secrets   # owner sets declared tool secrets
+                                      # BEFORE the first deploy. Page body
+                                      # {"secrets": {NAME: "value" | null}}
+                                      # (null = clear, blank/omitted =
+                                      # unchanged); forwarded to the real
+                                      # forge's flat {NAME: value|null}
+                                      # body. Write-only: the body is never
+                                      # logged, values are never stored
+                                      # hub-side, and the answer re-masks
+                                      # → {"ok": true,
+                                      #    "secrets": {NAME: {"set": bool}}}
+                                      # Unknown NAME for that build → the
+                                      # forge's 400 passes through
 GET  /api/forge/tools                 # live tools + hub columns: current
                                       # permission ("" = default ask) and
-                                      # schema_violation (why not offered)
-PUT  /api/forge/tools/{name}          # forge-side enable etc. (passthrough)
+                                      # schema_violation (why not offered);
+                                      # rows also carry `secrets`:
+                                      # {NAME: {"set": bool}} — never a
+                                      # plaintext value
+PUT  /api/forge/tools/{name}          # forge-side passthrough: {enabled?}
+                                      # and/or plaintext {"secrets":
+                                      # {NAME: "value" | null}} (same
+                                      # write-only rules; declared names
+                                      # only, forge's 400 passes through)
+                                      # → {ok, enabled}
 DELETE /api/forge/tools/{name}        # retire (owner); re-syncs the pack
 PUT  /api/forge/tools/{name}/permission  # {"permission": "ask|always|never"}
                                       # → hub setting for mcp_forge__<name>
@@ -3592,9 +3629,14 @@ PUT  /api/forge/tools/{name}/permission  # {"permission": "ask|always|never"}
 The web page's **Forge** tab (between Homelab and Settings) is the owner
 hand: proposals with approve/reject, the build's review verdict and code
 (rendered with `textContent`, never injected), deploy/cancel/retire, the
-per-tool permission selects, and the write-only forge config fields (blank
-= keep stored, Save disabled until the config loaded, only changed fields
-sent). `forge_update` events refresh the tab while it is open.
+per-tool permission selects, write-only **tool-secret fields** — one
+password input per secret the manifest declares, on the review card before
+deploy and on each live tool row after (blank = unchanged, Clear sends
+`null`, the plaintext never comes back) — and the write-only forge config
+fields (blank = keep stored, Save disabled until the config loaded, only
+changed fields sent). A deploy blocked by unset secrets shows the forge's
+missing names and points at the fields. `forge_update` events refresh the
+tab while it is open.
 
 ## Motion service (`RIKO_MOTION_URL` + `RIKO_MOTION_KEY`, docs/SELF_ANIMATION.md Round M2)
 

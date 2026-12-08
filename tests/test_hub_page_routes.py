@@ -245,10 +245,12 @@ def test_forge_tab_controls():
     html = PAGE.read_text(encoding="utf-8")
     for el in ("tab-forge", "fbadge", "fstrip", "fprops", "fdetail",
                "fverdict", "fcode", "ftools", "fo_key", "fcc_token",
-               "fsave"):
+               "fsave", "fsecrets", "fsecmsg"):
         assert f'id="{el}"' in html, f"forge control {el} missing"
     for token in ("approve & build", "deploy", "retire", "default (ask)",
-                  "*** stored", "forge_update"):
+                  "*** stored", "forge_update",
+                  # TF3b: owner sets tool secrets from the page (write-only)
+                  "tool secrets (write-only)", "save secrets"):
         assert token in html, f"forge UI token {token!r} missing"
     # owner hand only: code shown via textContent, never innerHTML, and
     # there is NO chat-visible tool that approves or deploys
@@ -269,6 +271,8 @@ def test_forge_tab_controls():
                  ("GET", "/api/forge/builds/{p}/files"),
                  ("POST", "/api/forge/builds/{p}/deploy"),
                  ("POST", "/api/forge/builds/{p}/cancel"),
+                 ("PUT", "/api/forge/builds/{p}/secrets"),
+                 ("PUT", "/api/forge/tools/{p}"),
                  ("GET", "/api/forge/tools"),
                  ("DELETE", "/api/forge/tools/{p}"),
                  ("PUT", "/api/forge/tools/{p}/permission")):
