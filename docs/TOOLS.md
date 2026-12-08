@@ -86,6 +86,9 @@ top hits have about 30 stars and are experimental). So:
 
 ## C. Letting her call other models (plan only — do not implement)
 
+> 2026-12-08: one narrow use is released: a cloud model as the **tool-building orchestrator** only
+> (docs/TOOL_FORGE.md). Chat-turn delegation below stays plan-only.
+
 Goal: the core model (local qwen) stays the personality and the router, and can hand a task to a stronger or
 special model when it needs to: OpenAI GPT models, Anthropic Claude, Gemini, OpenRouter, or other local models
 (a coder model, a vision model).

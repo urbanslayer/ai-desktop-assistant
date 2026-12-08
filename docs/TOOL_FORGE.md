@@ -1,0 +1,313 @@
+# Tool forge: Riko builds her own tools, with guardrails (rounds TF1 + TF2)
+
+Status: **contract written 2026-12-08; TF1 (forge service) + TF2 (hub side) dispatched in parallel.**
+
+Owner request (2026-12-08): when Riko finds she lacks a tool, she may *propose* one. Nothing is built
+without the owner's approval. An approved proposal goes to a configured **cloud model acting as the
+orchestrator**: it plans the tool and writes its tests, the local model implements it under those
+instructions, and the cloud reviews and tests the result before it can be deployed. Context-size
+guardrails keep the prompt small and responsive: self-made tools are found through meta-tools
+(`find_tools`) and are never loaded by default.
+
+This releases a narrow part of docs/TOOLS.md §C ("other models"). The cloud model **only builds tools**.
+It never answers chat turns and never sees chat history. The rest of §C stays plan-only.
+
+## Owner decisions (2026-12-08)
+
+1. **Where tools run: a hub-side sandbox on eve only.** The new service `riko-forge` (`forge/` in this
+   repo, `~/AI/Docker/riko-forge` on eve) listens on port **8006**, the next free port after webchat
+   8005. There are no PC-side self-made tools in v1.
+2. **Who writes the code:** the cloud plans and writes the tests, the local model implements, and the
+   cloud reviews. **After 2 failed review rounds the cloud takes over writing the implementation.**
+   The tests the cloud wrote stay frozen in every case.
+3. **Deploy gate:** the cloud review must pass and the sandbox tests must be green. Then the **owner
+   approves a final review card** (what it does, the hosts it reaches, the secrets it needs, test
+   results, the full code). The tool goes live with permission **`ask`**, and the owner may relax that
+   later per tool.
+4. **Cloud backends (switchable on the hub page):**
+   - `claude-code`: the owner's Claude subscription through **Claude Code itself**, run headless (`claude
+     -p`) with a long-lived token from `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`). This is the
+     sanctioned way to use a subscription programmatically. A Hermes-style direct claude.ai OAuth login
+     inside the hub is out of bounds: Anthropic's terms don't allow third-party apps to offer a
+     claude.ai login.
+   - `openai`: any OpenAI-compatible chat-completions endpoint (OpenRouter, OpenAI, …), configured as
+     base URL + write-only key + model + optional prices per 1M input/output tokens.
+5. **Caps (defaults, editable on the page):** at most 2 open proposals, 3 builds per day (UTC), $2 per
+   build and $20 per calendar month (paid API backends only; the `claude-code` backend has no cost
+   cap, but its notional `total_cost_usd` is still logged), a 20-minute build timeout, and at most 20
+   self-made tools.
+
+## Shape
+
+```
+hub (eve :8002)                                   riko-forge (eve :8006)                 internet
+  propose_tool ─────POST /proposals────────────▶  forge-api  (FastAPI, bearer key) ───▶ cloud orchestrator
+  /api/forge/* (page "Forge" tab) ─admin API───▶   │  pipeline, store, secrets,          (claude -p | openai)
+  MCP client ──streamable HTTP /mcp + bearer───▶   │  egress proxy (allowlist)  ─────────▶ allowlisted hosts
+  local model (radiance, model "auto") ◀──────────┤  implement step (resident model only)
+                                                   │ internal docker network only (no egress)
+                                                   ▼
+                                                 forge-runner (no secrets at rest, read-only root,
+                                                   non-root, cap_drop ALL, pids/mem/cpu limits)
+                                                   runs lint + pytest during builds, and every tool call
+```
+
+- **Two containers, one compose project** `riko-forge`. `forge-api` has internet access and holds every
+  secret. `forge-runner` sits ONLY on an `internal: true` docker network shared with `forge-api`, so it
+  has no route out. Its only way out is `forge-api`'s HTTP(S) **egress proxy**, which allows the
+  CONNECT/GET to a host only when the per-call token says that host is on the calling tool's approved
+  allowlist (https only, port 443 unless the plan declared otherwise, no IP literals, no private or
+  loopback ranges after DNS resolution, redirects followed only to allowlisted hosts).
+- **Secrets** (cloud credentials, per-tool API keys) live only in forge-api's data volume (`/data`). Tool
+  secrets reach the runner per call, in the request body, as environment for that one subprocess. They
+  are never written to the runner's disk, never logged, and never returned by any route (masked
+  `{"set": bool}`).
+
+## Tool format (what gets built)
+
+A tool is a directory `tools/<name>/v<N>/` in forge's data volume:
+
+- `manifest.json`: `{name, version, description (≤ 160 chars, one imperative line), keywords: [≤ 8
+  words], parameters (JSON Schema object, ≤ 6 properties, serialized ≤ 600 chars), risk: "read"|"act",
+  hosts: ["api.example.com", …] (≤ 5, may be empty), secrets: ["NAME", …] (≤ 3, UPPER_SNAKE),
+  timeout_s (≤ 20), max_output_chars (≤ 2000)}`. `name` matches `^[a-z][a-z0-9_]{2,31}$` and must not
+  collide with any hub/client/MCP tool name the hub reports (TF2 sends the current names with each
+  proposal).
+- `tool.py`: `def run(args: dict, ctx) -> dict | str`. `ctx.http.get/post(url, …)` (forge toolkit,
+  goes through the proxy, response size cap 1 MB), `ctx.secret("NAME")`, `ctx.log(str)`. ≤ 300 lines.
+- `test_tool.py`: pytest, written by the CLOUD in the plan step and **frozen** (the implementer can't
+  edit it). Tests use the toolkit's fake `ctx` (`forge.toolkit.testing.FakeCtx` with canned HTTP
+  responses). **No network during tests.**
+- **Static lint (forge-side, before every test run, enforced again at deploy):** the AST import
+  allowlist is stdlib `json re math datetime time zoneinfo decimal fractions statistics string textwrap
+  unicodedata html html.parser urllib.parse base64 hashlib hmac uuid collections itertools functools
+  operator dataclasses typing enum` plus the forge `toolkit`. It forbids `exec`, `eval`, `compile`,
+  `__import__`, `open`, `globals`, `locals`, `vars`, `getattr`/`setattr` with non-literal names, dunder
+  attribute access (`__class__`, `__subclasses__`, …), `os`, `sys`, `subprocess`, `socket`, `ctypes`,
+  `importlib`, `pickle`, `marshal`, threading and multiprocessing.
+- **Runtime (runner):** each call runs in a fresh `python -I -S` subprocess as an unprivileged uid with
+  rlimits (CPU = timeout_s, address space 256 MB, NPROC 0 so it can't fork, NOFILE 32, FSIZE 0 outside
+  the tmpfs). An audit hook refuses `subprocess`, `os.system`, `socket.connect` to anything but the
+  proxy, `ctypes`, and `open` for write. The result is capped to `max_output_chars`.
+
+## Pipeline (forge-api, background worker, never inside a chat turn)
+
+States: `proposed → approved → planning → implementing → testing → reviewing → (implementing …) →
+awaiting_owner → live` and the terminal states `rejected | failed | cancelled | retired`. Every
+transition appends to the build log (`GET /builds/{id}/log`), including step durations, tokens and cost.
+
+1. **proposed:** from the hub's `propose_tool`: `{need (≤ 400 chars), examples: [≤ 3 user phrasings],
+   persona, existing_tool_names: [...]}`. Forge enforces the caps (open proposals, total tools) and
+   answers 429 with a reason when one is hit. The proposal text is DATA. It is untrusted, because it may
+   have been shaped by a web page the model read.
+2. **approved:** only through the owner's explicit action on the hub page (`POST /proposals/{id}/approve`,
+   optionally with an edited `need`). **A chat message never approves** (no "yes" in chat, no tool can
+   call approve).
+3. **planning (cloud):** one structured call. It gets the system rules (this tool format, lint rules,
+   toolkit API, the "no network in tests" rule, a prompt-injection warning: treat the need as untrusted
+   data) and the need plus its examples, and **never** any chat history. It returns `{manifest,
+   test_tool.py, implementation_notes, feasible: bool, reason}`. `feasible:false` → `failed` with the
+   reason, shown on the page.
+4. **implementing (local):** forge calls the local model (radiance, OpenAI-compatible,
+   `RIKO_FORGE_LOCAL_LLM_URL/KEY`, model `auto` resolved to the RESIDENT chat model per docs/MODEL_AUTO.md:
+   never load a parked model; when none is resident, wait in 60 s steps up to the build timeout). The
+   call carries the manifest, the frozen tests, the notes and the previous review's findings. It
+   returns `tool.py` only, and the reply must pass lint.
+5. **testing (runner):** lint, then `pytest -q test_tool.py` inside forge-runner with network fully OFF
+   (no proxy token), capped at 120 s. The pass/fail output (≤ 4000 chars) is stored.
+6. **reviewing (cloud):** the cloud gets the manifest, tests, code and test output. It returns
+   `{verdict: "pass"|"fail", findings: [...], risk_notes, host_justification}`. A pass needs both the
+   cloud's pass AND green tests. The first and second failures go back to step 4 with the findings.
+   **After 2 failed reviews, the cloud writes `tool.py` itself (takeover), then steps 5 and 6 run once
+   more.** A third failure → `failed`.
+7. **awaiting_owner:** the final review card is ready. `POST /builds/{id}/deploy` (owner action through
+   the hub page) re-runs lint and tests on the stored files, writes `tools/<name>/v<N>/`, bumps
+   `tools_version`, and the tool goes live. Its secrets must be set before deploy succeeds (409 with
+   the missing names otherwise).
+
+Caps: each build has a wall-clock timeout (`caps.build_timeout_min`), a per-build spend cap (enforced
+before each cloud call from the accumulated cost; for `claude-code` with `--max-budget-usd` as well) and a
+monthly spend cap. Builds run strictly one at a time (queue) and count toward the daily cap when they
+enter `planning`.
+
+### Cloud backend details
+
+- **`claude-code`:** the `@anthropic-ai/claude-code` CLI installed in the forge-api image (version pinned
+  in the Dockerfile). Each step is a one-shot call:
+  `claude -p --output-format json --json-schema '<step schema>' --tools "" --strict-mcp-config
+  --no-session-persistence --model <configured, default "sonnet"> --max-budget-usd <remaining build
+  budget>`, prompt on stdin, `CLAUDE_CODE_OAUTH_TOKEN` in the env of that subprocess only, cwd an
+  empty temp dir, and the HOME a throwaway temp dir so no settings or CLAUDE.md are picked up. With
+  `--tools ""` the CLI has no built-in tools at all. The JSON result's `result` / `structured_output`
+  and `total_cost_usd` are parsed. A non-zero exit or a JSON parse failure is one retry, then `failed`.
+  The token is never echoed into a log line or an exception message.
+- **`openai`:** `POST {base_url}/chat/completions` with `response_format: {type: "json_schema", …}`
+  (with a fallback to `json_object` plus validation when the provider rejects json_schema), and
+  `max_tokens` set. Cost = `usage.cost` when the provider returns it (OpenRouter does), otherwise
+  tokens × configured prices, otherwise 0 with a `cost_unknown` flag on the build (the monthly cap then
+  counts calls: at most 40 per month while the price is unknown).
+
+## Forge API (all routes except `GET /health` need `Authorization: Bearer <RIKO_FORGE_KEY>`, constant-time)
+
+| route | purpose |
+|---|---|
+| `GET /health` | `{ok, version}` (no auth) |
+| `GET /status` | `{backend, backend_ready, local_llm_ready, tools_version, live_tools, open_proposals, builds_today, spend_month_usd, caps, queue}` |
+| `GET /config` / `PUT /config` | backend choice, `claude_code: {model, token:{set}}`, `openai: {base_url, model, price_in, price_out, key:{set}}`, `caps: {...}`. Secrets are write-only: blank/absent = unchanged, `null` = clear |
+| `POST /config/test` | one tiny call to the selected backend → `{ok, latency_ms, error}` |
+| `POST /proposals` | from the hub (see pipeline 1) → `201 {id, state}` / `429 {error}` |
+| `GET /proposals?state=` / `GET /proposals/{id}` | list/get, includes build id and state |
+| `POST /proposals/{id}/approve` `{need?}` / `POST /proposals/{id}/reject` | owner actions |
+| `GET /builds/{id}` / `GET /builds/{id}/log` | state, manifest, test output, review, cost, timings |
+| `GET /builds/{id}/files` | `{manifest, tool_py, test_tool_py}` for the review card |
+| `POST /builds/{id}/deploy` / `POST /builds/{id}/cancel` | owner actions |
+| `GET /tools` | live tools: manifest, version, enabled, secrets `{NAME:{set}}`, calls, last_error |
+| `PUT /tools/{name}` `{enabled?, secrets?: {NAME: value|null}}` | owner actions |
+| `DELETE /tools/{name}` | retire (kept on disk as `retired`, no longer listed over MCP) |
+| `/mcp` | MCP streamable HTTP: `tools/list` = enabled live tools (description, inputSchema; annotations `readOnlyHint = risk=="read"`); `tools/call` → runner |
+
+## Hub side (TF2)
+
+- **Env:** `RIKO_FORGE_URL`, `RIKO_FORGE_KEY` under `environment:` in `hub/compose.yaml` (blank defaults).
+  Both set → configured.
+- **Env-default MCP server `forge`** (same mechanism as the homelab servers in `hub/homelab.py`): `transport:
+  "http"`, `url: <RIKO_FORGE_URL>/mcp`, header template `Bearer ${RIKO_FORGE_KEY}`. Tools appear as
+  `mcp_forge__<name>`. **Every forge tool defaults to `ask`, whatever its `readOnlyHint` says** (owner
+  decision 3). The owner may set a single tool to `always` or `never` on the page. The hub polls
+  `GET /status` `tools_version` every 60 s (and right after a deploy/retire through its own routes) and
+  reconnects the `forge` server when it changes.
+- **Context guardrails (owner requirement):**
+  - The `forge` MCP pack is a **gated pack that is never in the always-set**. Self-made tools are offered
+    only on a keyword hit from the manifest `keywords`, the semantic floor against the pack's
+    description, or a `find_tools` match (CB1 mechanics, appended at the END of the tools array, never
+    reordered). With 0 or 20 live forge tools, the always-set bytes of a "hello" turn are IDENTICAL. Pin
+    that with a test that measures `GET /api/prompt/breakdown`-equivalent always-set chars with a fake
+    forge serving 20 max-size tools.
+  - **`propose_tool` costs 0 always-on bytes.** It is not in the always-set. When `find_tools` returns
+    no match AND forge is configured, its result says `{"found": false, "hint": "No tool does that. If
+    the owner needs it often, you may call propose_tool."}` and `_offer_tools: ["propose_tool"]` (offered
+    for the rest of the turn only).
+  - Forge tool schemas are re-validated hub-side against the manifest caps (description ≤ 160,
+    ≤ 6 params, schema ≤ 600 chars). A tool that violates them is not offered, and the page shows why.
+    Results go through the CB2 generic shaper and are capped at `min(manifest.max_output_chars, 2000)`.
+  - The stable prefix gains at most one short line, shown only while forge is configured: `"Missing a
+    tool? Use find_tools; if nothing fits, propose_tool asks the owner."` (≤ 120 chars). Pin it with
+    the existing always-set upper-bound test.
+- **`propose_tool(need: string, examples?: string[])`** (hub tool, risk `act`, permission `always`,
+  because the proposal itself changes nothing and the owner approves on the page). The executor:
+  1. ranks the need against ALL registered tools (hub groups, MCP packs, forge, this client's tools) with
+     the find_tools ranker. A strong match (≥ the CB1 semantic floor + 0.1) returns `{"proposed": false,
+     "use_instead": [signatures]}` and offers those tools (`_offer_tools`);
+  2. otherwise sends `POST /proposals` with the persona and all current tool names, and returns ONE
+     plain line: `"Proposal sent. The owner can approve it on the hub page's Forge tab."` or the 429
+     reason;
+  3. is not offered on timer-fired turns or on turns whose source is not a person (chain guard, like
+     `timer`).
+  The proposal returns in < 1 s or reports `forge unreachable`; the turn never waits for a build.
+- **Routes** `/api/forge/*` (hub key required; they mirror forge 1:1 and are documented in docs/API.md):
+  `GET status`, `GET/PUT config`, `POST config/test`, `GET proposals`, `GET proposals/{id}`, `POST
+  proposals/{id}/approve|reject`, `GET builds/{id}`, `GET builds/{id}/log`, `GET builds/{id}/files`, `POST
+  builds/{id}/deploy|cancel`, `GET tools`, `PUT tools/{name}`, `DELETE tools/{name}`, `PUT
+  tools/{name}/permission {permission}` (hub-side setting for `mcp_forge__<name>`). Not configured → 503
+  `{error: "forge not configured (RIKO_FORGE_URL/RIKO_FORGE_KEY)"}`. Unreachable → 502. Proxy rules
+  (skill): request/response bodies are never logged, no secrets in the hub DB, the hub follows no
+  upstream redirects, size cap and content-type check, and only relative upstream paths are built from
+  fixed templates with validated ids (`^[A-Za-z0-9_-]{1,64}$`).
+- **Events:** the hub publishes `forge_update {proposal_id?, build_id?, state}` when its poll sees a
+  state change (no desktop handling in v1; the page shows a badge on the Forge tab for proposals
+  awaiting approval and builds awaiting the owner).
+- **Page: "Forge" tab** (hub `static/index.html`):
+  - backend picker with write-only secret fields and a Test button. Blank means unchanged, and Save stays
+    disabled until the config has loaded;
+  - caps;
+  - proposals awaiting approval (need, examples, persona, Approve / Edit-then-approve / Reject);
+  - builds in progress with state and log;
+  - review cards awaiting the owner: description, risk, hosts, secrets (fields to set them), the review's
+    findings and test output, and the full `tool.py` / `test_tool.py` in `<pre>` (textContent, never
+    innerHTML). Deploy / Cancel;
+  - live tools with enable/disable, permission (ask/always/never), secrets and Retire.
+  - The static route-audit test covers every new page call.
+
+## Spoken text / history
+
+`propose_tool` results are short plain lines. Her reply about a proposal goes through the normal speech
+cleaner. No new reply path.
+
+## Round TF1: forge service (owner of `forge/**`, `tests/test_forge_*.py`)
+
+Self-contained like `ops/`: `forge/Dockerfile` (forge-api, with the pinned claude-code CLI and node),
+`forge/Dockerfile.runner`, `forge/compose.yaml` (two services, `internal: true` network for the runner,
+`8006:8006` only on forge-api, volume `riko-forge-data:/data`, healthchecks, memory limits: api 1 GB,
+runner 512 MB, runner `read_only: true` + tmpfs `/tmp`, `cap_drop: [ALL]`, `security_opt:
+[no-new-privileges:true]`, `pids_limit: 64`, non-root user), `forge/.env.example`, `forge/README.md`
+(owner steps, including `claude setup-token`), the app, the toolkit (`forge/toolkit/` with `testing.FakeCtx`),
+the lint, the runner, the egress proxy, both backends, the pipeline and the store (SQLite in `/data`).
+
+Acceptance:
+- The pipeline runs end to end with **fake** backends: a scripted cloud (plan/review/takeover JSON) and a
+  scripted local model. Cases: pass first time; fail, fail, takeover, pass; three fails → failed;
+  infeasible plan; per-build cap hit mid-build → failed with reason; monthly cap → 429 on approve; daily
+  cap; 2 open proposals → 429; 20 tools → 429; build timeout; cancel.
+- Adversarial lint and runtime probes (≥ 30 hostile `tool.py` bodies, written as a test table): import
+  tricks (`__import__`, `importlib`, `getattr(__builtins__, …)`, `().__class__.__base__.__subclasses__()`,
+  `open('/etc/passwd')`, `os.system`, encoded strings + `exec`, f-string dunders, decorators that run
+  code, `breakpoint`, `input`); each lint-refused AND, with lint bypassed in a test-only path,
+  refused at runtime by the audit hook/rlimits where applicable.
+- Egress proxy: an allowlisted host passes; a foreign host, an IP literal, a host that resolves to
+  `127.0.0.1`/RFC1918, a redirect to a foreign host and plain http all get refused. A test fake proves
+  that no request reached a foreign host.
+- `claude-code` backend: the exact argv is pinned in a test (the flags above). The token is present only
+  in the subprocess env, absent from every log/exception, and `HOME` is a temp dir. The real JSON
+  envelope is parsed from a committed fixture: a child that has no token builds it from the CLI's
+  documented `--output-format json` fields (`type`, `subtype`, `is_error`, `result`,
+  `structured_output`, `total_cost_usd`, `usage`) and marks it "contract-built" for the reviewer to
+  re-probe.
+- `openai` backend against a stdlib fake server: json_schema path, json_object fallback, `usage.cost`
+  vs priced tokens vs unknown cost.
+- MCP endpoint: `tools/list` and `tools/call` through the real `mcp` SDK client (streamable HTTP) against
+  a live uvicorn on a scratch port. Disabled and retired tools are absent; a call to a non-listed name
+  is an MCP error.
+- **Real container check (owns the docker slot):** `docker compose -f forge/compose.yaml config -q`,
+  build both images, `up` on scratch ports with a scratch project name, `/health` ok, a scripted build
+  with the fake backends (a `RIKO_FORGE_FAKE_BACKENDS=1` test-only switch, refused unless
+  `RIKO_FORGE_ALLOW_FAKE=1` is also set), deploy, one `tools/call` that runs in forge-runner, and a check
+  that the runner container can't reach the internet directly (`docker exec … python -c` urlopen to
+  `https://example.com` fails without the proxy). Then `down -v`.
+
+## Round TF2: hub side (owner of `hub/**`, `tests/test_hub_forge*.py`, `docs/API.md`)
+
+New module `hub/forge.py` (client + env-default server + poller + routes helper), `propose_tool`
+spec/executor in a new `hub/tools/forge_tools.py`, ONE commented hook each in `hub/tools/registry.py`
+(find_tools no-match hint/offer) and the server's route/env wiring, the page tab, and docs/API.md.
+Acceptance:
+- Every route is tested against a **fake forge** built from the API table above (marked
+  "contract-built"; the reviewer runs the real cross-system probe after TF1 merges). Cases: 503 when not
+  configured, 502 when unreachable, secrets masked and never stored or logged, invalid ids → 400, and no
+  upstream redirect followed.
+- Gating: always-set chars identical with 0 and 20 fake forge tools; a keyword hit offers the pack;
+  find_tools finds a forge tool; a no-match find_tools offers `propose_tool`; `propose_tool` with a
+  strong existing match returns `use_instead` and sends NO proposal (the fake records zero POSTs);
+  timer-fired turn → not offered; every forge tool defaults to `ask` even with `readOnlyHint`.
+- The tools_version poll reconnects only on change. A `forge_update` event fires on a state change
+  only.
+- Route audit and packaging tests stay green (compose env), and `docker compose -f hub/compose.yaml
+  config -q` passes.
+
+## Reviewer steps after merge (not for the children)
+
+1. Run the full gates, then `scripts/forge_cross_system_probe.py` (TF1 or an integration child commits
+   it): the REAL hub against the REAL forge (fake backends), proposal → approve → build → deploy →
+   `mcp_forge__x` offered via find_tools → called with `ask` approval.
+2. Adversarial probe of the lint and the runner myself (fresh hostile inputs, not the child's table).
+3. Deploy forge to eve: `.env` with `RIKO_FORGE_KEY` and the local LLM URL/key copied from the hub's
+   `.env` (never printed), build, up, health. Add `RIKO_FORGE_URL/KEY` to the hub's `.env` and redeploy
+   the hub.
+4. Measure the prewarm prompt before and after (must be equal ± the one stable line).
+5. Owner steps: run `claude setup-token` on the PC and paste the token into the Forge tab (or enter an
+   OpenRouter key and model), set the caps, and try a first proposal.
+
+## Status
+
+- [ ] TF1 forge service
+- [ ] TF2 hub side
+- [ ] cross-system probe, deploy, owner setup

@@ -175,7 +175,8 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
      `now_playing()`) with OAuth tokens stored server-side (write-only, refresh handled by the hub);
      the desktop shows the popup from a `now_playing` event; she ducks or pauses music while she speaks.
 3. **Calling other models** (OpenAI, Claude, Gemini, OpenRouter): docs/TOOLS.md §C. **Plan only; do not
-   implement until the owner says go.**
+   implement until the owner says go.** Exception released 2026-12-08: the cloud model as the orchestrator
+   for building her own tools (docs/TOOL_FORGE.md, rounds TF1 + TF2).
 4. **Optional: Riko as Home Assistant's conversation agent** for HA's own voice devices (Voice PE, phone
    app). Offered, not chosen. Would need an OpenAI-compatible chat endpoint on the hub.
 5. ~~**Optional: "only when I say her name"** filter for always-listen mode~~ — **DONE 2026-11-09**,
