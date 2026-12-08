@@ -685,3 +685,65 @@ variants; short secret documented-untouched; non-secret text byte-identical
 with no flag; truncation-after-redaction for both `max_output_chars` and the
 error cap; `/tests` output redacted when secrets are passed and untouched
 when not. `tests/test_forge_*`: 312 passed.
+
+### TF7 notes
+
+Reviewer round TF7 (2026-12-08): the TF4 module-attribute wall was
+interpreter-dependent. TF4 computed its deny set by walking the allowlisted
+modules on the CURRENT interpreter at import time, so the wall silently moved
+between Python versions. Two drifts, both found on our supported pair:
+
+- 3.14 exposes `collections.abc` (and `string.templatelib`) as a module-valued
+  attribute but `pkgutil.iter_modules` no longer lists `collections.abc` as a
+  submodule — so `.abc` landed in the deny set while the honest chain
+  `collections.abc.Sequence` lost its pass. Forge's Docker images run 3.12
+  (walk finds the path → pass works), the dev venv runs 3.14 → two tests fail
+  deterministically on 3.14 only.
+- each version also exposes different one-off module attrs (`time`,
+  `annotationlib`, `templatelib` on 3.14; `contextlib`, `platform`,
+  `stdlib_re` on 3.12), so the same tool body could lint OK on one image and
+  be refused on the other.
+
+**Fix 1 — committed static tables (`forge/app/lint.py`).** The walk result is
+now two sorted tuples in the source: `_STATIC_MODULE_ATTRS` (39 names — every
+module-valued attribute the walk finds on ANY supported interpreter) and
+`_STATIC_MODULE_PATHS` (35 paths — every module path the walks reach on ANY
+supported interpreter); `DENY_ATTRS = _ALWAYS_DENY | _STATIC_MODULE_ATTRS −
+_DENY_EXCEPTIONS` derives only from committed constants, so the lint verdict
+is identical on 3.12, 3.14 and the Docker images. The generator
+(`forge/app/gen_deny_attrs.py`, stdlib-only, never imported) unions its fresh
+walk into the committed tables, so `python -m forge.app.gen_deny_attrs
+--write` on each supported interpreter grows the tables to the union; the
+result is idempotent across reruns and interpreters. `tests/test_forge_lint.py
+::TestTF7StaticTables::test_current_interpreter_stays_inside_tables` asserts
+the walk on the RUNNING interpreter is a subset of the tables (module-valued
+attrs minus the documented `_DENY_EXCEPTIONS`, walked paths minus nothing) —
+a future Python that adds a module-valued attribute or a new walkable
+submodule fails there loudly instead of changing lint behaviour silently; the
+fix is to regenerate and commit the merge. Names only one interpreter exposed
+are pinned into the union by test (`abc`, `annotationlib`, `templatelib`,
+`time`, `contextlib`, `platform`, `stdlib_re` are now denied on BOTH).
+
+**Fix 2 — exact, import-rooted module paths.** The TF4 pass matched the raw
+dotted spelling against the walked paths. TF7 makes it provable instead: the
+checker records every import binding (`import a.b` → name `a` refers to module
+`a`; `import a.b as c` → `c` refers to `a.b`; `from a.b import c [as d]` →
+the bound name refers to `a.b.c`), and a denied attr passes only when the
+chain, with its root REPLACED by that bound module path, spells EXACTLY one
+`_STATIC_MODULE_PATHS` entry. Consequences (both tested):
+
+- `import collections.abc` + `collections.abc.Sequence` → OK on every
+  interpreter (the chain rebases to the committed path).
+- `x = collections; x.abc` stays REFUSED (documented): an assignment does not
+  pin what `x` refers to — it can be rebound later — while an import binding
+  cannot be; a local named `collections` never passes either.
+- the chain must stop AT the module: `json.decoder.sys` rebases to
+  `json.decoder.sys`, which is not a module path → refused, so the pass
+  cannot continue past the wall (unchanged from TF4).
+
+TF4's documented `_DENY_EXCEPTIONS` (`json`, `parse`, `copy`) keep exactly
+their old behaviour — they are subtracted from the deny set itself, so they
+stay allowed regardless of the chain rules. No allowlist, builtin or hostile
+table entry changed: every hostile body is still refused and every lint-ok
+body accepted on both interpreters. `tests/test_forge_*`: 317 passed on
+CPython 3.12.0 and on 3.14.10.
