@@ -1996,9 +1996,13 @@ import { solveHopLegs } from './js/legs.js';
             }
             const t0 = hold + dur + 150;
             const n = 24;                       // flick: 40 ms per sample
+            // Impulse flick: jump most of the distance in the first few
+            // samples, then hold — a velocity step the pendulum actually
+            // swings against (a linear ramp gives ~zero acceleration).
             for (let i = 1; i <= n; i++) {
+              const frac = i <= 4 ? i / 4 : 1;
               setTimeout(() => window.rikoHangMove &&
-                window.rikoHangMove(x + dx + flick * i / n, y + dy, t0 + 40 * i),
+                window.rikoHangMove(x + dx + flick * frac, y + dy, t0 + 40 * i),
               t0 + 40 * i);
             }
             setTimeout(() => window.rikoHangEnd && window.rikoHangEnd(),
