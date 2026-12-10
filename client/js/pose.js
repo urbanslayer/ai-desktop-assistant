@@ -1121,12 +1121,11 @@ export class PoseLayer {
    *  degenerate. The grab anchor (opts.anchor from pick.js) is the effector;
    *  without one the effector is the wrist, exactly as the analytic path. */
   /** Analytic pole solution world quats for one arm (shared by the analytic
-   *  grab path and the CCD seed): anatomical elbow pole from the MEASURED rig
-   *  frame, twist-locked orientation via ik.js quatFromFrames when the
-   *  attach-time rest frames exist. Returns { qU, qL, twistDeg } or null when
+   *  grab path and the CCD hybrid seed): anatomical elbow pole from the
+   *  MEASURED rig frame, twist-locked orientation via ik.js quatFromFrames
+   *  when the attach-time rest frames exist. Returns { qU, qL } or null when
    *  the target is out of reach. */
   _armAnalyticWorldQuats(side, target, S, g) {
-    const m = this.motion, T = this.THREE;
     const arm = this._armState(side);
     if (!arm) return null;
     const { fwd: rf, up: ru } = this._rigFrame();
@@ -1134,11 +1133,14 @@ export class PoseLayer {
     const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, arm.l2, pole,
                                { maxFlexDeg: 145 });
     if (!sol) return null;
-    // TWIST-LOCKED absolute orientation (ik.js quatFromFrames): long axis +
-    // hinge-plane reference from the attach-time rest frames — the minimal
-    // arc alone left the forearm roll undefined, so the elbow/hand spun
-    // about the bone with the mouse path (owner symptom 3). worldQ = R *
-    // restWorldQ keeps the bone's native internal roll.
+    return this._armQuatsFromDirs(side, sol, pole, g);
+  }
+
+  /** Twist-locked world quats from a solveTwoBoneIK result (the shared tail
+   *  of _armAnalyticWorldQuats and the CCD anchor seeds). */
+  _armQuatsFromDirs(side, sol, pole, g) {
+    const m = this.motion, T = this.THREE;
+    const arm = this._armState(side);
     const fr = this._armFrames?.[side];
     let qWorldU, qWorldL;
     if (fr) {
@@ -1162,6 +1164,61 @@ export class PoseLayer {
       qWorldL = qL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
     }
     return { qU: qWorldU, qL: qWorldL };
+  }
+
+  /** ANALYTIC anatomical seed for the CCD hybrid (docs/IK_CCD.md): the world
+   *  quats + hinge axis this frame's effector must sit on. lowerArm anchor:
+   *  the chain is (l1, |local|) — the wrist continues along the same forearm
+   *  direction; upperArm anchor: the upper arm points at the target and the
+   *  base forearm fold is kept; hand anchor: (l1, l2 + |local|). Returns
+   *  { upper, lower, hinge } (world quats + world hinge axis) or null. */
+  _grabArmSeed(side, target, S, effWhich, effLocal) {
+    const m = this.motion, T = this.THREE;
+    const arm = this._armState(side);
+    if (!arm) return null;
+    const { fwd: rf, up: ru } = this._rigFrame();
+    const pole = anatomicalPole(sub(target, S.toArray()), rf, ru, 'elbow');
+    const off = effLocal ? Math.hypot(effLocal[0], effLocal[1], effLocal[2]) : 0;
+    const hingeOf = (du, dl) => {
+      const h = new T.Vector3().crossVectors(
+        new T.Vector3().fromArray(du), new T.Vector3().fromArray(dl));
+      return (h.length() < 1e-3 ? new T.Vector3().fromArray(pole) : h).normalize().toArray();
+    };
+    if (effWhich === 'upper') {
+      // point the upper arm at the target, keep the base forearm fold. Aim
+      // the BONE AXIS (restWorld * -Y) at the target, not restDirUpper: the
+      // shoulder->elbow chord and the bone axis differ by the child bone's
+      // off-axis offset, and the effector rides the bone axis.
+      const dirU = norm(sub(target, S.toArray()));
+      const fr = this._armFrames?.[side];
+      const upN = m._node(`${side}UpperArm`), loN = m._node(`${side}LowerArm`);
+      if (!upN || !loN) return null;
+      const qUb = upN.parent
+        ? new T.Quaternion().setFromRotationMatrix(upN.parent.matrixWorld)
+            .multiply(upN.quaternion)
+        : upN.quaternion.clone();
+      const qLb = qUb.clone().multiply(loN.quaternion);
+      const restWU = new T.Quaternion().fromArray(arm.restWorldUpper);
+      const d0Axis = new T.Vector3(0, -1, 0).applyQuaternion(restWU).toArray();
+      const qU = fr
+        ? new T.Quaternion().fromArray(
+            quatFromFrames(d0Axis, fr.r0Upper, dirU, pole))
+            .multiply(restWU)
+        : new T.Quaternion().setFromUnitVectors(
+            new T.Vector3().fromArray(arm.restDirUpper), new T.Vector3().fromArray(dirU))
+            .multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
+      const qL = qU.clone().multiply(qUb.clone().invert().multiply(qLb));
+      const dl = new T.Vector3(0, -1, 0).applyQuaternion(qL).toArray();
+      return { upper: qU, lower: qL, hinge: hingeOf(dirU, dl) };
+    }
+    const l2 = effWhich === 'lower'
+      ? Math.max(1e-3, Math.min(off, arm.l2))     // anchor along the forearm
+      : arm.l2 + off;                             // hand anchor: wrist + offset
+    const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, l2, pole,
+                               { maxFlexDeg: 145 });
+    if (!sol) return null;
+    const aw = this._armQuatsFromDirs(side, sol, pole, null);
+    return { upper: aw.qU, lower: aw.qL, hinge: hingeOf(sol.dirUpper, sol.dirLower) };
   }
 
   _grabArmCcd(side, g, ew, target) {
@@ -1196,32 +1253,15 @@ export class PoseLayer {
     const firstN = shN || upN;
     const parentN = firstN.parent || m.vrm.scene;
     const S = upN.getWorldPosition(new T.Vector3());
-    // seed target: for a forearm/upper-arm anchor the effector is NOT the
-    // wrist, so seed from the virtual wrist position that puts the ANCHOR on
-    // the target (wrist = target + dir * (1 - f) * l2, f = anchor fraction).
-    let seedTarget = target;
-    if (g.anchor && effWhich !== 'hand') {
-      const f = Math.min(0.95, len(g.anchor.local) / arm.l2);
-      const d0 = sub(target, S.toArray());
-      const dl0 = len(d0);
-      if (dl0 > 1e-9) {
-        seedTarget = target.map((v, i) => v + (d0[i] / dl0) * (1 - f) * arm.l2);
-      }
-    }
-    let aw = this._armAnalyticWorldQuats(side, seedTarget, S, null);
-    if (!aw) {
-      // out of reach: seed from the analytic solution for the reach-clamped
-      // point (0.999 x arm length along the same direction) so CCD ALWAYS
-      // starts on the anatomical elbow side — the seed is the frame's
-      // history-independent anchor.
-      const d = sub(seedTarget, S.toArray());
-      const dl = len(d);
-      if (dl > 1e-9) {
-        const reach = 0.999 * (arm.l1 + arm.l2);
-        const ct = S.toArray().map((v, i) => v + (d[i] / dl) * reach);
-        aw = this._armAnalyticWorldQuats(side, ct, S, null);
-      }
-    }
+    // HYBRID: the analytic anatomical solution for THIS frame's effector is
+    // the seed; CCD on the proxy only refines the residual and the shoulder
+    // link (ik_ccd.js). No seed -> fall through to the analytic path.
+    const seed = this._grabArmSeed(side, target, S, effWhich, effLocal);
+    if (!seed) return false;
+    // shoulder-link engage distance = the grab's own effector reach
+    const armLen = effWhich === 'hand' ? arm.l1 + arm.l2
+      : effWhich === 'lower' ? arm.l1 + Math.min(len(effLocal), arm.l2)
+      : len(effLocal);
     const res = rig.solve({
       chain: { mid: shN || undefined, upper: upN, lower: loN, hand: handN || undefined },
       parentWorld: parentN.matrixWorld,
@@ -1238,25 +1278,17 @@ export class PoseLayer {
       // upper free to converge for ANCHOR grabs only: the rest-relative
       // copy-out cap fought the solve (a raised arm needs >2.4 rad from
       // rest). Wrist grabs keep the 2.4 rad cap — it is what holds the elbow
-      // behind the shoulder-hand line on the edge frames. lower keeps its
-      // 2.2 rad cap; the hand box and the solver's own caps bound the pose.
+      // behind the shoulder-hand line on the edge frames.
       limits: { upper: effWhich === 'hand' ? GRAB_LIMITS[`${side}UpperArm`] : Math.PI,
                 lower: GRAB_LIMITS[`${side}LowerArm`],
                 hand: GRAB_LIMITS[`${side}UpperArm`] },
       // the QA harness re-checks every bone's LOCAL euler against its
-      // KEYFRAME_LIMITS box; the hand is the bone that violates it under CCD,
-      // so box-clamp the hand write-back only (upper/lower stay free to
-      // converge — clamping them fought the solve).
+      // KEYFRAME_LIMITS box; box-clamp the hand write-back only.
       boxes: { hand: handN ? KEYFRAME_LIMITS[`${side}Hand`] : undefined },
       ew,
       shoulderJoint: shN ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
-      armLen: arm.l1 + arm.l2,
-      // SEED EVERY FRAME: CCD starts from the analytic anatomical solution
-      // (elbow pole, twist-locked), so the elbow side is a pure function of
-      // the frame's inputs — no frame-to-frame state, no gaze-history
-      // dependence. For a wrist effector already near-solved CCD barely
-      // moves it; for a mid-forearm anchor / shoulder link it refines.
-      seed: aw ? { upper: aw.qU, lower: aw.qL } : undefined,
+      armLen,
+      seed,
     });
     if (!res) return false;
     g.solved = res.handWorld;
@@ -1265,7 +1297,6 @@ export class PoseLayer {
     g.reachM = +(arm.l1 + arm.l2).toFixed(4);
     g.shoulderDeg = res.shoulderDeg;
     g.elbowFlexDeg = res.elbowFlexDeg;
-    g.elbowSideDeg = res.sideDeg;
     return true;
   }
 

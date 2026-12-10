@@ -1287,7 +1287,11 @@ import { solveHopLegs } from './js/legs.js';
       // setTarget of the grab carries it (IK1-A's pose.setTarget 3rd arg);
       // later calls during the drag keep it. Missing anchor = today's
       // wrist/ankle behaviour.
-      const anch = _grabAnchor && _grabAnchor.part === part ? _grabAnchor : null;
+      const anchRaw = _grabAnchor && _grabAnchor.part === part ? _grabAnchor : null;
+      // null-guard: a rig without the anchor's normalized bone falls back to
+      // the bone-origin path (no anchor).
+      const anchN = anchRaw ? vrm.humanoid.getNormalizedBoneNode(anchRaw.bone) : null;
+      const anch = anchRaw && anchN ? anchRaw : null;
       if (anch && CAPTURE) {
         console.log(`[pick] anchor ${part} bone=${anch.bone} ` +
                     `local=${anch.local.map((v) => v.toFixed(3)).join(',')}`);

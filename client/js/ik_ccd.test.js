@@ -372,6 +372,48 @@ if (THREE) {
       `shoulder link gain ${(without - withSh) * 100} cm < 3 cm (${without} vs ${withSh})`);
   });
 
+  // ── 4b. hybrid early-exit: when the analytic seed already puts the
+  // effector within seedSkipM of the target, CCD must leave the pose alone.
+  test('analytic seed within 1 mm -> CCD leaves the pose unchanged', async () => {
+    const { vrm, motion, pose } = await makeRig();
+    const arm = motion.rig.arms.right;
+    sim(motion, pose, 0.4);
+    const rig = new CcdArmRig(THREE);
+    const chain = { upper: vrm.bones.rightUpperArm, lower: vrm.bones.rightLowerArm,
+                    hand: vrm.bones.rightHand };
+    vrm.scene.updateMatrixWorld(true);
+    const parentW = chain.upper.parent.matrixWorld.clone();
+    const { fwd, up, right } = pose._rigFrame();
+    const S = liveW(motion, 'rightUpperArm');
+    // reachable target -> the analytic solve is exact, err ~ 0
+    const target = S.map((v, i) => v + [0.25, 0.15, 0.25][i]);
+    const seed = pose._grabArmSeed('right', target, new THREE.Vector3().fromArray(S),
+                                   'hand', [0, 0, 0]);
+    assert.ok(seed, 'no analytic seed');
+    const base = {
+      chain, parentWorld: parentW, targetWorld: target,
+      effWhich: 'hand', effLocal: [0, 0, 0],
+      fwd, up, right,
+      baseQuats: { upper: chain.upper.quaternion.clone(),
+                   lower: chain.lower.quaternion.clone(),
+                   hand: chain.hand.quaternion.clone() },
+      restQuats: { upper: motion._rest.get('rightUpperArm'),
+                   lower: motion._rest.get('rightLowerArm'),
+                   hand: motion._rest.get('rightHand') },
+      limits: { upper: Math.PI, lower: Math.PI, hand: Math.PI },
+      ew: 1, shoulderJoint: null, armLen: arm.l1 + arm.l2, seed,
+    };
+    const res = rig.solve({ ...base });
+    assert.ok(res, 'no solve');
+    assert.equal(res.iterations, 0, 'CCD ran despite an exact analytic seed');
+    // the analytic pose is exact: the effector lands on the target and the
+    // constraint stage (which never moves the effector for an in-range flex
+    // and an on-axis twist) leaves it there.
+    const e = Math.hypot(res.handWorld[0] - target[0], res.handWorld[1] - target[1],
+                         res.handWorld[2] - target[2]);
+    assert.ok(e <= 1e-6, `effector ${e} m off the exact analytic target`);
+  });
+
   // ── 5. solver switch mid-grab does not jump past the blend ──
   test('analytic <-> ccd switch mid-grab is blend-smooth', async () => {
     const { motion, pose } = await makeRig();

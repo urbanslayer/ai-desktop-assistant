@@ -147,14 +147,14 @@ if (THREE) {
     }
 
     // mid-forearm ANCHOR variant (ccd only): the effector is a point ON the
-    // forearm; the held point must land on the target and the elbow side must
-    // stay anatomical.
+    // forearm (50 % of the segment); the held point must land on the target
+    // within 1 s and the elbow side must stay anatomical.
     test(`mid-forearm anchor on ${rname} rig (ccd): held point on target, elbow behind`, () => {
       const { motion, pose } = makePoseRig(opts);
       assert.equal(pose.solverMode, 'ccd');
       sim(motion, pose, 0.3);
       const lo = motion._node('rightLowerArm');
-      const anchorLocal = [0, -0.12, 0];   // lowerArm spans -Y to the wrist
+      const anchorLocal = [0, -0.14, 0];   // 50 % of the 0.28 m forearm
       lo.updateMatrixWorld(true);
       // MEASURE the anchor sits mid-forearm on this rig (elbow..wrist span)
       const el = liveW(motion, 'rightLowerArm');
@@ -172,7 +172,7 @@ if (THREE) {
       const dirA = norm([fwd[0] * 0.6, 0.35, fwd[2] * 0.6]);
       const T = shA.map((v, i) => v + dirA[i] * reachA * 0.9);
       pose.setTarget('hand_r', T);
-      sim(motion, pose, 1.2);
+      sim(motion, pose, 1.0);
       const qa = pose.debug().grabs.hand_r;
       assert.ok(qa, `${rname}: no grab QA`);
       assert.equal(qa.solver, 'ccd');
@@ -296,7 +296,7 @@ if (THREE) {
         prevA = rA; prevB = rB;
         maxRollExcess = Math.max(maxRollExcess, rA.step - rB.step);
       }
-      assert.ok(maxExcess <= 0.005,
+      assert.ok(maxExcess <= 0.001,
         `ccd wrist error exceeded analytic by ${maxExcess.toFixed(4)} m`);
       assert.ok(maxRollExcess <= 1.5 * Math.PI / 180,
         `ccd roll step exceeded analytic by ${(maxRollExcess * 180 / Math.PI).toFixed(2)} deg`);
