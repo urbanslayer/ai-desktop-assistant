@@ -43,13 +43,7 @@ const BLEND_IN = 0.35;   // gesture ease-in (s)
 const BLEND_OUT = 0.4;   // gesture ease-out (s)
 const EASE = (x) => x * x * (3 - 2 * x);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-// Deterministic idle stream: the grab gates sit millimetres from their
-// boundary and Math.random's per-run phases made the elbow-behind gate flake
-// ~1 run in 15. A fixed-seed LCG keeps the idle alive while making every
-// gate a pure function of the code.
-let _idleSeed = 0x5EED1234 >>> 0;
-const rnd = () => { _idleSeed = (Math.imul(_idleSeed, 1664525) + 1013904223) >>> 0; return _idleSeed / 4294967296; };
-const rand = (lo, hi) => lo + rnd() * (hi - lo);
+const rand = (lo, hi) => lo + Math.random() * (hi - lo);
 // frame-rate independent smoothing factor for exponential approach
 const smoothK = (dt, tau) => 1 - Math.exp(-dt / tau);
 
@@ -301,7 +295,7 @@ export class AvatarMotion {
 
   lookAway(seconds = 2) {
     this._awayUntil = this.t + seconds;
-    this._awaySide = rnd() < 0.5 ? -1 : 1;
+    this._awaySide = Math.random() < 0.5 ? -1 : 1;
   }
 
   tilt(on) { this._tiltOn = !!on; }
@@ -708,7 +702,7 @@ export class AvatarMotion {
   _blink(em, dt) {
     if (this._blinkT < 0 && this.t > this._nextBlink) {
       this._blinkT = 0;
-      this._doubleBlink = rnd() < 0.3;
+      this._doubleBlink = Math.random() < 0.3;
     }
     if (this._blinkT >= 0) {
       this._blinkT += dt;
@@ -784,7 +778,7 @@ export class AvatarMotion {
     if (this.gazeMode === 'free' && this.t >= this._nextGlance) {
       this._glance = {
         until: this.t + rand(1.2, 2.2),
-        yaw: (rnd() < 0.5 ? -1 : 1) * rand(0.5, 0.95),
+        yaw: (Math.random() < 0.5 ? -1 : 1) * rand(0.5, 0.95),
         pitch: rand(-0.15, 0.35),
       };
       this._nextGlance = this.t + rand(20, 40);
