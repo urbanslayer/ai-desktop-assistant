@@ -59,12 +59,13 @@ export const HANG = {
   ELBOW_OUT_MAX: 90 * Math.PI / 180, // landing-blend elbow cap (spec: <=90°)
   LAG_K: 0.16,                       // secondary-lag gain (rad per rad/s)
   LAG_TAU: 0.12,                     // secondary-lag smoothing, s
-  ARM_REACH: 0.995,                  // held-arm target: 0.995 x full arm
-                                     // length — keeps the elbow flex under
-                                     // the 15 deg straighten cap so the
-                                     // straighten is a no-op and the hand
-                                     // stays at the (forward) target instead
-                                     // of being pulled back behind the head
+  ARM_REACH: 1.0,                    // held-arm target: full arm length —
+                                     // with the post-solve straighten cap at
+                                     // 0 deg (hangStraightenElbow) the held
+                                     // arm renders fully extended, so the
+                                     // hand sits at the (forward) target and
+                                     // the shoulder->hand margin is the full
+                                     // arm length (P1: hand over the crown)
   TORSO_BEND: 0,     // side bend toward the held arm
   HEAD_TILT: 5 * Math.PI / 180,      // head up/toward the hand
   FREE_ARM: 18 * Math.PI / 180,      // free-arm hang spread
@@ -419,17 +420,19 @@ export function hangBones(h, T, m) {
  * positions of the upperArm joint, the hips and the head, never bone
  * .position (which lives in the bone's PARENT frame, not scene-local).
  *
- * Target = upperArm joint + model-up · (0.97·armLen), then x moved toward
- * the hips midline by 20% of (hips.x - shoulder.x) — a slight inward
- * reach that never passes the midline — and z = max(upperArm.z, head.z)
- * + 0.03 along the model's FORWARD direction (VRM0 after rotateVRM0 and
- * VRM1 both face scene-local +Z), so the hand is never hidden BEHIND the
- * head/hat. The af4dc23 target put the hand straight above the HIPS:
- * from the right shoulder that forced the arm to cross diagonally over
- * the head ('hands at her face', the hand behind the head on a +Z
- * camera). The hand now stays roughly straight up over its OWN shoulder.
+ * Target = upperArm joint + model-up · (1.0·armLen), x level with the
+ * shoulder and z = max(upperArm.z, head.z) + 0.03 along the model's
+ * FORWARD direction (VRM0 after rotateVRM0 and VRM1 both face scene-local
+ * +Z), so the hand is never hidden BEHIND the head/hat. The af4dc23 target
+ * put the hand straight above the HIPS: from the right shoulder that forced
+ * the arm to cross diagonally over the head ('hands at her face', the hand
+ * behind the head on a +Z camera). The 0.2-inward x pull of fix2c then
+ * leaned the whole arm ~10-17 deg off the shoulder->crown axis (captured:
+ * the hand 33-40 px BESIDE that axis, only 7-15 px above the crown); with
+ * the hand pinned to the pivot the lean is pure loss — the hand now sits
+ * level with its OWN shoulder, directly over the head on the rolled axis.
  *
- * Reachable: if |target - joint| > 0.97·armLen the RISE is shortened,
+ * Reachable: if |target - joint| > 1.0·armLen the RISE is shortened,
  * never the lateral offset. Side effect (fix2c): the FIRST call caches
  * the constant whole-body roll phi0 — the signed roll about the camera
  * view axis that turns scene-local (target - hips) straight up, so the
@@ -462,8 +465,9 @@ export function hangArmTarget(h, T, m, side) {
   const headN = _nb(m, 'head');
   const head = headN
     ? scene.worldToLocal(headN.getWorldPosition(new T.Vector3())) : null;
-  // x: 20% of the shoulder->midline span inward (never past the midline)
-  const tx = hip ? j.x + 0.2 * (hip.x - j.x) : j.x;
+  // x: level with the shoulder (the inward pull leaned the arm off the
+  // shoulder->crown axis; the hand is pinned to the pivot anyway)
+  const tx = j.x;
   // z: 0.03 m FORWARD of whichever of shoulder/head sits further forward
   // (both VRM conventions face scene-local +Z) — the hand never hides
   // behind the head from the +Z camera
@@ -543,8 +547,10 @@ export function hangStraightenElbow(h, T, vrm) {
   if ((h.phase !== 'in' && h.phase !== 'hang' && h.phase !== 'out')
       || !vrm?.humanoid) return 0;
   // during the landing blend the grab IK eases toward rest and can fold
-  // past the hang cap; the spec only demands <= 90 deg there
-  const cap = h.phase === 'out' ? HANG.ELBOW_OUT_MAX : HANG.ELBOW_MAX;
+  // past the hang cap; the spec only demands <= 90 deg there. While hung
+  // the cap is 0: the held arm renders fully extended so the whole arm
+  // length goes into the hand-over-crown margin (P1).
+  const cap = h.phase === 'out' ? HANG.ELBOW_OUT_MAX : 0;
   const upN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}UpperArm`);
   const loN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}LowerArm`);
   const handN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}Hand`);

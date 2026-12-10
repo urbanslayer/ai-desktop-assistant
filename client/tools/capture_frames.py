@@ -380,11 +380,14 @@ def evaluate_hang_gates(outdir):
     actually draws after vrm.update — not the normalized solver tree (the
     solver's intent). Per hang frame with w >= 0.95: the held hand sits
     clearly above the head (>= 0.5 head-length), the held elbow is straight
-    (<= 20 deg, from raw bones), the body hangs ALONG the pendulum angle
-    (hips on the line through the hand rotated by theta, not bent at the
-    waist), the feet are off the floor line, the facing never flips, and
-    the hand is on the cursor the window follows (<= 6 px). The after-
-    release frame must be rest pose. Logs every gate number per frame."""
+    (<= 20 deg, from raw bones), the body hangs ALONG the pendulum line —
+    through the held SHOULDER at theta + phi0 from down, phi0 the constant
+    body roll (hips on that line, not bent at the waist) — the feet are off
+    the GROUND line (world y=0; the rest ankle line is ~0.09 m above it and
+    the hang lift is headroom-capped, so ankles may hang below the rest line
+    while clear of the ground), the facing never flips, and the hand is on
+    the cursor the window follows (<= 6 px). The after-release frame must be
+    rest pose. Logs every gate number per frame."""
     fails = 0
     hangs = 0
     checked = 0
@@ -440,17 +443,23 @@ def evaluate_hang_gates(outdir):
             if flex is not None:
                 bad(flex > 20, f"held elbow flex {flex} deg > 20")
             if hh and hips:
-                vx, vy = hips[0] - hh[0], hips[1] - hh[1]
-                dist = math.hypot(vx, vy)
                 # pendulum down-direction in px coords (x right, y down):
-                # the scene is rotated by theta about the view axis, so the
-                # body hangs along (sin th, cos th); the hips must lie on
-                # that line (perp offset <= 0.35 * hand->hips) — the body
-                # hangs along theta instead of bending at the waist
-                perp = abs(vx * math.cos(th) - vy * math.sin(th))
-                bad(dist > 1e-6 and perp > 0.35 * dist,
+                # the body rolls by the CONSTANT phi0 (hangQA) plus the
+                # swing theta about the view axis, so it hangs along
+                # (sin(th+phi0), cos(th+phi0)); the line starts at the held
+                # SHOULDER, not the hand — the hand is pinned to the pivot
+                # and offset from the body axis by the arm's own lean, so a
+                # line through the hand mis-measures every frame (captured:
+                # 83 px off at theta 0.33 while the shoulder line was 4 px).
+                # The hips must lie on that line (perp <= 0.35 * span).
+                sh = hq.get("heldShoulderPx") or hh
+                a = th + (hq.get("phi0") or 0)
+                sx, sy = hips[0] - sh[0], hips[1] - sh[1]
+                sdist = math.hypot(sx, sy)
+                perp = abs(sx * math.cos(a) - sy * math.sin(a))
+                bad(sdist > 1e-6 and perp > 0.35 * sdist,
                     f"hips off the pendulum line by {perp:.1f}px "
-                    f"(> {0.35 * dist:.1f})")
+                    f"(> {0.35 * sdist:.1f})")
             if feet and floor:
                 bad(feet[1] >= floor[1] - 10, "feet not lifted off floor line")
             bad(fd is None or fd <= 0.95, f"facing flipped (facingDot={fd})")

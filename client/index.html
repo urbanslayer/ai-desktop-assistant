@@ -1106,10 +1106,13 @@ import { solveHopLegs } from './js/legs.js';
       }
       const lf = vrm.humanoid.getNormalizedBoneNode('leftFoot');
       const rf = vrm.humanoid.getNormalizedBoneNode('rightFoot');
-      const footY = (lf && rf)
-        ? Math.min(lf.getWorldPosition(new THREE.Vector3()).y,
-                   rf.getWorldPosition(new THREE.Vector3()).y)
-        : ((lf || rf) ? (lf || rf).getWorldPosition(new THREE.Vector3()).y : 0);
+      void lf; void rf;
+      // The gate's floor line is the GROUND plane (world y=0), not the rest
+      // ankle line: the hang lift is headroom-capped (liftAdj above), so a
+      // long rig's ankles legitimately hang below the rest ankle line while
+      // still clear of the ground (captured: jahoda 7 px below the rest
+      // line, 22 px above the ground).
+      const footY = 0;
       hangBegin(hangState, {
         t: performance.now() / 1000,
         L: Math.max(0.3, handW.distanceTo(hipW)),

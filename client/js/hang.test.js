@@ -274,10 +274,10 @@ for (const [rname, opts] of [
       const perp = Math.abs(vx * Math.cos(h.theta) - vy * Math.sin(h.theta));
       assert.ok(perp <= 0.35 * dist,
         `${rname}: hips off the pendulum line by ${perp} m`);
-      // the grab-IK target (fix2c contract): 0.97 x the full arm length
-      // from the held SHOULDER joint, x moved 20% toward the hips midline
-      // (over its own shoulder, NOT the midline), z just FORWARD of the
-      // head; the 3D distance is <= 0.97 x arm (the rise shortens if the
+      // the grab-IK target (fix2c contract): 1.0 x the full arm length
+      // from the held SHOULDER joint, x LEVEL with the shoulder (over its
+      // own shoulder, NOT the midline), z just FORWARD of the
+      // head; the 3D distance is <= 1.0 x arm (the rise shortens if the
       // lateral offsets would exceed the reach)
       const t = hangArmTarget(h, THREE, motion, 'right');
       assert.ok(t, `${rname}: no arm target`);
@@ -293,9 +293,9 @@ for (const [rname, opts] of [
       const tL = sc.worldToLocal(new THREE.Vector3(...t));
       const shL = sc.worldToLocal(new THREE.Vector3(...sh));
       const hipL = sc.worldToLocal(new THREE.Vector3(...hipT));
-      const expectX = shL.x + 0.2 * (hipL.x - shL.x);
+      const expectX = shL.x;
       assert.ok(Math.abs(tL.x - expectX) < 1e-6,
-        `${rname}: target x ${tL.x} not over shoulder+20% ${expectX}`);
+        `${rname}: target x ${tL.x} not level with shoulder ${expectX}`);
       assert.ok(tL.z >= shL.z - 1e-6,
         `${rname}: target z ${tL.z} behind shoulder ${shL.z}`);
     });
