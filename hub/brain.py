@@ -17,6 +17,8 @@ import time
 
 from openai import OpenAI
 
+from hub import runaway as _rg
+
 # Reasoning models sometimes leave their thinking inline instead of in a separate field.
 _THINK = re.compile(r"<think.*?</think>", re.DOTALL | re.IGNORECASE)
 _BLANK_RUN = re.compile(r"\n{3,}")
@@ -47,6 +49,8 @@ LLM_DEFAULTS = {
     "reasoning_effort": "",    # omitted from the request when empty
     "extra_body": {},          # vendor-specific passthrough fields
     "debug_prompt_hash": False,  # HA1: log prefix hashes per LLM call
+    # RG1 (docs/RUNAWAY_GUARD.md): the hub-side runaway reply guard
+    "runaway_guard": dict(_rg.GUARD_DEFAULTS),
 }
 
 DEFAULT_SWITCH_PHRASES = ["switch to", "change to", "become", "persona", "talk to",
@@ -188,8 +192,24 @@ class TurnCancelled(RuntimeError):
     swallows it. The partial text lives on the hook (TurnStream)."""
 
 
+class RunawayReply(RuntimeError):
+    """RG1 (docs/RUNAWAY_GUARD.md): the runaway guard stopped this attempt
+    — the reply had gone off the rails (loop / ceiling / wall time). A
+    RuntimeError like TurnCancelled so _attempt's plain-retry fallback
+    never swallows it, and _run never retries it. The caller (server.py)
+    stores the plain RUNAWAY_NOTICE instead of the model's text."""
+
+    def __init__(self, reason: str, chars: int = 0, seconds: float = 0.0,
+                 model: str = ""):
+        super().__init__(reason)
+        self.reason = str(reason)
+        self.chars = int(chars)
+        self.seconds = float(seconds)
+        self.model = str(model)
+
+
 def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
-             stream=None):
+             stream=None, runaway=None):
     """One completion attempt: streaming when the server supports it.
 
     Returns (text, finish_reason, thought, tool_calls). reasoning models keep
@@ -200,11 +220,17 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
     `stream` (web chat only, docs/WEBCHAT.md; None for every other caller):
     a hub.conversations.TurnStream-like hook. attempt_start() runs before
     the request, on_delta(text) per content chunk, and its `cancelled` flag
-    is checked between chunks -> TurnCancelled."""
+    is checked between chunks -> TurnCancelled.
+
+    `runaway` (RG1, docs/RUNAWAY_GUARD.md): the merged llm settings dict.
+    A hub.runaway.RunawayGuard is built per attempt from it and fed every
+    content/reasoning delta beside the cancel check; on trip the stream is
+    closed, the trip is logged and RunawayReply(reason) is raised."""
     if stream is not None:
         if stream.cancelled:
             raise TurnCancelled("cancelled before the model call")
         stream.attempt_start()
+    guard = _rg.guard_from_settings(runaway)
     try:
         stream_resp = client.chat.completions.create(
             model=model, messages=messages, temperature=temperature,
@@ -243,6 +269,28 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
                             slot["name"] += fn.name
                         if fn.arguments:
                             slot["arguments"] += fn.arguments
+            # RG1: feed the guard beside the cancel check; trip -> stop now
+            if guard is not None:
+                reason = None
+                if chunk.choices and chunk.choices[0].delta:
+                    delta = chunk.choices[0].delta
+                    if delta.content:
+                        reason = guard.feed(delta.content)
+                    if reason is None and getattr(delta, "reasoning_content", None):
+                        reason = guard.feed(delta.reasoning_content, reasoning=True)
+                reason = reason or guard.check()
+                if reason:
+                    close = getattr(stream_resp, "close", None)
+                    if callable(close):
+                        try:
+                            close()   # stop the server generating for nobody
+                        except Exception:
+                            pass
+                    print(f"[hub-brain] runaway guard tripped: {reason} "
+                          f"after {guard.chars} chars / {guard.seconds():.0f} s "
+                          f"(model={model})", flush=True)
+                    raise RunawayReply(reason, chars=guard.chars,
+                                       seconds=guard.seconds(), model=model)
             if chunk.choices:
                 finish = chunk.choices[0].finish_reason or finish
         if finish is None:  # the stream died mid-reply; do not save half a sentence
@@ -265,6 +313,16 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
         message = response.choices[0].message
         text = message.content or ""
         thought = bool(getattr(message, "reasoning_content", None))
+        # RG1: the non-stream fallback has no deltas to feed — check the
+        # finished text with the same detectors (loop + content ceiling)
+        if guard is not None:
+            reason = guard.feed(text)
+            if reason:
+                print(f"[hub-brain] runaway guard tripped: {reason} "
+                      f"after {guard.chars} chars / {guard.seconds():.0f} s "
+                      f"(model={model})", flush=True)
+                raise RunawayReply(reason, chars=guard.chars,
+                                   seconds=guard.seconds(), model=model)
         if stream is not None and text:
             stream.on_delta(text)   # non-streaming server: one big delta
         tool_calls = [{"id": tc.id or f"call_{i}", "name": tc.function.name or "",
@@ -275,12 +333,17 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
 
 def _run(client, model, messages, temperature, max_tokens,
          reasoning_effort=None, extra_body=None, tools=None, stream=None,
-         cut_off_retry=True):
+         cut_off_retry=True, runaway=None):
     """A completion with the reasoning-model token retry: empty reply +
     finish_reason 'length' -> one retry at double the budget, capped; plus
     the cut-off reply guard: a final answer (no tool calls) that looks like
     a stream that died mid-sentence gets ONE retry on the same messages.
-    The two share one retry budget: at most one second attempt per call."""
+    The two share one retry budget: at most one second attempt per call.
+
+    RG1 (docs/RUNAWAY_GUARD.md): `runaway` is the merged llm settings dict
+    for the guard; a RunawayReply from _attempt propagates with NO retry,
+    and a finish=length reply whose text already loops (degenerate, not
+    starved) skips both retries."""
     kwargs = {}
     if reasoning_effort:
         kwargs["reasoning_effort"] = reasoning_effort
@@ -292,23 +355,28 @@ def _run(client, model, messages, temperature, max_tokens,
 
     text, finish, thought, tool_calls = _attempt(
         client, model, messages, temperature, max_tokens, kwargs, bool(tools),
-        stream=stream)
+        stream=stream, runaway=runaway)
+    # RG1: text that already loops is degenerate — the retry machinery
+    # would only burn another budget on it (the streaming guard normally
+    # raises RunawayReply first; this covers disabled guards and the
+    # non-stream fallback shape)
+    degenerate = bool(text.strip()) and _rg.inspect_text(text, runaway) is not None
     retried = False
-    if not text.strip() and not tool_calls and finish == "length":
+    if not text.strip() and not tool_calls and finish == "length" and not degenerate:
         retry = min(max_tokens * 2, _MAX_TOKENS_RETRY_CAP)
         if retry > max_tokens:
             retried = True
             print(f"[hub-brain] ran out of tokens while thinking; retrying with {retry}")
             text, finish, thought, tool_calls = _attempt(
                 client, model, messages, temperature, retry, kwargs, bool(tools),
-                stream=stream)
+                stream=stream, runaway=runaway)
         if not text.strip():
             print(f"[hub-brain] the reply stayed empty after every token went to "
                   f"{'hidden thinking' if thought else 'generation'}: raise llm.max_tokens "
                   "in the hub settings, set llm.reasoning_effort, or disable thinking, "
                   "e.g. llm.extra_body: {chat_template_kwargs: {enable_thinking: false}} "
                   "for Qwen on vLLM/llama.cpp")
-    if not tool_calls and not retried and cut_off_retry:
+    if not tool_calls and not retried and cut_off_retry and not degenerate:
         probe = clean(text)
         if _looks_cut_off(probe, finish):
             print(f"[hub-brain] reply looked cut off ({len(probe)} chars, "
@@ -319,7 +387,7 @@ def _run(client, model, messages, temperature, max_tokens,
                       "this attempt may think")
             r_text, r_finish, r_thought, r_calls = _attempt(
                 client, model, messages, temperature, max_tokens,
-                retry_kwargs, bool(tools), stream=stream)
+                retry_kwargs, bool(tools), stream=stream, runaway=runaway)
             if r_calls:  # the retry found a tool to call: always the better turn
                 return r_text, r_calls
             r_probe = clean(r_text)
@@ -336,12 +404,13 @@ def _run(client, model, messages, temperature, max_tokens,
 
 def _complete(client, model, messages, temperature, max_tokens,
               reasoning_effort=None, extra_body=None, stream=None,
-              cut_off_retry=True):
+              cut_off_retry=True, runaway=None):
     """Ask the model one plain question; returns the raw text (thinking
     blocks may still be inline — clean() strips them later)."""
     text, _calls = _run(client, model, messages, temperature, max_tokens,
                         reasoning_effort=reasoning_effort, extra_body=extra_body,
-                        stream=stream, cut_off_retry=cut_off_retry)
+                        stream=stream, cut_off_retry=cut_off_retry,
+                        runaway=runaway)
     return text
 
 
@@ -541,6 +610,7 @@ class Brain:
             # a short answer without final punctuation (a chat title, WC3)
             # is not a cut-off stream: callers opt out of that retry
             cut_off_retry=settings.get("cut_off_retry", True) is not False,
+            runaway=settings,
         )
         return clean(raw)
 
@@ -562,6 +632,7 @@ class Brain:
             reasoning_effort=settings.get("reasoning_effort") or None,
             extra_body=settings.get("extra_body") or None,
             stream=stream,
+            runaway=settings,
         )
         answer = clean(raw)
         return answer or EMPTY_REPLY
@@ -586,6 +657,7 @@ class Brain:
             extra_body=settings.get("extra_body") or None,
             tools=tools,
             stream=stream,
+            runaway=settings,
         )
         return {"text": clean(raw), "tool_calls": tool_calls}
 

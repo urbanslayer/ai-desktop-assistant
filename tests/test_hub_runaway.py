@@ -7,6 +7,8 @@ right reason on a fake clock.
 """
 import zlib
 
+import pytest
+
 from hub import runaway as RG
 
 
@@ -278,3 +280,170 @@ def test_fixture_ratios_are_sane():
     # the fixtures must sit well below the default loop_ratio of 4.0
     for text in (MARKDOWN_LIST, TABLE, CODE_BLOCK, SOURCES_LIST, PROSE):
         assert _ratio(text) < 3.5
+
+
+# ── brain._attempt / _run hook (contract R2 + Tests) ───────────────────────
+
+import types
+
+from hub import brain as B
+
+
+class _Delta:
+    def __init__(self, content=None, reasoning=None):
+        self.content = content
+        self.reasoning_content = reasoning
+        self.tool_calls = None
+
+
+class _Chunk:
+    def __init__(self, delta=None, finish=None):
+        self.choices = []
+        if delta is not None or finish is not None:
+            self.choices.append(types.SimpleNamespace(
+                delta=delta, finish_reason=finish))
+
+
+class FakeStream:
+    """A streaming response: iterates canned chunks, counts consumption,
+    records close()."""
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+        self.consumed = 0
+        self.closed = False
+
+    def __iter__(self):
+        for c in self._chunks:
+            self.consumed += 1
+            yield c
+
+    def close(self):
+        self.closed = True
+
+
+class FakeCompletions:
+    def __init__(self, *streams):
+        self._streams = list(streams)
+        self.calls = 0
+
+    def create(self, **kw):
+        i = self.calls
+        self.calls += 1
+        return self._streams[min(i, len(self._streams) - 1)]
+
+
+class FakeClient:
+    def __init__(self, *streams):
+        self.chat = types.SimpleNamespace(
+            completions=FakeCompletions(*streams))
+
+
+def _loop_chunks(n=120):
+    chunk = "the cat sat on the mat and the cat slept. "
+    return ([_Chunk(_Delta(content=chunk)) for _ in range(n)]
+            + [_Chunk(finish="stop")])
+
+
+def test_attempt_closes_looping_stream_early():
+    stream = FakeStream(_loop_chunks(120))
+    client = FakeClient(stream)
+    with pytest.raises(B.RunawayReply) as exc:
+        B._attempt(client, "m", [{"role": "user", "content": "hi"}], 0.8,
+                   4096, {}, False, runaway={})
+    assert exc.value.reason == RG.REASON_LOOP
+    assert stream.closed, "the stream must be closed on trip"
+    assert stream.consumed < 40, f"consumed {stream.consumed} of 121 chunks"
+    assert exc.value.chars >= RG.LOOP_MIN_WINDOW
+
+
+def test_run_makes_no_second_call_after_runaway():
+    stream = FakeStream(_loop_chunks(120))
+    client = FakeClient(stream)
+    with pytest.raises(B.RunawayReply):
+        B._run(client, "m", [{"role": "user", "content": "hi"}], 0.8, 4096,
+               runaway={})
+    assert client.chat.completions.calls == 1
+
+
+def test_attempt_normal_reply_not_trip():
+    text = PROSE
+    chunks = [_Chunk(_Delta(content=text[i:i + 9]))
+              for i in range(0, len(text), 9)]
+    chunks.append(_Chunk(finish="stop"))
+    stream = FakeStream(chunks)
+    client = FakeClient(stream)
+    out, finish, thought, calls = B._attempt(
+        client, "m", [{"role": "user", "content": "hi"}], 0.8, 4096, {},
+        False, runaway={})
+    assert finish == "stop" and out == text and not thought
+    assert not stream.closed
+
+
+def test_nonstream_fallback_checks_final_text():
+    # streaming fails (400 like a completion-only server) -> the plain
+    # fallback runs; its looping text must trip the same detectors
+    class Boom(Exception):
+        pass
+
+    class NoStreamCompletions:
+        calls = 0
+
+        def create(self, **kw):
+            self.calls += 1
+            if kw.get("stream"):
+                raise Boom("streaming not supported")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                finish_reason="stop",
+                message=types.SimpleNamespace(
+                    content="the cat sat on the mat and the cat slept. " * 80,
+                    reasoning_content=None, tool_calls=[]))])
+
+    client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=NoStreamCompletions()))
+    with pytest.raises(B.RunawayReply) as exc:
+        B._attempt(client, "m", [{"role": "user", "content": "hi"}], 0.8,
+                   4096, {}, False, runaway={})
+    assert exc.value.reason == RG.REASON_LOOP
+    assert client.chat.completions.calls == 2
+
+
+def test_finish_length_degenerate_does_not_double_retry():
+    # non-stream fallback returns looping text with finish=length:
+    # RunawayReply propagates, no second model call
+    class Boom(Exception):
+        pass
+
+    class Completions:
+        calls = 0
+
+        def create(self, **kw):
+            self.calls += 1
+            if kw.get("stream"):
+                raise Boom("no streaming")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                finish_reason="length",
+                message=types.SimpleNamespace(
+                    content="blah blah blah " * 200,
+                    reasoning_content=None, tool_calls=[]))])
+
+    comp = Completions()
+    client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=comp))
+    with pytest.raises(B.RunawayReply):
+        B._run(client, "m", [{"role": "user", "content": "hi"}], 0.8, 4096,
+               runaway={})
+    assert comp.calls == 2   # the failed stream + the plain fallback only
+
+
+def test_finish_length_normal_still_doubles_retry():
+    # existing behaviour kept: empty reply + finish=length -> one retry at
+    # double the budget, which answers normally
+    empty = FakeStream([_Chunk(_Delta(content="")), _Chunk(finish="length")])
+    good = FakeStream([_Chunk(_Delta(content="All done! ")),
+                       _Chunk(finish="stop")])
+    client = FakeClient(empty, good)
+    text, calls = B._run(client, "m", [{"role": "user", "content": "hi"}],
+                         0.8, 100, runaway={})
+    assert text == "All done! "
+    assert client.chat.completions.calls == 2
+    assert client.chat.completions._streams[1] is good
