@@ -282,35 +282,47 @@ def test_fixture_ratios_are_sane():
         assert _ratio(text) < 3.5
 
 
-def test_identical_sentences_do_not_trip():
-    # false-positive guard: N identical well-formed sentences are verbose,
-    # not a runaway (tests/test_hub_speech.py uses 72 of them as filler)
+def test_identical_sentences_do_trip():
+    # RG1 round 2: a tail of N identical sentences IS the runaway loop
+    # shape (a model repeating "I'm doing great this morning, thanks!"
+    # forever must trip) — the sentence-repetition exemption is gone
     unit = "That is a perfectly fine sentence, senpai."
     text = "\n\n".join([" ".join([unit] * 12)] * 6)   # 72 copies, ~3100 chars
     g = RG.RunawayGuard()
+    trips_at = None
     for i in range(0, len(text), 40):
-        assert g.feed(text[i:i + 40]) is None, i
-    assert not g.tripped
-    # short repeats are NOT exempt: "OK. OK. …" x200 still trips by ratio
+        if g.feed(text[i:i + 40]) == RG.REASON_LOOP:
+            trips_at = i
+            break
+    assert trips_at is not None, "identical sentences never tripped"
+    assert g.tripped == RG.REASON_LOOP
+    # short repeats are NOT exempt either: "OK. OK. …" x200 still trips by ratio
     g2 = RG.RunawayGuard()
     assert g2.feed("OK. " * 200) == RG.REASON_LOOP
 
 
-def test_sentence_exemption_shape():
-    unit = "Another perfectly ordinary sentence here."   # 40 chars
-    # exactly loop_repeats (6) space-separated copies: exempt, no trip
+def test_sentence_repeats_trip_without_exemption():
+    unit = "Another perfectly ordinary sentence here."   # 42 chars
+    # loop_repeats+ space-separated copies after prose: the window ends up
+    # dominated by the repeats, so the ratio test trips
     g = RG.RunawayGuard()
-    text = PROSE + " " + " ".join([unit] * 6)
+    text = PROSE + " " + " ".join([unit] * 40)
+    trips_at = None
     for i in range(0, len(text), 40):
-        assert g.feed(text[i:i + 40]) is None
-    assert not g.tripped
-    # the same copies WITHOUT the separating space are a tail repeat: the
-    # exemption needs the whitespace separator, so this trips
+        if g.feed(text[i:i + 40]) == RG.REASON_LOOP:
+            trips_at = i
+            break
+    assert trips_at is not None, "space-separated sentence copies never tripped"
+    assert g.tripped == RG.REASON_LOOP
+    # the same copies back to back (no separator) trip by tail repeat
     g2 = RG.RunawayGuard()
     text2 = PROSE + unit * 6
+    trips_at2 = None
     for i in range(0, len(text2), 40):
-        if g2.feed(text2[i:i + 40]):
+        if g2.feed(text2[i:i + 40]) == RG.REASON_LOOP:
+            trips_at2 = i
             break
+    assert trips_at2 is not None, "no-separator sentence copies never tripped"
     assert g2.tripped == RG.REASON_LOOP
 
 

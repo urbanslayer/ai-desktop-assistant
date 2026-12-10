@@ -993,11 +993,10 @@ id stored as `meta.runaway.reason`:
 - `loop` — the last 2000 chars compress worse than `loop_ratio` (default
   4.0, zlib) **or** an 8..200-char substring repeats back-to-back at least
   `loop_repeats` (default 6) times at the tail; only after 600 chars are
-  buffered. One exemption: a tail of `loop_repeats` copies of ONE complete
-  sentence (24..200 chars, terminal punctuation, whitespace separated) is
-  verbose, not a runaway, and does not trip. Realistic long replies
-  (markdown lists, tables, fenced code with repeated lines, `Sources:`
-  lists, prose) never trip it — pinned by tests.
+  buffered. A tail of identical complete sentences is NOT exempt — N copies
+  of one sentence is the runaway loop shape itself, so it trips. Realistic
+  long replies (markdown lists, tables, fenced code with repeated lines,
+  `Sources:` lists, prose) never trip it — pinned by tests.
 - `content_ceiling` — the answer passes `max_reply_chars` (default 24000).
 - `reasoning_ceiling` — hidden thinking passes `max_reasoning_chars`
   (default 60000).

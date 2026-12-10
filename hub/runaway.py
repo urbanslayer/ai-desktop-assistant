@@ -18,15 +18,13 @@ Trips (each with a reason id, also the value of `meta.runaway.reason`):
 
 Normal prose, markdown lists, tables and fenced code must NOT trip the
 loop detector (tests/test_hub_runaway.py pins that with realistic long
-replies). One refinement over the bare contract: a tail of ``loop_repeats``
-copies of ONE complete sentence (24..200 chars, terminal punctuation,
-space/tab separated) is exempt — verbose, not a runaway (tests/test_hub_
-speech.py feeds 72 identical sentences as filler). Short repeats ("OK. OK.
-…") are not exempt.
+replies). A tail of identical complete sentences is NOT exempt: N copies
+of one sentence ("I'm doing great this morning, thanks!" forever) IS the
+runaway loop shape and trips with reason ``loop``. Short repeats
+("OK. OK. …") trip by ratio as well.
 """
 from __future__ import annotations
 
-import re
 import time
 import zlib
 
@@ -46,16 +44,6 @@ LOOP_WINDOW_CHARS = 2000   # rolling window size
 LOOP_MIN_WINDOW = 600      # only judge once this much is in the window
 SUB_MIN = 8                # tail-repeat substring: shortest
 SUB_MAX = 200              # tail-repeat substring: longest
-
-# Sentence-repetition exemption (false-positive guard): the window ends
-# with loop_repeats copies of ONE complete sentence (24..200 chars, ends
-# on terminal punctuation, copies separated by whitespace — the last copy
-# may be mid-stream and incomplete). N identical well-formed sentences are
-# verbose, not a runaway — the incident's loop was gibberish, not
-# sentences. Short repeats ("OK. OK. …") are NOT exempt (unit < 24 chars)
-# and still trip.
-_SENT_LOOP_SHAPE = (r"([^\n.!?…]{23,199}?[.!?…][\"')\]]*)"
-                    r"(?:\s+\1){%d}(?:\s+[^\n]{0,199})?\Z")
 
 # R4 defaults (llm.runaway_guard).
 GUARD_DEFAULTS = {
@@ -162,11 +150,6 @@ class RunawayGuard:
     def _loop(self) -> str | None:
         w = self._window
         if len(w) < LOOP_MIN_WINDOW:
-            return None
-        # exemption: the tail is just loop_repeats copies of one complete
-        # sentence (verbose, not a runaway)
-        pat = re.compile(_SENT_LOOP_SHAPE % (self.loop_repeats - 1))
-        if pat.search(w):
             return None
         # test 1: compression ratio over the whole window
         raw = zlib.compress(w.encode("utf-8"))
