@@ -380,9 +380,9 @@ export class CcdArmRig {
     // effector after the last constrain (until the held point is on target)
     // so the copied-out pose keeps the held point within the gate.
     if (effWhich !== 'hand') {
-      // re-converge until the held point is on the target (the single extra
-      // update left it off by whatever the caps moved on shoulder-linked
-      // rigs), then flex-clamp so the written pose never hyperextends.
+      // Re-converge the effector after the last constrain: the caps move the
+      // held point off the target (the anchor sits far from the wrist, so a
+      // few capped degrees are centimetres there). Update-only passes.
       for (let k = 0; k < 4; k++) {
         this.solver.update(1.0);
         this.mesh.updateMatrixWorld(true);
@@ -390,9 +390,42 @@ export class CcdArmRig {
           .localToWorld(new T.Vector3().fromArray(effLocal || [0, 0, 0]));
         const e = Math.hypot(eb.x - targetWorld[0], eb.y - targetWorld[1],
                              eb.z - targetWorld[2]);
-        if (e < 1e-3) break;
         if (this.cfg.trace) console.log('  tr reconver k', k, 'e', e.toFixed(4));
+        if (e < 1e-3) break;
       }
+    }
+    // Twist-bound rescue (wrist grabs): when the upper-arm twist sits at its
+    // cap the hinge plane cannot open further, so the elbow flex is the only
+    // free degree left. Sweep it 1-D (5 deg steps, 60 deg span) around the
+    // capped orientation and keep the best.
+    if (effWhich === 'hand') {
+      const errOf = () => {
+        const eb = this.hand.localToWorld(new T.Vector3());
+        return Math.hypot(eb.x - targetWorld[0], eb.y - targetWorld[1], eb.z - targetWorld[2]);
+      };
+      const e0 = errOf();
+      if (e0 > 1e-2 && state.metrics && state.metrics.twistDeg >= cfg.twistCapDeg - 0.5) {
+        const base = this.lower.getWorldQuaternion(new T.Quaternion());
+        const uU = this.upper.getWorldQuaternion(new T.Quaternion());
+        let bestQ = null, bestE = e0;
+        for (let deg = 0; deg <= 60; deg += 5) {
+          const loW = qAxisAngle(T, hingeF, deg * Math.PI / 180).multiply(base);
+          this.lower.quaternion.copy(uU.clone().invert().multiply(loW));
+          this.lower.updateMatrixWorld(true);
+          this.mesh.updateMatrixWorld(true);
+          const e = errOf();
+          if (e < bestE) { bestE = e; bestQ = loW; }
+        }
+        if (bestQ) {
+          this.lower.quaternion.copy(uU.clone().invert().multiply(bestQ));
+          this.lower.updateMatrixWorld(true);
+          this.mesh.updateMatrixWorld(true);
+        }
+        if (this.cfg.trace) console.log('  tr flexrescue e', e0.toFixed(4), '->', bestE.toFixed(4));
+      }
+    }
+    // Flex clamp: the written pose never hyperextends past the gate.
+    {
       const uU = this.upper.getWorldQuaternion(new T.Quaternion());
       const uL = this.lower.getWorldQuaternion(new T.Quaternion());
       const du = new T.Vector3(0, -1, 0).applyQuaternion(uU);
