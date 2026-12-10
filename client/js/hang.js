@@ -57,14 +57,35 @@ export const HANG = {
   LIFT_MAX: 0.9,                     // lift clamp, m
   ELBOW_MAX: 15 * Math.PI / 180,     // held-elbow flex clamp (spec: <=15°)
   ELBOW_OUT_MAX: 90 * Math.PI / 180, // landing-blend elbow cap (spec: <=90°)
-  SHRUG: 0.24,                       // held-shoulder raise (m): the hand is
+  SHRUG: 0.10,                       // held-shoulder raise (m): the hand is
                                      // pinned to the pivot, so raising the
                                      // shoulder is the only lever that puts
                                      // arm length into the hand-over-crown
                                      // margin (P1; jahoda's shoulder->crown
-                                     // stack ~0.285 m ≈ its arm length)
+                                     // stack ~0.285 m ≈ its arm length).
+                                     // fix2d: with the arm ABDUCTED beside the
+                                     // head the hand no longer needs the full
+                                     // 0.24 m raise to clear the crown — 0.10 m
+                                     // keeps the margin on both rigs, keeps the
+                                     // hips under the hand within 5 cm (the
+                                     // shrug's hang-axis tilt), and keeps the
+                                     // shoulder joint from looking stretched.
   LAG_K: 0.16,                       // secondary-lag gain (rad per rad/s)
   LAG_TAU: 0.12,                     // secondary-lag smoothing, s
+  ABDUCT: 0.10,                      // held hand OUTWARD of the held shoulder
+                                     // (m, scene-local x AWAY from the body
+                                     // midline): the held arm rises BESIDE
+                                     // the head, not straight over it, so in
+                                     // the camera plane the forearm/hand is
+                                     // clear of the head + hat/hair that hid
+                                     // it when the target was level with the
+                                     // shoulder (jahoda's big hat). The
+                                     // constant phi0 grows with it (the hips
+                                     // still hang under the hand). 0.10 m puts
+                                     // the real rigs' phi0 at ~-24 deg (<= 25)
+                                     // and clears the head on the settled AND
+                                     // right-swing (+theta) frames, where the
+                                     // head swings toward the pinned hand.
   ARM_REACH: 1.0,                    // held-arm target: full arm length —
                                      // with the post-solve straighten cap at
                                      // 0 deg (hangStraightenElbow) the held
@@ -485,9 +506,17 @@ export function hangArmTarget(h, T, m, side) {
   const headN = _nb(m, 'head');
   const head = headN
     ? scene.worldToLocal(headN.getWorldPosition(new T.Vector3())) : null;
-  // x: level with the shoulder (the inward pull leaned the arm off the
-  // shoulder->crown axis; the hand is pinned to the pivot anyway)
-  const tx = j.x;
+  // x: OUTWARD of the shoulder (scene-local x AWAY from the body midline)
+  // so the held forearm/hand rises BESIDE the head, clear of the head +
+  // hat/hair in the camera plane (fix2d). The midline is the hips'
+  // scene-local x; the held shoulder already sits on its side of it, so
+  // push further that way by HANG.ABDUCT. Level-with-shoulder (fix2c) put
+  // the hand straight over the head after the phi0 roll — jahoda's hat hid
+  // it. The outward push grows phi0 (the hips still hang under the hand).
+  const midX = hip ? hip.x : 0;
+  const outward = Math.abs(j.x - midX) > 1e-6
+    ? Math.sign(j.x - midX) : (side === 'right' ? -1 : 1);
+  const tx = j.x + outward * HANG.ABDUCT;
   // z: 0.03 m FORWARD of whichever of shoulder/head sits further forward
   // (both VRM conventions face scene-local +Z) — the hand never hides
   // behind the head from the +Z camera

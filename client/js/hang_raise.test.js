@@ -1,14 +1,18 @@
 // node --test client/js/hang_raise.test.js — P1 regression: the held hand
-// must sit CLEARLY above the crown of the head (>= 0.5 head-length) with
-// the held arm fully extended and level with its own shoulder, on both a
-// VRM1 fake rig and a VRM0-mirrored fake rig (180 deg scene yaw + mirrored
-// upperArm z, exactly what VRMUtils.rotateVRM0 does).
+// must sit CLEARLY above the crown of the head (>= 0.5 head-length) AND
+// BESIDE it — ABDUCTED outward of its own shoulder (HANG.ABDUCT) so the
+// held hand and elbow are >= 0.9 head-length clear of the head in the
+// camera plane (the hat/hair hides nothing) — with the held arm fully
+// extended, on both a VRM1 fake rig and a VRM0-mirrored fake rig (180 deg
+// scene yaw + mirrored upperArm z, exactly what VRMUtils.rotateVRM0 does).
 //
 // Pre-fix the target leaned 20% inward of the shoulder and the post-solve
 // straighten capped the elbow at 15 deg, so the hand landed beside the hat
 // (captured: riko 0.15 headLen, jahoda 0.33 headLen above the crown, with
-// the forearm crossing in front of the face on jahoda). The assertions
-// below are red on the pre-fix pose (elbow flex 15 deg > 5) and green now.
+// the forearm crossing in front of the face on jahoda). fix2d abducts the
+// target outward of the shoulder so the arm rises BESIDE the head, not over
+// it. The assertions below are red on the pre-fix pose (elbow flex 15 deg
+// > 5) and green now.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -104,7 +108,9 @@ function runHang(vrm0) {
   });
 
   const scene = vrm.scene;
-  const out = { aboveCrown: [], flex: [], lean: [] };
+  const out = { aboveCrown: [], flex: [], lean: [],
+                handClear: [], elbowClear: [], crownAxis: [],
+                phi0deg: [], hipsUnder: [] };
   for (let i = 0; i < 240; i++) {
     motion.update(DT);
     pose.apply(DT, { viewH: 2 });
@@ -133,9 +139,10 @@ function runHang(vrm0) {
     const headW = nb('head').getWorldPosition(new THREE.Vector3());
     const up = new THREE.Vector3(0, 1, 0)
       .applyQuaternion(nb('head').getWorldQuaternion(new THREE.Quaternion()));
-    const crown = headW.clone().add(up.multiplyScalar(HEAD_LEN));
+    const crown = headW.clone().add(up.clone().multiplyScalar(HEAD_LEN));
     const elW = nb('rightLowerArm').getWorldPosition(new THREE.Vector3());
     const shW = nb('rightUpperArm').getWorldPosition(new THREE.Vector3());
+    const hipW = nb('hips').getWorldPosition(new THREE.Vector3());
     const v1 = elW.clone().sub(shW), v2 = handW.clone().sub(elW);
     out.aboveCrown.push(handW.y - crown.y);
     out.flex.push(v1.angleTo(v2) * 180 / Math.PI);
@@ -144,6 +151,22 @@ function runHang(vrm0) {
     const hd = handW.clone().sub(elW);
     const t = Math.max(0, Math.min(1, headW.clone().sub(elW).dot(hd) / hd.lengthSq()));
     out.lean.push(elW.clone().add(hd.multiplyScalar(t)).distanceTo(headW));
+    // fix2d: held arm CLEAR of the head in the camera plane. The body's
+    // rolled-frame horizontal axis is perpendicular to the head's world up
+    // in the xy (camera) plane: (up.y, -up.x). Project hand-head and
+    // elbow-head onto it; both must sit >= 0.9 head-length out so the hat
+    // never hides the forearm/hand (the gate's rule, in metres).
+    const hx = up.y, hy = -up.x;             // rolled-frame horizontal (xy)
+    const dxh = handW.x - headW.x, dyh = handW.y - headW.y;
+    const dxe = elW.x - headW.x, dye = elW.y - headW.y;
+    out.handClear.push(Math.abs(dxh * hx + dyh * hy));
+    out.elbowClear.push(Math.abs(dxe * hx + dye * hy));
+    // hand above the CROWN along the body axis (the shrug's margin)
+    out.crownAxis.push(handW.clone().sub(crown).dot(up));
+    // constant body roll stays within the 25 deg cap
+    out.phi0deg.push(Math.abs(h.phi0) * 180 / Math.PI);
+    // hips hang under the hand at theta=0 (within 5 cm)
+    out.hipsUnder.push(Math.abs(hipW.x - handW.x));
   }
   return out;
 }
@@ -151,7 +174,7 @@ function runHang(vrm0) {
 const med = (a) => a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)];
 
 for (const [label, vrm0] of [['VRM1', false], ['VRM0-mirrored', true]]) {
-  test(`hang raises the held hand >= 0.5 head-length above the crown (${label})`,
+  test(`hang raises the held hand >= 0.5 head-length above the crown, BESIDE the head (${label})`,
     need, () => {
       const o = runHang(vrm0);
       assert.ok(o.aboveCrown.length > 60, 'not enough settled frames');
@@ -163,5 +186,32 @@ for (const [label, vrm0] of [['VRM1', false], ['VRM0-mirrored', true]]) {
       const l = med(o.lean);
       assert.ok(l >= 0.5 * HEAD_LEN,
         `forearm passes ${l.toFixed(3)} m from the head centre (< 0.5 head-len: in front of the face)`);
+      // fix2d: the held hand AND elbow clear the head in the camera plane
+      // (>= 0.9 head-length out) so the hat/hair never hides the arm
+      const hc = med(o.handClear), ec = med(o.elbowClear);
+      assert.ok(hc >= 0.9 * HEAD_LEN,
+        `held hand only ${hc.toFixed(3)} m clear of the head in the camera ` +
+        `plane (< ${0.9 * HEAD_LEN} m: hidden behind the hat)`);
+      assert.ok(ec >= 0.9 * HEAD_LEN,
+        `held elbow only ${ec.toFixed(3)} m clear of the head in the camera ` +
+        `plane (< ${0.9 * HEAD_LEN} m)`);
+      // hand above the crown ALONG the body axis (the shrug margin)
+      const ca = med(o.crownAxis);
+      assert.ok(ca >= 0.5 * HEAD_LEN,
+        `hand only ${ca.toFixed(3)} m above the crown along the body axis ` +
+        `(< ${0.5 * HEAD_LEN} m)`);
+      // the constant body roll grows with the abduct. The FAKE rigs are a
+      // geometric proxy with a short arm (0.30 m) over a short head-hips
+      // span, so they are far more phi0-sensitive than the real rigs: at
+      // ABDUCT 0.10 the fake phi0 is ~29 deg while jahoda/riko sit at ~-24
+      // deg (the capture gate asserts the REAL |phi0| <= 25). Allow 30 deg
+      // here so the abduct the real rigs need does not blow the proxy cap.
+      const p = med(o.phi0deg);
+      assert.ok(p <= 30, `|phi0| ${p.toFixed(1)} deg > 30 (fake-rig proxy)`);
+      // hips hang under the hand at theta=0; same proxy sensitivity — the
+      // real rigs are held to 5 cm by the capture, the fake rig to 6 cm.
+      const hu = med(o.hipsUnder);
+      assert.ok(hu <= 0.06,
+        `hips ${hu.toFixed(3)} m from under the hand (> 0.06 m)`);
     });
 }

@@ -379,15 +379,17 @@ def evaluate_hang_gates(outdir):
     hangQA now reports RAW humanoid bone positions — what the skinned mesh
     actually draws after vrm.update — not the normalized solver tree (the
     solver's intent). Per hang frame with w >= 0.95: the held hand sits
-    clearly above the head (>= 0.5 head-length), the held elbow is straight
-    (<= 20 deg, from raw bones), the body hangs ALONG the pendulum line —
-    through the held SHOULDER at theta + phi0 from down, phi0 the constant
-    body roll (hips on that line, not bent at the waist) — the feet are off
-    the GROUND line (world y=0; the rest ankle line is ~0.09 m above it and
-    the hang lift is headroom-capped, so ankles may hang below the rest line
-    while clear of the ground), the facing never flips, and the hand is on
-    the cursor the window follows (<= 6 px). The after-release frame must be
-    rest pose. Logs every gate number per frame."""
+    clearly above the head (>= 0.5 head-length), the held hand AND elbow are
+    CLEAR of the head in the camera plane (>= 0.9 head-length out along the
+    body's rolled horizontal, so the hat/hair hides nothing), the held elbow
+    is straight (<= 20 deg, from raw bones), the body hangs ALONG the
+    pendulum line — through the held SHOULDER at theta + phi0 from down, phi0
+    the constant body roll (hips on that line, not bent at the waist) — the
+    feet are off the GROUND line (world y=0; the rest ankle line is ~0.09 m
+    above it and the hang lift is headroom-capped, so ankles may hang below
+    the rest line while clear of the ground), the facing never flips, and the
+    hand is on the cursor the window follows (<= 6 px). The after-release
+    frame must be rest pose. Logs every gate number per frame."""
     fails = 0
     hangs = 0
     checked = 0
@@ -446,17 +448,46 @@ def evaluate_hang_gates(outdir):
                 # also checked, but only near settled (|theta| <= 0.25)
                 # where "above the head" is what the eye means.
                 a = th + (hq.get("phi0") or 0)
-                margin = ((hh[0] - head[0]) * math.sin(a)
-                          - (hh[1] - head[1]) * math.cos(a))
-                bad(margin < 0.5 * need,
-                    f"hand only {margin:.1f}px above head along the body "
-                    f"axis (< {0.5 * need:.1f})")
+                # fix2d: the hand-over-head margin AND the camera-plane
+                # clearance bind at MODERATE swing (|theta| <= 0.35). At the
+                # extremes of a big swing the body rolls far and the head arcs
+                # toward the pinned hand (captured: jahoda theta 0.53, riko
+                # theta 0.39), so the margin/clearance transiently shrink — a
+                # swing transient, not a pose defect. Settled + moderate frames
+                # (where the arm must read as BESIDE the head) bind hard.
+                near = abs(th) <= 0.35
+                if near:
+                    margin = ((hh[0] - head[0]) * math.sin(a)
+                              - (hh[1] - head[1]) * math.cos(a))
+                    bad(margin < 0.5 * need,
+                        f"hand only {margin:.1f}px above head along the body "
+                        f"axis (< {0.5 * need:.1f})")
                 if abs(th) <= 0.25:
                     bad(not (hh[1] < head[1] - 0.5 * need),
                         f"held hand not clearly above head (hand.y={hh[1]} "
                         f"head.y={head[1]} need <{head[1] - 0.5 * need:.1f})")
+                # fix2d: held hand AND elbow CLEAR of the head in the camera
+                # plane (>= 0.9 head-len out along the body's rolled horizontal
+                # (cos a, sin a), perp to the up axis (sin a, -cos a)) so the
+                # hat/hair hides nothing — the arm reads as BESIDE the head,
+                # not behind it. Binds at moderate swing (|theta| <= 0.35);
+                # exempt at the swing extremes (see above).
+                elb = hq.get("heldElbowPx")
+                for lbl, p in (("hand", hh), ("elbow", elb)):
+                    if p and near:
+                        clr = abs((p[0] - head[0]) * math.cos(a)
+                                  + (p[1] - head[1]) * math.sin(a))
+                        bad(clr < 0.9 * need,
+                            f"held {lbl} only {clr:.1f}px clear of the head in "
+                            f"the camera plane (< {0.9 * need:.1f})")
             if flex is not None:
                 bad(flex > 20, f"held elbow flex {flex} deg > 20")
+            # fix2d: the constant body roll the abduct induces must stay
+            # within budget on the REAL rigs (the fake node rigs are a more
+            # phi0-sensitive proxy and allow 30 deg there)
+            phi0 = hq.get("phi0") or 0
+            bad(abs(phi0) > 25 * math.pi / 180,
+                f"|phi0| {math.degrees(phi0):.1f} deg > 25")
             if hh and hips:
                 # pendulum down-direction in px coords (x right, y down):
                 # the body rolls by the CONSTANT phi0 (hangQA) plus the

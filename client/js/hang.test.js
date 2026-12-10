@@ -293,9 +293,13 @@ for (const [rname, opts] of [
       const tL = sc.worldToLocal(new THREE.Vector3(...t));
       const shL = sc.worldToLocal(new THREE.Vector3(...sh));
       const hipL = sc.worldToLocal(new THREE.Vector3(...hipT));
-      const expectX = shL.x;
+      // fix2d: the target x is ABDUCTED outward of the held shoulder (away
+      // from the hip midline) by HANG.ABDUCT, so the arm rises BESIDE the
+      // head, not straight over it
+      const outward = Math.sign(shL.x - hipL.x) || -1;   // right hand hangs
+      const expectX = shL.x + outward * HANG.ABDUCT;
       assert.ok(Math.abs(tL.x - expectX) < 1e-6,
-        `${rname}: target x ${tL.x} not level with shoulder ${expectX}`);
+        `${rname}: target x ${tL.x} not ABDUCTed outward of shoulder ${expectX}`);
       assert.ok(tL.z >= shL.z - 1e-6,
         `${rname}: target z ${tL.z} behind shoulder ${shL.z}`);
     });
@@ -773,13 +777,26 @@ for (const [rname, opts] of [
         .sub(new THREE.Vector3(...headW)).dot(baseFwd);
       assert.ok(ahead >= -0.01,
         `${rname}: hand ${ahead.toFixed(3)} m behind head along facing`);
-      // held hand's scene-local x over its OWN shoulder (not the midline)
+      // held hand's scene-local x OUTWARD of its OWN shoulder (fix2d abduct:
+      // the arm rises BESIDE the head, not over it / not the midline)
       const shL = scene.worldToLocal(new THREE.Vector3(...shW));
       const hipL = scene.worldToLocal(new THREE.Vector3(...hipW));
       const handL = scene.worldToLocal(new THREE.Vector3(...handW));
-      const expectX = shL.x + 0.2 * (hipL.x - shL.x);
-      assert.ok(Math.abs(handL.x - expectX) < 0.06,
-        `${rname}: hand local x ${handL.x} not over shoulder+20% ${expectX}`);
+      const outward = Math.sign(shL.x - hipL.x) || -1;
+      assert.ok((handL.x - shL.x) * outward > 0.02,
+        `${rname}: hand local x ${handL.x} not outward of shoulder ${shL.x} ` +
+        `(abduct ${(handL.x - shL.x) * outward} m)`);
+      // fix2d: held hand CLEAR of the head in the camera plane (>= 0.9
+      // head-length out along the body's rolled horizontal) so the hat hides
+      // nothing — the gate's rule, measured on the rendered hand
+      const headUp = new THREE.Vector3(0, 1, 0)
+        .applyQuaternion(motion._node('head').getWorldQuaternion(new THREE.Quaternion()));
+      const hAx = headUp.y, hAy = -headUp.x;     // rolled-frame horizontal
+      const clr = Math.abs((handW[0] - headW[0]) * hAx
+                           + (handW[1] - headW[1]) * hAy);
+      assert.ok(clr >= 0.9 * headLen,
+        `${rname}: hand only ${clr.toFixed(3)} m clear of the head in the ` +
+        `camera plane (< ${0.9 * headLen} m: hidden behind the hat)`);
       // elbow flex <= 15 deg
       const flex = elbowFlexDeg(motion);
       assert.ok(flex <= 15 + 1e-6,
