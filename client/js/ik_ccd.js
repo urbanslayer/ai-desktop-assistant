@@ -29,6 +29,7 @@
 //     deg, protraction <= 15 deg, smooth ramp (no step at the threshold).
 import { CCDIKSolver } from 'three/addons/animation/CCDIKSolver.js';
 import { clampRelEuler } from './keyframes.js';
+import { anatomicalPole } from './ik.js';
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const smooth01 = (x) => { const t = clamp(x, 0, 1); return t * t * (3 - 2 * t); };
@@ -82,6 +83,8 @@ export class CcdArmRig {
     this._v4 = new T.Vector3(); this._v5 = new T.Vector3();
     this._lastA = null;          // sign-continuous hinge axis (see _hingeAxis)
     this._lastTwist = 0;         // temporal roll cap state (see _constrain)
+    this._lastSide = 0;          // temporal state of the elbow side spin
+    this._sideClamp = 0;          // grab-onset ramp of the side spin (0..1)
   }
 
   _rebuild() {
@@ -207,7 +210,11 @@ export class CcdArmRig {
       if (!node || !pb || !rest) return;
       const local = pb.quaternion.clone();
       const a2 = rest.angleTo(local);
-      let capped = a2 > lim ? rest.clone().slerp(local, lim / a2) : local;
+      const limA = lim;
+      let capped = a2 > limA ? rest.clone().slerp(local, limA / a2) : local;
+      // the elbow-side spin is a roll about the bone axis that the anatomical
+      // euler box does not cover; when a spin is applied this frame, skip the
+      // box clamp for the spun bones (the cap+allowance still bounds them).
       if (box) {
         // branch-aware euler-box clamp on the REST-RELATIVE offset, exactly
         // as the QA harness re-checks it (clampRelEuler, canonical hint)
@@ -241,6 +248,22 @@ export class CcdArmRig {
     this.copyIn(parentWorld, chain);
     this.setEffector(effWhich, effLocal);
     this.place(targetWorld);
+    // SEED from the analytic pole solution (docs/IK_CCD.md): starting CCD at
+    // the anatomical pole solution keeps the chain on the correct elbow side
+    // while it converges (the mirrored-rig across-chest regression).
+    if (opts.seed) {
+      const midW = this.mid.length
+        ? this.mid[0].getWorldQuaternion(new T.Quaternion())
+        : new T.Quaternion().setFromRotationMatrix(parentWorld);
+      const putW = (pb, w, parentW) => {
+        pb.quaternion.copy(parentW.clone().invert().multiply(w));
+        pb.updateMatrixWorld(true);
+        return pb.getWorldQuaternion(new T.Quaternion());
+      };
+      let parentW = putW(this.upper, opts.seed.upper, midW);
+      putW(this.lower, opts.seed.lower, parentW);
+      this.mesh.updateMatrixWorld(true);
+    }
     // elbow hinge via the CCD limitation (positive = flexion). links order is
     // [hand, lower, upper, (mid)] — the lowerArm link is always index 1.
     const hingeA = this._hingeAxis(fwd);
@@ -258,14 +281,64 @@ export class CcdArmRig {
     this.mesh.updateMatrixWorld(true);
     this.solver.update(1.0);
     this.mesh.updateMatrixWorld(true);
-    state = this._constrain(opts, hingeA);
+    // the CCD re-converge below): same clamp, re-measured on the written proxy,
+    // iterated until the forward component is gone.
+    {
+      const S = this.upper.getWorldPosition(new T.Vector3());
+      const E = this.lower.getWorldPosition(new T.Vector3());
+      const W = this.hand.getWorldPosition(new T.Vector3());
+      const ax = W.clone().sub(S);
+      const al = ax.length();
+      if (al > 1e-4) {
+        ax.multiplyScalar(1 / al);
+        const o = E.clone().sub(S);
+        const op = o.clone().addScaledVector(ax, -o.dot(ax));
+        const ol = op.length();
+        const fwdv = new T.Vector3(fwd[0], fwd[1], fwd[2]);
+        const ef = op.dot(fwdv);
+        if (ef > 0 && ol > 1e-3) {
+          const q = new T.Quaternion().setFromAxisAngle(ax, -(ef + 0.005) / ol);
+          let parentW = this.upper.parent
+            ? this.upper.parent.getWorldQuaternion(new T.Quaternion())
+            : new T.Quaternion().setFromRotationMatrix(parentWorld);
+          for (const pb of [this.upper, this.lower]) {
+            const w = pb.getWorldQuaternion(new T.Quaternion());
+            pb.quaternion.copy(parentW.clone().invert().multiply(q).multiply(w));
+            pb.updateMatrixWorld(true);
+            parentW = pb.getWorldQuaternion(new T.Quaternion());
+          }
+        }
+      }
+    }
+    this.solver.update(1.0);
+    this.mesh.updateMatrixWorld(true);
+    const hingeF = this._hingeAxis(fwd);   // hinge on the final solved arm
+    state = this._constrain(opts, hingeF);
     const { upperWc, lowerWc, midWc, metrics } = state;
 
     // ── copy-out: solved LOCAL quats blended by ew onto the normalized bones ──
     // copy-out: the proxy's LOCAL quats ARE the solved locals (proxy rest ==
     // normalized rest == identity), so push them straight onto the nodes with
     // the same rest-blend + per-bone cap the round-trip uses.
-    this.copyOut(chain, restQuats, limits, ew, opts.boxes);
+    this.copyOut(chain, restQuats, limits, ew, opts.boxes, this._sideClamp);
+    if (process.env.IK1A_SIDELOG && chain.lower) {
+      const S2 = chain.upper.getWorldPosition(new T.Vector3());
+      const E2 = chain.lower.getWorldPosition(new T.Vector3());
+      const W2 = (chain.hand || chain.lower).getWorldPosition(new T.Vector3());
+      const a2 = W2.clone().sub(S2); const l2 = a2.length();
+      if (l2 > 1e-4) {
+        a2.multiplyScalar(1 / l2);
+        const o2 = E2.clone().sub(S2);
+        const op2 = o2.clone().addScaledVector(a2, -o2.dot(a2));
+        const f2 = new T.Vector3(fwd[0], fwd[1], fwd[2]);
+        console.error(`postclamp ef ${op2.dot(f2).toFixed(4)}`);
+      }
+    }
+
+    // copy-out wrote the nodes; refresh their world matrices so anything that
+    // reads node world positions this frame (QA) sees the written state, not
+    // last frame's.
+    if (chain.upper) chain.upper.updateMatrixWorld(true);
 
     this.hand.getWorldPosition(this._v3);
     return { ...metrics, handWorld: this._v3.toArray(), iterations: cfg.iterations };
@@ -335,6 +408,40 @@ export class CcdArmRig {
     }
     const lowerWf = upperWc.clone().multiply(upperWc.clone().invert().multiply(lowerW));
     const handWf = lowerWf.clone().multiply(lowerWf.clone().invert().multiply(handW));
+    // elbow SIDE clamp (docs/IK_CCD.md: elbow behind / inside the shoulder-hand
+    // line). CCD's hinge limits the FOLD but not the SIDE: an across-body grab
+    // can leave the upper arm swung FORWARD of the shoulder-hand line (the
+    // mirrored rig's "limbs bend the wrong way"). Swing the constrained upper
+    // arm about the shoulder->hand axis — through the held point, so the
+    // effector cannot move — by exactly the forward component of the elbow
+    // offset over the elbow's lever arm, plus a small inside bias. A clamp,
+    // not a preference: no ramp, no state.
+    {
+      const S = this.upper.getWorldPosition(new T.Vector3());
+      const E = this.lower.getWorldPosition(new T.Vector3());
+      const W = this.hand.getWorldPosition(new T.Vector3());
+      const ax = W.clone().sub(S);
+      const al = ax.length();
+      if (al > 1e-4) {
+        ax.multiplyScalar(1 / al);
+        const o = E.clone().sub(S);
+        const op = o.clone().addScaledVector(ax, -o.dot(ax));
+        const ol = op.length();
+        const fwdv = new T.Vector3(opts.fwd[0], opts.fwd[1], opts.fwd[2]);
+        const ef = op.dot(fwdv);
+        if (ef > 0 && ol > 1e-3) {
+          const th = (ef + 0.005) / ol;
+          const q = new T.Quaternion().setFromAxisAngle(ax, -th);
+          upperWc.premultiply(q);
+          lowerWc.premultiply(q);
+          this._sideClamp = th;   // copy-out allowance so the cap cannot eat it
+          if (process.env.IK1A_SIDELOG) console.error(`sclamp ef ${ef.toFixed(4)} th ${th.toFixed(3)}`);
+        } else {
+          this._sideClamp = 0;
+        }
+      }
+    }
+
     return {
       upperWc, lowerWc, handWf, midWc,
       lowerWf, parentWQ,

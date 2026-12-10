@@ -1066,38 +1066,9 @@ export class PoseLayer {
     // the rest perpendicular, which degenerates on A-pose rigs where the
     // rest arm is nearly straight. maxFlex 145 deg: no hyperextension, no
     // over-fold past a natural bend.
-    const { fwd: rf, up: ru } = this._rigFrame();
-    const pole = anatomicalPole(sub(target, S.toArray()), rf, ru, 'elbow');
-    const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, arm.l2, pole,
-                               { maxFlexDeg: 145 });
-    if (!sol) return;
-    // TWIST-LOCKED absolute orientation (ik.js quatFromFrames): long axis +
-    // hinge-plane reference from the attach-time rest frames — the minimal
-    // arc alone left the forearm roll undefined, so the elbow/hand spun
-    // about the bone with the mouse path (owner symptom 3). worldQ = R *
-    // restWorldQ keeps the bone's native internal roll.
-    const fr = this._armFrames?.[side];
-    let qWorldU, qWorldL;
-    if (fr) {
-      const rU = new T.Quaternion().fromArray(
-        quatFromFrames(fr.d0Upper, fr.r0Upper, sol.dirUpper, pole));
-      const rL = new T.Quaternion().fromArray(
-        quatFromFrames(fr.d0Lower, fr.r0Lower, sol.dirLower, pole));
-      qWorldU = rU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
-      qWorldL = rL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
-      g.twistDeg = twistAngleDeg(sol.dirUpper,
-        new T.Vector3().fromArray(fr.r0Upper).applyQuaternion(
-          new T.Quaternion().fromArray(
-            quatFromFrames(fr.d0Upper, fr.r0Upper, sol.dirUpper, pole))).toArray(),
-        pole);
-    } else {
-      const qU = new T.Quaternion().setFromUnitVectors(
-        new T.Vector3().fromArray(arm.restDirUpper), new T.Vector3().fromArray(sol.dirUpper));
-      const qL = new T.Quaternion().setFromUnitVectors(
-        new T.Vector3().fromArray(arm.restDirLower), new T.Vector3().fromArray(sol.dirLower));
-      qWorldU = qU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
-      qWorldL = qL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
-    }
+    const aw = this._armAnalyticWorldQuats(side, target, S, g);
+    if (!aw) return;
+    const qWorldU = aw.qU, qWorldL = aw.qL;
     const parentQ = upN.parent ? upN.parent.getWorldQuaternion(new T.Quaternion()) : new T.Quaternion();
     const localU = parentQ.invert().multiply(qWorldU);
     const localL = qWorldU.clone().invert().multiply(qWorldL);
@@ -1115,6 +1086,50 @@ export class PoseLayer {
    *  through to analytic) when the rig lacks the bones or the chain is
    *  degenerate. The grab anchor (opts.anchor from pick.js) is the effector;
    *  without one the effector is the wrist, exactly as the analytic path. */
+  /** Analytic pole solution world quats for one arm (shared by the analytic
+   *  grab path and the CCD seed): anatomical elbow pole from the MEASURED rig
+   *  frame, twist-locked orientation via ik.js quatFromFrames when the
+   *  attach-time rest frames exist. Returns { qU, qL, twistDeg } or null when
+   *  the target is out of reach. */
+  _armAnalyticWorldQuats(side, target, S, g) {
+    const m = this.motion, T = this.THREE;
+    const arm = this._armState(side);
+    if (!arm) return null;
+    const { fwd: rf, up: ru } = this._rigFrame();
+    const pole = anatomicalPole(sub(target, S.toArray()), rf, ru, 'elbow');
+    const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, arm.l2, pole,
+                               { maxFlexDeg: 145 });
+    if (!sol) return null;
+    // TWIST-LOCKED absolute orientation (ik.js quatFromFrames): long axis +
+    // hinge-plane reference from the attach-time rest frames — the minimal
+    // arc alone left the forearm roll undefined, so the elbow/hand spun
+    // about the bone with the mouse path (owner symptom 3). worldQ = R *
+    // restWorldQ keeps the bone's native internal roll.
+    const fr = this._armFrames?.[side];
+    let qWorldU, qWorldL;
+    if (fr) {
+      const rU = new T.Quaternion().fromArray(
+        quatFromFrames(fr.d0Upper, fr.r0Upper, sol.dirUpper, pole));
+      const rL = new T.Quaternion().fromArray(
+        quatFromFrames(fr.d0Lower, fr.r0Lower, sol.dirLower, pole));
+      qWorldU = rU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
+      qWorldL = rL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
+      if (g) g.twistDeg = twistAngleDeg(sol.dirUpper,
+        new T.Vector3().fromArray(fr.r0Upper).applyQuaternion(
+          new T.Quaternion().fromArray(
+            quatFromFrames(fr.d0Upper, fr.r0Upper, sol.dirUpper, pole))).toArray(),
+        pole);
+    } else {
+      const qU = new T.Quaternion().setFromUnitVectors(
+        new T.Vector3().fromArray(arm.restDirUpper), new T.Vector3().fromArray(sol.dirUpper));
+      const qL = new T.Quaternion().setFromUnitVectors(
+        new T.Vector3().fromArray(arm.restDirLower), new T.Vector3().fromArray(sol.dirLower));
+      qWorldU = qU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
+      qWorldL = qL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
+    }
+    return { qU: qWorldU, qL: qWorldL };
+  }
+
   _grabArmCcd(side, g, ew, target) {
     const m = this.motion;
     const T = this.THREE;
@@ -1146,6 +1161,8 @@ export class PoseLayer {
     // shoulder local would be applied twice.
     const firstN = shN || upN;
     const parentN = firstN.parent || m.vrm.scene;
+    const aw = this._armAnalyticWorldQuats(side, target,
+      upN.getWorldPosition(new T.Vector3()), null);
     const res = rig.solve({
       chain: { mid: shN || undefined, upper: upN, lower: loN, hand: handN || undefined },
       parentWorld: parentN.matrixWorld,
@@ -1169,6 +1186,7 @@ export class PoseLayer {
       ew,
       shoulderJoint: shN ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
       armLen: arm.l1 + arm.l2,
+      seed: (aw && ew < 0.2) ? { upper: aw.qU, lower: aw.qL } : undefined,
     });
     if (!res) return false;
     g.solved = res.handWorld;
@@ -1178,6 +1196,7 @@ export class PoseLayer {
     g.reachM = +(arm.l1 + arm.l2).toFixed(4);
     g.shoulderDeg = res.shoulderDeg;
     g.elbowFlexDeg = res.elbowFlexDeg;
+    g.elbowSideDeg = res.sideDeg;
     return true;
   }
 
@@ -1400,6 +1419,7 @@ export class PoseLayer {
         if (Number.isFinite(g.iterations)) out.grabs[id].iterations = g.iterations;
         if (Number.isFinite(g.reachM)) out.grabs[id].reachM = g.reachM;
         if (Number.isFinite(g.shoulderDeg)) out.grabs[id].shoulderDeg = g.shoulderDeg;
+        if (Number.isFinite(g.elbowSideDeg)) out.grabs[id].elbowSideDeg = g.elbowSideDeg;
       }
       // anatomical bend QA (docs/TOUCH.md): signed perpendicular offset of
       // the hinge from its hip-foot / shoulder-hand line ALONG character
