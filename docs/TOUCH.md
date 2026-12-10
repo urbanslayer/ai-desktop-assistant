@@ -8,7 +8,7 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
 1. **Grab a limb.** Press and hold still (~250 ms) on her hand, forearm, foot or head, then drag: that limb follows
    the cursor through two-bone IK within joint limits. Let go and it eases back over ~0.4 s.
 2. **Pat / poke / tickle.** Short clicks on her are recognised as touches:
-   - `pat`: 2+ light taps, or a slow back-and-forth stroke, on the head;
+- `pat`: a single click (each further click pats again), or a slow back-and-forth stroke, on the head (round HG1-B, docs/HANG.md);
    - `poke`: a single quick click on the body/arm (not the head);
    - `tickle`: rapid back-and-forth on the torso;
    - `grab` / `release`: a limb grab starting / ending (`hold_ms` on release).
