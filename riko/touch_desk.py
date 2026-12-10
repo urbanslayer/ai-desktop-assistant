@@ -192,6 +192,7 @@ class PressArbiter:
     """
 
     IDLE, PENDING, MOVING, GRABBED = "idle", "pending", "moving", "grabbed"
+    HANGING = "hanging"   # round HG1-A: held + pulled away, window hangs her
 
     def __init__(self, hold_ms: float = HOLD_MS, move_px: float = MOVE_PX):
         self.hold_ms = float(hold_ms)
@@ -204,6 +205,16 @@ class PressArbiter:
     @property
     def pending(self) -> bool:
         return self.state == self.PENDING
+
+    def hang(self, now) -> str:
+        """Round HG1-A (docs/HANG.md): the page reported the pull-away hang
+        start while a limb grab is live. GRABBED -> HANGING; the window now
+        hangs from the held hand and follows the cursor. Returns 'hang' on
+        the transition, 'none' otherwise (never fires from idle/pending)."""
+        if self.state != self.GRABBED:
+            return "none"
+        self.state = self.HANGING
+        return "hang"
 
     def press(self, x, y, now, *, inside_limb: bool) -> str:
         """A left press (Ctrl/Shift/strip/input-box already handled by the
@@ -251,7 +262,22 @@ class PressArbiter:
         otherwise. Never consumes the release."""
         was = self.state
         self.state = self.IDLE
-        return "tap" if was == self.PENDING else "none"
+        if was == self.PENDING:
+            return "tap"
+        if was == self.HANGING:
+            return "hang-end"   # round HG1-A: the page drops her back
+        return "none"
+
+
+def hang_shift(pivot_px, cursor_px, dpr: float = 1.0):
+    """Round HG1-A (docs/HANG.md): the one-shot window shift at hang start,
+    in PHYSICAL px. The pivot (the held hand's screen point) must end up
+    under the cursor, so the window moves by (cursor - pivot) * dpr. Pure:
+    the desktop applies it once via win.move(); the cursor's continued
+    motion is carried by the system move started right after."""
+    dx = (float(cursor_px[0]) - float(pivot_px[0])) * float(dpr or 1.0)
+    dy = (float(cursor_px[1]) - float(pivot_px[1])) * float(dpr or 1.0)
+    return dx, dy
 
 
 def edge_y_css(monitor_bottom: float, window_top: float, dpr: float = 1.0) -> float:

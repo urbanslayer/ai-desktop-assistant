@@ -176,6 +176,9 @@ import { solveHopLegs } from './js/legs.js';
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
     import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
+    import { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
+             hangStep, hangBones, hangRoot, hangLiftM, hangStale, partSide,
+             ARM_PARTS } from './js/hang.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
@@ -1052,8 +1055,74 @@ import { solveHopLegs } from './js/legs.js';
       grabId = null; grabDepth = null; sitReported = null; touchBlocked = false;
       _grabQA.clear();
       _grabAnchor = null;          // no stale anchor across a persona swap
+      hangState.phase = 'idle'; hangBeyondPx = 0; hangBeyondSince = 0;
       _seamPolicy.reset();         // the new model's rects are a fresh first post
     }
+
+    // ── hang from the held hand (round HG1-A, docs/HANG.md) ────────────
+    // Pull an ARM grab away past its reach clamp and she lifts off her feet:
+    // the window shifts once so the held hand sits under the cursor, then
+    // follows it (system move) while she hangs and swings. Release drops
+    // her back. The pure state machine + pendulum live in js/hang.js.
+    const hangState = makeHang();
+    let hangBeyondPx = 0, hangBeyondSince = 0;
+    function hangPxPerM() {
+      const d = grabDepth ?? 2;
+      return (innerHeight / 2) / (Math.tan(camera.fov * Math.PI / 360) * d);
+    }
+    function hangStart() {
+      const side = partSide(grabId);
+      const handN = vrm?.humanoid?.getNormalizedBoneNode(`${side}Hand`);
+      const hipN = vrm?.humanoid?.getNormalizedBoneNode('hips');
+      if (!handN || !hipN) return;
+      const handW = handN.getWorldPosition(new THREE.Vector3());
+      const hipW = hipN.getWorldPosition(new THREE.Vector3());
+      const shN = vrm.humanoid.getNormalizedBoneNode(`${side}Shoulder`);
+      const shoulderY = shN ? shN.getWorldPosition(new THREE.Vector3()).y : handW.y;
+      const armLen = Math.max(0.2, handW.distanceTo(
+        shN ? shN.getWorldPosition(new THREE.Vector3()) : handW) + 0.3);
+      const lift = hangLiftM(handW.y, shoulderY, armLen);
+      const pivot = [hipW.x, handW.y, handW.z];   // COM x = body midline
+      hangBegin(hangState, {
+        t: performance.now() / 1000,
+        L: Math.max(0.3, handW.distanceTo(hipW)),
+        pxPerM: hangPxPerM(),
+        pivotWorld: pivot,
+        basePos: vrm.scene.position.toArray(),
+        baseQuat: vrm.scene.quaternion.toArray(),
+        side, lift,
+      });
+      hangBeyondPx = 0; hangBeyondSince = 0;
+      const qa = _grabQA.get(grabId);
+      fetch('/control/hang', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: 'start', pivot: _pxOf(pivot),
+                               cursor: qa ? qa.cursorPx
+                                          : [innerWidth / 2, innerHeight / 2],
+                               lift, scale: scaleShown }),
+      }).catch(() => {});
+      if (CAPTURE) console.log(`[hang] start side=${side} lift=${lift.toFixed(2)}`);
+    }
+    function hangRelease() {
+      if (hangState.phase === 'idle') return;
+      hangEnd(hangState);
+      hangState.pointerUp = true;
+      fetch('/control/hang', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: 'end' }),
+      }).catch(() => {});
+      if (CAPTURE) console.log('[hang] end');
+    }
+    function hangFrame(dt) {
+      hangStep(hangState, dt);
+      const handW = hangBones(hangState, THREE, motion);
+      hangRoot(hangState, THREE, vrm, handW);
+      if (hangStale(hangState, performance.now() / 1000)) hangRelease();
+    }
+    // samples are stamped with the PAGE clock (the desktop's now_ms epoch
+    // differs) so hangStale's 1.5 s deadline is consistent; hangMove takes ms
+    window.rikoHangMove = (x, y) => hangMove(hangState, x, y, performance.now());
+    window.rikoHangEnd = () => hangRelease();
 
     // ── body-part screen rects (the bbox seam, docs/TOUCH.md §parts) ──
     // Window CSS px, projected from the LIVE bones so they track sit/grab/roam
@@ -1494,7 +1563,23 @@ import { solveHopLegs } from './js/legs.js';
       const ms = e.timeStamp || performance.now();
       if (grabId) {                       // drive the IK in the grab plane
         const w = _grabWorldPoint(e.clientX, e.clientY, grabDepth ?? 2);
-        pose.setTarget(grabId, _grabIKTarget(grabId, w));
+        const solved = _grabIKTarget(grabId, w);
+        pose.setTarget(grabId, solved);
+        // hang trigger (docs/HANG.md): raw cursor beyond the reach clamp
+        if (ARM_PARTS.has(grabId)) {
+          const [spx, spy] = _pxOf(solved);
+          const beyond = Math.hypot(e.clientX - spx, e.clientY - spy);
+          const thr = HANG.PULL_PX * Math.max(0.4, scaleShown || 1);
+          if (beyond > thr) {
+            if (!hangBeyondSince) hangBeyondSince = ms;
+            hangBeyondPx = beyond;
+          } else { hangBeyondPx = 0; hangBeyondSince = 0; }
+          if (hangState.phase === 'idle' && hangShouldStart({
+                grabbing: true, part: grabId, beyondPx: hangBeyondPx,
+                beyondMs: hangBeyondSince ? ms - hangBeyondSince : 0,
+                scale: Math.max(0.4, scaleShown || 1),
+              })) hangStart();
+        }
         const qa = _grabQA.get(grabId);   // RAW cursor px + world for the QA
         if (qa) { qa.cursorPx = [e.clientX, e.clientY]; qa.rawWorld = w.toArray(); }
         return;
@@ -1506,7 +1591,7 @@ import { solveHopLegs } from './js/legs.js';
     addEventListener('pointerup', (e) => {
       const ms = e.timeStamp || performance.now();
       const end = _touchPress.up(ms);
-      if (grabId) { endGrab(e.clientX, e.clientY); return; }
+      if (grabId) { hangRelease(); endGrab(e.clientX, e.clientY); return; }
       _grabAnchor = null;             // press ended without a grab: drop it
       if (!end) return;
       _touchRec.expire(ms);
@@ -1869,6 +1954,33 @@ import { solveHopLegs } from './js/legs.js';
             }
             setTimeout(() => window.__rikoClick('pointerup', x + dx, y + dy),
                        hold + dur + holdAfter + 40);
+          } else if (op === 'hang') {
+            // Round HG1-A QA (docs/HANG.md): press a HAND, drag it far
+            // beyond the reach clamp (that pulls the hang trigger), then
+            // inject synthetic window moves through window.rikoHangMove —
+            // a sideways flick, then still — and release.
+            //   hang <part> <dx> <dy> <flickPx> <durMs>@ms
+            const [x, y] = xy(tk[1], tk[2]);
+            const dx = +tk[3], dy = +tk[4], flick = +tk[5] || 120;
+            const dur = +tk[6] || 900;
+            window.__rikoClick('pointerdown', x, y);
+            const steps = 30, hold = 320;
+            for (let i = 1; i <= steps; i++) {
+              setTimeout(() => window.__rikoClick(
+                'pointermove', x + dx * i / steps, y + dy * i / steps),
+              hold + dur * i / steps);
+            }
+            const t0 = hold + dur + 150;
+            const n = 24;                       // flick: 40 ms per sample
+            for (let i = 1; i <= n; i++) {
+              setTimeout(() => window.rikoHangMove &&
+                window.rikoHangMove(x + dx + flick * i / n, y + dy, t0 + 40 * i),
+              t0 + 40 * i);
+            }
+            setTimeout(() => window.rikoHangEnd && window.rikoHangEnd(),
+                       t0 + 40 * n + 900);
+            setTimeout(() => window.__rikoClick('pointerup', x + dx, y + dy),
+                       t0 + 40 * n + 1000);
           } else if (op === 'cir') {
             // QA: press, establish a still-hold grab like the grab op does
             // (linear UP-drag over dur1), then trace an ellipse (rx x ry/2)
@@ -5157,6 +5269,10 @@ import { solveHopLegs } from './js/legs.js';
       if (CAM_NO_TURN) motion._bodyTurn = 0;
       danceFrame();   // the groove composes on top of the layers (DANCE.md D1)
       pose.apply(dt, { viewH: viewH() });   // pose layer on TOP of the life layer
+      // hang from the held hand (round HG1-A): after the pose layer (it
+      // overwrites the grab IK of the held arm), before vrm.update applies
+      // the bones. Rest-composing + clamped, so nothing accumulates.
+      if (hangState.phase !== 'idle' || hangState.finalFrame) hangFrame(dt);
       // Expression-sequence QA (?exprseq): every preset the FILE registers is
       // pinned to 0 except the one under test (weight 1), written AFTER the
       // life/pose layers so ambient blink/vowel/emotion writes cannot leak

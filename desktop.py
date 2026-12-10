@@ -375,6 +375,14 @@ class AvatarWindow(QWebEngineView):
                 if handle is not None:
                     handle.startSystemMove()  # button still held: Qt allows it
                     return True
+        elif et == QEvent.Type.MouseMove and self._arb.state == touch_desk.PressArbiter.HANGING:
+            # Round HG1-A (docs/HANG.md): while she hangs from the held hand
+            # the window follows the cursor (system move started at hang
+            # start); push the window samples into the page's pendulum so
+            # she swings against the window's motion. Never consumed.
+            pos = event.position()
+            self.js(f"window.rikoHangMove && window.rikoHangMove("
+                    f"{self.x() + pos.x()}, {self.y() + pos.y()}, {touch_desk.now_ms()})")
         elif (et == QEvent.Type.MouseButtonRelease
                 and event.button() == Qt.MouseButton.LeftButton):
             was_drag = self._arb.state == touch_desk.PressArbiter.MOVING
@@ -2332,6 +2340,29 @@ def main():
             print(f"[touch] sit-state: {'sitting' if win.sit_state['sitting'] else 'standing'}",
                   flush=True)
             return {"ok": True}
+        elif cmd == "hang":
+            # Round HG1-A (docs/HANG.md): the page reports the pull-away
+            # hang. ONE window shift puts the held hand's pivot under the
+            # cursor; the system move started right after carries the
+            # window with the cursor for the rest of the drag.
+            state = args.get("state")
+            if state == "start":
+                pivot = args.get("pivot") or [win.x(), win.y()]
+                cursor = args.get("cursor") or pivot
+                dx, dy = touch_desk.hang_shift(pivot, cursor)
+                win.hang_shift = (dx, dy)
+                win.move(round(win.x() + dx), round(win.y() + dy))
+                win._arb.hang(touch_desk.now_ms())
+                handle = win.windowHandle()
+                if handle is not None:
+                    handle.startSystemMove()
+                return {"ok": True, "shift": [dx, dy]}
+            if state == "end":
+                dx, dy = getattr(win, "hang_shift", (0.0, 0.0))
+                win.move(round(win.x() - dx), round(win.y() - dy))
+                win.hang_shift = (0.0, 0.0)
+                return {"ok": True}
+            return {"ok": False, "error": "hang: state start|end"}
         elif cmd == "dance-state":
             # D3 page diagnostic: store (viewer already did) + mirror on change
             return dance_state_cmd(args)

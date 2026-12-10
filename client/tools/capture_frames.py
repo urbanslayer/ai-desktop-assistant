@@ -157,6 +157,11 @@ SCENARIOS = {
     #        capture time in 8..12 deg, not the latched run peak.
     "grab": (None, []),
     "sit": (None, []),
+    # round HG1-A (docs/HANG.md): grab a hand, pull away past the reach
+    # clamp, flick the window, release. Needs --touch
+    # "hang hand_r <dx> <dy> <flickPx> <durMs>@<ms>" with capture times
+    # inside the hang (start -> mid-swing -> settled -> after release).
+    "hang": (None, []),
     "pat": (None, []),
     # custom keyframe animation QA (docs/SELF_ANIMATION.md): serve
     # --animations (default: the victory fixture) as /custom-animations.json,

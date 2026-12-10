@@ -556,3 +556,34 @@ def test_hips_center_from_logged_bbox_seam():
     bbox = json.loads((fx / "touch_bbox_parts.json").read_text())
     hx, hy, hw, hh = bbox["parts"]["hips"]
     assert td.hips_center_x_css(bbox) == hx + hw / 2
+
+
+# ── round HG1-A: hang state machine + pivot shift (docs/HANG.md) ──────────
+
+def test_hang_transition_only_from_grabbed():
+    a = td.PressArbiter()
+    assert a.hang(0) == "none"                      # idle: never hangs
+    a.press(10, 10, 0, inside_limb=True)
+    assert a.motion(11, 10, 500) == "grab"          # held past the hold ms
+    assert a.state == td.PressArbiter.GRABBED
+    assert a.hang(30) == "hang"
+    assert a.state == td.PressArbiter.HANGING
+    assert a.hang(40) == "none"                     # already hanging
+    assert a.motion(50, 12, 60) == "none"           # page owns the pointer
+    assert a.release(70) == "hang-end"
+    assert a.state == td.PressArbiter.IDLE
+
+
+def test_hang_release_from_pending_is_a_tap_not_hang_end():
+    a = td.PressArbiter()
+    a.press(10, 10, 0, inside_limb=True)
+    assert a.release(50) == "tap"                   # pending -> tap
+
+
+def test_hang_shift_places_pivot_under_cursor():
+    dx, dy = td.hang_shift([100, 200], [140, 120])
+    assert (dx, dy) == (40, -80)
+    dx, dy = td.hang_shift([100, 200], [140, 120], dpr=2.0)
+    assert (dx, dy) == (80, -160)
+    dx, dy = td.hang_shift([50, 50], [50, 50])
+    assert (dx, dy) == (0, 0)
