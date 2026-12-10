@@ -52,6 +52,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import memory as _memory
     from . import motion_client as _motion
     from . import recall as _recall
+    from . import runaway as _runaway
     from .embed import EmbedderHolder, pack_vec as _pack_vec
     from .memory_worker import MemoryWorker
     from . import reading as _reading
@@ -103,6 +104,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import memory as _memory  # type: ignore[no-redef]
     import motion_client as _motion  # type: ignore[no-redef]
     import recall as _recall  # type: ignore[no-redef]
+    import runaway as _runaway  # type: ignore[no-redef]
     from embed import EmbedderHolder, pack_vec as _pack_vec  # type: ignore[no-redef]
     from memory_worker import MemoryWorker  # type: ignore[no-redef]
     import reading as _reading  # type: ignore[no-redef]
@@ -3172,6 +3174,7 @@ def create_app(data_dir, api_key: str | None = None,
                 log.info("[turn] retry-after-failure persona=%s tool=%s "
                          "ok=%s ms=%d", pid, r_spec.name, not r_error, ms)
         stopped = False
+        runaway_meta = None   # RG1: set when the guard stopped the reply
         try:
             # round M2: the memory worker pauses while this turn's LLM
             # calls run (docs/CONVERSATION_MEMORY.md politeness rule)
@@ -3183,6 +3186,21 @@ def create_app(data_dir, api_key: str | None = None,
             stopped = True
             out = {"text": (stream.partial_text().rstrip() if stream is not None
                             else "") + _conv.STOPPED_MARKER,
+                   "tools_used": list(ctx.get("tools_used") or []),
+                   "steps": 0, "tools_rejected": False}
+        except _brain.RunawayReply as e:
+            # RG1 (docs/RUNAWAY_GUARD.md): the guard stopped a degenerate
+            # reply mid-stream. The partial text is never stored — the
+            # owner gets the hub's plain notice as the assistant row, and
+            # the web chat's bubble is replaced by it (the existing
+            # `replace` event; `done` carries the same notice as reply).
+            runaway_meta = {"reason": e.reason, "chars": e.chars,
+                            "seconds": round(e.seconds, 1), "model": e.model}
+            log.info("[turn] runaway guard persona=%s reason=%s chars=%d "
+                     "seconds=%.1f", pid, e.reason, e.chars, e.seconds)
+            if stream is not None:
+                stream.reset(_runaway.RUNAWAY_NOTICE)
+            out = {"text": _runaway.RUNAWAY_NOTICE,
                    "tools_used": list(ctx.get("tools_used") or []),
                    "steps": 0, "tools_rejected": False}
         except Exception as e:
@@ -3207,6 +3225,8 @@ def create_app(data_dir, api_key: str | None = None,
         guard_why = ""
         if stopped:
             pass   # a stopped reply is stored as-is: no guard retries
+        elif runaway_meta:
+            pass   # RG1: the notice is the reply; no guard retries on it
         elif (not out["tools_used"] and not ws_used and not state_used
                 and not reading_used and not retry_used and offered_names
                 and not out.get("tools_rejected")):
@@ -3283,7 +3303,8 @@ def create_app(data_dir, api_key: str | None = None,
         # generated VRMA clip (or its preview/playback) really turns. Runs
         # even when tools were used this turn — the live bug WAS a
         # create_animation call plus a twirl narration.
-        if (not guard_nudge and not stopped and timer is None and offered_names
+        if (not guard_nudge and not stopped and not runaway_meta
+                and timer is None and offered_names
                 and persona.get("embodied", True) and body_actions
                 and (custom_playable or "create_animation" in offered_names
                      or "generate_animation" in offered_names)
@@ -3308,7 +3329,8 @@ def create_app(data_dir, api_key: str | None = None,
         # (desktop tool, or the hub's fresh bookmark) says otherwise — the
         # live "It's reading right now." over a finished bookmark. Same
         # retry machinery, runs even though the status read rode the turn.
-        if (not guard_nudge and not stopped and timer is None
+        if (not guard_nudge and not stopped and not runaway_meta
+                and timer is None
                 and rd_status_ask is not None
                 and reading_truth not in (None, "reading")
                 and not any(
@@ -3451,7 +3473,11 @@ def create_app(data_dir, api_key: str | None = None,
                                          actions=actions, speech=spoken,
                                          memory_writes=memory_writes,
                                          timer_id=timer_id,
-                                         conversation_id=cid)
+                                         conversation_id=cid,
+                                         # RG1: the guard trip rides the row
+                                         # so History can show and delete it
+                                         meta=({"runaway": runaway_meta}
+                                               if runaway_meta else None))
         # quick title (docs/WEBCHAT.md "Auto titles"): an untitled web chat
         # takes its first user message's first 48 chars; title_source stays
         # '' so the WC3 LLM title may still replace it
@@ -4984,6 +5010,69 @@ def create_app(data_dir, api_key: str | None = None,
                     if num < lo:
                         return err(422, f"{key} must be >= {lo}")
                     saved_llm[key] = int(num) if key != "temperature" else num
+            # RG1 (docs/RUNAWAY_GUARD.md R4): llm.runaway_guard — the page
+            # sends only changed keys; a null value removes the override
+            # (blank = default). Bounds keep a typo from disarming the guard.
+            if "runaway_guard" in llm:
+                rg = llm["runaway_guard"]
+                if not isinstance(rg, dict):
+                    return err(422, "llm.runaway_guard must be an object")
+                cur_rg = saved_llm.get("runaway_guard")
+                cur_rg = (dict(_runaway.GUARD_DEFAULTS)
+                          if not isinstance(cur_rg, dict) else dict(cur_rg))
+                for key, val in rg.items():
+                    if key not in _runaway.GUARD_DEFAULTS:
+                        return err(422,
+                                   f"llm.runaway_guard.{key} is not a known key")
+                    if val is None:            # blank on the page = default
+                        cur_rg.pop(key, None)
+                        continue
+                    if key == "enabled":
+                        if not isinstance(val, bool):
+                            return err(422, "llm.runaway_guard.enabled must be a boolean")
+                        cur_rg[key] = val
+                    elif key == "loop_ratio":
+                        try:
+                            num = float(val)
+                        except (TypeError, ValueError):
+                            return err(422, "llm.runaway_guard.loop_ratio must be a number")
+                        if not (1.0 <= num <= 64.0):
+                            return err(422, "llm.runaway_guard.loop_ratio must be between 1 and 64")
+                        cur_rg[key] = num
+                    elif key == "loop_repeats":
+                        if isinstance(val, bool) or not isinstance(val, int):
+                            try:
+                                num = float(val)
+                            except (TypeError, ValueError):
+                                return err(422, "llm.runaway_guard.loop_repeats must be an integer")
+                            if num != int(num):
+                                return err(422, "llm.runaway_guard.loop_repeats must be an integer")
+                            val = int(num)
+                        if not (2 <= val <= 100):
+                            return err(422, "llm.runaway_guard.loop_repeats must be between 2 and 100")
+                        cur_rg[key] = val
+                    elif key in ("max_reply_chars", "max_reasoning_chars"):
+                        hi = 500000 if key == "max_reply_chars" else 1000000
+                        if isinstance(val, bool) or not isinstance(val, int):
+                            try:
+                                num = float(val)
+                            except (TypeError, ValueError):
+                                return err(422, f"llm.runaway_guard.{key} must be an integer")
+                            if num != int(num):
+                                return err(422, f"llm.runaway_guard.{key} must be an integer")
+                            val = int(num)
+                        if not (500 <= val <= hi):
+                            return err(422, f"llm.runaway_guard.{key} must be between 500 and {hi}")
+                        cur_rg[key] = val
+                    elif key == "max_attempt_seconds":
+                        try:
+                            num = float(val)
+                        except (TypeError, ValueError):
+                            return err(422, "llm.runaway_guard.max_attempt_seconds must be a number")
+                        if not (5.0 <= num <= 3600.0):
+                            return err(422, "llm.runaway_guard.max_attempt_seconds must be between 5 and 3600")
+                        cur_rg[key] = num
+                saved_llm["runaway_guard"] = cur_rg
             if "extra_body" in llm:
                 if not isinstance(llm["extra_body"], dict):
                     return err(422, "extra_body must be a JSON object")

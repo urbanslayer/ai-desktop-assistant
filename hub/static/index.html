@@ -537,6 +537,18 @@
       </div>
       <label>Extra body (JSON passed to the server, e.g. {"chat_template_kwargs":{"enable_thinking":false}})</label>
       <textarea id="sextra" placeholder="{}"></textarea>
+      <h2 style="margin-top:14px">Runaway guard (advanced)</h2>
+      <p class="hint">Stops a degenerate reply (looping text, huge answers, one very long
+        attempt) mid-stream; the hub stores a plain notice instead. Blank field = default.
+        Defaults: ratio 4, repeats 6, 24000 reply chars, 60000 reasoning chars, 240 s.</p>
+      <div class="row">
+        <div><label>Enabled</label><input id="sragen" type="checkbox"></div>
+        <div><label>Loop ratio</label><input id="sralor" type="number" step="0.5" min="1" max="64"></div>
+        <div><label>Loop repeats</label><input id="srarep" type="number" min="2" max="100"></div>
+        <div><label>Max reply chars</label><input id="sramrc" type="number" min="500"></div>
+        <div><label>Max reasoning chars</label><input id="sramnrc" type="number" min="500"></div>
+        <div><label>Max attempt seconds</label><input id="srawal" type="number" min="5"></div>
+      </div>
       <h2 style="margin-top:14px">Switch phrases</h2>
       <textarea id="sphrases" placeholder="switch to, change to, become, persona, talk to, i want to talk to"></textarea>
       <p class="hint">A whole chat message like “&lt;phrase&gt; &lt;persona keyword&gt;” switches persona.
@@ -1630,7 +1642,8 @@ $("mimport").onchange = async () => {
 
 /* ── settings ─────────────────────────────────────────────────────── */
 const SETTING_IDS = ["sbase", "smodel", "stemp", "smaxtok", "smaxhist", "seffort", "sextra", "sphrases", "stimezone", "sunits", "sunits_temperature", "sunits_wind", "sunits_precipitation", "sttsbase", "sttstimeout",
-                     "stoolsteps", "stoolsecs", "stoolchars", "stsearxng", "smembudget"];
+                     "stoolsteps", "stoolsecs", "stoolchars", "stsearxng", "smembudget",
+                     "sralor", "srarep", "sramrc", "sramnrc", "srawal"];
 let settingsSnap = null;    // field values as loaded — the diff base for Save
 let permSnap = {};          // saved per-tool permission overrides ("" = default)
 let locSaved = null;        // saved place object (null = none saved)
@@ -1646,6 +1659,7 @@ function snapSettings() {
   s.stoolpriv = $("stoolpriv").checked ? "1" : "0";
   s.smemenabled = $("smemenabled").checked ? "1" : "0";
   s.smemauto = $("smemauto").checked ? "1" : "0";
+  s.sragen = $("sragen").checked ? "1" : "0";
   return s;
 }
 
@@ -1666,6 +1680,14 @@ async function loadSettings() {
     $("stemp").value = llm.temperature; $("smaxtok").value = llm.max_tokens;
     $("smaxhist").value = llm.max_history; $("seffort").value = llm.reasoning_effort || "";
     $("sextra").value = Object.keys(llm.extra_body || {}).length ? JSON.stringify(llm.extra_body, null, 2) : "";
+    // RG1 runaway guard (docs/RUNAWAY_GUARD.md): blank field = default
+    const rg = llm.runaway_guard || {};
+    $("sragen").checked = rg.enabled !== false;
+    $("sralor").value = rg.loop_ratio == null ? "" : rg.loop_ratio;
+    $("srarep").value = rg.loop_repeats == null ? "" : rg.loop_repeats;
+    $("sramrc").value = rg.max_reply_chars == null ? "" : rg.max_reply_chars;
+    $("sramnrc").value = rg.max_reasoning_chars == null ? "" : rg.max_reasoning_chars;
+    $("srawal").value = rg.max_attempt_seconds == null ? "" : rg.max_attempt_seconds;
     $("sphrases").value = (s.switch_phrases || []).join(", ");
     const tts = s.tts || {}, tsrc = s.tts_source || {};
     const defTts = ((s.defaults || {}).tts || {});
@@ -1786,6 +1808,18 @@ $("ssave").onclick = async () => {
       llm.extra_body = extra;
     }
   }
+  // RG1 runaway guard: only changed keys are sent; blank = null = default
+  const rg = {};
+  if (changed("sragen")) rg.enabled = now.sragen === "1";
+  for (const [id, k] of [["sralor", "loop_ratio"], ["srarep", "loop_repeats"], ["sramrc", "max_reply_chars"], ["sramnrc", "max_reasoning_chars"], ["srawal", "max_attempt_seconds"]]) {
+    if (!changed(id)) continue;
+    const v = now[id].trim();
+    if (!v) { rg[k] = null; continue; }
+    const n = k === "loop_ratio" ? parseFloat(v) : parseInt(v, 10);
+    if (!Number.isFinite(n)) { setSerr("runaway guard " + k + " must be a number"); return; }
+    rg[k] = n;
+  }
+  if (Object.keys(rg).length) llm.runaway_guard = rg;
   // Only a key the USER typed is sent. A password manager that autofilled the
   // field without a keystroke must not silently override the server's key.
   const typedKey = apikeyTyped ? $("apikey").value : "";
