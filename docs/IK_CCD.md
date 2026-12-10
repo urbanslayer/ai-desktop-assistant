@@ -1,6 +1,6 @@
 # CCD arm IK (proxy chain) + raycast limb picking — contract (round IK1)
 
-Status: **owner-approved 2026-12-10, round IK1 dispatched** (IK1-A CCD arms, IK1-B raycast picking, in parallel).
+Status: **IK1 merged 2026-12-10** (IK1-A CCD arms + IK1-B raycast picking). See "As built" below.
 
 ## What the owner gets
 
@@ -123,3 +123,24 @@ IK1-A does NOT edit `client/index.html`: it exposes `pose.setSolver()` and the `
 `?ik=` (`pose.setSolver?.(...)` behind a `typeof` guard) and the anchor. IK1-A drives its arm captures through the
 existing `grab` scenario and `--touch` steps; if it needs a capture flag, it reports the exact line for IK1-B /
 the reviewer instead of editing `capture_frames.py`.
+
+## As built (IK1 merged)
+
+- **Hybrid arm solver** (`client/js/ik_ccd.js`, `pose.js`): every CCD frame starts from the
+  analytic anatomical solution (`_grabArmSeed`), written onto the private proxy chain; the vendored
+  `CCDIKSolver` runs 8 fixed iterations only as refinement (hold-point residual, shoulder link past
+  0.97 x reach). Elbow is a hinge about the seed's own bend axis, upper arm limited to +-15 deg swing
+  around the seed. Stateless: no frame-to-frame memory. Pure CCD from the base pose was tried and
+  dropped: CCD has no elbow-side preference and needed growing rescue heuristics.
+- **Hold points**: forearm and hand presses anchor the grab on the ray-hit point; `pose.grabReach(id)`
+  shortens the cursor clamp radius for forearm anchors. **Upper-arm anchors are ignored** (a press on
+  the upper arm grabs the hand as before): a hold point a few cm from the shoulder gives no usable
+  aiming direction.
+- **`?ik=analytic`**: no anchors, `grabReach = l1 + l2`; captures match the pre-round code
+  (same elbow position and hand-to-cursor distance at the same frame).
+- **Picking** (`client/js/pick.js`): analytic ray-capsule tests on normalized bones; torso capsule
+  spine -> chest/upperChest/neck; lower leg maps to `foot_*`, upper leg to `hips`. Fixed on the way: the
+  2D torso rect in `computeParts()` was NaN on every rig.
+- **Tests**: `ik_ccd.test.js`, `pose_grab_ccd.test.js` (CCD vs analytic side by side: wrist error
+  <= analytic + 1 mm, roll step <= analytic + 1.5 deg, elbow-side, anchors <= 2 cm, determinism),
+  `pick.test.js`; `pose_grab_anat.test.js` unchanged.
