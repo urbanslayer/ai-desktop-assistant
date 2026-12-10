@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
 const { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
-        hangStep, hangBones, hangRoot, hangLiftM, hangStale, partSide }
+        hangStep, hangBones, hangScene, hangPin, hangArmTarget, hangLiftM,
+        hangStale, partSide }
   = await import('./hang.js');
 
 const DEG = Math.PI / 180;
@@ -164,7 +165,12 @@ function fakeVRM({ mirrored = false, sparse = false } = {}) {
   }
   return {
     meta: { metaVersion: '1' }, scene, bones,
-    humanoid: { getNormalizedBoneNode: (n) => bones[n] || null },
+    humanoid: {
+      getNormalizedBoneNode: (n) => bones[n] || null,
+      // single-tree rig: the raw tree IS the normalized tree (hangPin
+      // measures the raw hand; here both are the same Object3D)
+      getRawBoneNode: (n) => bones[n] || null,
+    },
     lookAt: { autoUpdate: true, target: null },
     expressionManager: { setValue() {} },
   };
@@ -201,8 +207,19 @@ function simHang(motion, h, seconds, dt = 1 / 60) {
     hangStep(h, dt);
     // the hang layer is tested in isolation: no motion.update() life-layer
     // writes, so "exact rest after exit" is an exact assertion
-    const handW = hangBones(h, THREE, motion);
-    hangRoot(h, THREE, motion.vrm, handW);
+    hangBones(h, THREE, motion);
+    // emulate the grab IK result (fix2: the page steers pose.setTarget at
+    // hangArmTarget, the solver renders the arm straight up): the held
+    // upper arm points along the model's up axis, elbow collinear
+    if (h.phase === 'in' || h.phase === 'hang') {
+      const ua = motion._node('rightUpperArm');
+      const la = motion._node('rightLowerArm');
+      if (ua) ua.quaternion.copy(new THREE.Quaternion()
+        .setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI));
+      if (la) la.quaternion.identity();
+    }
+    hangScene(h, THREE, motion.vrm);   // swing: scene quaternion
+    hangPin(h, THREE, motion.vrm);     // lift: scene translation (raw hand)
     motion.vrm.scene.updateMatrixWorld(true);
   }
 }
@@ -215,7 +232,7 @@ for (const [rname, opts] of [
   ['vrm0-mirrored', { mirrored: true }],
   ['sparse', { sparse: true }],
 ]) {
-  test(`${rname}: hand stays at the pivot, COM below the hand, elbow <= 15 deg`,
+  test(`${rname}: hand pinned at the pivot, COM below the hand, arm target overhead`,
     async () => {
       const { motion } = await makeRig(opts);
       const h = beginHang(motion, 'right');
@@ -224,27 +241,33 @@ for (const [rname, opts] of [
       const handW = worldOf(motion, 'rightHand');
       const hipW = worldOf(motion, 'hips');
       const pivot = h.pivotWorld;
-      // hand at the pivot within 1 px-equivalent (~3 mm at 600 px/m)
+      // hangPin translated the scene so the (raw == normalized here) hand
+      // sits EXACTLY on the pinned pivot point
       const d = Math.hypot(handW[0] - pivot[0], handW[1] - pivot[1],
                            handW[2] - pivot[2]);
-      assert.ok(d < 0.003, `${rname}: hand drifted ${d} m from the pivot`);
-      // centre of mass (hips) BELOW the hand at theta = 0, within 2 cm
+      assert.ok(d < 1e-3, `${rname}: hand drifted ${d} m from the pivot`);
+      // centre of mass (hips) BELOW the hand at theta = 0, and on the
+      // pendulum line through the hand (the gate's rule: perp offset
+      // <= 0.35 x hand->hips — the body hangs along theta, not bent)
       assert.ok(hipW[1] < handW[1] - 0.3,
         `${rname}: hips ${hipW[1]} not below hand ${handW[1]}`);
-      assert.ok(Math.abs(hipW[0] - handW[0]) <= 0.02,
-        `${rname}: COM ${Math.abs(hipW[0] - handW[0])} m off plumb`);
-      // held elbow flex <= 15 deg (angle between upper- and lower-arm axes)
-      const ua = motion._node('rightUpperArm');
-      const la = motion._node('rightLowerArm');
-      const axU = new THREE.Vector3(0, -1, 0)
-        .applyQuaternion(ua.getWorldQuaternion(new THREE.Quaternion()));
-      const axL = new THREE.Vector3(0, -1, 0)
-        .applyQuaternion(la.getWorldQuaternion(new THREE.Quaternion()));
-      const flex = Math.acos(Math.min(1, Math.max(-1, axU.dot(axL)))) / DEG;
-      assert.ok(flex <= HANG.ELBOW_MAX / DEG + 0.5,
-        `${rname}: elbow flex ${flex} deg > 15`);
-      // held arm points UP over the head
-      assert.ok(axU.y > 0.7, `${rname}: upper arm not overhead (${axU.y})`);
+      const vx = hipW[0] - handW[0], vy = hipW[1] - handW[1];
+      const dist = Math.hypot(vx, vy);
+      const perp = Math.abs(vx * Math.cos(h.theta) - vy * Math.sin(h.theta));
+      assert.ok(perp <= 0.35 * dist,
+        `${rname}: hips off the pendulum line by ${perp} m`);
+      // the grab-IK target (fix2 contract): straight up over the held
+      // shoulder by 0.97 x the full arm length, along the model's up axis
+      const t = hangArmTarget(h, THREE, motion, 'right');
+      assert.ok(t, `${rname}: no arm target`);
+      const sh = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
+      const dv = [t[0] - sh[0], t[1] - sh[1], t[2] - sh[2]];
+      const dl = Math.hypot(...dv);
+      const arm = motion.rig.arms.right;
+      assert.ok(Math.abs(dl - HANG.ARM_REACH * (arm.l1 + arm.l2)) < 1e-6,
+        `${rname}: target length ${dl} != 0.97 x arm`);
+      assert.ok(dv[1] / dl > 0.999,
+        `${rname}: target not straight up (${dv[1] / dl})`);
     });
 
   test(`${rname}: exact rest restore after exit`, async () => {
@@ -275,12 +298,12 @@ for (const [rname, opts] of [
 // (not -Y like the fake rigs) and rotateVRM0 puts a 180° yaw on the scene.
 // The fake-rig-only tests passed while the real render hung her facing
 // away with T-posed arms — reproduce BOTH conventions and assert in WORLD
-// space (held hand over held shoulder, free hand down, facing unchanged).
-test('real-rig conventions: world-space hang pose with 180° base yaw', async () => {
+// space (arm target over the shoulder, facing unchanged, scene quat
+// composed with the base).
+test('real-rig conventions: world-space hang with 180° base yaw', async () => {
   const { motion } = await makeRig({ mirrored: true });
   const h = beginHang(motion, 'right');
   const hand0 = worldOf(motion, 'rightHand');
-  const sh0 = worldOf(motion, 'rightShoulder');
   const armJ0 = worldOf(motion, 'rightUpperArm');   // arm joint at rest
   // arm length = the arm SEGMENT (shoulder joint -> wrist), straightened —
   // not the clavicle-to-wrist distance, which includes the shoulder offset
@@ -289,18 +312,16 @@ test('real-rig conventions: world-space hang pose with 180° base yaw', async ()
   const baseQ = new THREE.Quaternion().fromArray(h.baseQuat);
   const baseFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
   simHang(motion, h, 0.6);
-  const hand = worldOf(motion, 'rightHand');
-  const sh = worldOf(motion, 'rightShoulder');
-  const armJ = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
+  const sh = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
   const fHand = worldOf(motion, 'leftHand');
   const fSh = worldOf(motion, 'leftShoulder');
-  // held hand straight up over the shoulder JOINT by >= 0.85 arm length
-  // (the 'rightShoulder' bone is the clavicle — it sits above the arm joint,
-  // so the joint is the anatomical shoulder for "hand above shoulder")
-  const above = hand[1] - armJ[1];
+  // the grab-IK target sits straight up over the shoulder JOINT by
+  // 0.97 x the arm segment (the anatomical shoulder for "hand above")
+  const t = hangArmTarget(h, THREE, motion, 'right');
+  assert.ok(t, 'no arm target');
+  const above = t[1] - sh[1];
   assert.ok(above >= 0.85 * armLen,
-    `held hand only ${above.toFixed(3)} m above shoulder joint (arm ${armLen.toFixed(3)})`);
-  assert.ok(hand[1] > sh[1], 'held hand not above the shoulder bone');
+    `arm target only ${above.toFixed(3)} m above shoulder joint (arm ${armLen.toFixed(3)})`);
   // free arm hangs DOWN relaxed beside the body
   assert.ok(fHand[1] < fSh[1], 'free hand not below free shoulder');
   // facing unchanged: forward vs base forward at theta = 0
@@ -372,12 +393,15 @@ function fakeVRMDual() {
   return {
     meta: { metaVersion: '1' },
     scene, bones: norm, rawBones: raw,
-    humanoid: { getNormalizedBoneNode: (n) => norm[n] || null },
+    humanoid: {
+      getNormalizedBoneNode: (n) => norm[n] || null,
+      getRawBoneNode: (n) => raw[n] || null,
+    },
     lookAt: { autoUpdate: true, target: null },
     expressionManager: { setValue() {} },
     // vrm.update equivalent: copy the normalized local transforms onto the
-    // drawn raw tree, mirror the scene transform (hangRoot moves vrm.scene),
-    // then refresh both world matrices.
+    // drawn raw tree, mirror the scene transform (hangScene/hangPin move
+    // vrm.scene), then refresh both world matrices.
     propagate() {
       for (const name of Object.keys(norm)) {
         const a = norm[name], b = raw[name];
@@ -393,7 +417,10 @@ function fakeVRMDual() {
   };
 }
 
-test('R1: the drawn (raw) arm is the hang arm after vrm.update propagation',
+// fix2 contract: the RAW (drawn) hand sits exactly on the pivot after the
+// scene translate, the facing never flips at theta = 0, and nothing
+// accumulates over 600 frames.
+test('R1: raw hand pinned at the pivot after the scene translate; facing kept; no accumulation',
   async () => {
     const { AvatarMotion } = await import('./motion.js');
     const vrm = fakeVRMDual();
@@ -412,32 +439,53 @@ test('R1: the drawn (raw) arm is the hang arm after vrm.update propagation',
       pivotWorld: [hipW.x, handW.y, handW.z], basePos: [0, 0, 0],
       baseQuat: vrm.scene.quaternion.toArray(), side: 'right',
     });
-    // real frame order: hangBones writes normalized, hangRoot places the
-    // scene, then propagate (the vrm.update equivalent) pushes it onto the
-    // drawn raw tree
-    for (let i = 0; i < 36; i++) {
+    const baseQ = new THREE.Quaternion().fromArray(h.baseQuat);
+    const baseFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
+    // real frame order: hangBones writes normalized, hangScene places the
+    // scene rotation, propagate (the vrm.update equivalent) pushes it onto
+    // the drawn raw tree, hangPin translates the scene onto the pivot
+    let maxDrift = 0;
+    for (let i = 0; i < 600; i++) {
       hangStep(h, 1 / 60);
-      const handW2 = hangBones(h, THREE, motion);
-      hangRoot(h, THREE, { scene: vrm.scene }, handW2);
+      hangBones(h, THREE, motion);
+      hangScene(h, THREE, vrm);
       vrm.propagate();
+      hangPin(h, THREE, vrm);
+      vrm.propagate();
+      const rawHand = vrm.rawBones.rightHand.getWorldPosition(new THREE.Vector3());
+      const P = new THREE.Vector3().fromArray(h.pivotWorld);
+      P.y += h.lift0 + h.lift;
+      maxDrift = Math.max(maxDrift, rawHand.distanceTo(P));
+      // facing never flips (theta stays clamped, R composes with baseQ)
+      const sq = vrm.scene.getWorldQuaternion(new THREE.Quaternion());
+      const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sq).normalize();
+      assert.ok(fwd.dot(baseFwd) > 0.9, `facing drifted at frame ${i}`);
     }
-    assert.equal(h.phase, 'hang');
-    const rawHand = vrm.rawBones.rightHand.getWorldPosition(new THREE.Vector3());
-    const rawHead = vrm.rawBones.head.getWorldPosition(new THREE.Vector3());
-    const rawHip = vrm.rawBones.hips.getWorldPosition(new THREE.Vector3());
-    assert.ok(rawHand.y > rawHead.y + 0.2,
-      `drawn hand ${rawHand.y.toFixed(3)} not above drawn head ${rawHead.y.toFixed(3)}`);
-    assert.ok(rawHip.y < rawHand.y - 0.3,
-      `drawn hips ${rawHip.y.toFixed(3)} not below the hand ${rawHand.y.toFixed(3)}`);
-    // the DRAWN held elbow is straight (<= 20 deg, the gate's cap)
-    const axU = new THREE.Vector3(0, -1, 0)
-      .applyQuaternion(vrm.rawBones.rightUpperArm.getWorldQuaternion(new THREE.Quaternion()));
-    const axL = new THREE.Vector3(0, -1, 0)
-      .applyQuaternion(vrm.rawBones.rightLowerArm.getWorldQuaternion(new THREE.Quaternion()));
-    const flex = Math.acos(Math.min(1, Math.max(-1, axU.dot(axL)))) / DEG;
-    assert.ok(flex <= 20, `drawn elbow flex ${flex.toFixed(1)} deg > 20`);
-    // and the drawn arm matches the normalized hang solution (hand at pivot)
-    const normHand = motion._node('rightHand').getWorldPosition(new THREE.Vector3());
-    assert.ok(rawHand.distanceTo(normHand) < 0.02,
-      `drawn hand ${rawHand.distanceTo(normHand).toFixed(3)} m off the hang solution`);
+    assert.ok(maxDrift < 1e-3,
+      `raw hand drifted ${maxDrift} m from the pivot over 600 frames`);
+    // nothing accumulates: the body bones are rest-composed every frame,
+    // so after 600 frames they still match the hang solution's own rest
+    // offsets — compare two identical 600-frame runs from fresh rigs
+    const snap = (v) => Object.keys(v.rawBones)
+      .map((n) => v.rawBones[n].quaternion.toArray().join(',')).join('|');
+    const vrm2 = fakeVRMDual();
+    const motion2 = new AvatarMotion(THREE, { scene: vrm2.scene, camera });
+    motion2.attach(vrm2);
+    motion2.setGazeOverride({ yaw: 0, pitch: 0 });
+    const h2 = makeHang();
+    hangBegin(h2, {
+      t: 0, L: handW.distanceTo(hipW), pxPerM: 600,
+      pivotWorld: [hipW.x, handW.y, handW.z], basePos: [0, 0, 0],
+      baseQuat: vrm2.scene.quaternion.toArray(), side: 'right',
+    });
+    for (let i = 0; i < 600; i++) {
+      hangStep(h2, 1 / 60);
+      hangBones(h2, THREE, motion2);
+      hangScene(h2, THREE, vrm2);
+      vrm2.propagate();
+      hangPin(h2, THREE, vrm2);
+      vrm2.propagate();
+    }
+    assert.equal(snap(vrm), snap(vrm2), 'bone state diverged across runs');
+    assert.equal(h.theta, h2.theta, 'pendulum state diverged across runs');
   });

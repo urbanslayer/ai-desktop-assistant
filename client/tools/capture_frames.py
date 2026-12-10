@@ -2472,11 +2472,19 @@ class Handler(SimpleHTTPRequestHandler):
     def _json(self, obj):
         return self._send(json.dumps(obj).encode(), "application/json")
 
+    def end_headers(self):
+        # fix2: NO caching on ANY response — the stale-index.html capture
+        # came from the static-file path (SimpleHTTPRequestHandler sends
+        # Last-Modified and lets chromium heuristic-cache the page and its
+        # ES modules); _send already said no-store but the /js/*.js and
+        # fallback paths did not. One header for every response.
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _send(self, body, ctype):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 

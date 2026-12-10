@@ -177,7 +177,8 @@ import { solveHopLegs } from './js/legs.js';
     import { buildColliders, pickAt } from './js/pick.js';
     import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
     import { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
-             hangStep, hangBones, hangRoot, hangLiftM, hangStale, partSide,
+             hangStep, hangBones, hangScene, hangPin, hangArmTarget,
+             hangLiftM, hangStale, partSide,
              ARM_PARTS } from './js/hang.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
@@ -1132,10 +1133,19 @@ import { solveHopLegs } from './js/legs.js';
     }
     function hangFrame(dt) {
       hangStep(hangState, dt);
-      const handW = hangBones(hangState, THREE, motion);
-      hangRoot(hangState, THREE, vrm, handW);
+      hangBones(hangState, THREE, motion);
+      // fix2: the held arm stays in the grab IK — steer its target to the
+      // point straight above the held shoulder (model frame) every frame
+      if (hangState.phase === 'in' || hangState.phase === 'hang') {
+        const t = hangArmTarget(hangState, THREE, motion, hangState.side);
+        if (t && grabId) pose.setTarget(grabId, t);
+      }
+      hangScene(hangState, THREE, vrm);
       if (hangStale(hangState, performance.now() / 1000)) hangRelease();
     }
+    // fix2: AFTER vrm.update — translate the scene so the RAW held hand
+    // (what the mesh draws) lands on the pinned pivot point
+    function hangPinFrame() { hangPin(hangState, THREE, vrm); }
     // samples are stamped with the PAGE clock (the desktop's now_ms epoch
     // differs) so hangStale's 1.5 s deadline is consistent; hangMove takes ms
     window.rikoHangMove = (x, y) => hangMove(hangState, x, y, performance.now());
@@ -1588,7 +1598,11 @@ import { solveHopLegs } from './js/legs.js';
       if (grabId) {                       // drive the IK in the grab plane
         const w = _grabWorldPoint(e.clientX, e.clientY, grabDepth ?? 2);
         const solved = _grabIKTarget(grabId, w);
-        pose.setTarget(grabId, solved);
+        // fix2: while hanging the grab IK target is owned by hangFrame
+        // (straight above the held shoulder) — the cursor steer must not
+        // fight it; the QA cursor still tracks the raw pointer
+        const hanging = hangState.phase === 'in' || hangState.phase === 'hang';
+        if (!hanging) pose.setTarget(grabId, solved);
         // hang trigger (docs/HANG.md): raw cursor beyond the reach clamp
         if (ARM_PARTS.has(grabId)) {
           const [spx, spy] = _pxOf(solved);
@@ -2006,7 +2020,7 @@ import { solveHopLegs } from './js/legs.js';
                 'pointermove', x + dx * i / steps, y + dy * i / steps),
               hold + dur * i / steps);
             }
-            const t0 = hold + dur + 150;
+            const t0 = hold + dur + 800;   // settle still before the flick
             const n = 24;                       // flick: 40 ms per sample
             // Impulse flick: jump most of the distance in the first few
             // samples, then hold — a velocity step the pendulum actually
@@ -2018,9 +2032,9 @@ import { solveHopLegs } from './js/legs.js';
               t0 + 40 * i);
             }
             setTimeout(() => window.rikoHangEnd && window.rikoHangEnd(),
-                       t0 + 40 * n + 900);
+                       t0 + 40 * n + 1400);
             setTimeout(() => window.__rikoClick('pointerup', x + dx, y + dy),
-                       t0 + 40 * n + 1000);
+                       t0 + 40 * n + 1500);
           } else if (op === 'cir') {
             // QA: press, establish a still-hold grab like the grab op does
             // (linear UP-drag over dur1), then trace an ellipse (rx x ry/2)
@@ -5404,6 +5418,10 @@ import { solveHopLegs } from './js/legs.js';
         }
       }
       vrm.update(dt);
+      // fix2 hang pin: after vrm.update the RAW bones hold the rendered
+      // pose — translate the scene so the held hand sits on the pivot
+      if (hangState.phase === 'in' || hangState.phase === 'hang'
+          || hangState.phase === 'out') hangPinFrame();
       controls.update();  // runs the glide
       if (CAM_ORBIT_DEG) {
         // capture-only side view (?camorbit=90): pin the azimuth around
