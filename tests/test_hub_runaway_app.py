@@ -223,4 +223,4 @@ def test_settings_validation_and_roundtrip(tmp_path):
                    json={"llm": {"runaway_guard": {"loop_ratio": None}}})
     assert r.status_code == 200
     llm_out = client.get("/api/settings").json()["llm"]
-    assert llm_out["runaway_guard"].get("loop_ratio") in (None, 4.0)
+    assert llm_out["runaway_guard"].get("loop_ratio") in (None, 16.0)

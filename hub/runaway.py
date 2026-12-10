@@ -7,10 +7,28 @@ server/brain merge them from `llm.runaway_guard`).
 
 Trips (each with a reason id, also the value of `meta.runaway.reason`):
 
-1. ``loop``           — the recent content window (last 2000 chars, only
-   once >= 600 chars are in it) is highly repetitive: zlib compression
-   ratio >= ``loop_ratio``, OR a substring of 8..200 chars repeated back
-   to back >= ``loop_repeats`` times at the tail.
+1. ``loop``           — judged once >= 600 chars are in the rolling window
+   (last ``LOOP_WINDOW_CHARS`` = 8000 chars), when ANY of:
+
+   (a) back-to-back tail repeat — a substring of 8..200 chars repeated
+       ``loop_repeats`` (default 6) times back to back at the tail
+       (runs on every feed; cheap);
+   (b) tail recurrence — the last ``LOOP_PROBE_CHARS`` = 100 chars of the
+       window occur (overlapping count, including the tail itself)
+       ``loop_repeats`` times within the window. This is the primary test:
+       it catches long-period loops (cycles up to ~1300 chars) that the
+       ratio and the back-to-back repeat miss, while structured replies
+       (tables, hourly forecast lists, docs, code) score 1-3 on it;
+   (c) zlib ratio backstop — the last ``RATIO_WINDOW_CHARS`` = 4000 chars
+       compress to a ratio >= ``loop_ratio`` (default 16.0). Only a
+       backstop: structured replies measure up to ~9.5 on it, true loops
+       23-28.
+
+   The recurrence and ratio scans are not O(1) per feed, so they run at
+   most once per ``LOOP_CHECK_STRIDE`` = 200 newly fed content chars
+   (``loop_scan_runs`` counts them); the tail-repeat check runs every
+   feed. A finished reply checked via ``inspect_text`` always runs the
+   scans (single feed).
 2. ``content_ceiling`` — visible content exceeds ``max_reply_chars``.
    Streamed tool-call argument deltas count toward this ceiling too (a
    model streaming endless gibberish into tool arguments is stopped before
@@ -20,12 +38,12 @@ Trips (each with a reason id, also the value of `meta.runaway.reason`):
 4. ``wall_time``      — one attempt streams longer than
    ``max_attempt_seconds`` after its first chunk.
 
-Normal prose, markdown lists, tables and fenced code must NOT trip the
-loop detector (tests/test_hub_runaway.py pins that with realistic long
-replies). A tail of identical complete sentences is NOT exempt: N copies
-of one sentence ("I'm doing great this morning, thanks!" forever) IS the
-runaway loop shape and trips with reason ``loop``. Short repeats
-("OK. OK. …") trip by ratio as well.
+Normal prose, markdown lists, tables (even 400-row ones), hourly forecast
+lists and fenced code must NOT trip the loop detector (tests pin that with
+realistic long replies and repo files). A tail of identical complete
+sentences is NOT exempt: N copies of one sentence ("I'm doing great this
+morning, thanks!" forever) IS the runaway loop shape and trips with reason
+``loop``. Short repeats ("OK. OK. …") trip by tail repeat as well.
 """
 from __future__ import annotations
 
@@ -43,16 +61,21 @@ REASON_WALL = "wall_time"
 RUNAWAY_NOTICE = ("Sorry, my reply went off the rails, so I stopped it. "
                   "Could you ask me again?")
 
-# Loop-window geometry (contract R1.1).
-LOOP_WINDOW_CHARS = 2000   # rolling window size
+# Loop-window geometry (contract R1.1, reviewer fix round).
+LOOP_WINDOW_CHARS = 8000   # rolling window size
 LOOP_MIN_WINDOW = 600      # only judge once this much is in the window
+LOOP_PROBE_CHARS = 100     # tail-recurrence probe length
+RATIO_WINDOW_CHARS = 4000  # zlib-ratio backstop window
+LOOP_CHECK_STRIDE = 200    # scans at most once per this many new content chars
 SUB_MIN = 8                # tail-repeat substring: shortest
 SUB_MAX = 200              # tail-repeat substring: longest
 
-# R4 defaults (llm.runaway_guard).
+# R4 defaults (llm.runaway_guard). loop_ratio is a backstop now: raised
+# from 4.0 to 16.0 because structured replies measure up to ~9.5 on the
+# zlib ratio while true loops measure 23-28.
 GUARD_DEFAULTS = {
     "enabled": True,
-    "loop_ratio": 4.0,
+    "loop_ratio": 16.0,
     "loop_repeats": 6,
     "max_reply_chars": 24000,
     "max_reasoning_chars": 60000,
@@ -84,7 +107,8 @@ def guard_from_settings(settings: dict | None) -> RunawayGuard | None:
 def inspect_text(text: str, settings: dict | None = None) -> str | None:
     """The non-stream check (contract R2): run the loop + content-ceiling
     detectors over a finished reply text. Returns the reason or None.
-    Wall time never applies to a text that already arrived."""
+    Wall time never applies to a text that already arrived. The whole text
+    is one feed, so the recurrence/ratio scans always run here."""
     guard = guard_from_settings(settings)
     if guard is None:
         return None
@@ -93,8 +117,10 @@ def inspect_text(text: str, settings: dict | None = None) -> str | None:
 
 class RunawayGuard:
     """Feed every streamed delta; `feed` returns the reason when the
-    attempt must stop, else None. O(1)-ish per feed: the rolling window
-    is capped at LOOP_WINDOW_CHARS and the checks run over it only."""
+    attempt must stop, else None. The rolling window is capped at
+    LOOP_WINDOW_CHARS; the tail-repeat check runs every feed, the
+    recurrence/ratio scans at most once per LOOP_CHECK_STRIDE newly fed
+    content chars, so a 24k-char reply does a bounded amount of work."""
 
     def __init__(self, loop_ratio: float = GUARD_DEFAULTS["loop_ratio"],
                  loop_repeats: int = GUARD_DEFAULTS["loop_repeats"],
@@ -110,8 +136,10 @@ class RunawayGuard:
         self._clock = clock
         self._t0: float | None = None      # first chunk's clock value
         self._window = ""                  # rolling last LOOP_WINDOW_CHARS
+        self._scan_at: int | None = None   # chars at the last recurrence/ratio scan
         self.chars = 0                     # visible content chars fed
         self.reasoning_chars = 0           # hidden reasoning chars fed
+        self.loop_scan_runs = 0            # recurrence/ratio scans run (tests)
         self.tripped: str | None = None    # first reason seen
 
     # ── feeding ────────────────────────────────────────────────────────
@@ -170,19 +198,43 @@ class RunawayGuard:
 
     # ── detectors ──────────────────────────────────────────────────────
     def _loop(self) -> str | None:
+        """The loop detector. (a) runs on every feed (cheap tail check);
+        (b)+(c) are the expensive scans and are throttled to at most once
+        per LOOP_CHECK_STRIDE newly fed content chars."""
         w = self._window
         if len(w) < LOOP_MIN_WINDOW:
             return None
-        # test 1: compression ratio over the whole window
-        raw = zlib.compress(w.encode("utf-8"))
-        if raw and len(w) / len(raw) >= self.loop_ratio:
-            return self._trip(REASON_LOOP)
-        # test 2: a short substring repeated back to back at the tail
+        # (a) a short substring repeated back to back at the tail
         top = min(SUB_MAX, len(w) // self.loop_repeats)
         for size in range(SUB_MIN, top + 1):
             tail = w[-size:]
             if w.endswith(tail * self.loop_repeats):
                 return self._trip(REASON_LOOP)
+        # (b)+(c): throttled scans
+        if self._scan_at is not None and \
+                self.chars - self._scan_at < LOOP_CHECK_STRIDE:
+            return None
+        self._scan_at = self.chars
+        self.loop_scan_runs += 1
+        # (b) tail recurrence: the last LOOP_PROBE_CHARS chars occur
+        # (overlapping, including the tail itself) loop_repeats times in
+        # the window — catches long-period loops up to ~1300-char cycles
+        probe = w[-LOOP_PROBE_CHARS:]
+        count = 0
+        start = 0
+        while True:
+            i = w.find(probe, start)
+            if i < 0:
+                break
+            count += 1
+            start = i + 1
+        if count >= self.loop_repeats:
+            return self._trip(REASON_LOOP)
+        # (c) zlib ratio backstop over the last RATIO_WINDOW_CHARS
+        seg = w[-RATIO_WINDOW_CHARS:]
+        raw = zlib.compress(seg.encode("utf-8"))
+        if raw and len(seg) / len(raw) >= self.loop_ratio:
+            return self._trip(REASON_LOOP)
         return None
 
     def _trip(self, reason: str) -> str:
