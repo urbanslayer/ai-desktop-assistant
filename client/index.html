@@ -4010,14 +4010,15 @@ import { solveHopLegs } from './js/legs.js';
             const floorW = hips && hangState.floorY != null
               ? [hips.x, hangState.floorY, hips.z] : null;
             const px = (v) => v ? _pxOf(v.toArray()).map((n) => +n.toFixed(1)) : null;
-            // held-elbow flex from RAW bones: 180 deg = straight arm,
-            // 0 = fully folded. The gate caps it at 20 deg.
+            // held-elbow flex from RAW bones: the angle between the upper-arm
+            // and forearm axes. 0 deg = straight (extended), larger = folded.
+            // The gate caps it at 20 deg.
             let elbowFlexDeg = null;
             if (heldUp && heldEl && heldHand) {
               const v1 = heldEl.clone().sub(heldUp);
               const v2 = heldHand.clone().sub(heldEl);
               if (v1.lengthSq() > 1e-9 && v2.lengthSq() > 1e-9) {
-                elbowFlexDeg = +((Math.PI - v1.angleTo(v2)) * 180 / Math.PI).toFixed(1);
+                elbowFlexDeg = +(v1.angleTo(v2) * 180 / Math.PI).toFixed(1);
               }
             }
             // head length in px (head bone -> crown along the head's up
@@ -4047,6 +4048,10 @@ import { solveHopLegs } from './js/legs.js';
               floorPx: floorW ? _pxOf(floorW).map((n) => +n.toFixed(1)) : null,
               facingDot: +fwd.dot(baseFwd).toFixed(4),
               elbowFlexDeg, headLenPx,
+              lift0: +(hangState.lift0 || 0).toFixed(4),
+              lift: +(hangState.lift || 0).toFixed(4),
+              normHandW: (() => { const b = vrm.humanoid.getNormalizedBoneNode(`${side}Hand`);
+                return b ? b.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) : null; })(),
             };
           })(),
           headFootPx: headPx && footPx ? Math.round(footPx[1] - headPx[1]) : null,
