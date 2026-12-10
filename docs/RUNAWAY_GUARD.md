@@ -1,6 +1,6 @@
 # Runaway reply guard (round RG1)
 
-Status: RG1 implemented on branch rg1-runaway; reviewer fix round running (see Review decisions).
+Status: RG1 merged and deployed to eve; live trip verified (loop prompt stopped at 617 chars, server aborted generation).
 
 ## Why
 
