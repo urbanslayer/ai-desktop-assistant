@@ -1960,7 +1960,7 @@ import { solveHopLegs } from './js/legs.js';
             // inject synthetic window moves through window.rikoHangMove —
             // a sideways flick, then still — and release.
             //   hang <part> <dx> <dy> <flickPx> <durMs>@ms
-            const [x, y] = xy(tk[1], tk[2]);
+            const [x, y] = xy(tk[1], tk[1]);
             const dx = +tk[3], dy = +tk[4], flick = +tk[5] || 120;
             const dur = +tk[6] || 900;
             window.__rikoClick('pointerdown', x, y);

@@ -253,6 +253,11 @@ def evaluate_touch_gates(outdir):
     best = 0.0
     scenario_is_pat = any(Path(outdir).glob("pat-*.json"))
     for j in sorted(Path(outdir).glob("*.json")):
+        # round HG1-A: hang frames pin the hand to the PIVOT (hangRoot),
+        # not to the grab IK clamp point — the hand->clamp and joint-limit
+        # gates do not apply while she hangs.
+        if j.name.startswith("hang-"):
+            continue
         try:
             met = json.loads(j.read_text()).get("metrics") or {}
         except (json.JSONDecodeError, OSError):
