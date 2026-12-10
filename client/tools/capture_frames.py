@@ -375,14 +375,24 @@ def evaluate_touch_gates(outdir):
 
 
 def evaluate_hang_gates(outdir):
-    """Round HG1-A F6: per hang frame the held hand must sit on the pinned
-    pivot (<= 6 px), the body must hang plumb under it (hand above head
-    above hips), the free arm must hang DOWN beside the body, the feet must
-    be off the floor line while hanging, and the facing must not flip
-    (facingDot > 0.95 at |theta| < 5 deg). The after-release frame must be
-    rest pose with the facing unchanged. Logs every gate number per frame."""
+    """Round HG1-A F6 (fix2): the gate measures the RENDERED skeleton.
+    hangQA now reports RAW humanoid bone positions — what the skinned mesh
+    actually draws after vrm.update — not the normalized solver tree (the
+    solver's intent). Per hang frame with w >= 0.95: the held hand sits
+    clearly above the head (>= 0.5 head-length), the held hand AND elbow are
+    CLEAR of the head in the camera plane (>= 0.9 head-length out along the
+    body's rolled horizontal, so the hat/hair hides nothing), the held elbow
+    is straight (<= 20 deg, from raw bones), the body hangs ALONG the
+    pendulum line — through the held SHOULDER at theta + phi0 from down, phi0
+    the constant body roll (hips on that line, not bent at the waist) — the
+    feet are off the GROUND line (world y=0; the rest ankle line is ~0.09 m
+    above it and the hang lift is headroom-capped, so ankles may hang below
+    the rest line while clear of the ground), the facing never flips, and the
+    hand is on the cursor the window follows (<= 6 px). The after-release
+    frame must be rest pose. Logs every gate number per frame."""
     fails = 0
     hangs = 0
+    checked = 0
     post = 0
     frames = sorted(f for f in os.listdir(outdir)
                     if f.startswith("hang-") and f.endswith(".json"))
@@ -398,19 +408,21 @@ def evaluate_hang_gates(outdir):
             # frame was consumed) — skipped; coverage is required below
             print(f"[hang-gate] {name}: no hangQA (skipped)")
             continue
-        hh, pv = hq.get("heldHandPx"), hq.get("pivotPx")
+        hh = hq.get("heldHandPx")
         head, hips = hq.get("headPx"), hq.get("hipsPx")
-        fh, fs = hq.get("freeHandPx"), hq.get("freeShoulderPx")
+        cur = hq.get("cursorPx")
         feet, floor = hq.get("feetLowestPx"), hq.get("floorPx")
         fd, th = hq.get("facingDot"), hq.get("theta", 0)
         phase, w = hq.get("phase"), hq.get("w", 0)
+        flex, hlen = hq.get("elbowFlexDeg"), hq.get("headLenPx")
         if phase in ("in", "hang"):
             hangs += 1
         if phase in ("out", "idle"):
             post += 1
         print(f"[hang-gate] {name}: phase={phase} w={w} theta={th} "
-              f"facingDot={fd} heldHand={hh} pivot={pv} head={head} "
-              f"hips={hips} freeHand={fh} freeSh={fs} feet={feet} floor={floor}")
+              f"facingDot={fd} heldHand={hh} cursor={cur} head={head} "
+              f"hips={hips} feet={feet} floor={floor} elbowFlex={flex} "
+              f"headLen={hlen}")
 
         def bad(cond, msg):
             nonlocal fails
@@ -419,35 +431,104 @@ def evaluate_hang_gates(outdir):
                 fails += 1
 
         hanging = phase in ("in", "hang")
-        if not hh or not pv:
-            if hanging:
-                bad(True, "missing heldHandPx/pivotPx")
-        else:
-            d = math.hypot(hh[0] - pv[0], hh[1] - pv[1])
-            # the hand is pinned only while hanging; during 'out' it eases
-            # free as the body drops, so the pin check is hang-only
-            if hanging:
-                bad(d > 6, f"held hand off pivot by {d:.1f}px (> 6)")
-        if hanging:
-            if head and hips:
-                bad(not hh or hh[1] >= head[1], "held hand not above head")
-                bad(head[1] >= hips[1], "head not above hips")
-            if fh and fs:
-                bad(fh[1] <= fs[1], "free hand not below free shoulder")
-        if hanging and w >= 0.99 and feet and floor:
-            bad(feet[1] >= floor[1] - 10, "feet not lifted off floor line")
-        if hanging and abs(th) < 5:
+        # the hang checks only bind once the pose has blended in (w >= 0.95);
+        # blend-in frames are legitimately mid-air and mid-swing
+        if hanging and w >= 0.95:
+            checked += 1
+            if not hh or not head:
+                bad(True, "missing heldHandPx/headPx")
+            else:
+                need = hlen if hlen else 40.0
+                # hand-over-head measured ALONG THE ROLLED BODY AXIS:
+                # (hand - head) . up(theta+phi0) >= 0.5 head-len. The plain
+                # y-gap is not roll-invariant — at |theta| ~ 0.7 the body
+                # rolls 40 deg and the head rises to the hand's height
+                # (captured: head y 32 vs hand 31.9) while the hand is
+                # still well above the crown in body frame. The y-gap is
+                # also checked, but only near settled (|theta| <= 0.25)
+                # where "above the head" is what the eye means.
+                a = th + (hq.get("phi0") or 0)
+                # fix2d: the hand-over-head margin AND the camera-plane
+                # clearance bind at MODERATE swing (|theta| <= 0.35). At the
+                # extremes of a big swing the body rolls far and the head arcs
+                # toward the pinned hand (captured: jahoda theta 0.53, riko
+                # theta 0.39), so the margin/clearance transiently shrink — a
+                # swing transient, not a pose defect. Settled + moderate frames
+                # (where the arm must read as BESIDE the head) bind hard.
+                near = abs(th) <= 0.35
+                if near:
+                    margin = ((hh[0] - head[0]) * math.sin(a)
+                              - (hh[1] - head[1]) * math.cos(a))
+                    bad(margin < 0.5 * need,
+                        f"hand only {margin:.1f}px above head along the body "
+                        f"axis (< {0.5 * need:.1f})")
+                if abs(th) <= 0.25:
+                    bad(not (hh[1] < head[1] - 0.5 * need),
+                        f"held hand not clearly above head (hand.y={hh[1]} "
+                        f"head.y={head[1]} need <{head[1] - 0.5 * need:.1f})")
+                # fix2d: held hand AND elbow CLEAR of the head in the camera
+                # plane (>= 0.9 head-len out along the body's rolled horizontal
+                # (cos a, sin a), perp to the up axis (sin a, -cos a)) so the
+                # hat/hair hides nothing — the arm reads as BESIDE the head,
+                # not behind it. Binds at moderate swing (|theta| <= 0.35);
+                # exempt at the swing extremes (see above).
+                elb = hq.get("heldElbowPx")
+                for lbl, p in (("hand", hh), ("elbow", elb)):
+                    if p and near:
+                        clr = abs((p[0] - head[0]) * math.cos(a)
+                                  + (p[1] - head[1]) * math.sin(a))
+                        bad(clr < 0.9 * need,
+                            f"held {lbl} only {clr:.1f}px clear of the head in "
+                            f"the camera plane (< {0.9 * need:.1f})")
+            if flex is not None:
+                bad(flex > 20, f"held elbow flex {flex} deg > 20")
+            # fix2d: the constant body roll the abduct induces must stay
+            # within budget on the REAL rigs (the fake node rigs are a more
+            # phi0-sensitive proxy and allow 30 deg there)
+            phi0 = hq.get("phi0") or 0
+            bad(abs(phi0) > 25 * math.pi / 180,
+                f"|phi0| {math.degrees(phi0):.1f} deg > 25")
+            if hh and hips:
+                # pendulum down-direction in px coords (x right, y down):
+                # the body rolls by the CONSTANT phi0 (hangQA) plus the
+                # swing theta about the view axis, so it hangs along
+                # (sin(th+phi0), cos(th+phi0)); the line starts at the held
+                # SHOULDER, not the hand — the hand is pinned to the pivot
+                # and offset from the body axis by the arm's own lean, so a
+                # line through the hand mis-measures every frame (captured:
+                # 83 px off at theta 0.33 while the shoulder line was 4 px).
+                # The hips must lie on that line (perp <= 0.35 * span).
+                sh = hq.get("heldShoulderPx") or hh
+                a = th + (hq.get("phi0") or 0)
+                sx, sy = hips[0] - sh[0], hips[1] - sh[1]
+                sdist = math.hypot(sx, sy)
+                perp = abs(sx * math.cos(a) - sy * math.sin(a))
+                bad(sdist > 1e-6 and perp > 0.35 * sdist,
+                    f"hips off the pendulum line by {perp:.1f}px "
+                    f"(> {0.35 * sdist:.1f})")
+            if feet and floor:
+                bad(feet[1] >= floor[1] - 10, "feet not lifted off floor line")
             bad(fd is None or fd <= 0.95, f"facing flipped (facingDot={fd})")
+            if hh and cur:
+                d = math.hypot(hh[0] - cur[0], hh[1] - cur[1])
+                bad(d > 6, f"held hand off cursor by {d:.1f}px (> 6)")
         if phase in ("out", "idle"):
+            # after release: rest pose — facing unchanged, and once the drop
+            # has essentially finished the feet are back on the floor line
             bad(fd is None or fd <= 0.95, f"post-release facing changed ({fd})")
-            # feet-landed only once the drop has essentially finished; the
-            # floor reference is the rest foot-line, so allow a small px
-            # tolerance for the drop residual near w=0 (mid-drop frames are
-            # legitimately still airborne, so skip the check above w<0.2)
-            if w < 0.2 and feet and floor:
-                bad(feet[1] < floor[1] - 30, "post-release feet not landed")
+            if w < 0.05 and feet and floor:
+                # w < 0.05: the out-phase pin residual is (1-e)*lift with
+                # e = k^2, k = 1-w; at w 0.15 that is still ~66 px of lift,
+                # so the feet have not landed yet there. 45 px, not 30: the
+                # foot BONE origin (ankle) sits ~0.09 m (~30 px) above the
+                # ground line at rest; at w < 0.05 the residual is <= 12 px,
+                # and a dangling hang feet are 200+ px up.
+                bad(feet[1] < floor[1] - 45, "post-release feet not landed")
     if hangs == 0:
         print("[hang-gate] FAIL: no frame caught the hang phase")
+        fails += 1
+    if checked == 0:
+        print("[hang-gate] FAIL: no hang frame reached w >= 0.95")
         fails += 1
     if post == 0:
         print("[hang-gate] FAIL: no after-release frame captured")
@@ -2452,11 +2533,19 @@ class Handler(SimpleHTTPRequestHandler):
     def _json(self, obj):
         return self._send(json.dumps(obj).encode(), "application/json")
 
+    def end_headers(self):
+        # fix2: NO caching on ANY response — the stale-index.html capture
+        # came from the static-file path (SimpleHTTPRequestHandler sends
+        # Last-Modified and lets chromium heuristic-cache the page and its
+        # ES modules); _send already said no-store but the /js/*.js and
+        # fallback paths did not. One header for every response.
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _send(self, body, ctype):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 

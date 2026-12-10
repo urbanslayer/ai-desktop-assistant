@@ -1120,7 +1120,8 @@ export class PoseLayer {
     const localU = parentQ.invert().multiply(qWorldU);
     const localL = qWorldU.clone().invert().multiply(qWorldL);
     const restU = m._rest.get(`${side}UpperArm`), restL = m._rest.get(`${side}LowerArm`);
-    upN.quaternion.copy(restU).slerp(this._limit(restU, localU, GRAB_LIMITS[`${side}UpperArm`]), ew);
+    upN.quaternion.copy(restU).slerp(this._limit(restU, localU,
+      g.limitsUpper ?? GRAB_LIMITS[`${side}UpperArm`]), ew);
     loN.quaternion.copy(restL).slerp(this._limit(restL, localL, GRAB_LIMITS[`${side}LowerArm`]), ew);
     if (handN) {
       handN.updateMatrixWorld(true);   // live wrist for the next measure
@@ -1290,10 +1291,14 @@ export class PoseLayer {
       // upper free to converge for ANCHOR grabs only: the rest-relative
       // copy-out cap fought the solve (a raised arm needs >2.4 rad from
       // rest). Wrist grabs keep the 2.4 rad cap — it is what holds the elbow
-      // behind the shoulder-hand line on the edge frames.
-      limits: { upper: effWhich === 'hand' ? GRAB_LIMITS[`${side}UpperArm`] : Math.PI,
+      // behind the shoulder-hand line on the edge frames. g.limitsUpper is
+      // the page's per-grab override (the hang widens it so the held arm
+      // can reach straight overhead); absent -> the stock cap.
+      limits: { upper: effWhich === 'hand'
+                  ? (g.limitsUpper ?? GRAB_LIMITS[`${side}UpperArm`])
+                  : Math.PI,
                 lower: GRAB_LIMITS[`${side}LowerArm`],
-                hand: GRAB_LIMITS[`${side}UpperArm`] },
+                hand: g.limitsUpper ?? GRAB_LIMITS[`${side}UpperArm`] },
       // the QA harness re-checks every bone's LOCAL euler against its
       // KEYFRAME_LIMITS box; box-clamp the hand write-back only.
       boxes: { hand: handN ? KEYFRAME_LIMITS[`${side}Hand`] : undefined },
@@ -1301,6 +1306,11 @@ export class PoseLayer {
       shoulderJoint: shN ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
       armLen,
       seed,
+      // fix2 D3: while hanging the target sits at ~full arm extension, where
+      // the CCD elbow fold ratchets past the straighten cap and the pin lifts
+      // the body — a limit cycle on fold-prone rigs (jahoda). The analytic
+      // seed alone is branch-free and stateless: hold it exactly, no refine.
+      seedOnly: !!g.hangHold,
     });
     if (!res) return false;
     g.solved = res.handWorld;
