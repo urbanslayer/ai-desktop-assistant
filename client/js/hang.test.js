@@ -274,23 +274,25 @@ for (const [rname, opts] of [
       const perp = Math.abs(vx * Math.cos(h.theta) - vy * Math.sin(h.theta));
       assert.ok(perp <= 0.35 * dist,
         `${rname}: hips off the pendulum line by ${perp} m`);
-      // the grab-IK target (fix2 contract): straight up over the held
-      // shoulder by 0.97 x the full arm length, along the MODEL's up axis
-      // (the scene's world up, which phi0 tilts with the swing)
+      // the grab-IK target (fix2b contract): 0.97 x the full arm length
+      // straight up over the HIPS (the COM), along the MODEL's up axis —
+      // over the COM, not over the shoulder joint, so the pinned hand
+      // carries the body under it on every rig (the old over-shoulder
+      // length assertion encoded the pre-fix2b design)
       const t = hangArmTarget(h, THREE, motion, 'right');
       assert.ok(t, `${rname}: no arm target`);
       const sh = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
+      const hipT = worldOf(motion, 'hips');
+      const arm = motion.rig.arms.right;
+      const reach = HANG.ARM_REACH * (arm.l1 + arm.l2);
       const dv = [t[0] - sh[0], t[1] - sh[1], t[2] - sh[2]];
       const dl = Math.hypot(...dv);
-      const arm = motion.rig.arms.right;
-      assert.ok(Math.abs(dl - HANG.ARM_REACH * (arm.l1 + arm.l2)) < 1e-6,
-        `${rname}: target length ${dl} != 0.97 x arm`);
-      const sup = new THREE.Vector3(0, 1, 0)
-        .applyQuaternion(motion.vrm.scene.getWorldQuaternion(new THREE.Quaternion()))
-        .normalize();
-      const dvN = new THREE.Vector3(...dv).normalize();
-      assert.ok(dvN.dot(sup) > 0.999,
-        `${rname}: target not along the model up axis (${dvN.dot(sup)})`);
+      assert.ok(Math.abs(dl - reach) < 1e-6,
+        `${rname}: target distance ${dl} != 0.97 x arm ${reach}`);
+      assert.ok(Math.abs(t[0] - hipT[0]) < 1e-6,
+        `${rname}: target x ${t[0]} not over the hips ${hipT[0]}`);
+      assert.ok(Math.abs(t[2] - sh[2]) < 1e-6,
+        `${rname}: target off the camera plane`);
     });
 
   test(`${rname}: exact rest restore after exit`, async () => {
@@ -338,12 +340,13 @@ test('real-rig conventions: world-space hang with 180° base yaw', async () => {
   const sh = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
   const fHand = worldOf(motion, 'leftHand');
   const fSh = worldOf(motion, 'leftShoulder');
-  // the grab-IK target sits straight up over the shoulder JOINT by
-  // 0.97 x the arm segment (the anatomical shoulder for "hand above")
+  // the grab-IK target sits 0.97 x the arm segment along the
+  // shoulder->over-COM direction (the anatomical shoulder for "hand
+  // above"); the vertical rise is sqrt(reach^2 - dx^2) over the COM
   const t = hangArmTarget(h, THREE, motion, 'right');
   assert.ok(t, 'no arm target');
   const above = t[1] - sh[1];
-  assert.ok(above >= 0.85 * armLen,
+  assert.ok(above >= 0.8 * armLen,
     `arm target only ${above.toFixed(3)} m above shoulder joint (arm ${armLen.toFixed(3)})`);
   // free arm hangs DOWN relaxed beside the body
   assert.ok(fHand[1] < fSh[1], 'free hand not below free shoulder');
@@ -562,10 +565,11 @@ test('R1: raw hand pinned at the pivot after the scene translate; facing kept; n
   });
 
 // ── fix2 D1/D2 regression gates ─────────────────────────────────────────
-// The grab IK leaves the held elbow folded and the hand off the plumb line
-// over the hips; hangScene's phi0 must put the hips under the hand at
-// theta=0 and on the pendulum line at any theta, and the elbow straighten
-// (last write before vrm.update) must keep the RENDERED flex <= 15 deg.
+// D1: with the held arm solved at hangArmTarget (straight up over the COM),
+// the pinned hand must carry the hips under itself at theta=0 and on the
+// pendulum line at any theta (swing = theta only; no phi0 roll). D2: the
+// elbow straighten (last write before vrm.update) must keep the RENDERED
+// flex <= 15 deg across the swing.
 function foldHeldArm(motion, foldRad) {
   const ua = motion._node('rightUpperArm');
   const la = motion._node('rightLowerArm');
@@ -577,15 +581,50 @@ function foldHeldArm(motion, foldRad) {
                                             foldRad));
 }
 
+// The grab IK steers the held hand to hangArmTarget (straight up over the
+// COM); emulate that SOLVED arm here with a two-bone analytic reach. The
+// old D1 folded the elbow in place at the shoulder and leaned on
+// hangScene's phi0 roll to put the hips under the hand — the pre-fix2b
+// design; with swing = theta only, hips-under-hand comes from the target
+// over the COM, so the test must emulate the IK result, not a fold.
+function ikHeldArm(motion, T) {
+  const S = motion._node('rightUpperArm');
+  const E = motion._node('rightLowerArm');
+  const arm = motion.rig.arms.right;
+  const l1 = arm.l1, l2 = arm.l2;
+  const s = S.getWorldPosition(new THREE.Vector3());
+  const t = new THREE.Vector3(...T);
+  const d = t.clone().sub(s);
+  const dist = Math.min(d.length(), l1 + l2 - 1e-4);
+  const dir = d.clone().normalize();
+  const cosA = (l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist);
+  const a = Math.acos(Math.max(-1, Math.min(1, cosA)));
+  const pole = new THREE.Vector3(0, 0, 1).cross(dir).normalize();
+  const eDir = dir.clone().applyAxisAngle(pole, a);
+  const e = s.clone().add(eDir.clone().multiplyScalar(l1));
+  const hDir = t.clone().sub(e).normalize();
+  const setWorld = (node, to) => {
+    const kid = node.children[0].getWorldPosition(new THREE.Vector3())
+      .sub(node.getWorldPosition(new THREE.Vector3())).normalize();
+    const q = new THREE.Quaternion().setFromUnitVectors(kid, to);
+    const pq = node.parent.getWorldQuaternion(new THREE.Quaternion());
+    node.quaternion.copy(pq.invert().multiply(q)
+      .multiply(node.getWorldQuaternion(new THREE.Quaternion())));
+  };
+  setWorld(S, eDir);
+  motion.vrm.scene.updateMatrixWorld(true);   // elbow moved: re-measure
+  setWorld(E, hDir);
+}
+
 test('D1: hips hang under the held hand at theta=0, on the pendulum line at theta',
   async () => {
     const { motion } = await makeRig({});
     const h = beginHang(motion, 'right');
-    // blend in with the CCD-style folded elbow so hand->hips is off-plumb
+    // blend in with the held arm solved at the hang target (over the COM)
     for (let i = 0; i < 40; i++) {
       hangStep(h, 1 / 60);
       hangBones(h, THREE, motion);
-      foldHeldArm(motion, 78 * DEG);
+      ikHeldArm(motion, hangArmTarget(h, THREE, motion, 'right'));
       hangScene(h, THREE, motion.vrm);
       hangPin(h, THREE, motion.vrm);
       motion.vrm.scene.updateMatrixWorld(true);
@@ -593,7 +632,7 @@ test('D1: hips hang under the held hand at theta=0, on the pendulum line at thet
     for (const theta of [0, 0.3]) {
       h.phase = 'hang'; h.w = 1; h.theta = theta; h.omega = 0;
       hangBones(h, THREE, motion);
-      foldHeldArm(motion, 78 * DEG);
+      ikHeldArm(motion, hangArmTarget(h, THREE, motion, 'right'));
       hangScene(h, THREE, motion.vrm);
       hangPin(h, THREE, motion.vrm);
       motion.vrm.scene.updateMatrixWorld(true);

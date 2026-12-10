@@ -23,8 +23,9 @@
 //                         − a_x cosθ / L
 //   hangBones(h, T, m)    writes the BODY hang pose onto NORMALIZED bones
 //                         (world-space arc rule; null-guarded every bone)
-//   hangArmTarget(h,T,m)  the grab-IK target: held shoulder + body-up ·
-//                         0.97 · (upperArm+lowerArm), in the model frame
+//   hangArmTarget(h,T,m)  the grab-IK target: 0.97 · (upperArm+lowerArm)
+//                         along the shoulder -> over-the-hips (COM)
+//                         direction, in the model frame (reachable)
 //   hangScene(h, T, vrm)  scene quaternion = R(theta) · baseQuat (swing)
 //   hangPin(h, T, vrm)    AFTER vrm.update: translate the scene so the
 //                         raw held hand sits at the pivot world point
@@ -408,12 +409,13 @@ export function hangBones(h, T, m) {
 
 /**
  * The grab-IK target for the held arm while hanging (fix2 D2): computed in
- * the MODEL's local frame — held shoulder local + local up · HANG.ARM_REACH
- * · (upperArm + lowerArm) — and converted with the CURRENT scene matrix at
+ * the MODEL's local frame — 0.97 · (upperArm + lowerArm) along the
+ * shoulder -> over-the-hips (COM) direction — and converted with the
+ * CURRENT scene matrix at
  * call time (the page converts/sets it in the same tick as pose.setTarget,
  * after hangScene has applied this frame's swing). Working in the local
- * frame keeps the IK problem theta-invariant: the target is always straight
- * up over the shoulder in model space, so the CCD pole folds the same way
+ * frame keeps the IK problem theta-invariant: the target is always over
+ * the COM in model space, so the CCD pole folds the same way
  * at every swing angle instead of re-solving a different world-space
  * problem each frame. Returns [x,y,z] world or null.
  */
@@ -437,10 +439,19 @@ export function hangArmTarget(h, T, m, side) {
   // shoulder joint: hanging from a hand that is outboard of the COM leant
   // the whole body off the plumb line (and dragged the pinned hips off the
   // pendulum line, D1). Over the COM the body hangs vertical on every rig.
+  // The target is REACHABLE: 0.97 x arm ALONG the shoulder->over-COM
+  // direction, not 0.97 x arm straight up plus the lateral offset (that
+  // distance exceeds the arm length and the fully-extended hand lands
+  // short of the COM line); the solved hand therefore sits exactly over
+  // the hips on every rig.
   const local = scene.worldToLocal(S.clone());
-  local.y += HANG.ARM_REACH * len;
   const hipN = _nb(m, 'hips');
-  if (hipN) local.x = hipN.position.x;
+  const hx = hipN ? hipN.position.x : local.x;
+  const reach = HANG.ARM_REACH * len;
+  const dx = hx - local.x;
+  const rise = Math.sqrt(Math.max(0.04 * reach, reach * reach - dx * dx));
+  local.x = hx;
+  local.y += rise;
   return scene.localToWorld(local).toArray();
 }
 
