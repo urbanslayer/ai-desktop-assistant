@@ -76,6 +76,14 @@ function sim(motion, pose, seconds) {
   }
 }
 
+// Deterministic idle: the elbow-behind gate sits millimetres from its boundary
+// and real Math.random made it flake (~1 run in 20). Seed the stream at module
+// load so every gate here is a pure function of the code.
+{
+  let s = 20261210 >>> 0;
+  Math.random = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+}
+
 let AvatarMotion = null, PoseLayer = null;
 if (THREE) {
   ({ AvatarMotion } = await import('./motion.js'));

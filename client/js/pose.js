@@ -1235,11 +1235,13 @@ export class PoseLayer {
                    upper: m._rest.get(`${side}UpperArm`),
                    lower: m._rest.get(`${side}LowerArm`),
                    hand: m._rest.get(`${side}Hand`) },
-      // upper free to converge: the rest-relative copy-out cap fought the
-      // solve (a raised arm needs >2.4 rad from rest). lower keeps its 2.2 rad
-      // (126 deg) cap — under the 145 deg flex gate; the hand box and the
-      // solver's own caps (twist/flex/seed) bound the written pose.
-      limits: { upper: Math.PI, lower: GRAB_LIMITS[`${side}LowerArm`],
+      // upper free to converge for ANCHOR grabs only: the rest-relative
+      // copy-out cap fought the solve (a raised arm needs >2.4 rad from
+      // rest). Wrist grabs keep the 2.4 rad cap — it is what holds the elbow
+      // behind the shoulder-hand line on the edge frames. lower keeps its
+      // 2.2 rad cap; the hand box and the solver's own caps bound the pose.
+      limits: { upper: effWhich === 'hand' ? GRAB_LIMITS[`${side}UpperArm`] : Math.PI,
+                lower: GRAB_LIMITS[`${side}LowerArm`],
                 hand: GRAB_LIMITS[`${side}UpperArm`] },
       // the QA harness re-checks every bone's LOCAL euler against its
       // KEYFRAME_LIMITS box; the hand is the bone that violates it under CCD,
