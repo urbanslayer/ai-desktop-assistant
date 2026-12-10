@@ -1170,11 +1170,13 @@ import { solveHopLegs } from './js/legs.js';
           _boxAround(elb, 0.05).concat(_boxAround(hand, 0.05)), 6);
         if (foot) parts[`foot_${S}`] = _rectOf(_boxAround(foot, 0.07, 0.05), 6);
       }
-      const hips = bone('hips'), chest = bone('chest') || bone('upperChest') || bone('spine');
+      const hips = bone('hips'), chest = bone('chest') || bone('upperChest')
+        || bone('neck') || bone('spine');   // same endpoint chain as pick.js
       const hipsW = wp(hips), chestW = wp(chest);
       const half = (rig.shoulderWidth || 0.3) * 0.5;
       if (hipsW && chestW) parts.torso = _rectOf(
-        _boxAround([hipsW.x, (hipsW.y + chestW.y) / 2, hipsW.z], half * 0.85, (chestW.y - hipsW.y) / 2 + 0.05), 6);
+        _boxAround({ x: hipsW.x, y: (hipsW.y + chestW.y) / 2, z: hipsW.z },
+                   half * 0.85, (chestW.y - hipsW.y) / 2 + 0.05), 6);
       if (hipsW) parts.hips = _rectOf(_boxAround(hipsW, half * 0.8, 0.09), 6);
       for (const k of Object.keys(parts)) if (!parts[k]) delete parts[k];
       return parts;

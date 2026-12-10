@@ -127,19 +127,23 @@ export function buildColliders(THREE, vrm, rig = null) {
     }
   }
 
-  // torso: two-bone capsule spine -> chest (upperChest fallback; hips only
-  // when the rig has no spine), so it follows spine bend. It must NOT start
-  // at the hips: a hips->chest capsule would swallow the hips sphere whole
-  // (nearest hit = torso everywhere) and `hips` could never win. Radius
-  // matches the hips sphere (0.3*shW); the 2D torso box is wider and stays
-  // the rect fallback for the sides.
+  // torso: two-bone capsule spine -> chest (upperChest, then neck as the
+  // endpoint fallback; hips only when the rig has no spine), so it follows
+  // spine bend. It must NOT start at the hips: a hips->chest capsule would
+  // swallow the hips sphere whole (nearest hit = torso everywhere) and
+  // `hips` could never win. Radius matches the hips sphere (0.3*shW); the
+  // 2D torso box is wider and stays the rect fallback for the sides. The
+  // neck endpoint keeps a torso capsule on rigs that export no chest at
+  // all (VRM 0.x / sparse PMX conversions): endpoint = the neck bone's
+  // world position, i.e. the neck base.
   {
-    const a = nb('spine') || nb('hips');
-    const b = nb('chest') || nb('upperChest');
+    const aName = nb('spine') ? 'spine' : 'hips';
+    const bName = nb('chest') ? 'chest'
+      : nb('upperChest') ? 'upperChest' : 'neck';
+    const a = nb(aName), b = nb(bName);
     if (a && b && a !== b) {
-      push({ part: 'torso', boneName: a === nb('spine') ? 'spine' : 'hips',
-             bone: a, boneB: b,
-             boneBName: b === nb('chest') ? 'chest' : 'upperChest',
+      push({ part: 'torso', boneName: aName, bone: a, boneB: b,
+             boneBName: bName,
              a: new THREE.Vector3(), b: new THREE.Vector3(),
              r: 0.3 * shW });
     }
