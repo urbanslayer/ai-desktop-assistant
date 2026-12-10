@@ -86,6 +86,12 @@ keys) are updated.
   instead, and the default thresholds stay as they are.
 - Streamed tool-call argument text counts toward `max_reply_chars`. The loop detector does not
   run on it, because JSON arguments are legitimately repetitive.
+- The zlib ratio alone false-trips on structured replies. Over a 4000-char window, a 7-day hourly
+  forecast list scores 9.5 and a 400-row price table 6.1, while real loops score 23-28. The loop
+  test is therefore tail RECURRENCE: the last 100 chars occur `loop_repeats` times in an 8000-char
+  window. Real text scores 1-3 on it and loops 10-46. The back-to-back tail repeat stays, the ratio
+  is only a backstop with the default `loop_ratio` raised to 16, and the loop checks run at most
+  once per 200 new chars.
 - `docs/CONFIG.md` lists no llm keys, so `docs/API.md` carries the settings documentation.
 
 ## Tests (hub side)
