@@ -607,8 +607,14 @@ export function hangPin(h, T, vrm) {
   }
   // translate so the measured raw hand lands exactly on P (exact each
   // frame: handW + (P - handW) = P; the delta re-measures, never accumulates)
-  scene.position.add(P.sub(handW));
+  const delta = P.sub(handW);
+  scene.position.add(delta);
   scene.updateMatrixWorld(true);
+  // fix2 D3: return the pin delta — the grab target for next frame was
+  // expressed with the PRE-pin scene matrix, but next frame's solve measures
+  // the shoulder with the POST-pin one; the caller feeds delta back into the
+  // target so shoulder->target stays exact across the pin translation.
+  return delta;
 }
 
 /**

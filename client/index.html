@@ -1155,13 +1155,14 @@ import { solveHopLegs } from './js/legs.js';
         // the grab's upper-arm limit (137.5 deg) stops the arm short of
         // overhead — widen it for the held arm only while hanging
         const g = pose.grabs.get(grabId);
-        if (g) g.limitsUpper = 3.0;
+        if (g) { g.limitsUpper = 3.0; g.hangHold = true; }
         // fix2 D2: LAST write to the held arm before vrm.update copies
         // normalized -> raw, so the CCD pole fold never reaches the render
         hangStraightenElbow(hangState, THREE, vrm);
       } else if (grabId) {
         const g = pose.grabs.get(grabId);
         if (g && g.limitsUpper !== undefined) delete g.limitsUpper;
+        if (g) g.hangHold = false;
       }
       // landing blend: keep the held elbow under the 90 deg out-cap
       if (hangState.phase === 'out') hangStraightenElbow(hangState, THREE, vrm);
@@ -1170,7 +1171,22 @@ import { solveHopLegs } from './js/legs.js';
     // fix2: AFTER vrm.update — translate the scene so the RAW held hand
     // lands on the pivot (the elbow straightening now runs pre-vrm.update)
     function hangPinFrame() {
-      hangPin(hangState, THREE, vrm);
+      const d = hangPin(hangState, THREE, vrm);
+      // fix2 D3: feed the pin delta back into the held grab's target. The
+      // target hangFrame set this frame used the PRE-pin scene matrix; next
+      // frame's solve measures the shoulder with the POST-pin one, so without
+      // this the shoulder->target vector drifts by the pin translation every
+      // frame — the seed rotates, the elbow folds, the pin lifts the body:
+      // the jahoda hang limit cycle.
+      if (d && grabId) {
+        const g = pose.grabs.get(grabId);
+        if (g) {
+          for (let i = 0; i < 3; i++) {
+            g.raw[i] += d.getComponent(i);
+            g.cur[i] += d.getComponent(i);
+          }
+        }
+      }
     }
     // samples are stamped with the PAGE clock (the desktop's now_ms epoch
     // differs) so hangStale's 1.5 s deadline is consistent; hangMove takes ms

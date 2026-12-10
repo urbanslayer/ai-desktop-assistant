@@ -1306,6 +1306,11 @@ export class PoseLayer {
       shoulderJoint: shN ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
       armLen,
       seed,
+      // fix2 D3: while hanging the target sits at ~full arm extension, where
+      // the CCD elbow fold ratchets past the straighten cap and the pin lifts
+      // the body — a limit cycle on fold-prone rigs (jahoda). The analytic
+      // seed alone is branch-free and stateless: hold it exactly, no refine.
+      seedOnly: !!g.hangHold,
     });
     if (!res) return false;
     g.solved = res.handWorld;

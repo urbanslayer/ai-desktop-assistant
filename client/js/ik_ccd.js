@@ -187,7 +187,8 @@ export class CcdArmRig {
     const T = this.T;
     const cfg = this.cfg;
     const { chain, parentWorld, targetWorld, effWhich, effLocal, fwd, up, right,
-            baseQuats, restQuats, limits, ew, shoulderJoint, armLen, seed } = opts;
+            baseQuats, restQuats, limits, ew, shoulderJoint, armLen, seed,
+            seedOnly } = opts;
     if (!chain || !chain.upper || !chain.lower) return null;
     this.copyIn(parentWorld, chain);
     this.setEffector(effWhich, effLocal);
@@ -203,7 +204,10 @@ export class CcdArmRig {
       Math.hypot(targetWorld[0] - shoulderJoint[0], targetWorld[1] - shoulderJoint[1],
                  targetWorld[2] - shoulderJoint[2]) > cfg.shoulderEngage * armLen);
     let iters = 0;
-    if (err > cfg.seedSkipM || shoulderOn) {
+    // seedOnly (fix2 D3): the hang holds the analytic seed exactly — no CCD
+    // refine, so the elbow-fold ratchet that fights hangStraightenElbow never
+    // starts. The seed write above + constrain + copyOut still run.
+    if ((err > cfg.seedSkipM || shoulderOn) && !seedOnly) {
       const hingeW = this._hingeWorld(opts, seed);
       const lowerIdx = this.bones.indexOf(this.lower);
       const limLink = this._ik.links.find((l) => l.index === lowerIdx) || this._ik.links[0];
