@@ -485,8 +485,14 @@ def evaluate_hang_gates(outdir):
             # after release: rest pose — facing unchanged, and once the drop
             # has essentially finished the feet are back on the floor line
             bad(fd is None or fd <= 0.95, f"post-release facing changed ({fd})")
-            if w < 0.2 and feet and floor:
-                bad(feet[1] < floor[1] - 30, "post-release feet not landed")
+            if w < 0.05 and feet and floor:
+                # w < 0.05: the out-phase pin residual is (1-e)*lift with
+                # e = k^2, k = 1-w; at w 0.15 that is still ~66 px of lift,
+                # so the feet have not landed yet there. 45 px, not 30: the
+                # foot BONE origin (ankle) sits ~0.09 m (~30 px) above the
+                # ground line at rest; at w < 0.05 the residual is <= 12 px,
+                # and a dangling hang feet are 200+ px up.
+                bad(feet[1] < floor[1] - 45, "post-release feet not landed")
     if hangs == 0:
         print("[hang-gate] FAIL: no frame caught the hang phase")
         fails += 1
