@@ -428,6 +428,38 @@ export class CcdArmRig {
       const e0 = errOf();
       const sat = state.metrics && state.metrics.iterations >= (cfg.maxIterations || 40);
       if (e0 > 5e-2 && sat) {
+        // Unwind the upper-arm twist back to the seed branch first: the solve
+        // drifts the twist to its cap and the cap then holds it there, which
+        // rotates the whole forearm plane off the analytic one (the dominant
+        // wrist error on riko.vrm).
+        {
+          const parentW = this.upper.parent
+            ? this.upper.parent.getWorldQuaternion(new T.Quaternion())
+            : new T.Quaternion().setFromRotationMatrix(parentWorld);
+          const baseUW = parentW.clone().multiply(opts.baseQuats.upper);
+          const uU0 = this.upper.getWorldQuaternion(new T.Quaternion());
+          const rel = baseUW.clone().invert().multiply(uU0);
+          const { angle, axis } = axisAngleOf(T, rel);
+          const u = new T.Vector3(0, -1, 0).applyQuaternion(uU0);
+          let twist = angle * axis.dot(u);
+          let twistRef = 0;
+          if (opts.seed && opts.seed.upper) {
+            const relS = baseUW.clone().invert().multiply(opts.seed.upper);
+            const dS = axisAngleOf(T, relS);
+            twistRef = dS.angle * dS.axis.dot(u);
+            if (Math.abs(twist - twistRef) > Math.PI) twist += twist < twistRef ? 2 * Math.PI : -2 * Math.PI;
+          }
+          if (Math.abs(twist - twistRef) > 0.5) {
+            const relC = new T.Quaternion().setFromAxisAngle(u, twistRef)
+              .multiply(new T.Quaternion().setFromAxisAngle(u, twist).invert().multiply(rel));
+            this.upper.quaternion.copy(parentW.clone().invert().multiply(baseUW.clone().multiply(relC)));
+            this.upper.updateMatrixWorld(true);
+            this.mesh.updateMatrixWorld(true);
+            // re-converge flex/roll at the unwound twist before sweeping
+            for (let k = 0; k < 10; k++) this.solver.update(1.0);
+            this.mesh.updateMatrixWorld(true);
+          }
+        }
         const base = this.lower.getWorldQuaternion(new T.Quaternion());
         const uU = this.upper.getWorldQuaternion(new T.Quaternion());
         const uL0 = this.lower.getWorldQuaternion(new T.Quaternion());
