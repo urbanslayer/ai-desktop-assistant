@@ -1,6 +1,6 @@
 # Runaway reply guard (round RG1)
 
-Status: RG1 contract written, dispatched.
+Status: RG1 implemented on branch rg1-runaway; reviewer fix round running (see Review decisions).
 
 ## Why
 
@@ -78,6 +78,21 @@ max_attempt_seconds}` with the defaults above. Settings save validates them (bou
 floats). They appear on the hub web page's LLM settings card as an "advanced" group: blank means
 default, and only changed fields are sent. `docs/API.md` and `docs/CONFIG.md` (if it lists llm
 keys) are updated.
+
+## Review decisions (reviewer)
+- No sentence-repetition exemption. A first pass exempted a tail of N identical complete sentences
+  so that a synthetic test fixture (one sentence repeated 72 times) would pass. N identical
+  sentences is the loop shape itself, so it must trip. The fixture is changed to varied filler
+  instead, and the default thresholds stay as they are.
+- Streamed tool-call argument text counts toward `max_reply_chars`. The loop detector does not
+  run on it, because JSON arguments are legitimately repetitive.
+- The zlib ratio alone false-trips on structured replies. Over a 4000-char window, a 7-day hourly
+  forecast list scores 9.5 and a 400-row price table 6.1, while real loops score 23-28. The loop
+  test is therefore tail RECURRENCE: the last 100 chars occur `loop_repeats` times in an 8000-char
+  window. Real text scores 1-3 on it and loops 10-46. The back-to-back tail repeat stays, the ratio
+  is only a backstop with the default `loop_ratio` raised to 16, and the loop checks run at most
+  once per 200 new chars.
+- `docs/CONFIG.md` lists no llm keys, so `docs/API.md` carries the settings documentation.
 
 ## Tests (hub side)
 - Pure module: loop text trips by ratio and by tail repeat; real long replies, a markdown list,
