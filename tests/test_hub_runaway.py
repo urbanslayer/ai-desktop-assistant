@@ -1,11 +1,14 @@
 """RG1 pure detectors (docs/RUNAWAY_GUARD.md R1): hub/runaway.py.
 
-Loop text trips by compression ratio AND by tail repeat; realistic long
-replies (markdown lists, tables, fenced code with repeated lines, a
-Sources: list) do not; the ceilings and the wall time trip with the
-right reason on a fake clock.
+Loop text trips by tail recurrence, by back-to-back tail repeat and (as a
+backstop) by compression ratio; realistic long replies (markdown lists,
+tables, fenced code with repeated lines, a Sources: list, 400-row price
+tables, hourly forecast lists, repo files) do not; the ceilings and the
+wall time trip with the right reason on a fake clock.
 """
+import random
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -343,6 +346,150 @@ def test_sentence_repeats_trip_without_exemption():
             break
     assert trips_at2 is not None, "no-separator sentence copies never tripped"
     assert g2.tripped == RG.REASON_LOOP
+
+
+# ── reviewer fix round: structured replies vs tail recurrence ──────────────
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def _gibberish_cycle(n: int, seed: int) -> str:
+    """A pseudo-random cycle of n chars (period n; no 8..200-char
+    substring repeats back to back inside it)."""
+    alphabet = ("abcdefghijklmnopqrstuvwxyz"
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,;:!?-()'")
+    r = random.Random(seed)
+    return "".join(r.choice(alphabet) for _ in range(n))
+
+
+BIG_TABLE = ("| item | price | qty |\n|---|---|---|\n"
+             + "".join(f"| widget {i} | £{i*3}.99 | {i%5+1} |\n"
+                       for i in range(400)))[:23000]
+
+FC7 = "\n".join(
+    f"- {d} {h:02d}:00  {10+h%7}°C, wind {5+h%4} mph, rain 0 mm"
+    for d in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    for h in range(24))
+
+WX_TABLE = ("| Hour | Temp | Feels | Wind | Rain | Cloud |\n"
+            "|---|---|---|---|---|---|\n"
+            + "".join(f"| {h:02d}:00 | {10+h%7}°C | {8+h%5}°C "
+                      f"| {3+h%4} mph | {h%3*0.1:.1f} mm | {h*4%100}% |\n"
+                      for h in range(24)))
+
+
+def _stream(g, text, delta=12):
+    """Feed text in delta-char deltas; return the trip char count, or
+    None when the text never trips."""
+    for i in range(0, len(text), delta):
+        if g.feed(text[i:i + delta]):
+            return g.chars
+    return None
+
+
+def _max_recurrence(text, delta=12):
+    """Max overlapping count of the window's last LOOP_PROBE_CHARS chars
+    while streaming text through a fresh window."""
+    w = ""
+    best = 1
+    for i in range(0, len(text), delta):
+        w = (w + text[i:i + delta])[-RG.LOOP_WINDOW_CHARS:]
+        if len(w) < RG.LOOP_PROBE_CHARS:
+            continue
+        probe = w[-RG.LOOP_PROBE_CHARS:]
+        cnt = 0
+        start = 0
+        while True:
+            j = w.find(probe, start)
+            if j < 0:
+                break
+            cnt += 1
+            start = j + 1
+        best = max(best, cnt)
+    return best
+
+
+def test_structured_replies_do_not_trip():
+    # reviewer probe: price tables, hourly forecast lists and repo files
+    # must never trip the loop detector (DEFAULTS, 12-char deltas)
+    api = (REPO / "docs" / "API.md").read_text()[:23000]
+    brain = (REPO / "hub" / "brain.py").read_text()[:23000]
+    for name, text in (("400-row price table", BIG_TABLE),
+                       ("7-day hourly forecast", FC7),
+                       ("24-row weather table", WX_TABLE),
+                       ("docs/API.md", api), ("hub/brain.py", brain)):
+        g = RG.RunawayGuard()
+        assert _stream(g, text) is None, name
+        assert g.tripped is None, name
+        assert g.chars >= RG.LOOP_MIN_WINDOW, name
+
+
+def test_tail_recurrence_trips_long_period_cycle():
+    # a ~300-char pseudo-random cycle repeated 6x: period > 200, so the
+    # back-to-back tail repeat cannot catch it and the ratio stays under
+    # the 16 backstop — only the tail-recurrence test can
+    cycle = _gibberish_cycle(300, 7)
+    text = cycle * 6
+    assert _ratio(text[-RG.RATIO_WINDOW_CHARS:]) \
+        < RG.GUARD_DEFAULTS["loop_ratio"]
+    g = RG.RunawayGuard()
+    trips_at = _stream(g, text)
+    assert trips_at is not None, "long-period cycle never tripped"
+    assert g.tripped == RG.REASON_LOOP
+    assert trips_at < 6 * 300 + 100
+
+
+def test_tail_recurrence_trips_900_char_cycle():
+    # a ~900-char cycle repeated 7x: only the recurrence test catches it
+    cycle = _gibberish_cycle(900, 11)
+    text = cycle * 7
+    assert _ratio(text[-RG.RATIO_WINDOW_CHARS:]) \
+        < RG.GUARD_DEFAULTS["loop_ratio"]
+    g = RG.RunawayGuard()
+    assert _stream(g, text) is not None
+    assert g.tripped == RG.REASON_LOOP
+
+
+def test_identical_sentence_eight_copies_trips():
+    # "I'm doing great this morning, thanks for asking! " x8 is 392 chars
+    # — under the 600-char judge gate — so the test streams two passes (a
+    # model saying it forever); it must trip with reason 'loop'
+    unit = "I'm doing great this morning, thanks for asking! "
+    text = unit * 8
+    g = RG.RunawayGuard()
+    assert _stream(g, text) is None        # first pass: under the gate
+    trips_at = _stream(g, text)
+    assert trips_at is not None, "identical sentences never tripped"
+    assert g.tripped == RG.REASON_LOOP
+    assert trips_at < 2 * len(text) + 100
+
+
+def test_asd_qwe_loop_trips():
+    g = RG.RunawayGuard()
+    assert _stream(g, "asd qwe zxc tyu ghj bnm " * 50) is not None
+    assert g.tripped == RG.REASON_LOOP
+
+
+def test_loop_scans_are_throttled():
+    # the recurrence/ratio scans run at most once per 200 newly fed
+    # content chars: 24000 chars in 4-char deltas -> at most ~130 scans
+    api = (REPO / "docs" / "API.md").read_text()[:24000]
+    g = RG.RunawayGuard()
+    assert _stream(g, api, delta=4) is None
+    assert g.loop_scan_runs <= 130, g.loop_scan_runs
+
+
+def test_recurrence_and_ratio_separate_structured_from_loops():
+    # pin the measured separation: structured replies score <= 3 on tail
+    # recurrence and under the 16 ratio backstop; loops score >= 6
+    for text in (BIG_TABLE, FC7, WX_TABLE, MARKDOWN_LIST, TABLE,
+                 CODE_BLOCK, SOURCES_LIST, PROSE):
+        assert _max_recurrence(text) <= 3, text[:40]
+        assert _ratio(text[-RG.RATIO_WINDOW_CHARS:]) \
+            < RG.GUARD_DEFAULTS["loop_ratio"], text[:40]
+    for text in (_gibberish_cycle(300, 7) * 6, _gibberish_cycle(900, 11) * 7,
+                 "asd qwe zxc tyu ghj bnm " * 50, "OK. " * 200):
+        assert _max_recurrence(text) >= RG.GUARD_DEFAULTS["loop_repeats"]
 
 
 # ── brain._attempt / _run hook (contract R2 + Tests) ───────────────────────
