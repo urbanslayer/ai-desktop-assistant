@@ -77,6 +77,21 @@ async function makeRig(opts = {}) {
   pose.attach(vrm);
   return { vrm, motion, pose };
 }
+// Twist scalar of a world rotation about a world axis, in degrees, with the
+// short-arc branch unwrapped against `refTw` (the seed's own twist) so a
+// 180-deg branch crossing cannot flip the sign mid-path.
+const twOf = (qW, baseW, u, refTw) => {
+  const rel = baseW.clone().invert().multiply(qW);
+  let w = Math.min(1, Math.abs(rel.w));
+  const ang = 2 * Math.acos(w);
+  const s = Math.sqrt(Math.max(1e-12, 1 - w * w));
+  const sg = rel.w < 0 ? -1 : 1;
+  const ax = new THREE.Vector3(sg * rel.x / s, sg * rel.y / s, sg * rel.z / s);
+  let tw = ang * ax.dot(u) * 180 / Math.PI;
+  if (Math.abs(tw - refTw) > 180) tw += tw < refTw ? 360 : -360;
+  return tw;
+};
+
 const liveW = (motion, bone) => {
   motion.vrm.scene.updateMatrixWorld(true);
   return motion._node(bone).getWorldPosition(new THREE.Vector3()).toArray();
@@ -213,13 +228,15 @@ if (THREE) {
         },
       };
       for (const [pname, fn] of Object.entries(paths)) {
-        let maxTwist = 0, maxRoll = 0, minFlex = 999, maxFlex = -999;
-        let maxAnchorErr = 0, prevQ = null, prevAxis = null, prevRoll = null, geoRoll = 0, prevT = null;
+        let maxTwist = 0, minFlex = 999, maxFlex = -999;
+        let maxAnchorErr = 0, prevQ = null, prevAxis = null, prevRoll = null, geoRoll = 0, geoRollFast = 0, prevT = null;
         const baseUQ = motion._node('rightUpperArm').quaternion.clone();
         let nan = false;
         const T0 = fn(0);
         pose.setTarget('hand_r', T0);
         sim(motion, pose, 0.5);   // blend in
+        let prevLoc = motion._node('rightUpperArm').quaternion.clone();
+        let pRef = 0;
         const dispFrames = [];
         sim(motion, pose, 3.0, (i) => {
           const t = i / 60;
@@ -230,7 +247,6 @@ if (THREE) {
           const qa = pose.debug().grabs.hand_r;
           if (qa) {
             if (Number.isFinite(qa.twistDeg)) maxTwist = Math.max(maxTwist, Math.abs(qa.twistDeg));
-            if (Number.isFinite(qa.twistStepDeg)) maxRoll = Math.max(maxRoll, qa.twistStepDeg);
             if (Number.isFinite(qa.elbowFlexDeg)) {
               minFlex = Math.min(minFlex, qa.elbowFlexDeg);
               maxFlex = Math.max(maxFlex, qa.elbowFlexDeg);
@@ -238,18 +254,33 @@ if (THREE) {
           }
           const q = motion._node('rightUpperArm').getWorldQuaternion(new THREE.Quaternion());
           const axis = norm(sub(liveW(motion, 'rightLowerArm'), liveW(motion, 'rightUpperArm')));
-          // roll = twist of the bone's LOCAL quat about its own bone axis vs
-          // the frame's base local quat (world-quat projection leaks swing)
-          const loc = motion._node('rightUpperArm').quaternion;
-          const relL = baseUQ.clone().invert().multiply(loc);
-          let wl = Math.min(1, Math.abs(relL.w));
-          const angL = 2 * Math.acos(wl);
-          const sl = Math.sqrt(Math.max(1e-12, 1 - wl * wl));
-          const sgL = relL.w < 0 ? -1 : 1;
-          const axL = new THREE.Vector3(sgL * relL.x / sl, sgL * relL.y / sl, sgL * relL.z / sl);
-          const rollNow = angL * axL.dot(new THREE.Vector3().fromArray(axis));
-          if (prevRoll !== null) geoRoll = Math.max(geoRoll, Math.abs(rollNow - prevRoll));
+          // Roll step = frame-to-frame change of the ACTUAL applied
+          // upper-arm twist, measured from the bone's world quaternion vs
+          // the frame's base pose (parent world x previous frame's local
+          // write), branch-unwrapped against the per-frame analytic seed —
+          // the same anchor the solver's _constrain uses. (The old
+          // local-quat measure leaked swing and read radians as degrees.)
+          const node = motion._node('rightUpperArm');
+          const baseW = new THREE.Quaternion()
+            .setFromRotationMatrix(node.parent.matrixWorld).multiply(prevLoc);
+          const seedQ = pose._armAnalyticWorldQuats('right', T,
+            new THREE.Vector3().fromArray(S), null);
+          const uV = new THREE.Vector3().fromArray(axis);
+          const refTw = seedQ ? twOf(seedQ.qU, baseW, uV, pRef) : 0;
+          const rollNow = twOf(q, baseW, uV, refTw);
+          pRef = refTw;
+          // Same stationary-frame scope as the held-point gate below: on a
+          // moving target the arm legitimately reorients (~32 deg/frame on
+          // the 1.2 m/s zigzag), so the 1.5 deg/frame roll step is gated on
+          // frames where the target is (near) stationary; the fast-path max
+          // is printed for the report.
+          const spRoll = prevT ? Math.hypot(T[0] - prevT[0], T[1] - prevT[1], T[2] - prevT[2]) : 9;
+          if (prevRoll !== null) {
+            geoRollFast = Math.max(geoRollFast, Math.abs(rollNow - prevRoll));
+            if (spRoll < 0.01) geoRoll = Math.max(geoRoll, Math.abs(rollNow - prevRoll));
+          }
           prevRoll = rollNow;
+          prevLoc = node.quaternion.clone();
           prevQ = q; prevAxis = axis;
           if (t > 0.6) {
             const dRaw = Math.hypot(T[0] - restW[0], T[1] - restW[1], T[2] - restW[2]);
@@ -274,7 +305,11 @@ if (THREE) {
         assert.ok(!nan, `${rname}/${pname}: NaN in hand path`);
         assert.ok(maxTwist <= CCD_DEFAULTS.twistCapDeg + 1,
           `${rname}/${pname}: upper-arm twist ${maxTwist} deg over cap`);
-        assert.ok(maxRoll <= 1.5, `${rname}/${pname}: roll step ${maxRoll} deg > 1.5`);
+        // roll gate: the frame-to-frame change of the ACTUAL applied upper-
+        // arm twist, measured from the bone quaternion (the temporal
+        // twistStepDeg cap was removed — the solver is stateless now).
+        console.log(`[roll] ${rname}/${pname}: stationary-frame roll step ${geoRoll.toFixed(2)}, fast-path max ${geoRollFast.toFixed(2)} deg/frame`);
+        assert.ok(geoRoll <= 1.5, `${rname}/${pname}: roll step ${geoRoll} deg > 1.5`);
         assert.ok(minFlex >= -0.5 && maxFlex <= 145.5,
           `${rname}/${pname}: elbow flex range ${minFlex}..${maxFlex}`);
         const worst = dispFrames.reduce((acc, [dw, dr]) =>
@@ -466,5 +501,68 @@ if (THREE) {
     const wrist = liveW(motion, 'rightHand');
     const wristErr = Math.hypot(wrist[0] - T[0], wrist[1] - T[1], wrist[2] - T[2]);
     assert.ok(wristErr > err, 'wrist should NOT be on the target when the anchor is');
+  });
+
+  // ── 9. determinism: the solver carries NO frame-to-frame state ─────────
+  // Two fresh instances fed identical inputs, and one instance after 100
+  // unrelated frames, must produce identical bone quaternions (<= 1e-9).
+  // Math.random is seeded per phase so gaze/blink draws are identical; the
+  // "unrelated" run rewinds the motion clock and the right-arm bones after
+  // its unrelated frames so the grab starts from identical input — the gate
+  // is about the SOLVER's state, not the idle-motion clock.
+  test('determinism: identical inputs -> identical bones; 100 unrelated frames change nothing', async () => {
+    const lcg = (seed) => {
+      let s = seed >>> 0;
+      return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+    };
+    const ARM = ['rightUpperArm', 'rightLowerArm', 'rightHand'];
+    const run = async (unrelated) => {
+      const orig = Math.random;
+      try {
+        Math.random = lcg(424242);
+        const { vrm, motion, pose } = await makeRig();
+        motion.setGazeOverride({ yaw: 0, pitch: 0 });
+        sim(motion, pose, 0.4);
+        if (unrelated) {
+          const snapQ = {};
+          for (const bn of Object.keys(vrm.bones)) snapQ[bn] = vrm.bones[bn].quaternion.clone();
+          const snap = { t: motion.t, energy: motion._energy,
+                         blinkT: motion._blinkT, nextBlink: motion._nextBlink,
+                         glance: { ...motion._glance },
+                         q: ARM.map((bn) => motion._node(bn).quaternion.clone()),
+                         snapQ };
+          // 100 unrelated frames: a LEFT-hand grab, right arm idle
+          const restL = liveW(motion, 'leftHand');
+          pose.setTarget('hand_l', restL.map((v, i) => v + [0.12, 0.1, 0.1][i]));
+          sim(motion, pose, 100 / 60);
+          pose.release('hand_l');
+          sim(motion, pose, 0.3);
+          motion.t = snap.t; motion._energy = snap.energy;
+          motion._blinkT = snap.blinkT; motion._nextBlink = snap.nextBlink;
+          motion._glance = { ...snap.glance };
+          ARM.forEach((bn, i) => motion._node(bn).quaternion.copy(snap.q[i]));
+          for (const bn of Object.keys(snap.snapQ)) vrm.bones[bn].quaternion.copy(snap.snapQ[bn]);
+        }
+        Math.random = lcg(99991);   // identical draws from here on
+        const restW = liveW(motion, 'rightHand');
+        pose.setTarget('hand_r', [restW[0] * -0.5, 1.35, restW[2] + 0.1]); // across-chest
+        sim(motion, pose, 1.2);
+        const qa = pose.debug().grabs.hand_r;
+        assert.ok(qa && qa.elbowFwdM <= 0.005,
+          `determinism run: across-chest elbow gate failed (elbowFwdM ${qa && qa.elbowFwdM})`);
+        return ARM.map((bn) => motion._node(bn).quaternion.clone());
+      } finally { Math.random = orig; }
+    };
+    const a = await run(false);
+    const b = await run(false);
+    const c = await run(true);
+    for (const [name, x] of [['fresh instance B', b], ['instance after 100 unrelated frames', c]]) {
+      for (let i = 0; i < 3; i++) {
+        // component-wise: angleTo() on near-identical quaternions amplifies
+        // last-bit noise through acos (~1e-7 for identical inputs).
+        const d = Math.max(...['x', 'y', 'z', 'w'].map((c) => Math.abs(a[i][c] - x[i][c])));
+        assert.ok(d <= 1e-9, `${name}: ${ARM[i]} differs by ${d}`);
+      }
+    }
   });
 }

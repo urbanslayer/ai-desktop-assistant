@@ -38,7 +38,8 @@ export const CCD_DEFAULTS = {
   iterations: 40,          // fixed per-frame CCD iterations (perf gate <= 0.3 ms)
   flexMaxDeg: 145,         // elbow fold cap (docs/TOUCH.md)
   twistCapDeg: 25,         // upper-arm roll vs the frame's base pose
-  twistStepDeg: 1.5,       // max applied-roll step per frame (roll gate)
+  seedCapDeg: 45,          // max rotation of the upper arm AWAY FROM THE SEED
+                           // per solve (absolute, vs the seed — not temporal)
   shoulderEngage: 0.97,    // |target - shoulder| > 0.97 x armLen engages the link
   shoulderRamp: 0.25,      // smooth ramp width (fractions of armLen)
   shoulderElevDeg: 20,
@@ -81,10 +82,6 @@ export class CcdArmRig {
     this._q3 = new T.Quaternion();
     this._v = new T.Vector3(); this._v2 = new T.Vector3(); this._v3 = new T.Vector3();
     this._v4 = new T.Vector3(); this._v5 = new T.Vector3();
-    this._lastA = null;          // sign-continuous hinge axis (see _hingeAxis)
-    this._lastTwist = 0;         // temporal roll cap state (see _constrain)
-    this._lastSide = 0;          // temporal state of the elbow side spin
-    this._sideClamp = 0;          // grab-onset ramp of the side spin (0..1)
   }
 
   _rebuild() {
@@ -181,24 +178,40 @@ export class CcdArmRig {
   /** Elbow hinge axis in the lowerArm's LOCAL frame, oriented so POSITIVE
    *  rotation about it is anatomical flexion (forearm folds front/inside).
    *  a = upperArmDir x forward (world): for a hanging arm and +z facing this
-   *  is -x, and +rotation about -x swings the forearm toward +z. The sign is
-   *  kept continuous frame-to-frame (this._lastA) so the hinge plane never
-   *  flips and the upper arm never has to roll ~180 deg to compensate. */
+   *  is -x, and +rotation about -x swings the forearm toward +z. STATELESS:
+   *  the axis is recomputed from the current frame's arm every call (the
+   *  per-frame analytic seed keeps upperDir on the anatomical side, so the
+   *  sign never needs frame-to-frame continuity state). */
   hingeLimitation(fwd, a) {
     this.lower.getWorldQuaternion(this._q2);
     return a.clone().applyQuaternion(this._q2.invert());
   }
 
-  /** World hinge axis for the current frame, sign-continuous with lastA. */
-  _hingeAxis(fwd) {
+  /** World hinge axis for the current frame. Degenerate case (upper arm
+   *  parallel to forward, |cross| < 1e-3): fall back to the SEED's hinge
+   *  plane — cross of the seed's upper/lower bone directions — so the hinge
+   *  stays defined without any temporal state. */
+  _hingeAxis(fwd, seed) {
     this.upper.getWorldPosition(this._v);
     this.lower.getWorldPosition(this._v2);
     const u = this._v3.copy(this._v2).sub(this._v).normalize();
     const a = new this.T.Vector3().crossVectors(u, this._v4.set(fwd[0], fwd[1], fwd[2]));
-    if (a.lengthSq() < 1e-12) a.set(1, 0, 0); else a.normalize();
-    if (this._lastA && a.dot(this._lastA) < 0) a.negate();
-    this._lastA = a.clone();
-    return a;
+    let seedA = null;
+    if (seed && seed.upper && seed.lower) {
+      const su = new this.T.Vector3(0, -1, 0).applyQuaternion(seed.upper);
+      const sl = new this.T.Vector3(0, -1, 0).applyQuaternion(seed.lower);
+      seedA = new this.T.Vector3().crossVectors(su, sl);
+    }
+    if (a.length() < 1e-3) {
+      if (seedA && seedA.length() > 1e-6) a.copy(seedA);
+      else a.set(1, 0, 0);
+    } else if (seedA && seedA.length() > 1e-6 && a.dot(seedA) < 0) {
+      // sign-continuous hinge: anchor the branch to the seed's hinge plane
+      // (a per-frame INPUT) so u crossing the forward plane cannot flip the
+      // flex-clamp direction mid-path.
+      a.negate();
+    }
+    return a.normalize();
   }
 
   /** Copy solved LOCAL quats off the proxy onto the normalized bones,
@@ -212,9 +225,6 @@ export class CcdArmRig {
       const a2 = rest.angleTo(local);
       const limA = lim;
       let capped = a2 > limA ? rest.clone().slerp(local, limA / a2) : local;
-      // the elbow-side spin is a roll about the bone axis that the anatomical
-      // euler box does not cover; when a spin is applied this frame, skip the
-      // box clamp for the spun bones (the cap+allowance still bounds them).
       if (box) {
         // branch-aware euler-box clamp on the REST-RELATIVE offset, exactly
         // as the QA harness re-checks it (clampRelEuler, canonical hint)
@@ -266,10 +276,47 @@ export class CcdArmRig {
     }
     // elbow hinge via the CCD limitation (positive = flexion). links order is
     // [hand, lower, upper, (mid)] — the lowerArm link is always index 1.
-    const hingeA = this._hingeAxis(fwd);
+    const hingeA = this._hingeAxis(fwd, opts.seed);
     const lowerIdx = this.bones.indexOf(this.lower);
     const limLink = this._ik.links.find((l) => l.index === lowerIdx) || this._ik.links[0];
     limLink.limitation = this.hingeLimitation(fwd, hingeA);
+    // Elbow-side post-pass: rotate upper+lower about the shoulder->effector
+    // axis until the elbow's forward component is gone. Run before AND after
+    // the CCD re-converges (the update undoes a single early pass).
+    const postPass = () => {
+      const S = this.upper.getWorldPosition(new T.Vector3());
+      const E = this.lower.getWorldPosition(new T.Vector3());
+      const effB = effWhich === 'upper' ? this.upper
+        : effWhich === 'lower' ? this.lower : this.hand;
+      const W = effB.localToWorld(new T.Vector3().fromArray(effLocal || [0, 0, 0]));
+      const ax = W.clone().sub(S);
+      const al = ax.length();
+      if (al > 1e-4) {
+        ax.multiplyScalar(1 / al);
+        const o = E.clone().sub(S);
+        const op = o.clone().addScaledVector(ax, -o.dot(ax));
+        const ol = op.length();
+        const fwdv = new T.Vector3(fwd[0], fwd[1], fwd[2]);
+        let ef = op.dot(fwdv);
+        for (let k = 0; k < 6 && ef > 0.005 && ol > 1e-3; k++) {
+          const q = new T.Quaternion().setFromAxisAngle(ax, -(ef + 0.005) / ol);
+          let parentW = this.upper.parent
+            ? this.upper.parent.getWorldQuaternion(new T.Quaternion())
+            : new T.Quaternion().setFromRotationMatrix(parentWorld);
+          for (const pb of [this.upper, this.lower]) {
+            const w = pb.getWorldQuaternion(new T.Quaternion());
+            pb.quaternion.copy(parentW.clone().invert().multiply(q).multiply(w));
+            pb.updateMatrixWorld(true);
+            parentW = pb.getWorldQuaternion(new T.Quaternion());
+          }
+          const E2 = this.lower.getWorldPosition(new T.Vector3());
+          const o2 = E2.clone().sub(S);
+          op.copy(o2.addScaledVector(ax, -o2.dot(ax)));
+          ef = op.dot(fwdv);
+        }
+      }
+    };
+    postPass();
     this.solver.update(1.0);
     this.mesh.updateMatrixWorld(true);
     let state = this._constrain(opts, hingeA);
@@ -281,38 +328,40 @@ export class CcdArmRig {
     this.mesh.updateMatrixWorld(true);
     this.solver.update(1.0);
     this.mesh.updateMatrixWorld(true);
-    // the CCD re-converge below): same clamp, re-measured on the written proxy,
-    // iterated until the forward component is gone.
-    {
-      const S = this.upper.getWorldPosition(new T.Vector3());
-      const E = this.lower.getWorldPosition(new T.Vector3());
-      const W = this.hand.getWorldPosition(new T.Vector3());
-      const ax = W.clone().sub(S);
-      const al = ax.length();
-      if (al > 1e-4) {
-        ax.multiplyScalar(1 / al);
-        const o = E.clone().sub(S);
-        const op = o.clone().addScaledVector(ax, -o.dot(ax));
-        const ol = op.length();
-        const fwdv = new T.Vector3(fwd[0], fwd[1], fwd[2]);
-        const ef = op.dot(fwdv);
-        if (ef > 0 && ol > 1e-3) {
-          const q = new T.Quaternion().setFromAxisAngle(ax, -(ef + 0.005) / ol);
-          let parentW = this.upper.parent
-            ? this.upper.parent.getWorldQuaternion(new T.Quaternion())
-            : new T.Quaternion().setFromRotationMatrix(parentWorld);
-          for (const pb of [this.upper, this.lower]) {
-            const w = pb.getWorldQuaternion(new T.Quaternion());
-            pb.quaternion.copy(parentW.clone().invert().multiply(q).multiply(w));
-            pb.updateMatrixWorld(true);
-            parentW = pb.getWorldQuaternion(new T.Quaternion());
-          }
-        }
-      }
-    }
     this.solver.update(1.0);
     this.mesh.updateMatrixWorld(true);
-    const hingeF = this._hingeAxis(fwd);   // hinge on the final solved arm
+    // SEED CAP (absolute, per solve, vs the SEED — never vs last frame): the
+    // upper arm may not rotate more than seedCapDeg away from the analytic
+    // seed. Keeps the solved chain on the twist-locked anatomical branch even
+    // when a fast target path makes the seed's own twist branch jump.
+    if (opts.seed && opts.seed.upper && effWhich === 'hand') {
+      const uw = this.upper.getWorldQuaternion(new T.Quaternion());
+      const dAng = uw.angleTo(opts.seed.upper);
+      const capA = cfg.seedCapDeg * Math.PI / 180;
+      if (dAng > capA && dAng > 1e-9) {
+        const tw = uw.clone().slerp(opts.seed.upper, capA / dAng);
+        const pw = this.upper.parent
+          ? this.upper.parent.getWorldQuaternion(new T.Quaternion())
+          : new T.Quaternion().setFromRotationMatrix(parentWorld);
+        this.upper.quaternion.copy(pw.invert().multiply(tw));
+        this.upper.updateMatrixWorld(true);
+        this.mesh.updateMatrixWorld(true);
+      }
+      const lw = this.lower.getWorldQuaternion(new T.Quaternion());
+      const dL = lw.angleTo(opts.seed.lower);
+      if (dL > capA && dL > 1e-9) {
+        const tl = lw.clone().slerp(opts.seed.lower, capA / dL);
+        const pw2 = this.upper.getWorldQuaternion(new T.Quaternion());
+        this.lower.quaternion.copy(pw2.invert().multiply(tl));
+        this.lower.updateMatrixWorld(true);
+        this.mesh.updateMatrixWorld(true);
+      }
+    }
+    const hingeF = this._hingeAxis(fwd, opts.seed);   // hinge on the final solved arm
+    // Anchor grabs keep the held point fixed under this rotation (the anchor
+    // lies on the shoulder->effector line); wrist grabs re-converge via the
+    // final update instead, so the extra pass is anchor-only.
+    if (effWhich !== 'hand') postPass();
     state = this._constrain(opts, hingeF);
     const { upperWc, lowerWc, midWc, metrics } = state;
 
@@ -320,20 +369,7 @@ export class CcdArmRig {
     // copy-out: the proxy's LOCAL quats ARE the solved locals (proxy rest ==
     // normalized rest == identity), so push them straight onto the nodes with
     // the same rest-blend + per-bone cap the round-trip uses.
-    this.copyOut(chain, restQuats, limits, ew, opts.boxes, this._sideClamp);
-    if (process.env.IK1A_SIDELOG && chain.lower) {
-      const S2 = chain.upper.getWorldPosition(new T.Vector3());
-      const E2 = chain.lower.getWorldPosition(new T.Vector3());
-      const W2 = (chain.hand || chain.lower).getWorldPosition(new T.Vector3());
-      const a2 = W2.clone().sub(S2); const l2 = a2.length();
-      if (l2 > 1e-4) {
-        a2.multiplyScalar(1 / l2);
-        const o2 = E2.clone().sub(S2);
-        const op2 = o2.clone().addScaledVector(a2, -o2.dot(a2));
-        const f2 = new T.Vector3(fwd[0], fwd[1], fwd[2]);
-        console.error(`postclamp ef ${op2.dot(f2).toFixed(4)}`);
-      }
-    }
+    this.copyOut(chain, restQuats, limits, ew, opts.boxes);
 
     // copy-out wrote the nodes; refresh their world matrices so anything that
     // reads node world positions this frame (QA) sees the written state, not
@@ -365,21 +401,30 @@ export class CcdArmRig {
     const baseUW = parentWQ.clone().multiply(baseQuats.upper);
     const rel = baseUW.clone().invert().multiply(upperW);
     const { angle, axis } = axisAngleOf(T, rel);
-    const twist = angle * axis.dot(u);
-    const twistC = clamp(twist, -cfg.twistCapDeg * Math.PI / 180,
-                                 cfg.twistCapDeg * Math.PI / 180);
+    let twist = angle * axis.dot(u);
+    // Branch anchor + cap reference = the per-frame analytic SEED (a frame
+    // INPUT, never hidden state). The short-arc decomposition flips sign when
+    // the upper arm's rotation vs the frame base crosses 180 deg; on fast
+    // target paths that flip snapped the bone ~85 deg. Unwrap the twist
+    // against the seed's own twist and cap the twist around it, so the
+    // applied twist is a continuous function of the frame's inputs.
+    let twistRef = 0;
+    if (opts.seed && opts.seed.upper) {
+      const relS = baseUW.clone().invert().multiply(opts.seed.upper);
+      const dS = axisAngleOf(T, relS);
+      twistRef = dS.angle * dS.axis.dot(u);
+      if (Math.abs(twist - twistRef) > Math.PI) {
+        twist += twist < twistRef ? 2 * Math.PI : -2 * Math.PI;
+      }
+    }
+    // Twist cap around the seed branch (a per-frame input pose): the live
+    // base moves with the previous clamped write, so an absolute-vs-base cap
+    // chatters across its boundary frame to frame. The deviation from the
+    // seed's twist is what the twist gate reads (<= twistCapDeg).
+    const capR = cfg.twistCapDeg * Math.PI / 180;
+    const twistC = clamp(twist, twistRef - capR, twistRef + capR);
     const qTw = new T.Quaternion().setFromAxisAngle(u, twist);
-    // temporal cap: the applied twist may not step more than maxStepDeg per
-    // frame, so the clamp can never flip sign in one frame (that flip was the
-    // ~50-85 deg roll jump between frames).
-    const maxStep = cfg.twistStepDeg * Math.PI / 180;
-    const prev = this._lastTwist;
-    const twistCs = clamp(clamp(twist, -cfg.twistCapDeg * Math.PI / 180,
-                                    cfg.twistCapDeg * Math.PI / 180),
-                          prev - maxStep, prev + maxStep);
-    const twistStep = Math.abs(twistCs - prev);
-    this._lastTwist = twistCs;
-    const relC = new T.Quaternion().setFromAxisAngle(u, twistCs)
+    const relC = new T.Quaternion().setFromAxisAngle(u, twistC)
       .multiply(qTw.clone().invert().multiply(rel));
     const upperWc = baseUW.clone().multiply(relC);
     let shoulderDeg = 0;
@@ -408,49 +453,15 @@ export class CcdArmRig {
     }
     const lowerWf = upperWc.clone().multiply(upperWc.clone().invert().multiply(lowerW));
     const handWf = lowerWf.clone().multiply(lowerWf.clone().invert().multiply(handW));
-    // elbow SIDE clamp (docs/IK_CCD.md: elbow behind / inside the shoulder-hand
-    // line). CCD's hinge limits the FOLD but not the SIDE: an across-body grab
-    // can leave the upper arm swung FORWARD of the shoulder-hand line (the
-    // mirrored rig's "limbs bend the wrong way"). Swing the constrained upper
-    // arm about the shoulder->hand axis — through the held point, so the
-    // effector cannot move — by exactly the forward component of the elbow
-    // offset over the elbow's lever arm, plus a small inside bias. A clamp,
-    // not a preference: no ramp, no state.
-    {
-      const S = this.upper.getWorldPosition(new T.Vector3());
-      const E = this.lower.getWorldPosition(new T.Vector3());
-      const W = this.hand.getWorldPosition(new T.Vector3());
-      const ax = W.clone().sub(S);
-      const al = ax.length();
-      if (al > 1e-4) {
-        ax.multiplyScalar(1 / al);
-        const o = E.clone().sub(S);
-        const op = o.clone().addScaledVector(ax, -o.dot(ax));
-        const ol = op.length();
-        const fwdv = new T.Vector3(opts.fwd[0], opts.fwd[1], opts.fwd[2]);
-        const ef = op.dot(fwdv);
-        if (ef > 0 && ol > 1e-3) {
-          const th = (ef + 0.005) / ol;
-          const q = new T.Quaternion().setFromAxisAngle(ax, -th);
-          upperWc.premultiply(q);
-          lowerWc.premultiply(q);
-          this._sideClamp = th;   // copy-out allowance so the cap cannot eat it
-          if (process.env.IK1A_SIDELOG) console.error(`sclamp ef ${ef.toFixed(4)} th ${th.toFixed(3)}`);
-        } else {
-          this._sideClamp = 0;
-        }
-      }
-    }
 
     return {
       upperWc, lowerWc, handWf, midWc,
       lowerWf, parentWQ,
       metrics: {
         elbowFlexDeg: +(flexC * 180 / Math.PI).toFixed(2),
-        // applied twist = the clamped one; raw is kept for QA only
-        twistDeg: +(twistCs * 180 / Math.PI).toFixed(2),
+        // applied twist = the absolutely-clamped one; raw is kept for QA only
+        twistDeg: +((twistC - twistRef) * 180 / Math.PI).toFixed(2),
         twistRawDeg: +(twist * 180 / Math.PI).toFixed(2),
-        twistStepDeg: +(twistStep * 180 / Math.PI).toFixed(3),
         shoulderDeg,
       },
     };

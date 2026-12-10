@@ -1161,8 +1161,33 @@ export class PoseLayer {
     // shoulder local would be applied twice.
     const firstN = shN || upN;
     const parentN = firstN.parent || m.vrm.scene;
-    const aw = this._armAnalyticWorldQuats(side, target,
-      upN.getWorldPosition(new T.Vector3()), null);
+    const S = upN.getWorldPosition(new T.Vector3());
+    // seed target: for a forearm/upper-arm anchor the effector is NOT the
+    // wrist, so seed from the virtual wrist position that puts the ANCHOR on
+    // the target (wrist = target + dir * (1 - f) * l2, f = anchor fraction).
+    let seedTarget = target;
+    if (g.anchor && effWhich !== 'hand') {
+      const f = Math.min(0.95, len(g.anchor.local) / arm.l2);
+      const d0 = sub(target, S.toArray());
+      const dl0 = len(d0);
+      if (dl0 > 1e-9) {
+        seedTarget = target.map((v, i) => v + (d0[i] / dl0) * (1 - f) * arm.l2);
+      }
+    }
+    let aw = this._armAnalyticWorldQuats(side, seedTarget, S, null);
+    if (!aw) {
+      // out of reach: seed from the analytic solution for the reach-clamped
+      // point (0.999 x arm length along the same direction) so CCD ALWAYS
+      // starts on the anatomical elbow side — the seed is the frame's
+      // history-independent anchor.
+      const d = sub(seedTarget, S.toArray());
+      const dl = len(d);
+      if (dl > 1e-9) {
+        const reach = 0.999 * (arm.l1 + arm.l2);
+        const ct = S.toArray().map((v, i) => v + (d[i] / dl) * reach);
+        aw = this._armAnalyticWorldQuats(side, ct, S, null);
+      }
+    }
     const res = rig.solve({
       chain: { mid: shN || undefined, upper: upN, lower: loN, hand: handN || undefined },
       parentWorld: parentN.matrixWorld,
@@ -1186,12 +1211,16 @@ export class PoseLayer {
       ew,
       shoulderJoint: shN ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
       armLen: arm.l1 + arm.l2,
-      seed: (aw && ew < 0.2) ? { upper: aw.qU, lower: aw.qL } : undefined,
+      // SEED EVERY FRAME: CCD starts from the analytic anatomical solution
+      // (elbow pole, twist-locked), so the elbow side is a pure function of
+      // the frame's inputs — no frame-to-frame state, no gaze-history
+      // dependence. For a wrist effector already near-solved CCD barely
+      // moves it; for a mid-forearm anchor / shoulder link it refines.
+      seed: aw ? { upper: aw.qU, lower: aw.qL } : undefined,
     });
     if (!res) return false;
     g.solved = res.handWorld;
     g.twistDeg = res.twistDeg;
-    g.twistStepDeg = res.twistStepDeg;
     g.iterations = res.iterations;
     g.reachM = +(arm.l1 + arm.l2).toFixed(4);
     g.shoulderDeg = res.shoulderDeg;
