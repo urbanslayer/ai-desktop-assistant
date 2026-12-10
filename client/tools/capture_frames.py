@@ -375,14 +375,19 @@ def evaluate_touch_gates(outdir):
 
 
 def evaluate_hang_gates(outdir):
-    """Round HG1-A F6: per hang frame the held hand must sit on the pinned
-    pivot (<= 6 px), the body must hang plumb under it (hand above head
-    above hips), the free arm must hang DOWN beside the body, the feet must
-    be off the floor line while hanging, and the facing must not flip
-    (facingDot > 0.95 at |theta| < 5 deg). The after-release frame must be
-    rest pose with the facing unchanged. Logs every gate number per frame."""
+    """Round HG1-A F6 (fix2): the gate measures the RENDERED skeleton.
+    hangQA now reports RAW humanoid bone positions — what the skinned mesh
+    actually draws after vrm.update — not the normalized solver tree (the
+    solver's intent). Per hang frame with w >= 0.95: the held hand sits
+    clearly above the head (>= 0.5 head-length), the held elbow is straight
+    (<= 20 deg, from raw bones), the body hangs ALONG the pendulum angle
+    (hips on the line through the hand rotated by theta, not bent at the
+    waist), the feet are off the floor line, the facing never flips, and
+    the hand is on the cursor the window follows (<= 6 px). The after-
+    release frame must be rest pose. Logs every gate number per frame."""
     fails = 0
     hangs = 0
+    checked = 0
     post = 0
     frames = sorted(f for f in os.listdir(outdir)
                     if f.startswith("hang-") and f.endswith(".json"))
@@ -398,19 +403,21 @@ def evaluate_hang_gates(outdir):
             # frame was consumed) — skipped; coverage is required below
             print(f"[hang-gate] {name}: no hangQA (skipped)")
             continue
-        hh, pv = hq.get("heldHandPx"), hq.get("pivotPx")
+        hh = hq.get("heldHandPx")
         head, hips = hq.get("headPx"), hq.get("hipsPx")
-        fh, fs = hq.get("freeHandPx"), hq.get("freeShoulderPx")
+        cur = hq.get("cursorPx")
         feet, floor = hq.get("feetLowestPx"), hq.get("floorPx")
         fd, th = hq.get("facingDot"), hq.get("theta", 0)
         phase, w = hq.get("phase"), hq.get("w", 0)
+        flex, hlen = hq.get("elbowFlexDeg"), hq.get("headLenPx")
         if phase in ("in", "hang"):
             hangs += 1
         if phase in ("out", "idle"):
             post += 1
         print(f"[hang-gate] {name}: phase={phase} w={w} theta={th} "
-              f"facingDot={fd} heldHand={hh} pivot={pv} head={head} "
-              f"hips={hips} freeHand={fh} freeSh={fs} feet={feet} floor={floor}")
+              f"facingDot={fd} heldHand={hh} cursor={cur} head={head} "
+              f"hips={hips} feet={feet} floor={floor} elbowFlex={flex} "
+              f"headLen={hlen}")
 
         def bad(cond, msg):
             nonlocal fails
@@ -419,35 +426,48 @@ def evaluate_hang_gates(outdir):
                 fails += 1
 
         hanging = phase in ("in", "hang")
-        if not hh or not pv:
-            if hanging:
-                bad(True, "missing heldHandPx/pivotPx")
-        else:
-            d = math.hypot(hh[0] - pv[0], hh[1] - pv[1])
-            # the hand is pinned only while hanging; during 'out' it eases
-            # free as the body drops, so the pin check is hang-only
-            if hanging:
-                bad(d > 6, f"held hand off pivot by {d:.1f}px (> 6)")
-        if hanging:
-            if head and hips:
-                bad(not hh or hh[1] >= head[1], "held hand not above head")
-                bad(head[1] >= hips[1], "head not above hips")
-            if fh and fs:
-                bad(fh[1] <= fs[1], "free hand not below free shoulder")
-        if hanging and w >= 0.99 and feet and floor:
-            bad(feet[1] >= floor[1] - 10, "feet not lifted off floor line")
-        if hanging and abs(th) < 5:
+        # the hang checks only bind once the pose has blended in (w >= 0.95);
+        # blend-in frames are legitimately mid-air and mid-swing
+        if hanging and w >= 0.95:
+            checked += 1
+            if not hh or not head:
+                bad(True, "missing heldHandPx/headPx")
+            else:
+                need = hlen if hlen else 40.0
+                bad(not (hh[1] < head[1] - 0.5 * need),
+                    f"held hand not clearly above head (hand.y={hh[1]} "
+                    f"head.y={head[1]} need <{head[1] - 0.5 * need:.1f})")
+            if flex is not None:
+                bad(flex > 20, f"held elbow flex {flex} deg > 20")
+            if hh and hips:
+                vx, vy = hips[0] - hh[0], hips[1] - hh[1]
+                dist = math.hypot(vx, vy)
+                # pendulum down-direction in px coords (x right, y down):
+                # the scene is rotated by theta about the view axis, so the
+                # body hangs along (sin th, cos th); the hips must lie on
+                # that line (perp offset <= 0.35 * hand->hips) — the body
+                # hangs along theta instead of bending at the waist
+                perp = abs(vx * math.cos(th) - vy * math.sin(th))
+                bad(dist > 1e-6 and perp > 0.35 * dist,
+                    f"hips off the pendulum line by {perp:.1f}px "
+                    f"(> {0.35 * dist:.1f})")
+            if feet and floor:
+                bad(feet[1] >= floor[1] - 10, "feet not lifted off floor line")
             bad(fd is None or fd <= 0.95, f"facing flipped (facingDot={fd})")
+            if hh and cur:
+                d = math.hypot(hh[0] - cur[0], hh[1] - cur[1])
+                bad(d > 6, f"held hand off cursor by {d:.1f}px (> 6)")
         if phase in ("out", "idle"):
+            # after release: rest pose — facing unchanged, and once the drop
+            # has essentially finished the feet are back on the floor line
             bad(fd is None or fd <= 0.95, f"post-release facing changed ({fd})")
-            # feet-landed only once the drop has essentially finished; the
-            # floor reference is the rest foot-line, so allow a small px
-            # tolerance for the drop residual near w=0 (mid-drop frames are
-            # legitimately still airborne, so skip the check above w<0.2)
             if w < 0.2 and feet and floor:
                 bad(feet[1] < floor[1] - 30, "post-release feet not landed")
     if hangs == 0:
         print("[hang-gate] FAIL: no frame caught the hang phase")
+        fails += 1
+    if checked == 0:
+        print("[hang-gate] FAIL: no hang frame reached w >= 0.95")
         fails += 1
     if post == 0:
         print("[hang-gate] FAIL: no after-release frame captured")

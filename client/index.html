@@ -1682,7 +1682,19 @@ import { solveHopLegs } from './js/legs.js';
             // '+' marks the RAW cursor px (recorded per pointermove); the
             // eased g.cur is only a fallback when no pointer info exists.
             const qa = _grabQA.get(id);
-            const [px, py] = qa ? qa.cursorPx : _pxOf(g.cur);
+            let [px, py] = qa ? qa.cursorPx : _pxOf(g.cur);
+            // R4: during the hang the window follows the pivot, so the raw
+            // cursor marker sits at the pivot (where the held hand is
+            // pinned) — not the stale drag-release point far below.
+            if (hangState && (hangState.phase === 'in' || hangState.phase === 'hang')
+                && hangState.pivotWorld) {
+              const pp = _pxOf([hangState.pivotWorld[0],
+                hangState.pivotWorld[1] + hangState.lift0 + hangState.lift,
+                hangState.pivotWorld[2]]);
+              if (Number.isFinite(pp[0]) && Number.isFinite(pp[1])) {
+                px = pp[0]; py = pp[1];
+              }
+            }
             if (Number.isFinite(px) && Number.isFinite(py)) {
               _ringMesh.visible = true;
               const u = _hudPlace(_ringMesh, px, py, D);
@@ -3969,12 +3981,20 @@ import { solveHopLegs } from './js/legs.js';
           hangQA: (() => {
             if (hangState.phase === 'idle' && !hangState.finalFrame) return null;
             const side = hangState.side, other = side === 'right' ? 'left' : 'right';
-            const bw = (n) => { const b = vrm.humanoid.getNormalizedBoneNode(n);
+            // R1: measure the RAW humanoid bones — what the skinned mesh
+            // actually draws after vrm.update — not the normalized solver
+            // tree. The normalized tree is the solver's INTENT; the raw tree
+            // is the render. The gate must read the render.
+            const rw = (n) => { const b = vrm.humanoid.getRawBoneNode?.(n);
               return b ? b.getWorldPosition(new THREE.Vector3()) : null; };
-            const heldHand = bw(`${side}Hand`), heldSh = bw(`${side}Shoulder`);
-            const freeHand = bw(`${other}Hand`), freeSh = bw(`${other}Shoulder`);
-            const head = bw('head'), hips = bw('hips');
-            const lf = bw('leftFoot'), rf = bw('rightFoot');
+            const heldHand = rw(`${side}Hand`);
+            const heldSh = rw(`${side}Shoulder`);
+            const heldUp = rw(`${side}UpperArm`);
+            const heldEl = rw(`${side}LowerArm`);
+            const freeHand = rw(`${other}Hand`);
+            const freeSh = rw(`${other}Shoulder`);
+            const head = rw('head'), hips = rw('hips');
+            const lf = rw('leftFoot'), rf = rw('rightFoot');
             const feet = lf && rf ? (lf.y < rf.y ? lf : rf) : (lf || rf);
             const sq = vrm.scene.getWorldQuaternion(new THREE.Quaternion());
             const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sq).normalize();
@@ -3990,16 +4010,43 @@ import { solveHopLegs } from './js/legs.js';
             const floorW = hips && hangState.floorY != null
               ? [hips.x, hangState.floorY, hips.z] : null;
             const px = (v) => v ? _pxOf(v.toArray()).map((n) => +n.toFixed(1)) : null;
+            // held-elbow flex from RAW bones: 180 deg = straight arm,
+            // 0 = fully folded. The gate caps it at 20 deg.
+            let elbowFlexDeg = null;
+            if (heldUp && heldEl && heldHand) {
+              const v1 = heldEl.clone().sub(heldUp);
+              const v2 = heldHand.clone().sub(heldEl);
+              if (v1.lengthSq() > 1e-9 && v2.lengthSq() > 1e-9) {
+                elbowFlexDeg = +((Math.PI - v1.angleTo(v2)) * 180 / Math.PI).toFixed(1);
+              }
+            }
+            // head length in px (head bone -> crown along the head's up
+            // axis): the gate wants the hand >= 0.5 headLen above the head.
+            let headLenPx = null;
+            const hdN = vrm.humanoid.getRawBoneNode?.('head');
+            if (hdN && head) {
+              const up = new THREE.Vector3(0, 1, 0)
+                .applyQuaternion(hdN.getWorldQuaternion(new THREE.Quaternion()));
+              const crown = head.clone().add(up.multiplyScalar(0.14));
+              const a = _pxOf(head.toArray()), b = _pxOf(crown.toArray());
+              headLenPx = +Math.hypot(a[0] - b[0], a[1] - b[1]).toFixed(1);
+            }
             return {
               phase: hangState.phase, w: +hangState.w.toFixed(3),
               theta: +hangState.theta.toFixed(4),
-              heldHandPx: px(heldHand), pivotPx: pivotW ? _pxOf(pivotW).map((n) => +n.toFixed(1)) : null,
+              heldHandPx: px(heldHand),
+              pivotPx: pivotW ? _pxOf(pivotW).map((n) => +n.toFixed(1)) : null,
+              // R4: during the hang the window follows the pivot, so the
+              // raw-cursor marker (and the gate's cursor reference) sits at
+              // the pivot, not the stale drag-release point.
+              cursorPx: pivotW ? _pxOf(pivotW).map((n) => +n.toFixed(1)) : null,
               headPx: px(head), hipsPx: px(hips),
               freeHandPx: px(freeHand), freeShoulderPx: px(freeSh),
               heldShoulderPx: px(heldSh),
               feetLowestPx: px(feet),
               floorPx: floorW ? _pxOf(floorW).map((n) => +n.toFixed(1)) : null,
               facingDot: +fwd.dot(baseFwd).toFixed(4),
+              elbowFlexDeg, headLenPx,
             };
           })(),
           headFootPx: headPx && footPx ? Math.round(footPx[1] - headPx[1]) : null,

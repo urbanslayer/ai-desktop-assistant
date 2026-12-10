@@ -307,6 +307,9 @@ export function hangBones(h, T, m) {
 
   // torso FIRST: the held arm's arc is written against its post-bend parent
   // orientation, so a later torso write can no longer drag it off target.
+  // The swing itself is carried by hangRoot's scene rotation (the whole
+  // body rotates rigidly about the held hand); the spine/chest only add
+  // this small fixed side bend (<= TORSO_BEND), never the pendulum angle.
   const spN = _nb(m, 'spine');
   if (spN) _writeLocal(spN, R('spine', spN),
     new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.TORSO_BEND), w);

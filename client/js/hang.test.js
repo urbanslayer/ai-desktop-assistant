@@ -326,3 +326,118 @@ test('no Math.random in hang.js (determinism contract)', async () => {
     fs.promises.readFile(new URL('./hang.js', import.meta.url), 'utf8'));
   assert.equal(src.includes('Math.random('), false);
 });
+
+// ── R1: the DRAWN (raw) arm is the hang arm after vrm.update ────────────
+// The render draws the RAW humanoid bones; vrm.update propagates the
+// normalized solver tree onto them. The old gate measured the normalized
+// tree (the solver's INTENT) and could pass while the drawn arm sat at the
+// waist. This fake rig keeps SEPARATE normalized and raw trees (same rest
+// offsets) plus a propagate() that copies the normalized local transforms
+// onto the raw tree — the vrm.update equivalent. The test runs the real
+// frame order (hangBones writes normalized -> hangRoot -> propagate) and
+// asserts the FINAL drawn arm is the hang solution: held hand above the
+// drawn head, drawn hips below the hand, drawn elbow straight. It fails if
+// the drawn arm ever diverges from the hang solution.
+function fakeVRMDual() {
+  const norm = {}, raw = {};
+  const scene = new THREE.Object3D();
+  const sceneRaw = new THREE.Object3D();
+  const mk = (tree, root, name, parent, x, y, z) => {
+    const b = new THREE.Object3D();
+    b.name = name; b.position.set(x, y, z);
+    (parent || root).add(b); tree[name] = b; return b;
+  };
+  const build = (tree, root) => {
+    const hips = mk(tree, root, 'hips', null, 0, 0.95, 0);
+    const spine = mk(tree, root, 'spine', hips, 0, 0.1, 0);
+    const chest = mk(tree, root, 'chest', spine, 0, 0.15, 0);
+    const upperChest = mk(tree, root, 'upperChest', chest, 0, 0.2, 0);
+    const neck = mk(tree, root, 'neck', upperChest, 0, 0.15, 0);
+    mk(tree, root, 'head', neck, 0, 0.12, 0);
+    for (const [side, s] of [['left', 1], ['right', -1]]) {
+      const sh = mk(tree, root, `${side}Shoulder`, upperChest, 0.1 * s, 0.12, 0);
+      const ua = mk(tree, root, `${side}UpperArm`, sh, 0.18 * s, -0.02, 0);
+      ua.rotation.z = (side === 'right' ? -1.3 : 1.3);
+      const la = mk(tree, root, `${side}LowerArm`, ua, 0, -0.28, 0.02);
+      mk(tree, root, `${side}Hand`, la, 0, -0.25, 0);
+    }
+    for (const [side, s] of [['left', 1], ['right', -1]]) {
+      const ul = mk(tree, root, `${side}UpperLeg`, hips, 0.08 * s, -0.05, 0);
+      const ll = mk(tree, root, `${side}LowerLeg`, ul, 0, -0.42, 0);
+      mk(tree, root, `${side}Foot`, ll, 0, -0.40, 0.05);
+    }
+  };
+  build(norm, scene);
+  build(raw, sceneRaw);
+  return {
+    meta: { metaVersion: '1' },
+    scene, bones: norm, rawBones: raw,
+    humanoid: { getNormalizedBoneNode: (n) => norm[n] || null },
+    lookAt: { autoUpdate: true, target: null },
+    expressionManager: { setValue() {} },
+    // vrm.update equivalent: copy the normalized local transforms onto the
+    // drawn raw tree, mirror the scene transform (hangRoot moves vrm.scene),
+    // then refresh both world matrices.
+    propagate() {
+      for (const name of Object.keys(norm)) {
+        const a = norm[name], b = raw[name];
+        if (!b) continue;
+        b.quaternion.copy(a.quaternion);
+        b.position.copy(a.position);
+      }
+      sceneRaw.position.copy(scene.position);
+      sceneRaw.quaternion.copy(scene.quaternion);
+      scene.updateMatrixWorld(true);
+      sceneRaw.updateMatrixWorld(true);
+    },
+  };
+}
+
+test('R1: the drawn (raw) arm is the hang arm after vrm.update propagation',
+  async () => {
+    const { AvatarMotion } = await import('./motion.js');
+    const vrm = fakeVRMDual();
+    const camera = new THREE.PerspectiveCamera(30, 1.6, 0.1, 20);
+    camera.position.set(0, 1.55, 2.0);
+    const motion = new AvatarMotion(THREE, { scene: vrm.scene, camera });
+    motion.attach(vrm);
+    motion.setGazeOverride({ yaw: 0, pitch: 0 });
+    const h = makeHang();
+    const hand = motion._node('rightHand');
+    const hip = motion._node('hips');
+    const handW = hand.getWorldPosition(new THREE.Vector3());
+    const hipW = hip.getWorldPosition(new THREE.Vector3());
+    hangBegin(h, {
+      t: 0, L: handW.distanceTo(hipW), pxPerM: 600,
+      pivotWorld: [hipW.x, handW.y, handW.z], basePos: [0, 0, 0],
+      baseQuat: vrm.scene.quaternion.toArray(), side: 'right',
+    });
+    // real frame order: hangBones writes normalized, hangRoot places the
+    // scene, then propagate (the vrm.update equivalent) pushes it onto the
+    // drawn raw tree
+    for (let i = 0; i < 36; i++) {
+      hangStep(h, 1 / 60);
+      const handW2 = hangBones(h, THREE, motion);
+      hangRoot(h, THREE, { scene: vrm.scene }, handW2);
+      vrm.propagate();
+    }
+    assert.equal(h.phase, 'hang');
+    const rawHand = vrm.rawBones.rightHand.getWorldPosition(new THREE.Vector3());
+    const rawHead = vrm.rawBones.head.getWorldPosition(new THREE.Vector3());
+    const rawHip = vrm.rawBones.hips.getWorldPosition(new THREE.Vector3());
+    assert.ok(rawHand.y > rawHead.y + 0.2,
+      `drawn hand ${rawHand.y.toFixed(3)} not above drawn head ${rawHead.y.toFixed(3)}`);
+    assert.ok(rawHip.y < rawHand.y - 0.3,
+      `drawn hips ${rawHip.y.toFixed(3)} not below the hand ${rawHand.y.toFixed(3)}`);
+    // the DRAWN held elbow is straight (<= 20 deg, the gate's cap)
+    const axU = new THREE.Vector3(0, -1, 0)
+      .applyQuaternion(vrm.rawBones.rightUpperArm.getWorldQuaternion(new THREE.Quaternion()));
+    const axL = new THREE.Vector3(0, -1, 0)
+      .applyQuaternion(vrm.rawBones.rightLowerArm.getWorldQuaternion(new THREE.Quaternion()));
+    const flex = Math.acos(Math.min(1, Math.max(-1, axU.dot(axL)))) / DEG;
+    assert.ok(flex <= 20, `drawn elbow flex ${flex.toFixed(1)} deg > 20`);
+    // and the drawn arm matches the normalized hang solution (hand at pivot)
+    const normHand = motion._node('rightHand').getWorldPosition(new THREE.Vector3());
+    assert.ok(rawHand.distanceTo(normHand) < 0.02,
+      `drawn hand ${rawHand.distanceTo(normHand).toFixed(3)} m off the hang solution`);
+  });
