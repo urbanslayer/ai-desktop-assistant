@@ -1139,6 +1139,13 @@ import { solveHopLegs } from './js/legs.js';
       if (hangState.phase === 'in' || hangState.phase === 'hang') {
         const t = hangArmTarget(hangState, THREE, motion, hangState.side);
         if (t && grabId) pose.setTarget(grabId, t);
+        // the grab's upper-arm limit (137.5 deg) stops the arm short of
+        // overhead — widen it for the held arm only while hanging
+        const g = pose.grabs.get(grabId);
+        if (g) g.limitsUpper = 3.0;
+      } else if (grabId) {
+        const g = pose.grabs.get(grabId);
+        if (g && g.limitsUpper !== undefined) delete g.limitsUpper;
       }
       hangScene(hangState, THREE, vrm);
       if (hangStale(hangState, performance.now() / 1000)) hangRelease();
