@@ -39,8 +39,8 @@ function fakeVRM(vrm0) {
     const sh = mk(`${side}Shoulder`, upperChest, 0.1 * s, 0.12, 0);
     const ua = mk(`${side}UpperArm`, sh, 0.18 * s, -0.02, 0);
     ua.rotation.z = (side === 'right' ? -armZ : armZ);
-    const la = mk(`${side}LowerArm`, ua, 0, -0.17, 0.02);
-    mk(`${side}Hand`, la, 0, -0.15, 0);
+    const la = mk(`${side}LowerArm`, ua, 0, -0.16, 0.02);
+    mk(`${side}Hand`, la, 0, -0.14, 0);
   }
   for (const [side, s] of [['left', 1], ['right', -1]]) {
     const ul = mk(`${side}UpperLeg`, hips, 0.08 * s, -0.05, 0);

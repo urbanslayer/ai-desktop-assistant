@@ -57,6 +57,12 @@ export const HANG = {
   LIFT_MAX: 0.9,                     // lift clamp, m
   ELBOW_MAX: 15 * Math.PI / 180,     // held-elbow flex clamp (spec: <=15°)
   ELBOW_OUT_MAX: 90 * Math.PI / 180, // landing-blend elbow cap (spec: <=90°)
+  SHRUG: 0.08,                       // held-shoulder raise (m): the hand is
+                                     // pinned to the pivot, so raising the
+                                     // shoulder is the only lever that puts
+                                     // arm length into the hand-over-crown
+                                     // margin (P1; jahoda's shoulder->crown
+                                     // stack ~0.285 m ≈ its arm length)
   LAG_K: 0.16,                       // secondary-lag gain (rad per rad/s)
   LAG_TAU: 0.12,                     // secondary-lag smoothing, s
   ARM_REACH: 1.0,                    // held-arm target: full arm length —
@@ -342,6 +348,8 @@ export function hangBones(h, T, m) {
       }
       const hp = _nb(m, 'hips');
       if (hp && h._hipsRest) hp.position.copy(h._hipsRest);
+      const ua = _nb(m, `${h.side}UpperArm`);
+      if (ua && h._armRest) ua.position.copy(h._armRest);
     }
     return null;
   }
@@ -363,6 +371,18 @@ export function hangBones(h, T, m) {
   const chN = _nb(m, 'chest') || _nb(m, 'upperChest');
   if (chN) _writeLocal(chN, R('chest', chN),
     new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.TORSO_BEND * 0.5), w);
+  // P1 shrug: raise the held shoulder by SHRUG m. The hand is pinned to
+  // the pivot, so the hand-over-crown margin is (arm length - shoulder->
+  // crown stack); on jahoda that stack (~0.285 m) nearly equals the arm,
+  // leaving 4 px. Raising the shoulder raises the hand (and nothing else)
+  // relative to the crown — the captured cause was "shoulder bone not
+  // raising". Restored exactly on the finalFrame.
+  const uaN = _nb(m, `${side}UpperArm`);
+  if (uaN) {
+    if (!h._armRest) h._armRest = uaN.position.clone();
+    uaN.position.copy(h._armRest);
+    uaN.position.y += HANG.SHRUG * w;
+  }
   // head: tilts UP (pitch only) — the lateral component was removed in
   // fix2b: it leaned hips->head and, through the pinned hand, dragged the
   // body off the pendulum line on every rig
