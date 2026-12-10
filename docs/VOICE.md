@@ -55,7 +55,9 @@ Persona gains two fields (old `tts_voice` stays, for clients doing their own TTS
   "ref_text": "",              // exact transcript of the reference clip (clone)
   "has_reference": false,      // read-only: a reference clip is stored
   "seed": 1234,                // random int on persona creation; fixed so the voice stays stable
-  "cfg_scale": null            // null = breeze default; 1-5 typical, higher follows instructions more
+  "cfg_scale": null            // null = breeze default (1); 1-5 typical, higher follows instructions
+                               // more but is slower and takes 2 of breeze's --parallel slots
+                               // (tts/README.md "Speed tuning")
 },
 "voice_version": 1             // read-only; +1 on any voice change (caches key on it)
 ```

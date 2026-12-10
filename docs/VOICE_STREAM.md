@@ -23,6 +23,13 @@ only buy 10–20 %; streaming turns ~5 s into well under a second. **Owner decis
 stream her voice; keep the Q8_0 model, the spoken-length cap and every persona's cfg_scale as
 they are.**
 
+**Update (2026-12-10, owner decision):** Breeze on eve now runs `--parallel 2` (via `BREEZE_ARGS`
+in its `.env`; warmup on, `--chunk-max` default). Measured after the switch: ~+25 MiB VRAM, a
+single ~4.6 s clip in 1.7 s, two concurrent ~5.8 s clips both done in 2.5 s with no busy
+rejection. cfg_scale is unchanged (Furina stays at 4.0, whose streams take both slots). The
+`--parallel 1` figures above are the pre-streaming baseline. Tuning notes: `tts/README.md`
+"Speed tuning".
+
 ## Goal and acceptance
 
 - Desktop chat reply, page open, hub voice: time from the ChatResult arriving at the desktop to
@@ -131,4 +138,5 @@ viewer local route /stream/<token> ◄── page <audio src> (progressive, anal
   single flight + cache means a stream started by the desktop also speeds up their replays).
 - Speaking while the LLM is still generating (sentence-by-sentence TTS from the token stream) —
   a bigger change to the "one Breeze request per reply" rule; revisit after VS1/VS2 are measured.
-- Q6_K / Q4_K model, `--parallel` changes, cfg_scale changes (owner kept them as they are).
+- Q6_K / Q4_K model and cfg_scale changes (owner kept them as they are). `--parallel` went
+  from 1 to 2 later (2026-12-10, see the update under "Why").

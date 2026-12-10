@@ -76,6 +76,28 @@ once into `./data/models/`):
 
 Other flags go in `BREEZE_ARGS`, e.g. `BREEZE_ARGS=--webui --parallel 2`.
 
+## Speed tuning
+
+- **`--parallel 2`** (what the reference deployment runs): two streams generate
+  at once and are batched on the GPU, so a second request (another client,
+  read-aloud synthesizing its next chunk ahead) doesn't get told the server is
+  busy. Measured on an RTX 5060 Ti with Q8_0: about +25 MiB VRAM over
+  `--parallel 1`, and two concurrent ~5.8 s clips finished together in 2.5 s.
+  A stream with `cfg_scale` > 1 counts as **two** slots, so with `--parallel 2`
+  a cfg persona still runs alone; use 3 if that matters.
+- **`cfg_scale`** (per persona, hub web page → voice): blank/1 is the fast
+  path. Values above 1 follow the voice direction more strongly but cost
+  speed (Breeze's docs say ~25 %; one measured reply here was ~8 % slower at
+  cfg 4) and take two parallel slots. Raise it only for a persona that needs it.
+- **Leave warmup on** (don't pass `--no-warmup`): the startup throwaway
+  generation builds the GPU pipelines so the first real request doesn't stall.
+- **Leave `--chunk-max` at its default** (25): raising it no longer helps
+  throughput and makes streamed playback less responsive.
+
+Apply a change with `docker compose up -d` (recreates the container, no
+rebuild) and check the live flags with
+`docker exec breeze-tts cat /proc/1/cmdline | tr '\0' ' '`.
+
 ## Breeze's own web page (optional)
 
 Uncomment the `ports:` line in `compose.yaml` (it binds `127.0.0.1` only) and
