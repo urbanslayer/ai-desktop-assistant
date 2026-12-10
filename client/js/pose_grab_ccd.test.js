@@ -84,10 +84,10 @@ function sim(motion, pose, seconds) {
   Math.random = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
 }
 
-let AvatarMotion = null, PoseLayer = null;
+let AvatarMotion = null, PoseLayer = null, upperArmHoldTarget = null;
 if (THREE) {
   ({ AvatarMotion } = await import('./motion.js'));
-  ({ PoseLayer } = await import('./pose.js'));
+  ({ PoseLayer, upperArmHoldTarget } = await import('./pose.js'));
 
   for (const [rname, opts] of [
     ['normal', {}],
@@ -358,6 +358,52 @@ if (THREE) {
       const eM = Math.hypot(heldM[0] - gM.clamped[0], heldM[1] - gM.clamped[1],
                             heldM[2] - gM.clamped[2]);
       assert.ok(eM <= 0.02, `${rname}: mid upper-arm held point ${eM.toFixed(4)} m off`);
+    });
+
+    // ── FAR up-and-out upper-arm cursor (owner capture, riko.vrm): cursor
+    // dragged up-RIGHT above her head, her left shoulder screen-right of
+    // the head. The hold sphere (s ~ 0.1 m) is tiny: the cursor ray misses
+    // it, the ray clamp parked the point LEFT of the head and the arm swung
+    // ACROSS behind it to the cursor's opposite side. The page now maps the
+    // grab with upperArmHoldTarget (aim joint->cursor at the hold distance);
+    // this gate drives that mapped target and requires the hand to end on
+    // the cursor's side of the midline, above the shoulder line, elbow
+    // flex within 0-145 deg.
+    test(`far up-out upper-arm cursor on ${rname} rig (ccd): hand stays on the cursor side`, () => {
+      const { motion, pose } = makePoseRig(opts);
+      assert.equal(pose.solverMode, 'ccd');
+      sim(motion, pose, 0.3);
+      const ua = motion._node('rightUpperArm');
+      const anchorLocal = [0.008, -0.033, -0.037];   // near-shoulder press
+      pose.setTarget('hand_r', liveW(motion, 'rightUpperArm'),
+                     { anchor: { bone: 'rightUpperArm', local: anchorLocal } });
+      const reach = pose.grabReach('hand_r');
+      assert.ok(reach > 0.05, `${rname}: hold distance ${reach} too short`);
+      const shW = liveW(motion, 'rightUpperArm');
+      const outR = norm([shW[0], 0, shW[2]]);          // her right, measured
+      // raw cursor point FAR up-and-out on the arm's own side — way past
+      // reach, the case that made the ray clamp miss the hold sphere
+      const dir = norm([outR[0] * 0.7, 0.9, fwd[2] * 0.3]);
+      const raw = shW.map((v, i) => v + dir[i] * reach * 4);
+      // the page mapping: aim joint->raw at the hold distance
+      const T = upperArmHoldTarget(shW, raw, reach * 0.999);
+      pose.setTarget('hand_r', T);
+      sim(motion, pose, 1.2);
+      const qa = pose.debug().grabs.hand_r;
+      assert.ok(qa, `${rname}: no grab QA`);
+      assert.equal(qa.solver, 'ccd');
+      ua.updateMatrixWorld(true);
+      const handW = liveW(motion, 'rightHand');
+      // hand on the shoulder's side of the body midline (never across)
+      assert.ok(Math.sign(handW[0]) === Math.sign(shW[0])
+        && Math.abs(handW[0]) > Math.abs(shW[0]),
+        `${rname}: hand x ${handW[0].toFixed(3)} not outboard of shoulder ${shW[0].toFixed(3)}`);
+      // above the shoulder line
+      assert.ok(handW[1] > shW[1],
+        `${rname}: hand y ${handW[1].toFixed(3)} not above shoulder ${shW[1].toFixed(3)}`);
+      // elbow flex within 0-145 deg
+      assert.ok(qa.elbowFlexDeg >= -0.5 && qa.elbowFlexDeg <= 145.5,
+        `${rname}: elbow flex ${qa.elbowFlexDeg}`);
     });
   }
 

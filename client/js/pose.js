@@ -147,6 +147,27 @@ export function upperArmHoldLocal(local, l1) {
   return [0, -s, 0];
 }
 
+/** IK target for an UPPER-ARM anchor grab (docs/IK_CCD.md, owner capture):
+ *  the held point is rigid to the bone at the on-axis hold distance s, and
+ *  s can be as small as ~0.1 m — so the cursor ray (camera -> cursor) can
+ *  miss the hold sphere ENTIRELY, and clampGrabTarget's closest-approach
+ *  fallback then parks the hand on the OPPOSITE side of the joint from the
+ *  cursor (measured: cursor up-right of the left shoulder, clamped point
+ *  landed LEFT of the head, and the arm swung ACROSS behind it). Skip the
+ *  ray clamp for these grabs: aim straight from the joint J at the raw
+ *  cursor point, at the hold distance s. The torso capsule / GRAB_LIMITS
+ *  clamps in pose.js still run after and must stop the arm SHORT on the
+ *  cursor side, never across the body. Pure math, no THREE; the page owns
+ *  the unprojection. Degenerate raw == J hangs the point straight down
+ *  (-Y, the bone's rest axis), matching clampGrabTarget's fallback. */
+export function upperArmHoldTarget(J, raw, s) {
+  const d = sub(raw, J);
+  const dl = len(d);
+  if (!(dl > 1e-9)) return [J[0], J[1] - Math.abs(s || 0), J[2]];
+  const k = (s || 0) / dl;
+  return [J[0] + d[0] * k, J[1] + d[1] * k, J[2] + d[2] * k];
+}
+
 export class PoseLayer {
   /** motion: an attached AvatarMotion (bone cache + _rest + rig). */
   constructor(THREE, motion) {
