@@ -28,6 +28,7 @@ import { solveTwoBoneIK, anatomicalPole, clampHipTarget, bendSideSignM,
          sub, add, mul, dot, len, dist, norm } from './ik.js';
 import { solveHopLegs, landingCushion, landingEff, tuckCurve, kneeBlendCurve,
          crouchDepth, anticipationCurve, HOP_LEGS } from './legs.js';
+import { CcdArmRig } from './ik_ccd.js';
 import {
   sample as sampleKeyframes, clampAnimation, KF_BLEND, KEYFRAME_LIMITS,
   clampRelEuler,
@@ -147,6 +148,10 @@ export class PoseLayer {
     this.flinchX = 0;
     this.torso = { a: [0, 1.0, 0], b: [0, 1.35, 0], r: 0.22 };  // refreshed each frame
     this._legRest = null;       // per-side hip/knee/ankle rest lengths (probed)
+    // ARM solver: 'ccd' (default, docs/IK_CCD.md) or 'analytic' (fallback,
+    // ?ik=analytic). One proxy chain per side, rebuilt on attach.
+    this.solverMode = 'ccd';
+    this._ccd = new Map();
     // scratch
     this._q1 = new THREE.Quaternion();
     this._q2 = new THREE.Quaternion();
@@ -166,6 +171,7 @@ export class PoseLayer {
     this._kfRest.clear();
     this.flinchX = 0;
     this._patPeakDeg = 0;
+    this._ccd.clear();            // new skeleton: new proxy chains
     const T = this.THREE;
     // rest hip->knee->ankle lengths per side (the walk probe only measures the
     // left; grabs need both) + each side's natural knee pole
@@ -284,9 +290,57 @@ export class PoseLayer {
     return [...this.grabs.entries()].filter(([, g]) => g.state !== 'out').map(([id]) => id);
   }
 
+  /** Effective effector reach (m) for the CURRENT grab of `id`: the greatest
+   *  distance from the shoulder/hip joint to the grab's effector point at
+   *  full extension. Wrist/ankle grabs: l1 + l2. A forearm/lower-leg anchor
+   *  sits |local| from the elbow/knee origin, so its reach is l1 + |local|
+   *  (capped at the child bone). Hand/foot anchors add their offset to the
+   *  wrist reach, capped at 1.15 x (l1 + l2). Upper-arm/upper-leg anchors
+   *  never reach here: the page drops upper-arm anchors at grab start and
+   *  setTarget ignores them. In 'analytic' solver mode the anchor is ignored
+   *  entirely and the FULL reach is returned (pre-round contract). Returns
+   *  null for unknown ids or non-limb chains (the page falls back to its
+   *  old radius). */
+  grabReach(id) {
+    const kind = GRAB_KIND[id];
+    if (!kind || (kind.chain !== 'arm' && kind.chain !== 'leg')) return null;
+    const side = kind.side;
+    const g = this.grabs.get(id);
+    // Analytic mode ignores anchors: the reach is always the full l1 + l2
+    // (pre-round radius), even if an anchor somehow got stored.
+    const a = this.solverMode === 'analytic' ? null : (g && g.anchor);
+    if (kind.chain === 'arm') {
+      const arm = this.motion?.rig?.arms?.[side];
+      if (!arm) return null;
+      const full = arm.l1 + arm.l2;
+      if (!a) return full;
+      const d = Math.hypot(a.local[0], a.local[1], a.local[2]);
+      if (a.bone === `${side}LowerArm`) return arm.l1 + Math.min(d, arm.l2);
+      return Math.min(full + d, full * 1.15);
+    }
+    const leg = this._legRest?.[side];
+    if (!leg) return null;
+    const full = leg.l1 + leg.l2;
+    if (!a) return full;
+    const d = Math.hypot(a.local[0], a.local[1], a.local[2]);
+    if (a.bone === `${side}LowerLeg`) return leg.l1 + Math.min(d, leg.l2);
+    if (a.bone === `${side}UpperLeg`) return d;
+    return Math.min(full + d, full * 1.15);
+  }
+
   /** Start or steer a grab. worldPos = [x, y, z] (page: pointer ray onto the
-   *  plane at the limb's depth). Non-finite input is ignored. */
-  setTarget(id, worldPos) {
+   *  plane at the limb's depth). Non-finite input is ignored.
+   *  opts.anchor = { bone, local: [x, y, z] }: the normalized bone name and
+   *  the hit point in that bone's LOCAL frame, captured at grab start (docs/
+   *  IK_CCD.md seam with pick.js). Only the FIRST setTarget of a grab sets
+   *  it; later calls without an anchor keep it. Missing/invalid anchor =
+   *  today's wrist behaviour. An UPPER-ARM anchor is IGNORED (wrist
+   *  behaviour — reviewer decision: upper-arm hold points pointed the arm
+   *  the wrong way; forearm/hand anchors stay). CCD arm grabs drive the
+   *  anchor as their effector; in 'analytic' solver mode the anchor is
+   *  DROPPED at setTarget (pre-round contract: no hold points at all) and
+   *  legs ignore it. */
+  setTarget(id, worldPos, opts = {}) {
     if (!GRAB_KIND[id] || !this.vrm) return false;
     const p = Array.isArray(worldPos) ? worldPos
       : worldPos?.toArray ? worldPos.toArray() : null;
@@ -294,10 +348,32 @@ export class PoseLayer {
     let g = this.grabs.get(id);
     if (!g || g.state === 'out') {
       g = { state: 'in', w: 0, raw: p.slice(), cur: p.slice(), shake: false, outT: 0 };
+      const a = opts && opts.anchor;
+      // Analytic mode is frozen pre-round behaviour: NO hold-point anchors
+      // (the page also stops sending them; this is the belt-and-braces half
+      // of the contract, so a stray anchor can never leak into the solve).
+      if (this.solverMode !== 'analytic'
+          && a && typeof a.bone === 'string' && Array.isArray(a.local)
+          && a.local.length === 3 && a.local.every(Number.isFinite)
+          && a.bone !== `${GRAB_KIND[id].side}UpperArm`) {
+        g.anchor = { bone: a.bone, local: a.local.slice() };
+      }
       this.grabs.set(id, g);
     } else {
       g.raw = p.slice();
     }
+    return true;
+  }
+
+  /** Switch the ARM solver at runtime (docs/IK_CCD.md): 'ccd' (default) or
+   *  'analytic'. Unknown values are ignored with a console warning. Legs and
+   *  the head keep their solvers either way. */
+  setSolver(v) {
+    if (v !== 'ccd' && v !== 'analytic') {
+      console.warn(`[pose] unknown arm solver ${JSON.stringify(v)}; keeping '${this.solverMode}'`);
+      return false;
+    }
+    this.solverMode = v;
     return true;
   }
 
@@ -1027,22 +1103,57 @@ export class PoseLayer {
     target = clampOutsideCapsule(target, this.torso.a, this.torso.b,
                                  this.torso.r + 0.02);
     g.clamped = target.slice();     // px-metric reference: what IK was told
+    // CCD ARM solver (docs/IK_CCD.md default): the proxy chain solves the
+    // same grab; the analytic two-bone path below stays the ?ik=analytic
+    // fallback and the null-guard fall-through for rigs without the bones.
+    if (this.solverMode === 'ccd' && this._grabArmCcd(side, g, ew, target)) return;
     // ANATOMICAL bend plane (owner: "when you hold her limbs, they bend the
     // wrong way"): the elbow points BACKWARD/so the forearm folds toward the
     // front — pole from the measured rig frame (ik.js anatomicalPole), not
     // the rest perpendicular, which degenerates on A-pose rigs where the
     // rest arm is nearly straight. maxFlex 145 deg: no hyperextension, no
     // over-fold past a natural bend.
+    const aw = this._armAnalyticWorldQuats(side, target, S, g);
+    if (!aw) return;
+    const qWorldU = aw.qU, qWorldL = aw.qL;
+    const parentQ = upN.parent ? upN.parent.getWorldQuaternion(new T.Quaternion()) : new T.Quaternion();
+    const localU = parentQ.invert().multiply(qWorldU);
+    const localL = qWorldU.clone().invert().multiply(qWorldL);
+    const restU = m._rest.get(`${side}UpperArm`), restL = m._rest.get(`${side}LowerArm`);
+    upN.quaternion.copy(restU).slerp(this._limit(restU, localU, GRAB_LIMITS[`${side}UpperArm`]), ew);
+    loN.quaternion.copy(restL).slerp(this._limit(restL, localL, GRAB_LIMITS[`${side}LowerArm`]), ew);
+    if (handN) {
+      handN.updateMatrixWorld(true);   // live wrist for the next measure
+      g.solved = handN.getWorldPosition(new T.Vector3()).toArray();
+    }
+  }
+
+  /** CCD arm grab (docs/IK_CCD.md): the proxy chain in ik_ccd.js solves the
+   *  same grab the analytic path below would. Returns false (caller falls
+   *  through to analytic) when the rig lacks the bones or the chain is
+   *  degenerate. The grab anchor (opts.anchor from pick.js) is the effector;
+   *  without one the effector is the wrist, exactly as the analytic path. */
+  /** Analytic pole solution world quats for one arm (shared by the analytic
+   *  grab path and the CCD hybrid seed): anatomical elbow pole from the
+   *  MEASURED rig frame, twist-locked orientation via ik.js quatFromFrames
+   *  when the attach-time rest frames exist. Returns { qU, qL } or null when
+   *  the target is out of reach. */
+  _armAnalyticWorldQuats(side, target, S, g) {
+    const arm = this._armState(side);
+    if (!arm) return null;
     const { fwd: rf, up: ru } = this._rigFrame();
     const pole = anatomicalPole(sub(target, S.toArray()), rf, ru, 'elbow');
     const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, arm.l2, pole,
                                { maxFlexDeg: 145 });
-    if (!sol) return;
-    // TWIST-LOCKED absolute orientation (ik.js quatFromFrames): long axis +
-    // hinge-plane reference from the attach-time rest frames — the minimal
-    // arc alone left the forearm roll undefined, so the elbow/hand spun
-    // about the bone with the mouse path (owner symptom 3). worldQ = R *
-    // restWorldQ keeps the bone's native internal roll.
+    if (!sol) return null;
+    return this._armQuatsFromDirs(side, sol, pole, g);
+  }
+
+  /** Twist-locked world quats from a solveTwoBoneIK result (the shared tail
+   *  of _armAnalyticWorldQuats and the CCD anchor seeds). */
+  _armQuatsFromDirs(side, sol, pole, g) {
+    const m = this.motion, T = this.THREE;
+    const arm = this._armState(side);
     const fr = this._armFrames?.[side];
     let qWorldU, qWorldL;
     if (fr) {
@@ -1052,7 +1163,7 @@ export class PoseLayer {
         quatFromFrames(fr.d0Lower, fr.r0Lower, sol.dirLower, pole));
       qWorldU = rU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
       qWorldL = rL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
-      g.twistDeg = twistAngleDeg(sol.dirUpper,
+      if (g) g.twistDeg = twistAngleDeg(sol.dirUpper,
         new T.Vector3().fromArray(fr.r0Upper).applyQuaternion(
           new T.Quaternion().fromArray(
             quatFromFrames(fr.d0Upper, fr.r0Upper, sol.dirUpper, pole))).toArray(),
@@ -1065,16 +1176,140 @@ export class PoseLayer {
       qWorldU = qU.multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
       qWorldL = qL.multiply(new T.Quaternion().fromArray(arm.restWorldLower));
     }
-    const parentQ = upN.parent ? upN.parent.getWorldQuaternion(new T.Quaternion()) : new T.Quaternion();
-    const localU = parentQ.invert().multiply(qWorldU);
-    const localL = qWorldU.clone().invert().multiply(qWorldL);
-    const restU = m._rest.get(`${side}UpperArm`), restL = m._rest.get(`${side}LowerArm`);
-    upN.quaternion.copy(restU).slerp(this._limit(restU, localU, GRAB_LIMITS[`${side}UpperArm`]), ew);
-    loN.quaternion.copy(restL).slerp(this._limit(restL, localL, GRAB_LIMITS[`${side}LowerArm`]), ew);
-    if (handN) {
-      handN.updateMatrixWorld(true);   // live wrist for the next measure
-      g.solved = handN.getWorldPosition(new T.Vector3()).toArray();
+    return { qU: qWorldU, qL: qWorldL };
+  }
+
+  /** ANALYTIC anatomical seed for the CCD hybrid (docs/IK_CCD.md): the world
+   *  quats + hinge axis this frame's effector must sit on. lowerArm anchor:
+   *  the chain is (l1, |local|) — the wrist continues along the same forearm
+   *  direction; upperArm anchor: the upper arm points at the target and the
+   *  base forearm fold is kept; hand anchor: (l1, l2 + |local|). Returns
+   *  { upper, lower, hinge } (world quats + world hinge axis) or null. */
+  _grabArmSeed(side, target, S, effWhich, effLocal) {
+    const m = this.motion, T = this.THREE;
+    const arm = this._armState(side);
+    if (!arm) return null;
+    const { fwd: rf, up: ru } = this._rigFrame();
+    const pole = anatomicalPole(sub(target, S.toArray()), rf, ru, 'elbow');
+    const off = effLocal ? Math.hypot(effLocal[0], effLocal[1], effLocal[2]) : 0;
+    const hingeOf = (du, dl) => {
+      const h = new T.Vector3().crossVectors(
+        new T.Vector3().fromArray(du), new T.Vector3().fromArray(dl));
+      return (h.length() < 1e-3 ? new T.Vector3().fromArray(pole) : h).normalize().toArray();
+    };
+    if (effWhich === 'upper') {
+      // point the upper arm at the target, keep the base forearm fold. Aim
+      // the BONE AXIS (restWorld * -Y) at the target, not restDirUpper: the
+      // shoulder->elbow chord and the bone axis differ by the child bone's
+      // off-axis offset, and the effector rides the bone axis.
+      const dirU = norm(sub(target, S.toArray()));
+      const fr = this._armFrames?.[side];
+      const upN = m._node(`${side}UpperArm`), loN = m._node(`${side}LowerArm`);
+      if (!upN || !loN) return null;
+      const qUb = upN.parent
+        ? new T.Quaternion().setFromRotationMatrix(upN.parent.matrixWorld)
+            .multiply(upN.quaternion)
+        : upN.quaternion.clone();
+      const qLb = qUb.clone().multiply(loN.quaternion);
+      const restWU = new T.Quaternion().fromArray(arm.restWorldUpper);
+      const d0Axis = new T.Vector3(0, -1, 0).applyQuaternion(restWU).toArray();
+      const qU = fr
+        ? new T.Quaternion().fromArray(
+            quatFromFrames(d0Axis, fr.r0Upper, dirU, pole))
+            .multiply(restWU)
+        : new T.Quaternion().setFromUnitVectors(
+            new T.Vector3().fromArray(arm.restDirUpper), new T.Vector3().fromArray(dirU))
+            .multiply(new T.Quaternion().fromArray(arm.restWorldUpper));
+      const qL = qU.clone().multiply(qUb.clone().invert().multiply(qLb));
+      const dl = new T.Vector3(0, -1, 0).applyQuaternion(qL).toArray();
+      return { upper: qU, lower: qL, hinge: hingeOf(dirU, dl) };
     }
+    const l2 = effWhich === 'lower'
+      ? Math.max(1e-3, Math.min(off, arm.l2))     // anchor along the forearm
+      : arm.l2 + off;                             // hand anchor: wrist + offset
+    const sol = solveTwoBoneIK(S.toArray(), target, arm.l1, l2, pole,
+                               { maxFlexDeg: 145 });
+    if (!sol) return null;
+    const aw = this._armQuatsFromDirs(side, sol, pole, null);
+    return { upper: aw.qU, lower: aw.qL, hinge: hingeOf(sol.dirUpper, sol.dirLower) };
+  }
+
+  _grabArmCcd(side, g, ew, target) {
+    const m = this.motion;
+    const T = this.THREE;
+    const arm = this._armState(side);
+    const upN = m._node(`${side}UpperArm`);
+    const loN = m._node(`${side}LowerArm`);
+    const handN = m._node(`${side}Hand`);
+    const shN = m._node(`${side}Shoulder`);
+    if (!arm || !upN || !loN) return false;
+    let rig = this._ccd.get(side);
+    if (!rig) {
+      rig = new CcdArmRig(T);
+      if (shN) rig.setShoulder();
+      this._ccd.set(side, rig);
+    }
+    // effector: the grab anchor's bone + local offset, else the wrist.
+    // Upper-arm anchors never get here (setTarget ignores them), so only
+    // forearm (lowerArm) and hand anchors exist.
+    let effWhich = 'hand';
+    let effLocal = [0, 0, 0];
+    if (g.anchor) {
+      effWhich = g.anchor.bone === `${side}LowerArm` ? 'lower' : 'hand';
+      effLocal = g.anchor.local;
+    }
+    const { fwd, up, right } = this._rigFrame();
+    // proxy root sits at the FIRST chain bone's parent world; when the
+    // shoulder link is present that is the shoulder's parent (upperChest),
+    // otherwise the upperArm's parent — never the shoulder itself, or the
+    // shoulder local would be applied twice.
+    const firstN = shN || upN;
+    const parentN = firstN.parent || m.vrm.scene;
+    const S = upN.getWorldPosition(new T.Vector3());
+    // HYBRID: the analytic anatomical solution for THIS frame's effector is
+    // the seed; CCD on the proxy only refines the residual and the shoulder
+    // link (ik_ccd.js). No seed -> fall through to the analytic path.
+    const seed = this._grabArmSeed(side, target, S, effWhich, effLocal);
+    if (!seed) return false;
+    // shoulder-link engage distance = the grab's own effector reach
+    const armLen = effWhich === 'hand' ? arm.l1 + arm.l2
+      : arm.l1 + Math.min(len(effLocal), arm.l2);
+    const res = rig.solve({
+      chain: { mid: shN || undefined, upper: upN, lower: loN, hand: handN || undefined },
+      parentWorld: parentN.matrixWorld,
+      targetWorld: target,
+      effWhich, effLocal,
+      fwd, up, right,
+      baseQuats: { mid: shN ? shN.quaternion.clone() : undefined,
+                   upper: upN.quaternion.clone(), lower: loN.quaternion.clone(),
+                   hand: handN ? handN.quaternion.clone() : undefined },
+      restQuats: { mid: m._rest.get(`${side}Shoulder`),
+                   upper: m._rest.get(`${side}UpperArm`),
+                   lower: m._rest.get(`${side}LowerArm`),
+                   hand: m._rest.get(`${side}Hand`) },
+      // upper free to converge for ANCHOR grabs only: the rest-relative
+      // copy-out cap fought the solve (a raised arm needs >2.4 rad from
+      // rest). Wrist grabs keep the 2.4 rad cap — it is what holds the elbow
+      // behind the shoulder-hand line on the edge frames.
+      limits: { upper: effWhich === 'hand' ? GRAB_LIMITS[`${side}UpperArm`] : Math.PI,
+                lower: GRAB_LIMITS[`${side}LowerArm`],
+                hand: GRAB_LIMITS[`${side}UpperArm`] },
+      // the QA harness re-checks every bone's LOCAL euler against its
+      // KEYFRAME_LIMITS box; box-clamp the hand write-back only.
+      boxes: { hand: handN ? KEYFRAME_LIMITS[`${side}Hand`] : undefined },
+      ew,
+      shoulderJoint: shN ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
+      armLen,
+      seed,
+    });
+    if (!res) return false;
+    g.solved = res.handWorld;
+    g.twistDeg = res.twistDeg;
+    g.iterations = res.iterations;
+    g.reachM = +(arm.l1 + arm.l2).toFixed(4);
+    g.shoulderDeg = res.shoulderDeg;
+    g.elbowFlexDeg = res.elbowFlexDeg;
+    return true;
   }
 
   _grabLeg(side, g, ew) {
@@ -1286,6 +1521,18 @@ export class PoseLayer {
       // own axis vs the anatomical hinge pole, deg. Twist-locked solves
       // read ~0; parallel-transported minimal arcs grow with the mouse path.
       if (Number.isFinite(g.twistDeg)) out.grabs[id].twistDeg = g.twistDeg;
+      if (Number.isFinite(g.twistStepDeg)) out.grabs[id].twistStepDeg = g.twistStepDeg;
+      // CCD arm-solver QA (docs/IK_CCD.md): which solver ran, its fixed
+      // iteration count, the chain reach it was given, and the shoulder-link
+      // angle this frame (0 = link idle).
+      const kindA = GRAB_KIND[id];
+      if (kindA && kindA.chain === 'arm') {
+        out.grabs[id].solver = this.solverMode;
+        if (Number.isFinite(g.iterations)) out.grabs[id].iterations = g.iterations;
+        if (Number.isFinite(g.reachM)) out.grabs[id].reachM = g.reachM;
+        if (Number.isFinite(g.shoulderDeg)) out.grabs[id].shoulderDeg = g.shoulderDeg;
+        if (Number.isFinite(g.elbowSideDeg)) out.grabs[id].elbowSideDeg = g.elbowSideDeg;
+      }
       // anatomical bend QA (docs/TOUCH.md): signed perpendicular offset of
       // the hinge from its hip-foot / shoulder-hand line ALONG character
       // forward. KNEE wants > 0 (knee in front of the line); ELBOW wants

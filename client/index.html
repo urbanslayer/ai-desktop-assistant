@@ -174,6 +174,7 @@ import { solveHopLegs } from './js/legs.js';
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
       SeamPostPolicy,
     } from './js/touch.js';
+    import { buildColliders, pickAt } from './js/pick.js';
     import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
@@ -317,6 +318,11 @@ import { solveHopLegs } from './js/legs.js';
     const CAM_ORBIT_DEG = CAPTURE
       ? (+(new URLSearchParams(location.search).get('camorbit') || '') || 0) : 0;
     const CAM_NO_TURN = !!new URLSearchParams(location.search).get('noturn');
+    // ── IK solver param (docs/IK_CCD.md): ?ik=ccd (default) | analytic.
+    // Wired into pose.setSolver behind a typeof guard — IK1-A adds the seam;
+    // until then the page simply never calls it and the analytic solver
+    // stays the only one. Unknown values are pose.setSolver's to reject.
+    const IK_PARAM = (new URLSearchParams(location.search).get('ik') || 'ccd').toLowerCase();
     if (CAM_ORBIT_DEG) console.log('[qa] camorbit', CAM_ORBIT_DEG, 'noturn', CAM_NO_TURN, location.search);
     const viewW = () => (fakeWin ? fakeWin.w : innerWidth);
     const viewH = () => (fakeWin ? fakeWin.h : innerHeight);
@@ -586,6 +592,10 @@ import { solveHopLegs } from './js/legs.js';
       motion.attach(vrm);   // re-targets bones, gaze, and gestures onto the new body
       pose.attach(vrm);     // the pose layer rides the same bone cache (docs/TOUCH.md)
       resetTouchState();    // persona swap: no dangling grabs/sits on the old bones
+      // Raycast picking colliders (docs/IK_CCD.md): rebuilt per persona from
+      // THIS rig's measured proportions; plain data, never scene children.
+      _picker = buildColliders(THREE, vrm, motion.rig);
+      applyIkSolver();      // ?ik=ccd|analytic (guarded; IK1-A adds setSolver)
       if (GAZE_PARAM) {
         const [gy, gp] = GAZE_PARAM.split(',').map(Number);
         motion.setGazeOverride({ yaw: (gy || 0) * Math.PI / 180,
@@ -1018,6 +1028,19 @@ import { solveHopLegs } from './js/legs.js';
     const _grabQA = new Map();   // id -> {cursorPx, restPx, rawWorld, restWorld}
     const _lastPt = { x: 0, y: 0 };
     const _tp = new THREE.Vector3();
+    // ── Raycast limb picking (docs/IK_CCD.md "Raycast picking") ─────────
+    // Invisible capsule colliders on the NORMALIZED limb bones, built at
+    // attach; never in the scene graph (motion.js' Box3.setFromObject on
+    // vrm.scene must not see them) and never rendered. A press raycasts
+    // them FIRST; the 2D part rects (hitTest) stay the fallback. The ray
+    // hit point is the grab anchor: pose.setTarget's 3rd arg
+    // {anchor:{bone,local}} on the FIRST setTarget of the grab (IK1-A seam).
+    let _picker = null;          // collider array (null until attach)
+    let _grabAnchor = null;      // {part, bone, local} captured at pointerdown
+    function applyIkSolver() {   // ?ik= param -> arm solver (IK1-A seam)
+      if (typeof pose.setSolver === 'function') pose.setSolver(IK_PARAM);
+    }
+    applyIkSolver();             // once at init; again per attach below
     const PART_BONE = {
       hand_l: 'leftHand', hand_r: 'rightHand',
       arm_l: 'leftLowerArm', arm_r: 'rightLowerArm',
@@ -1028,6 +1051,7 @@ import { solveHopLegs } from './js/legs.js';
       _touchRec = new TouchRecogniser();
       grabId = null; grabDepth = null; sitReported = null; touchBlocked = false;
       _grabQA.clear();
+      _grabAnchor = null;          // no stale anchor across a persona swap
       _seamPolicy.reset();         // the new model's rects are a fresh first post
     }
 
@@ -1146,11 +1170,13 @@ import { solveHopLegs } from './js/legs.js';
           _boxAround(elb, 0.05).concat(_boxAround(hand, 0.05)), 6);
         if (foot) parts[`foot_${S}`] = _rectOf(_boxAround(foot, 0.07, 0.05), 6);
       }
-      const hips = bone('hips'), chest = bone('chest') || bone('upperChest') || bone('spine');
+      const hips = bone('hips'), chest = bone('chest') || bone('upperChest')
+        || bone('neck') || bone('spine');   // same endpoint chain as pick.js
       const hipsW = wp(hips), chestW = wp(chest);
       const half = (rig.shoulderWidth || 0.3) * 0.5;
       if (hipsW && chestW) parts.torso = _rectOf(
-        _boxAround([hipsW.x, (hipsW.y + chestW.y) / 2, hipsW.z], half * 0.85, (chestW.y - hipsW.y) / 2 + 0.05), 6);
+        _boxAround({ x: hipsW.x, y: (hipsW.y + chestW.y) / 2, z: hipsW.z },
+                   half * 0.85, (chestW.y - hipsW.y) / 2 + 0.05), 6);
       if (hipsW) parts.hips = _rectOf(_boxAround(hipsW, half * 0.8, 0.09), 6);
       for (const k of Object.keys(parts)) if (!parts[k]) delete parts[k];
       return parts;
@@ -1222,10 +1248,13 @@ import { solveHopLegs } from './js/legs.js';
         if (!leg) return raw.toArray();
         l1 = leg.l1; l2 = leg.l2;
       }
+      // grabReach matters for FOREARM anchors (l1 + |local|, capped at l2);
+      // upper-arm anchors no longer exist (startGrab drops them), so the
+      // plain ray-clamp path is the whole arm story again.
       const out = clampGrabTarget(camera.position.toArray(),
                              raw.clone().sub(camera.position).toArray(),
                              jointN.getWorldPosition(new THREE.Vector3()).toArray(),
-                             (l1 + l2) * 0.999, raw.toArray());
+                             (pose.grabReach(part) ?? (l1 + l2)) * 0.999, raw.toArray());
       if (CAPTURE) {
         const v3 = (v) => `[${v.map((x) => x.toFixed(3)).join(',')}]`;
         console.log(`[grab-clamp] ${part} raw=${v3(raw.toArray())} out=${v3(out)} ` +
@@ -1240,12 +1269,52 @@ import { solveHopLegs } from './js/legs.js';
       if (!b) return;
       if (CAPTURE) console.log(`[touch] GRAB ${part} at ${Math.round(x)},${Math.round(y)}`);
       pose.stopKeyframes();               // a grab interrupts a custom animation
-      const w0 = b.getWorldPosition(new THREE.Vector3());
-      pose.setTarget(part, w0.toArray());   // blend in from where it actually is
+      // Grab anchor (docs/IK_CCD.md seam): the ray hit point in the hit
+      // bone's LOCAL frame, captured at pointerdown. Only the FIRST
+      // setTarget of the grab carries it (IK1-A's pose.setTarget 3rd arg);
+      // later calls during the drag keep it. Missing anchor = today's
+      // wrist/ankle behaviour.
+      // ?ik=analytic is FROZEN pre-round behaviour (contract): no hold-point
+      // anchors at all — w0 is the bone origin and setTarget gets no anchor,
+      // exactly the bd6b135 path. Raycast PICKING still runs in both modes
+      // (it selects the part); only the anchor seam is off.
+      const anchRaw = IK_PARAM !== 'analytic' && _grabAnchor && _grabAnchor.part === part
+        ? _grabAnchor : null;
+      // null-guard: a rig without the anchor's normalized bone falls back to
+      // the bone-origin path (no anchor).
+      const anchN = anchRaw ? vrm.humanoid.getNormalizedBoneNode(anchRaw.bone) : null;
+      let anch = anchRaw && anchN ? anchRaw : null;
+      // UPPER-ARM hold points are DROPPED (reviewer decision after two
+      // rounds of captures): a press on the upper arm grabs the arm exactly
+      // like before the round — wrist effector, no anchor. Forearm
+      // (lowerArm) and hand anchors stay.
+      const gk = GRAB_KIND[part];
+      if (anch && gk && gk.chain === 'arm'
+          && anch.bone !== `${gk.side}LowerArm` && anch.bone !== `${gk.side}Hand`) {
+        if (CAPTURE) console.log('[pick] anchor ignored (upper arm)');
+        anch = null;
+      }
+      if (anch && CAPTURE) {
+        console.log(`[pick] anchor ${part} bone=${anch.bone} ` +
+                    `local=${anch.local.map((v) => v.toFixed(3)).join(',')}`);
+      }
+      // The grab's held point is the ANCHOR when one was picked: the first
+      // target, the QA rest frame and the grab depth must all be measured at
+      // the anchor's world point, not at the bone origin (for arm_* that is
+      // the ELBOW — seeding the mid-forearm anchor with the elbow position
+      // parked the held point ~16 cm off target).
+      const w0 = anch
+        ? vrm.humanoid.getNormalizedBoneNode(anch.bone)
+            .localToWorld(new THREE.Vector3().fromArray(anch.local))
+        : b.getWorldPosition(new THREE.Vector3());
+      pose.setTarget(part, w0.toArray(),
+                    anch ? { anchor: { bone: anch.bone, local: anch.local } }
+                         : undefined);
       _grabQA.set(part, {
         cursorPx: [x, y],
-        restPx: _pxOf(w0.toArray()),        // where the limb sits at grab start
+        restPx: _pxOf(w0.toArray()),        // where the HELD POINT sits at start
         rawWorld: w0.toArray(), restWorld: w0.toArray(),
+        anchor: anch ? { bone: anch.bone, local: anch.local } : null,
       });
       grabDepth = camera.position.distanceTo(w0);
       grabId = part; grabDownAt = performance.now();
@@ -1258,6 +1327,7 @@ import { solveHopLegs } from './js/legs.js';
       pose.release(grabId, { shake: holdMs > 2000 && part2arm(grabId) });
       postTouch(grabId, 'release', x, y, { hold_ms: holdMs });
       grabId = null; grabDepth = null;
+      _grabAnchor = null;
     }
     const part2arm = (id) => id.startsWith('hand') || id.startsWith('arm');
 
@@ -1398,15 +1468,25 @@ import { solveHopLegs } from './js/legs.js';
           !(tgt instanceof Element && tgt.closest('#bubble'))) return;
       _lastPt.x = e.clientX; _lastPt.y = e.clientY;
       _touchPress.down(e.clientX, e.clientY, e.timeStamp || performance.now());
+      // Raycast FIRST (docs/IK_CCD.md): the capsule colliders decide the
+      // part; the 2D rects (hitTest) are the fallback when no capsule is
+      // hit. Only presses are raycast — never pointermove. The hit point
+      // becomes the grab anchor for pose.setTarget (startGrab below).
+      const _hitRay = _picker
+        ? pickAt(THREE, _picker, camera, e.clientX, e.clientY,
+                 innerWidth, innerHeight)
+        : null;
       const _hp = computeParts();
-      const _hit = hitTest(_hp, e.clientX, e.clientY);
+      const _hit = _hitRay ? _hitRay.part : hitTest(_hp, e.clientX, e.clientY);
+      _grabAnchor = _hitRay && _hitRay.part === _hit
+        ? { part: _hit, bone: _hitRay.bone, local: _hitRay.local } : null;
       const gs = _touchPress.setPart(_hit);
       // A press that starts ON a grabbable part belongs to touch, never to
       // the camera: stop it before OrbitControls (a bubble-phase listener on
       // the canvas) sees it, or the grab drag would pan/orbit the view.
       // Roam strip keeps its own left-drag semantics (drag HER, not the view).
       if (!ROAM && GRABBABLE.has(_hit)) e.stopPropagation();
-      if (CAPTURE) console.log(`[touch] down ${e.clientX},${e.clientY} part=${gs?.part ?? _hit ?? 'pending'} rects=${JSON.stringify(_hp)}`);
+      if (CAPTURE) console.log(`[touch] down ${e.clientX},${e.clientY} part=${gs?.part ?? _hit ?? 'pending'} via=${_hitRay ? 'ray' : _hit ? 'rect' : 'none'} rects=${JSON.stringify(_hp)}`);
       if (gs) startGrab(gs.part, e.clientX, e.clientY);
     }, true);
     addEventListener('pointermove', (e) => {
@@ -1427,6 +1507,7 @@ import { solveHopLegs } from './js/legs.js';
       const ms = e.timeStamp || performance.now();
       const end = _touchPress.up(ms);
       if (grabId) { endGrab(e.clientX, e.clientY); return; }
+      _grabAnchor = null;             // press ended without a grab: drop it
       if (!end) return;
       _touchRec.expire(ms);
       if (e.target !== renderer.domElement || !vrm || !motion.rig) return;
@@ -1443,6 +1524,23 @@ import { solveHopLegs } from './js/legs.js';
                                   until: performance.now() / 1000 + 1.5 };
       reactTo(ev);
     }, true);
+
+    // QA seam (docs/IK_CCD.md): window.rikoPick(x, y) runs the SAME decision
+    // the pointerdown handler makes — capsule raycast first, 2D rects as
+    // fallback — without pressing anything. Returns
+    // {part, via:'ray'|'rect'|null, bone, local, dist, point}.
+    window.rikoPick = (x, y) => {
+      const ray = _picker
+        ? pickAt(THREE, _picker, camera, x, y, innerWidth, innerHeight)
+        : null;
+      if (ray) {
+        return { part: ray.part, via: 'ray', bone: ray.bone,
+                 local: ray.local, dist: ray.dist, point: ray.point };
+      }
+      const part = hitTest(computeParts(), x, y);
+      return { part, via: part ? 'rect' : null, bone: null, local: null,
+               dist: null, point: null };
+    };
 
     // every frame: still-hold deadline, walk freeze, sit-state seam
     function touchFrame(dt) {
@@ -1800,6 +1898,18 @@ import { solveHopLegs } from './js/legs.js';
                        t1 + dur + 60);
             setTimeout(() => window.__rikoClick('pointerup', x - rx, cy),
                        t1 + dur + holdAfter + 40);
+          } else if (op === 'pick') {
+            // QA (docs/IK_CCD.md): record what the raycast picker decides at
+            // (x, y) — part name token or literal px, no press. Lands in
+            // touch-log.jsonl via the /control/* seam and on the console
+            // (chromium.log) as "[pick] x,y -> {...}".
+            const [x, y] = xy(tk[1], tk[2] || tk[1]);
+            const r = window.rikoPick(x, y);
+            if (CAPTURE) console.log(`[pick] ${Math.round(x)},${Math.round(y)} -> ${JSON.stringify(r)}`);
+            fetch('/control/pick', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ x: Math.round(x), y: Math.round(y), ...r }),
+            }).catch(() => {});
           } else if (op === 'tap') {
             const [x, y] = xy(tk[1], tk[2]);
             window.__rikoClick('pointerdown', x, y);
@@ -3551,6 +3661,12 @@ import { solveHopLegs } from './js/legs.js';
                 e.rawDistPx = +d2(qa.cursorPx, qa.restPx).toFixed(1);
                 e.handToRawPx = +d2(handPx, qa.cursorPx).toFixed(1);
                 e.rawCapsuleClearM = capClear(qa.rawWorld);
+                // raycast grab anchor (docs/IK_CCD.md): the bone + local hit
+                // point the grab started from, when the press was ray-picked
+                if (qa.anchor) {
+                  e.anchorBone = qa.anchor.bone;
+                  e.anchorLocal = qa.anchor.local.map((v) => +v.toFixed(4));
+                }
               }
               if (kind.chain === 'leg' && qa) {
                 // same verdict math for feet: hip joint as the root, measured
@@ -3578,9 +3694,14 @@ import { solveHopLegs } from './js/legs.js';
                   const Ew = En.getWorldPosition(new THREE.Vector3());
                   const rawW = new THREE.Vector3().fromArray(qa.rawWorld);
                   const dS = rawW.distanceTo(Sw);
-                  e.reachM = +(arm.l1 + arm.l2).toFixed(4);
+                  // the clamp radius the grab actually uses: a FOREARM
+                  // anchor holds at l1 + |local| (pose.grabReach), not at
+                  // the full arm reach — reporting l1+l2 here would call a
+                  // held point that is perfectly on-target "unreachable".
+                  const reach = pose.grabReach(id) ?? (arm.l1 + arm.l2);
+                  e.reachM = +reach.toFixed(4);
                   e.rawDistM = +dS.toFixed(4);
-                  e.reachable = dS <= (arm.l1 + arm.l2) * 0.995;
+                  e.reachable = dS <= reach * 0.995;
                   e.handToRawM = +rawW.distanceTo(hw).toFixed(4);  // clamp dist
                   const u = Sw.clone().sub(Ew), v = hw.clone().sub(Ew);
                   const ul = u.length() * v.length();
@@ -4001,14 +4122,18 @@ import { solveHopLegs } from './js/legs.js';
             } catch { /* harness gone */ }
           }, 40);
         }
-        for (const s of String(CAPTURE).split(',').map(Number).filter((n) => n > 0)) {
-          setTimeout(async () => {
-            try {
-              if (/(^|;)taps? /.test(specTxt)) await waitFor(patPeak, 8000);
-              await postShot();
-            } catch { /* harness gone; whatever it captured is captured */ }
-          }, s * 1000);
-        }
+      }
+      // Fixed-time shots run REGARDLESS of the grab branch above: a grab
+      // spec used to disable them (they lived in the else), so a run that
+      // both grabs and photographs fixed seconds never shot. Name-qualified
+      // by t, so they coexist with the event-driven grab tiles.
+      for (const s of String(CAPTURE).split(',').map(Number).filter((n) => n > 0)) {
+        setTimeout(async () => {
+          try {
+            if (/(^|;)taps? /.test(specTxt)) await waitFor(patPeak, 8000);
+            await postShot();
+          } catch { /* harness gone; whatever it captured is captured */ }
+        }, s * 1000);
       }
     }
 
