@@ -26,6 +26,7 @@ files (`three.module.js` → `three.core.js`).
 | three | 0.179.1 | `three/addons/loaders/GLTFLoader.js` | <https://cdn.jsdelivr.net/npm/three@0.179.1/examples/jsm/loaders/GLTFLoader.js> | `caba6c51cfd8c7d5313bd7705a54b76bc0a7199d9822ecc497c5311eaffe8e5e` | MIT (`three/LICENSE`) |
 | three | 0.179.1 | `three/addons/controls/OrbitControls.js` | <https://cdn.jsdelivr.net/npm/three@0.179.1/examples/jsm/controls/OrbitControls.js> | `b97879c748170baadeb3fb84cea1ffdf4674e283dc06042f34e2acb95a76042c` | MIT (`three/LICENSE`) |
 | three | 0.179.1 | `three/addons/utils/BufferGeometryUtils.js` | <https://cdn.jsdelivr.net/npm/three@0.179.1/examples/jsm/utils/BufferGeometryUtils.js> | `cbcfe1864abedcc0122cb893373918fe14469491717a34ca6efcc38551805765` | MIT (`three/LICENSE`) |
+| three | 0.179.1 | `three/addons/animation/CCDIKSolver.js` | <https://cdn.jsdelivr.net/npm/three@0.179.1/examples/jsm/animation/CCDIKSolver.js> | `1963816dbdb97ba9d330a209bf8a02a125dd52a0e0ab7f58e8f8b359131a97f2` | MIT (`three/LICENSE`) |
 | @pixiv/three-vrm | 3.4.1 | `three-vrm/three-vrm.module.min.js` | <https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.4.1/lib/three-vrm.module.min.js> | `86c7eba82db64a26edaafb6eac45fa532d08fb449194b83f87343a95f488793d` | MIT (`three-vrm/LICENSE`) |
 | @pixiv/three-vrm-animation | 3.5.5 | `three-vrm-animation/three-vrm-animation.module.js` | <https://cdn.jsdelivr.net/npm/@pixiv/three-vrm-animation@3.5.5/lib/three-vrm-animation.module.js> | `8b3985e9420efb549a1dc8f72bc88fd3b257979f769e0b23ff9f723b61ca3ecf` | MIT (`three-vrm-animation/LICENSE`) |
 

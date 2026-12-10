@@ -221,6 +221,9 @@ if (THREE) {
     const fwd = opts.mirrored ? [0, 0, -1] : [0, 0, 1];
     test(`live grab gates on ${rname} rig: knee in front / elbow behind`, () => {
       const { motion, pose } = makePoseRig(opts);
+      // these gates assert the ANALYTIC bend plane (elbow behind the
+      // shoulder-hand line); the CCD hinge folds front/inside by contract
+      pose.setSolver('analytic');
       sim(motion, pose, 0.3);
       const restFoot = liveW(motion, 'leftFoot');
       const outL = opts.mirrored ? [1, 0, 0] : [-1, 0, 0]; // left leg outward
