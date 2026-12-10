@@ -12,6 +12,10 @@ Trips (each with a reason id, also the value of `meta.runaway.reason`):
    ratio >= ``loop_ratio``, OR a substring of 8..200 chars repeated back
    to back >= ``loop_repeats`` times at the tail.
 2. ``content_ceiling`` — visible content exceeds ``max_reply_chars``.
+   Streamed tool-call argument deltas count toward this ceiling too (a
+   model streaming endless gibberish into tool arguments is stopped before
+   wall time); the loop detector never runs on them — JSON is legitimately
+   repetitive.
 3. ``reasoning_ceiling`` — hidden reasoning exceeds ``max_reasoning_chars``.
 4. ``wall_time``      — one attempt streams longer than
    ``max_attempt_seconds`` after its first chunk.
@@ -132,6 +136,24 @@ class RunawayGuard:
         if reason:
             return reason
         return self._loop()
+
+    def feed_tool_arguments(self, text: str) -> str | None:
+        """One streamed tool-call argument delta
+        (`delta.tool_calls[*].function.arguments`). Argument text counts
+        toward the content ceiling only — JSON is legitimately repetitive,
+        so the loop detector never runs on it (RG1 round 2: a model
+        streaming endless gibberish into tool arguments is stopped before
+        wall time). Starts the wall clock like any other delta."""
+        if not text:
+            return self.check()
+        if self.tripped:
+            return self.tripped
+        if self._t0 is None:
+            self._t0 = self._clock()
+        self.chars += len(text)
+        if self.chars > self.max_reply_chars:
+            return self._trip(REASON_CONTENT)
+        return None
 
     def check(self) -> str | None:
         """Wall-time check (contract R1.4): callable between chunks even

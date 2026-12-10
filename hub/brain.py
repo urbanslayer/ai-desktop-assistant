@@ -281,6 +281,16 @@ def _attempt(client, model, messages, temperature, budget, kwargs, want_tools,
                         reason = guard.feed(delta.content)
                     if reason is None and getattr(delta, "reasoning_content", None):
                         reason = guard.feed(delta.reasoning_content, reasoning=True)
+                    if reason is None:
+                        # RG1 round 2: streamed tool-call argument text
+                        # counts toward the content ceiling (never the
+                        # loop detector — JSON is legitimately repetitive)
+                        for tc in (getattr(delta, "tool_calls", None) or []):
+                            fn = getattr(tc, "function", None)
+                            if fn is not None and fn.arguments:
+                                reason = guard.feed_tool_arguments(fn.arguments)
+                                if reason:
+                                    break
                 reason = reason or guard.check()
                 if reason:
                     close = getattr(stream_resp, "close", None)

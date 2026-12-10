@@ -126,6 +126,25 @@ def test_inspect_text():
     assert RG.inspect_text(loop, {"runaway_guard": {"enabled": False}}) is None
 
 
+def test_tool_arguments_count_toward_content_ceiling():
+    # RG1 round 2: streamed tool-call argument text counts toward the
+    # content ceiling (a model streaming endless gibberish into arguments
+    # is stopped before wall time)
+    g = RG.RunawayGuard(max_reply_chars=1000)
+    assert g.feed_tool_arguments("q" * 400) is None
+    assert g.feed_tool_arguments("q" * 700) == RG.REASON_CONTENT
+    # the loop detector never runs on arguments: highly repetitive JSON
+    # under the ceiling does not trip
+    g2 = RG.RunawayGuard(max_reply_chars=100000)
+    assert g2.feed_tool_arguments('{"k": "vvvv"}' * 400) is None
+    assert g2.tripped is None
+    # arguments do not feed the loop window: content deltas still judge
+    g3 = RG.RunawayGuard()
+    assert g3.feed_tool_arguments("zzqtoken" * 100) is None
+    assert g3.feed("the cat sat on the mat and the cat slept " * 20) \
+        == RG.REASON_LOOP
+
+
 # ── must NOT trip: realistic long replies ─────────────────────────────────
 
 MARKDOWN_LIST = """Here is the full rundown of what I found, senpai:
@@ -334,10 +353,10 @@ from hub import brain as B
 
 
 class _Delta:
-    def __init__(self, content=None, reasoning=None):
+    def __init__(self, content=None, reasoning=None, tool_calls=None):
         self.content = content
         self.reasoning_content = reasoning
-        self.tool_calls = None
+        self.tool_calls = tool_calls
 
 
 class _Chunk:
@@ -491,3 +510,25 @@ def test_finish_length_normal_still_doubles_retry():
     assert text == "All done! "
     assert client.chat.completions.calls == 2
     assert client.chat.completions._streams[1] is good
+
+
+def test_attempt_stops_on_huge_tool_call_arguments():
+    # RG1 round 2: streamed tool-call argument deltas count toward the
+    # content ceiling — endless gibberish in the arguments stops the
+    # attempt (stream closed, no second model call) before wall time
+    def arg_chunk():
+        return _Chunk(_Delta(tool_calls=[types.SimpleNamespace(
+            index=0, id="call_1",
+            function=types.SimpleNamespace(name="lookup",
+                                           arguments="x" * 500))]))
+
+    stream = FakeStream([arg_chunk() for _ in range(6)]
+                        + [_Chunk(finish="tool_calls")])
+    client = FakeClient(stream)
+    with pytest.raises(B.RunawayReply) as exc:
+        B._run(client, "m", [{"role": "user", "content": "hi"}], 0.8, 4096,
+               runaway={"runaway_guard": {"max_reply_chars": 1200}})
+    assert exc.value.reason == RG.REASON_CONTENT
+    assert stream.closed, "the stream must be closed on trip"
+    assert stream.consumed < 6, f"consumed {stream.consumed} of 7 chunks"
+    assert client.chat.completions.calls == 1   # no second model call

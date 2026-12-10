@@ -998,6 +998,8 @@ id stored as `meta.runaway.reason`:
   long replies (markdown lists, tables, fenced code with repeated lines,
   `Sources:` lists, prose) never trip it — pinned by tests.
 - `content_ceiling` — the answer passes `max_reply_chars` (default 24000).
+  Streamed tool-call argument deltas count toward this ceiling too (the
+  loop detector never runs on arguments — JSON is legitimately repetitive).
 - `reasoning_ceiling` — hidden thinking passes `max_reasoning_chars`
   (default 60000).
 - `wall_time` — the attempt runs past `max_attempt_seconds` (default 240)
