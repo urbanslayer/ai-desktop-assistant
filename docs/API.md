@@ -990,13 +990,21 @@ thresholds in `llm.runaway_guard`, merged like every other llm setting;
 blank field on the settings page = default). Four trips, each with a reason
 id stored as `meta.runaway.reason`:
 
-- `loop` — the last 2000 chars compress worse than `loop_ratio` (default
-  4.0, zlib) **or** an 8..200-char substring repeats back-to-back at least
-  `loop_repeats` (default 6) times at the tail; only after 600 chars are
-  buffered. A tail of identical complete sentences is NOT exempt — N copies
-  of one sentence is the runaway loop shape itself, so it trips. Realistic
-  long replies (markdown lists, tables, fenced code with repeated lines,
-  `Sources:` lists, prose) never trip it — pinned by tests.
+- `loop` — judged once 600 chars are buffered, in a rolling window of the
+  last 8000 chars, when ANY of: the last 100 chars of the window occur
+  (overlapping count, including the tail itself) at least `loop_repeats`
+  (default 6) times within the window — the primary test, catching
+  long-period loops up to ~1300-char cycles while structured replies score
+  1-3 on it; OR an 8..200-char substring repeats back-to-back at least
+  `loop_repeats` times at the tail; OR the last 4000 chars compress worse
+  than `loop_ratio` (default 16.0, zlib) — a backstop only, since
+  structured replies measure up to ~9.5 on it while true loops measure
+  23-28. The recurrence/ratio scans run at most once per 200 newly fed
+  content chars. A tail of identical complete sentences is NOT exempt — N
+  copies of one sentence is the runaway loop shape itself, so it trips.
+  Realistic long replies (markdown lists, tables, fenced code with repeated
+  lines, `Sources:` lists, prose, 400-row price tables, hourly forecast
+  lists) never trip it — pinned by tests.
 - `content_ceiling` — the answer passes `max_reply_chars` (default 24000).
   Streamed tool-call argument deltas count toward this ceiling too (the
   loop detector never runs on arguments — JSON is legitimately repetitive).
@@ -1044,7 +1052,7 @@ is what the page PUTs as `settings.location`.
   "llm": {"base_url": "http://192.0.2.51:8000/v1", "model": "auto",
           "temperature": 0.8, "max_tokens": 4096, "max_history": 40,
           "reasoning_effort": "", "extra_body": {}, "api_key_set": true,
-          "runaway_guard": {"enabled": true, "loop_ratio": 4.0,
+          "runaway_guard": {"enabled": true, "loop_ratio": 16.0,
                             "loop_repeats": 6, "max_reply_chars": 24000,
                             "max_reasoning_chars": 60000,
                             "max_attempt_seconds": 240}},
@@ -1083,7 +1091,7 @@ is what the page PUTs as `settings.location`.
   "defaults": {"llm": {"base_url": "http://192.0.2.51:8000/v1", "model": "auto",
                        "temperature": 0.8, "max_tokens": 4096, "max_history": 40,
                        "reasoning_effort": "", "extra_body": {}, "api_key_set": true,
-                       "runaway_guard": {"enabled": true, "loop_ratio": 4.0,
+                       "runaway_guard": {"enabled": true, "loop_ratio": 16.0,
                                          "loop_repeats": 6, "max_reply_chars": 24000,
                                          "max_reasoning_chars": 60000,
                                          "max_attempt_seconds": 240}},
