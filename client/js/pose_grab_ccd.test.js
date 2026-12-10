@@ -245,6 +245,120 @@ if (THREE) {
       assert.ok(qa.elbowFlexDeg <= 145.5 && qa.elbowFlexDeg >= -0.5,
         `${rname}: elbow flex ${qa.elbowFlexDeg}`);
     });
+
+    // ── NEAR-SHOULDER upper-arm anchor (owner capture, riko.vrm): a press
+    // ~5 cm from the joint, almost PERPENDICULAR to the bone, used to pick
+    // anchor local=0.008,-0.033,-0.037. |local| clamped the cursor onto a
+    // 5 cm sphere and the arm swung DOWN across the stomach on an up-drag.
+    // The held point is now the anchor's ON-AXIS projection clamped to
+    // [0.5*l1, l1], so the bone axis aims at the cursor instead.
+    test(`near-shoulder upper-arm anchor on ${rname} rig (ccd): aims at the cursor`, () => {
+      const { motion, pose } = makePoseRig(opts);
+      assert.equal(pose.solverMode, 'ccd');
+      const rnd = (seed) => { let s = seed >>> 0;
+        return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; };
+      Math.random = rnd(7);
+      sim(motion, pose, 0.3);
+      const ua = motion._node('rightUpperArm');
+      const l1 = motion.rig.arms.right.l1;
+      const anchorLocal = [0.008, -0.033, -0.037];   // the reviewer's press
+      ua.updateMatrixWorld(true);
+      // MEASURE this rig's bone axis (local -Y in world) and prove the press
+      // really is mostly perpendicular to it — the case the fix targets.
+      const axisW = new THREE.Vector3(0, -1, 0)
+        .applyQuaternion(ua.getWorldQuaternion(new THREE.Quaternion()));
+      const offW = new THREE.Vector3().fromArray(anchorLocal)
+        .applyQuaternion(ua.getWorldQuaternion(new THREE.Quaternion()));
+      const along = Math.abs(dot(offW.toArray(), axisW.toArray()));
+      const perp = Math.hypot(...offW.toArray().map((v, i) =>
+        v - axisW.toArray()[i] * dot(offW.toArray(), axisW.toArray())));
+      const dLocal = Math.hypot(...anchorLocal);
+      // the case the fix targets: a press a few cm from the joint (|local|
+      // tiny against l1) whose perpendicular part dominates the along-axis
+      // part — |local| alone gave a 5 cm aim sphere and an arbitrary direction.
+      assert.ok(dLocal < 0.25 * l1,
+        `${rname}: press not near the shoulder (|local|=${dLocal.toFixed(4)} l1=${l1})`);
+      assert.ok(perp > along,
+        `${rname}: press not mostly perpendicular (along=${along.toFixed(4)} perp=${perp.toFixed(4)})`);
+      const alongL = Math.abs(dot(anchorLocal, [0, -1, 0]));
+      const sExp = Math.min(l1, Math.max(0.5 * l1, alongL));
+      pose.setTarget('hand_r', liveW(motion, 'rightUpperArm'),
+                     { anchor: { bone: 'rightUpperArm', local: anchorLocal } });
+      const reach = pose.grabReach('hand_r');
+      assert.ok(Math.abs(reach - sExp) < 1e-9,
+        `${rname}: upper-arm reach ${reach} != on-axis hold ${sExp}`);
+      assert.ok(reach > 0.1, `${rname}: hold distance ${reach} too short to aim`);
+
+      const shW = liveW(motion, 'rightUpperArm');
+      const hipsY = liveW(motion, 'hips')[1];
+      const outR = norm([shW[0], 0, shW[2]]);        // her right, measured
+      const cases = {
+        'above-out': norm([outR[0] * 0.55, 0.8, outR[2] * 0.55 + fwd[2] * 0.25]),
+        'side-out':  norm([outR[0], 0.12, outR[2]]),
+        forward:     norm([fwd[0], 0.1, fwd[2] * 0.2]),
+      };
+      // determinism twin: a second rig driven through the SAME case sequence
+      // with the SAME seeded idle draws, so any divergence is the solver's.
+      const B = makePoseRig(opts);
+      Math.random = rnd(7); sim(B.motion, B.pose, 0.3);
+      const shB = liveW(B.motion, 'rightUpperArm');
+      B.pose.setTarget('hand_r', shB,
+        { anchor: { bone: 'rightUpperArm', local: anchorLocal } });
+      const step = (R, T, frames) => {
+        for (let i = 0; i < frames; i++) {
+          R.pose.setTarget('hand_r', T);
+          Math.random = rnd(4242 + i);               // identical idle draws
+          R.motion.update(1 / 60); R.pose.apply(1 / 60);
+        }
+      };
+      for (const [tname, dir] of Object.entries(cases)) {
+        const T = shW.map((v, i) => v + dir[i] * reach);
+        const TB = shB.map((v, i) => v + dir[i] * B.pose.grabReach('hand_r'));
+        step({ motion, pose }, T, 60);
+        step(B, TB, 60);
+        const qa = pose.debug().grabs.hand_r;
+        ua.updateMatrixWorld(true);
+        const elw = liveW(motion, 'rightLowerArm');
+        const handW = liveW(motion, 'rightHand');
+        const handB = liveW(B.motion, 'rightHand');
+        const armDir = norm(sub(elw, shW));
+        const want = norm(sub(T, shW));
+        const ang = Math.acos(Math.max(-1, Math.min(1, dot(armDir, want)))) * 180 / Math.PI;
+        assert.ok(qa, `${rname}/${tname}: no grab QA`);
+        assert.equal(qa.solver, 'ccd');
+        assert.ok(ang <= 20,
+          `${rname}/${tname}: upper arm ${ang.toFixed(1)} deg off shoulder->target`);
+        assert.ok(qa.elbowFlexDeg <= 145.5 && qa.elbowFlexDeg >= -0.5,
+          `${rname}/${tname}: elbow flex ${qa.elbowFlexDeg}`);
+        if (tname !== 'forward') {
+          // the arm must go UP toward the cursor and stay off the midline
+          assert.ok(handW[1] > hipsY,
+            `${rname}/${tname}: hand y ${handW[1].toFixed(3)} below hips ${hipsY}`);
+          assert.ok(Math.sign(handW[0]) === Math.sign(shW[0])
+            && Math.abs(handW[0]) > Math.abs(shW[0]) * 0.5,
+            `${rname}/${tname}: hand x ${handW[0].toFixed(3)} crossed the midline`);
+        }
+        const d = Math.hypot(handB[0] - handW[0], handB[1] - handW[1],
+                             handB[2] - handW[2]);
+        assert.ok(d < 1e-9, `${rname}/${tname}: not deterministic (${d} m apart)`);
+      }
+
+      // mid-upper-arm anchor (ON-axis 50 %) still tracks within 2 cm
+      const midLocal = [0, -l1 / 2, 0];
+      pose.setTarget('hand_r', shW, { anchor: { bone: 'rightUpperArm', local: midLocal } });
+      const rMid = pose.grabReach('hand_r');
+      assert.ok(Math.abs(rMid - l1 / 2) < 1e-9, `${rname}: mid reach ${rMid}`);
+      const dirM = norm([outR[0] * 0.5, 0.6, fwd[2] * 0.5]);
+      pose.setTarget('hand_r', shW.map((v, i) => v + dirM[i] * rMid));
+      sim(motion, pose, 1.0);
+      const gM = pose.grabs.get('hand_r');
+      ua.updateMatrixWorld(true);
+      const heldM = new THREE.Vector3().fromArray(midLocal)
+        .applyMatrix4(ua.matrixWorld).toArray();
+      const eM = Math.hypot(heldM[0] - gM.clamped[0], heldM[1] - gM.clamped[1],
+                            heldM[2] - gM.clamped[2]);
+      assert.ok(eM <= 0.02, `${rname}: mid upper-arm held point ${eM.toFixed(4)} m off`);
+    });
   }
 
   // ── R2/R3 comparative gates: CCD vs analytic on IDENTICAL inputs ──

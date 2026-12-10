@@ -134,6 +134,19 @@ export function clampGrabTarget(camPos, rayDir, joint, reach, target) {
   return ol > 1e-9 ? add(J, mul(out, r / ol)) : add(J, [0, -r, 0]);
 }
 
+/** Effective held point of an UPPER-ARM grab anchor, in that bone's LOCAL
+ *  frame (docs/IK_CCD.md). A press near the shoulder lands a few cm from the
+ *  joint and almost PERPENDICULAR to the bone, so |local| clamps the cursor
+ *  onto a tiny sphere and the aim direction becomes arbitrary (owner capture:
+ *  an UP-drag swung the arm down across the stomach). The held point is
+ *  therefore the anchor's projection onto the bone axis — local -Y, the same
+ *  axis restWorld * -Y means everywhere else in pose.js — clamped to
+ *  [0.5*l1, l1]; the perpendicular part is ignored for aiming. */
+export function upperArmHoldLocal(local, l1) {
+  const s = Math.min(l1, Math.max(0.5 * l1, -(local?.[1] || 0)));
+  return [0, -s, 0];
+}
+
 export class PoseLayer {
   /** motion: an attached AvatarMotion (bone cache + _rest + rig). */
   constructor(THREE, motion) {
@@ -295,9 +308,11 @@ export class PoseLayer {
    *  full extension. Wrist/ankle grabs: l1 + l2. A forearm/lower-leg anchor
    *  sits |local| from the elbow/knee origin, so its reach is l1 + |local|;
    *  an upper-arm/upper-leg anchor is rigid to the first bone and can only
-   *  ever sit |local| from the joint. Hand/foot anchors add their offset to
-   *  the wrist reach, capped at 1.15 x (l1 + l2). Returns null for unknown
-   *  ids or non-limb chains (the page falls back to its old radius). */
+   *  ever sit its ON-AXIS hold distance from the joint (upperArm: the
+   *  projection of local onto the bone axis clamped to [0.5*l1, l1] — see
+   *  upperArmHoldLocal; upperLeg: |local|). Hand/foot anchors add their
+   *  offset to the wrist reach, capped at 1.15 x (l1 + l2). Returns null for
+   *  unknown ids or non-limb chains (the page falls back to its old radius). */
   grabReach(id) {
     const kind = GRAB_KIND[id];
     if (!kind || (kind.chain !== 'arm' && kind.chain !== 'leg')) return null;
@@ -311,7 +326,7 @@ export class PoseLayer {
       if (!a) return full;
       const d = Math.hypot(a.local[0], a.local[1], a.local[2]);
       if (a.bone === `${side}LowerArm`) return arm.l1 + Math.min(d, arm.l2);
-      if (a.bone === `${side}UpperArm`) return d;
+      if (a.bone === `${side}UpperArm`) return -upperArmHoldLocal(a.local, arm.l1)[1];
       return Math.min(full + d, full * 1.15);
     }
     const leg = this._legRest?.[side];
@@ -1236,14 +1251,20 @@ export class PoseLayer {
       if (shN) rig.setShoulder();
       this._ccd.set(side, rig);
     }
-    // effector: the grab anchor's bone + local offset, else the wrist
+    // effector: the grab anchor's bone + local offset, else the wrist. An
+    // upperArm anchor's held point is its ON-AXIS projection (the
+    // perpendicular part of a near-shoulder press is noise for aiming —
+    // upperArmHoldLocal), so the effector rides the bone axis at that
+    // distance and the seed's axis-at-target aim lands it on the target.
     let effWhich = 'hand';
     let effLocal = [0, 0, 0];
     if (g.anchor) {
       const bn = g.anchor.bone;
       effWhich = bn === `${side}UpperArm` ? 'upper'
         : bn === `${side}LowerArm` ? 'lower' : 'hand';
-      effLocal = g.anchor.local;
+      effLocal = effWhich === 'upper'
+        ? upperArmHoldLocal(g.anchor.local, arm.l1)
+        : g.anchor.local;
     }
     const { fwd, up, right } = this._rigFrame();
     // proxy root sits at the FIRST chain bone's parent world; when the
@@ -1286,7 +1307,13 @@ export class PoseLayer {
       // KEYFRAME_LIMITS box; box-clamp the hand write-back only.
       boxes: { hand: handN ? KEYFRAME_LIMITS[`${side}Hand`] : undefined },
       ew,
-      shoulderJoint: shN ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
+      // The shoulder link rotates the SHOULDER bone, which drags the whole
+      // arm — and for an UPPER-ARM anchor the held point is rigid to the
+      // upper arm, so the link would only pull it off the cursor (its
+      // engage distance is the hold distance s, so it is always on for a
+      // near-shoulder press). Upper-arm anchors swing the upper arm only.
+      shoulderJoint: shN && effWhich !== 'upper'
+        ? shN.getWorldPosition(new T.Vector3()).toArray() : null,
       armLen,
       seed,
     });

@@ -175,7 +175,8 @@ import { solveHopLegs } from './js/legs.js';
       SeamPostPolicy,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
-    import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
+    import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget,
+             upperArmHoldLocal } from './js/pose.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
@@ -1253,9 +1254,11 @@ import { solveHopLegs } from './js/legs.js';
                              jointN.getWorldPosition(new THREE.Vector3()).toArray(),
                              (pose.grabReach(part) ?? (l1 + l2)) * 0.999, raw.toArray());
       // An upper-arm/upper-leg anchor is rigid to the first bone: its held
-      // point can ONLY sit |local| from the joint, so a cursor ray landing
-      // inside that radius must be pushed OUT onto the sphere (the along-ray
-      // clamp alone would park the held point short of every cursor).
+      // point can ONLY sit its hold distance from the joint (upperArm: the
+      // ON-AXIS projection clamped to [0.5*l1, l1] — pose.upperArmHoldLocal;
+      // upperLeg: |local|), so a cursor ray landing inside that radius must
+      // be pushed OUT onto the sphere (the along-ray clamp alone would park
+      // the held point short of every cursor).
       const gAnch = pose.grabs.get(part)?.anchor;
       if (gAnch && (gAnch.bone === `${kind.side}UpperArm` || gAnch.bone === `${kind.side}UpperLeg`)) {
         const J = jointN.getWorldPosition(new THREE.Vector3()).toArray();
@@ -1300,10 +1303,17 @@ import { solveHopLegs } from './js/legs.js';
       // target, the QA rest frame and the grab depth must all be measured at
       // the anchor's world point, not at the bone origin (for arm_* that is
       // the ELBOW — seeding the mid-forearm anchor with the elbow position
-      // parked the held point ~16 cm off target).
+      // parked the held point ~16 cm off target). An UPPER-ARM anchor's held
+      // point is its ON-AXIS projection (upperArmHoldLocal), so the QA rest
+      // frame records that effective point, not the raw press offset.
+      const anchL1 = anch && anch.bone === `${GRAB_KIND[part]?.side}UpperArm`
+        ? (motion.rig?.arms?.[GRAB_KIND[part].side]?.l1 ?? 0) : 0;
+      const anchHold = anch
+        ? (anchL1 > 0 ? upperArmHoldLocal(anch.local, anchL1) : anch.local)
+        : null;
       const w0 = anch
         ? vrm.humanoid.getNormalizedBoneNode(anch.bone)
-            .localToWorld(new THREE.Vector3().fromArray(anch.local))
+            .localToWorld(new THREE.Vector3().fromArray(anchHold))
         : b.getWorldPosition(new THREE.Vector3());
       pose.setTarget(part, w0.toArray(),
                     anch ? { anchor: { bone: anch.bone, local: anch.local } }
@@ -1312,7 +1322,7 @@ import { solveHopLegs } from './js/legs.js';
         cursorPx: [x, y],
         restPx: _pxOf(w0.toArray()),        // where the HELD POINT sits at start
         rawWorld: w0.toArray(), restWorld: w0.toArray(),
-        anchor: anch ? { bone: anch.bone, local: anch.local } : null,
+        anchor: anch ? { bone: anch.bone, local: anchHold } : null,
       });
       grabDepth = camera.position.distanceTo(w0);
       grabId = part; grabDownAt = performance.now();
@@ -3692,9 +3702,15 @@ import { solveHopLegs } from './js/legs.js';
                   const Ew = En.getWorldPosition(new THREE.Vector3());
                   const rawW = new THREE.Vector3().fromArray(qa.rawWorld);
                   const dS = rawW.distanceTo(Sw);
-                  e.reachM = +(arm.l1 + arm.l2).toFixed(4);
+                  // the clamp radius the grab actually uses: an upper-arm
+                  // anchor holds at its on-axis distance s from the shoulder
+                  // (pose.upperArmHoldLocal), not at the full arm reach —
+                  // reporting l1+l2 here would call a held point that is
+                  // perfectly on-target "unreachable".
+                  const reach = pose.grabReach(id) ?? (arm.l1 + arm.l2);
+                  e.reachM = +reach.toFixed(4);
                   e.rawDistM = +dS.toFixed(4);
-                  e.reachable = dS <= (arm.l1 + arm.l2) * 0.995;
+                  e.reachable = dS <= reach * 0.995;
                   e.handToRawM = +rawW.distanceTo(hw).toFixed(4);  // clamp dist
                   const u = Sw.clone().sub(Ew), v = hw.clone().sub(Ew);
                   const ul = u.length() * v.length();
