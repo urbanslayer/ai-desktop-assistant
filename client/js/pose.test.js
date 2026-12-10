@@ -16,7 +16,6 @@ if (THREE) {
   const { AvatarMotion } = await import('./motion.js');
   const {
     PoseLayer, GRAB_LIMITS, HEAD_GRAB_LIMITS, clampOutsideCapsule, clampGrabTarget,
-    upperArmHoldTarget,
   } = await import('./pose.js');
 
   // ── fake VRM on a real Object3D skeleton (same as motion.test.js) ──
@@ -495,38 +494,29 @@ if (THREE) {
               'zero reach floors to the 5 cm minimum and stays on the sphere');
   });
 
-  // ── upperArmHoldTarget: upper-arm anchor cursor mapping (owner capture) ──
-  // The hold sphere is tiny (s ~ 0.1 m); the cursor ray can miss it and the
-  // ray clamp then parks the hand on the OPPOSITE side of the joint. The
-  // direct aim must keep the target collinear with raw-J, exactly s away.
-  test('upperArmHoldTarget sits exactly s from J, collinear with raw-J', () => {
-    const J = [0.2, 1.25, 0], s = 0.106, raw = [0.9, 1.9, 0.4];
-    const p = upperArmHoldTarget(J, raw, s);
-    assert.ok(Math.abs(Math.hypot(...p.map((v, i) => v - J[i])) - s) < 1e-9,
-              'exactly s from J');
-    const d = raw.map((v, i) => v - J[i]);
-    const dl = Math.hypot(...d);
-    const want = J.map((v, i) => v + d[i] * (s / dl));
-    assert.ok(Math.hypot(...p.map((v, i) => v - want[i])) < 1e-9, 'collinear with raw-J');
-  });
-
-  test('upperArmHoldTarget keeps an up-right cursor on the shoulder side', () => {
-    // owner capture geometry: her LEFT shoulder at x > 0 (screen-right of
-    // the head), cursor up-RIGHT of it. The old ray clamp landed the point
-    // LEFT of the head; the direct aim keeps the target's x on the
-    // shoulder's side and above the joint.
-    const J = [0.28, 1.32, 0], s = 0.106, raw = [0.9, 1.9, 0.3];
-    const p = upperArmHoldTarget(J, raw, s);
-    assert.ok(p[0] > J[0], `target x ${p[0]} not on the cursor side of J x ${J[0]}`);
-    assert.ok(p[1] > J[1], 'target above the joint');
-    assert.ok(Math.sign(p[0] - J[0]) === Math.sign(raw[0] - J[0]),
-              'target x offset keeps the cursor side');
-  });
-
-  test('upperArmHoldTarget degenerate raw==J hangs straight down', () => {
-    const p = upperArmHoldTarget([0.1, 1.3, 0], [0.1, 1.3, 0], 0.106);
-    assert.deepEqual(p, [0.1, 1.194, 0]);
-    assert.ok(Math.abs(Math.hypot(...p.map((v, i) => v - [0.1, 1.3, 0][i])) - 0.106) < 1e-9,
-              'still exactly s from J');
+  // ── upper-arm anchors are DROPPED (reviewer decision): a press on the
+  // upper arm grabs the arm the pre-round way — wrist effector, no anchor.
+  // setTarget must ignore an upperArm anchor that arrives anyway. ──
+  test('setTarget ignores an upper-arm anchor; keeps forearm/hand anchors', need, () => {
+    const { motion, pose } = makePoseRig();
+    sim(motion, pose, 0.3);
+    const arm = motion.rig.arms.left;
+    // upper-arm anchor arrives anyway: the grab stays anchor-less (wrist
+    // behaviour) with the FULL arm reach.
+    pose.setTarget('hand_l', live(motion, 'leftHand'),
+                  { anchor: { bone: 'leftUpperArm', local: [0, -0.1, 0] } });
+    const g = pose.grabs.get('hand_l');
+    assert.ok(g, 'grab started');
+    assert.equal(g.anchor, undefined, 'upper-arm anchor must be ignored');
+    assert.equal(pose.grabReach('hand_l'), arm.l1 + arm.l2,
+      'anchor-less grab keeps the full arm reach');
+    // forearm anchor on the next grab IS kept (effector = mid-forearm).
+    pose.release('hand_l');
+    pose.setTarget('hand_l', live(motion, 'leftHand'),
+                  { anchor: { bone: 'leftLowerArm', local: [0, -0.1, 0] } });
+    const g2 = pose.grabs.get('hand_l');
+    assert.deepEqual(g2.anchor, { bone: 'leftLowerArm', local: [0, -0.1, 0] });
+    assert.ok(pose.grabReach('hand_l') < arm.l1 + arm.l2,
+      'forearm anchor shortens the reach');
   });
 }

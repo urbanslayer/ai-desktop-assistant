@@ -175,8 +175,7 @@ import { solveHopLegs } from './js/legs.js';
       SeamPostPolicy,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
-    import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget,
-             upperArmHoldLocal, upperArmHoldTarget } from './js/pose.js';
+    import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
@@ -1249,41 +1248,13 @@ import { solveHopLegs } from './js/legs.js';
         if (!leg) return raw.toArray();
         l1 = leg.l1; l2 = leg.l2;
       }
-      const gAnch = pose.grabs.get(part)?.anchor;
-      const reach = (pose.grabReach(part) ?? (l1 + l2)) * 0.999;
-      let out;
-      if (kind.chain === 'arm' && gAnch && gAnch.bone === `${kind.side}UpperArm`) {
-        // UPPER-ARM anchor: the hold sphere is tiny (s ~ 0.1 m) and the
-        // cursor ray can miss it entirely — clampGrabTarget's
-        // closest-approach fallback then parks the hand on the OPPOSITE
-        // side of the joint from the cursor (owner capture: cursor up-right
-        // of the left shoulder, clamp landed LEFT of the head, arm swung
-        // ACROSS behind it). Aim straight from the joint at the raw cursor
-        // point instead; the torso/limit clamps in pose.js still run after
-        // and must stop the arm SHORT on the cursor side, never across it.
-        const J = jointN.getWorldPosition(new THREE.Vector3()).toArray();
-        out = upperArmHoldTarget(J, raw.toArray(), reach);
-      } else {
-        out = clampGrabTarget(camera.position.toArray(),
-                               raw.clone().sub(camera.position).toArray(),
-                               jointN.getWorldPosition(new THREE.Vector3()).toArray(),
-                               reach, raw.toArray());
-        // An upper-leg anchor is rigid to the first bone: its held point
-        // can ONLY sit its hold distance from the joint (|local|), so a
-        // cursor ray landing inside that radius must be pushed OUT onto
-        // the sphere (the along-ray clamp alone would park the held point
-        // short of every cursor).
-        if (gAnch && gAnch.bone === `${kind.side}UpperLeg`) {
-          const J = jointN.getWorldPosition(new THREE.Vector3()).toArray();
-          const dOut = Math.hypot(out[0] - J[0], out[1] - J[1], out[2] - J[2]);
-          if (dOut < reach - 1e-6 && dOut > 1e-9) {
-            const k = reach / dOut;
-            out[0] = J[0] + (out[0] - J[0]) * k;
-            out[1] = J[1] + (out[1] - J[1]) * k;
-            out[2] = J[2] + (out[2] - J[2]) * k;
-          }
-        }
-      }
+      // grabReach matters for FOREARM anchors (l1 + |local|, capped at l2);
+      // upper-arm anchors no longer exist (startGrab drops them), so the
+      // plain ray-clamp path is the whole arm story again.
+      const out = clampGrabTarget(camera.position.toArray(),
+                             raw.clone().sub(camera.position).toArray(),
+                             jointN.getWorldPosition(new THREE.Vector3()).toArray(),
+                             (pose.grabReach(part) ?? (l1 + l2)) * 0.999, raw.toArray());
       if (CAPTURE) {
         const v3 = (v) => `[${v.map((x) => x.toFixed(3)).join(',')}]`;
         console.log(`[grab-clamp] ${part} raw=${v3(raw.toArray())} out=${v3(out)} ` +
@@ -1307,7 +1278,17 @@ import { solveHopLegs } from './js/legs.js';
       // null-guard: a rig without the anchor's normalized bone falls back to
       // the bone-origin path (no anchor).
       const anchN = anchRaw ? vrm.humanoid.getNormalizedBoneNode(anchRaw.bone) : null;
-      const anch = anchRaw && anchN ? anchRaw : null;
+      let anch = anchRaw && anchN ? anchRaw : null;
+      // UPPER-ARM hold points are DROPPED (reviewer decision after two
+      // rounds of captures): a press on the upper arm grabs the arm exactly
+      // like before the round — wrist effector, no anchor. Forearm
+      // (lowerArm) and hand anchors stay.
+      const gk = GRAB_KIND[part];
+      if (anch && gk && gk.chain === 'arm'
+          && anch.bone !== `${gk.side}LowerArm` && anch.bone !== `${gk.side}Hand`) {
+        if (CAPTURE) console.log('[pick] anchor ignored (upper arm)');
+        anch = null;
+      }
       if (anch && CAPTURE) {
         console.log(`[pick] anchor ${part} bone=${anch.bone} ` +
                     `local=${anch.local.map((v) => v.toFixed(3)).join(',')}`);
@@ -1316,17 +1297,10 @@ import { solveHopLegs } from './js/legs.js';
       // target, the QA rest frame and the grab depth must all be measured at
       // the anchor's world point, not at the bone origin (for arm_* that is
       // the ELBOW — seeding the mid-forearm anchor with the elbow position
-      // parked the held point ~16 cm off target). An UPPER-ARM anchor's held
-      // point is its ON-AXIS projection (upperArmHoldLocal), so the QA rest
-      // frame records that effective point, not the raw press offset.
-      const anchL1 = anch && anch.bone === `${GRAB_KIND[part]?.side}UpperArm`
-        ? (motion.rig?.arms?.[GRAB_KIND[part].side]?.l1 ?? 0) : 0;
-      const anchHold = anch
-        ? (anchL1 > 0 ? upperArmHoldLocal(anch.local, anchL1) : anch.local)
-        : null;
+      // parked the held point ~16 cm off target).
       const w0 = anch
         ? vrm.humanoid.getNormalizedBoneNode(anch.bone)
-            .localToWorld(new THREE.Vector3().fromArray(anchHold))
+            .localToWorld(new THREE.Vector3().fromArray(anch.local))
         : b.getWorldPosition(new THREE.Vector3());
       pose.setTarget(part, w0.toArray(),
                     anch ? { anchor: { bone: anch.bone, local: anch.local } }
@@ -1335,7 +1309,7 @@ import { solveHopLegs } from './js/legs.js';
         cursorPx: [x, y],
         restPx: _pxOf(w0.toArray()),        // where the HELD POINT sits at start
         rawWorld: w0.toArray(), restWorld: w0.toArray(),
-        anchor: anch ? { bone: anch.bone, local: anchHold } : null,
+        anchor: anch ? { bone: anch.bone, local: anch.local } : null,
       });
       grabDepth = camera.position.distanceTo(w0);
       grabId = part; grabDownAt = performance.now();
@@ -3715,11 +3689,10 @@ import { solveHopLegs } from './js/legs.js';
                   const Ew = En.getWorldPosition(new THREE.Vector3());
                   const rawW = new THREE.Vector3().fromArray(qa.rawWorld);
                   const dS = rawW.distanceTo(Sw);
-                  // the clamp radius the grab actually uses: an upper-arm
-                  // anchor holds at its on-axis distance s from the shoulder
-                  // (pose.upperArmHoldLocal), not at the full arm reach —
-                  // reporting l1+l2 here would call a held point that is
-                  // perfectly on-target "unreachable".
+                  // the clamp radius the grab actually uses: a FOREARM
+                  // anchor holds at l1 + |local| (pose.grabReach), not at
+                  // the full arm reach — reporting l1+l2 here would call a
+                  // held point that is perfectly on-target "unreachable".
                   const reach = pose.grabReach(id) ?? (arm.l1 + arm.l2);
                   e.reachM = +reach.toFixed(4);
                   e.rawDistM = +dS.toFixed(4);
@@ -5178,16 +5151,6 @@ import { solveHopLegs } from './js/legs.js';
       // cm even with the IK holding the ankles.
       if (CAM_NO_TURN) motion._bodyTurn = 0;
       danceFrame();   // the groove composes on top of the layers (DANCE.md D1)
-      // A grab target is computed on pointermove, but during the hold the
-      // body sways/turns and the shoulder it was pinned to drifts — a stale
-      // target then sits on the OPPOSITE side of the drifted shoulder from
-      // the cursor (reviewer capture: the arm swung across behind the head).
-      // Recompute every frame against the LIVE joint so the held point keeps
-      // pointing from the shoulder at the cursor.
-      if (grabId && _lastPt) {
-        pose.setTarget(grabId,
-          _grabIKTarget(grabId, _grabWorldPoint(_lastPt.x, _lastPt.y, grabDepth ?? 2)));
-      }
       pose.apply(dt, { viewH: viewH() });   // pose layer on TOP of the life layer
       // Expression-sequence QA (?exprseq): every preset the FILE registers is
       // pinned to 0 except the one under test (weight 1), written AFTER the
