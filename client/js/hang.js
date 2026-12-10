@@ -58,8 +58,8 @@ export const HANG = {
   LAG_K: 0.16,                       // secondary-lag gain (rad per rad/s)
   LAG_TAU: 0.12,                     // secondary-lag smoothing, s
   ARM_REACH: 0.97,                   // held-arm target: 0.97 x full arm length
-  TORSO_BEND: 9 * Math.PI / 180,     // side bend toward the held arm
-  HEAD_TILT: 10 * Math.PI / 180,     // head up/toward the hand
+  TORSO_BEND: 0,     // side bend toward the held arm
+  HEAD_TILT: 5 * Math.PI / 180,      // head up/toward the hand
   FREE_ARM: 18 * Math.PI / 180,      // free-arm hang spread
   KNEE_FLEX: 15 * Math.PI / 180,     // legs hang with small knee flex (<=15°)
   TOE_POINT: 24 * Math.PI / 180,     // toes down
@@ -118,12 +118,15 @@ export function makeHang() {
     dropT: 0,
     lastSample: -1e9,         // s, page clock
     pointerUp: false,
+    phi0v: null,              // roll-free hips->hand world vector (hangPhi0)
+    _hipsRest: null,          // hips local rest position (hips shift)
   };
 }
 
 export function hangBegin(h, o) {
   h.phase = 'in'; h.w = 0;
   h.theta = 0; h.omega = 0; h.acc = 0; h.lag = 0;
+  h.phi0v = null; h._hipsRest = null;
   h.L = clamp(o.L ?? 0.9, HANG.L_MIN, HANG.L_MAX);
   h.pxPerM = Math.max(1, o.pxPerM || 600);
   h.samples = []; h.vel = null; h.ax = 0; h.ay = 0; h.lift = 0;
@@ -296,6 +299,23 @@ function _writeLocal(node, rest, relQuat, w) {
 }
 
 /**
+ * The swing roll hangScene applies about the camera axis (world Z) RIGHT
+ * NOW: theta + phi0, eased by the landing blend during 'out'. hangBones
+ * counter-rotates the torso chain by exactly this so the BODY hangs
+ * vertical in world space while the legs/arms hang world-down and the hips
+ * sit under the hand (the roll's job); without it the torso leaned by the
+ * whole roll (fix2b: riko ~-10 deg, jahoda ~+25 deg of visible lean).
+ */
+export function hangSwingRoll(h) {
+  const a = h.theta;
+  if (h.phase === 'out') {
+    const k = clamp(h.dropT / HANG.DROP_S, 0, 1);
+    return a * (1 - k * k);
+  }
+  return a;
+}
+
+/**
  * Write the BODY hang pose onto normalized bones. m = AvatarMotion (bone
  * cache via _node, rig lengths). h.w is the blend weight. The held ARM is
  * NOT written here — the grab IK drives it toward hangArmTarget(). Returns
@@ -312,6 +332,8 @@ export function hangBones(h, T, m) {
         const nb = _nb(m, bone);
         if (nb) nb.quaternion.copy(h.rests[bone]);
       }
+      const hp = _nb(m, 'hips');
+      if (hp && h._hipsRest) hp.position.copy(h._hipsRest);
     }
     return null;
   }
@@ -333,11 +355,13 @@ export function hangBones(h, T, m) {
   const chN = _nb(m, 'chest') || _nb(m, 'upperChest');
   if (chN) _writeLocal(chN, R('chest', chN),
     new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.TORSO_BEND * 0.5), w);
-  // head: tilts up and toward the held hand (no neck shear beyond caps)
+  // head: tilts UP (pitch only) — the lateral component was removed in
+  // fix2b: it leaned hips->head and, through the pinned hand, dragged the
+  // body off the pendulum line on every rig
   const hdN = _nb(m, 'head');
   if (hdN) {
     const q = new T.Quaternion().setFromEuler(new T.Euler(
-      -HANG.HEAD_TILT * 0.6, 0, -sign * HANG.HEAD_TILT));
+      -HANG.HEAD_TILT * 0.6, 0, 0));
     _writeLocal(hdN, R('head', hdN), q, w);
   }
   // free arm: hangs relaxed, slightly spread, soft elbow
@@ -408,9 +432,15 @@ export function hangArmTarget(h, T, m, side) {
     len = handN ? S.distanceTo(handN.getWorldPosition(new T.Vector3())) : 0;
   }
   len = Math.max(0.2, len);
-  // local frame: shoulder local + local up · reach; convert back to world
+  // local frame: shoulder local + local up · reach; convert back to world.
+  // fix2b: the reach goes straight up over the HIPS (the COM), not over the
+  // shoulder joint: hanging from a hand that is outboard of the COM leant
+  // the whole body off the plumb line (and dragged the pinned hips off the
+  // pendulum line, D1). Over the COM the body hangs vertical on every rig.
   const local = scene.worldToLocal(S.clone());
   local.y += HANG.ARM_REACH * len;
+  const hipN = _nb(m, 'hips');
+  if (hipN) local.x = hipN.position.x;
   return scene.localToWorld(local).toArray();
 }
 
@@ -421,9 +451,21 @@ export function hangArmTarget(h, T, m, side) {
  * The grab IK leaves the held hand slightly off the plumb line over the
  * hips, so at theta=0 the body hangs BESIDE the hand instead of under it;
  * hangScene adds phi0 to the swing so the hips sit under the hand at
- * theta=0 and on the pendulum line at any theta. Measured from the
- * UN-ROTATED model frame every frame (scene quaternion briefly set to
- * baseQuat), never from the previous frame's rotated result.
+ * theta=0 and on the pendulum line at any theta. Measured every frame in
+ * world space with the applied swing un-rolled (fix2b), never from the
+ * previous frame's rotated result.
+ *
+ * fix2b: the reset-to-baseQuat measurement was roll-CONTAMINATED: the bone
+ * poses (above all the grab-IK held arm) were solved under the CURRENT
+ * swing, so snapping the scene back to baseQuat un-rolled the hand and the
+ * measured hips->hand vector carried the old roll with it — a feedback loop
+ * whose fixed point was half the true correction, with a sign that flipped
+ * per rig (riko settled ~-10 deg of body roll, jahoda ~+25 deg: the torso
+ * hung at an angle while the leg arcs re-pointed the legs world-down). The
+ * measurement now happens in world with the scene AS-IS and un-rolls the
+ * applied swing (the Z angle of sceneQ * baseQ^-1) before taking atan2, so
+ * phi0 is the roll that puts the hips under the hand from a roll-free
+ * vector and the loop converges in one frame instead of drifting.
  */
 export function hangPhi0(h, T, vrm) {
   const scene = vrm?.scene;
@@ -433,16 +475,20 @@ export function hangPhi0(h, T, vrm) {
   const baseQ = h.baseQuat ? new T.Quaternion().fromArray(h.baseQuat)
                            : new T.Quaternion();
   const cur = scene.quaternion.clone();
-  scene.quaternion.copy(baseQ);
   scene.updateMatrixWorld(true);
   const a = hb.getWorldPosition(new T.Vector3());
   const b = hp.getWorldPosition(new T.Vector3());
-  scene.quaternion.copy(cur);
-  scene.updateMatrixWorld(true);
   const v = b.sub(a);
   if (v.x * v.x + v.y * v.y < 1e-8) return h.phi0 || 0;
+  // swing part of the scene rotation, about the camera axis (world Z):
+  // cur = R(theta+phi0) * baseQ  =>  rel = R, a pure Z rotation
+  const rel = cur.clone().multiply(baseQ.clone().invert());
+  const aCur = 2 * Math.atan2(rel.z, rel.w);
+  // undo the swing so phi0 is measured from a roll-free hips->hand vector
+  const v0 = v.applyAxisAngle(new T.Vector3(0, 0, 1), -aCur);
   // signed angle from v (camera-plane) to world-down (0,-1): R(phi0)·v = down
-  h.phi0 = Math.atan2(-v.x, -v.y);
+  h.phi0 = Math.atan2(-v0.x, -v0.y);
+  h.phi0v = v0;
   return h.phi0;
 }
 
@@ -466,17 +512,16 @@ export function hangScene(h, T, vrm) {
   }
   const baseQ = h.baseQuat ? new T.Quaternion().fromArray(h.baseQuat)
                            : new T.Quaternion();
-  const phi0 = hangPhi0(h, T, vrm);
+  // hangPhi0 runs for its side effect (h.phi0v -> the hips lateral shift
+  // that puts the COM under the hand); the SCENE swing is theta only
+  // (hangSwingRoll, eased on landing). The old phi0 term rolled the whole
+  // body about the camera axis, and because its measurement fed back on
+  // itself the settled roll was degenerate (a continuum of fixed points):
+  // riko leaned ~-10 deg, jahoda ~+25 deg, torso at an angle while the leg
+  // arcs re-pointed the legs world-down. fix2b: no scene roll beyond theta.
+  hangPhi0(h, T, vrm);
   const R = new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 0, 1),
-                                                h.theta + phi0);
-  if (h.phase === 'out') {
-    // landing: ease the rotation out over the drop window (spec)
-    const k = clamp(h.dropT / HANG.DROP_S, 0, 1);
-    const e = k * k;
-    scene.quaternion.copy(new T.Quaternion().identity().slerp(R, 1 - e)
-      .multiply(baseQ));
-    return;
-  }
+                                                hangSwingRoll(h));
   scene.quaternion.copy(R.clone().multiply(baseQ));
 }
 

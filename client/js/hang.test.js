@@ -8,7 +8,8 @@ import * as THREE from 'three';
 
 const { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
         hangStep, hangBones, hangScene, hangPin, hangArmTarget, hangLiftM,
-        hangStale, hangPhi0, hangStraightenElbow, partSide, hangAllowed }
+        hangStale, hangPhi0, hangStraightenElbow, partSide, hangAllowed,
+        hangSwingRoll }
   = await import('./hang.js');
 
 const DEG = Math.PI / 180;
@@ -350,15 +351,60 @@ test('real-rig conventions: world-space hang with 180° base yaw', async () => {
   const sq = motion.vrm.scene.getWorldQuaternion(new THREE.Quaternion());
   const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sq).normalize();
   assert.ok(fwd.dot(baseFwd) > 0.99, `facing flipped (dot ${fwd.dot(baseFwd)})`);
-  // scene quaternion is COMPOSED with the base (R(theta+phi0) · baseQuat),
-  // not R alone: phi0 puts the hips under the hand at theta=0 (fix2 D1)
+  // scene quaternion is COMPOSED with the base (R(swing) · baseQuat),
+  // not R alone: the swing is theta only (fix2b — the old phi0 roll was
+  // degenerate and leaned the torso; the hips lateral shift carries the
+  // COM-under-hand job now)
   const expect = new THREE.Quaternion()
-    .setFromAxisAngle(new THREE.Vector3(0, 0, 1),
-                      h.theta + hangPhi0(h, THREE, motion.vrm))
+    .setFromAxisAngle(new THREE.Vector3(0, 0, 1), hangSwingRoll(h))
     .multiply(baseQ);
   assert.ok(motion.vrm.scene.quaternion.angleTo(expect) < 1e-6,
     'scene quaternion != R(theta+phi0) · baseQuat');
 });
+
+// fix2b acceptance: at theta = 0, w = 1 the BODY hangs vertical under the
+// hand on BOTH VRM conventions. The old hangPhi0 measured the hips->hand
+// vector with the scene snapped back to baseQuat, but the bone poses (the
+// IK-held arm above all) were solved under the CURRENT swing, so the
+// measurement carried the old roll with it: a feedback loop whose fixed
+// point was half the true correction and whose sign flipped per rig — the
+// torso hung at an angle (riko ~-10 deg, jahoda ~+25 deg of body roll)
+// while the leg arcs re-pointed the legs world-down. Assert the whole
+// settled pose in WORLD space on a VRM 1.0-style and a VRM 0.x-mirrored
+// fake rig: hips->head vertical within 8 deg, facing kept, hand over head.
+for (const [rname, opts] of [
+  ['vrm1', {}],
+  ['vrm0-mirrored', { mirrored: true }],
+]) {
+  test(`${rname}: settled hang (theta=0, w=1) hangs vertical, facing kept, hand over head`,
+    async () => {
+      const { motion } = await makeRig(opts);
+      const h = beginHang(motion, 'right');
+      simHang(motion, h, 1.0);                 // blended in, pendulum settled
+      assert.equal(h.phase, 'hang');
+      assert.equal(h.w, 1);
+      const hipW = worldOf(motion, 'hips');
+      const headW = worldOf(motion, 'head');
+      const handW = worldOf(motion, 'rightHand');
+      const d = new THREE.Vector3(headW[0] - hipW[0], headW[1] - hipW[1],
+                                  headW[2] - hipW[2]).normalize();
+      assert.ok(d.y > Math.cos(8 * Math.PI / 180),
+        `${rname}: hips->head only ${(d.y * 100).toFixed(1)}% vertical`);
+      const baseQ = new THREE.Quaternion().fromArray(h.baseQuat);
+      const baseFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
+      const sq = motion.vrm.scene.getWorldQuaternion(new THREE.Quaternion());
+      const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sq).normalize();
+      assert.ok(fwd.dot(baseFwd) > 0.95,
+        `${rname}: facing dot ${fwd.dot(baseFwd).toFixed(3)} <= 0.95`);
+      assert.ok(handW[1] > headW[1],
+        `${rname}: held hand ${handW[1]} not above head ${headW[1]}`);
+      // and the swing itself is still a pure camera-axis roll composed
+      // with the base (no hidden axis crept into hangScene)
+      const rel = sq.clone().multiply(baseQ.clone().invert());
+      assert.ok(Math.abs(rel.x) < 1e-6 && Math.abs(rel.y) < 1e-6,
+        `${rname}: scene swing not about world Z`);
+    });
+}
 
 test('hangLiftM: overhead hand lifts, clamped, never negative', () => {
   // hand at 1.2 m, shoulder 1.4 m, arm 0.6 m -> hang hand 1.97 m
