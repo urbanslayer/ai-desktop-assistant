@@ -374,6 +374,27 @@ export class CcdArmRig {
     // final update instead, so the extra pass is anchor-only.
     if (effWhich !== 'hand') postPass();
     state = this._constrain(opts, hingeF);
+    // Elbow branch: CCD can land on the forward-elbow branch while the
+    // analytic seed/pole keeps the backward one (26 px at the wrist on
+    // riko.vrm). Flip the hinge limitation and re-converge — the wrist stays
+    // on target through the convergence and the roll is untouched.
+    {
+      const S = this.upper.getWorldPosition(new T.Vector3());
+      const E = this.lower.getWorldPosition(new T.Vector3());
+      const ef = E.clone().sub(S).dot(new T.Vector3(fwd[0], fwd[1], fwd[2]));
+      const ebW = (effWhich === 'upper' ? this.upper : effWhich === 'lower' ? this.lower : this.hand)
+        .localToWorld(new T.Vector3().fromArray(effLocal || [0, 0, 0]));
+      const eW = Math.hypot(ebW.x - targetWorld[0], ebW.y - targetWorld[1], ebW.z - targetWorld[2]);
+      if (effWhich === 'hand' && ef > 0.02 && eW > 5e-2) {
+        limLink.limitation = this.hingeLimitation(fwd, hingeA.clone().negate());
+        for (let k = 0; k < 20; k++) this.solver.update(1.0);
+        this.mesh.updateMatrixWorld(true);
+        state = this._constrain(opts, hingeF);
+        this._writeLocals(state);
+        this.mesh.updateMatrixWorld(true);
+        if (this.cfg.trace) console.log('  tr sideflip ef', ef.toFixed(3));
+      }
+    }
     // Anchor grabs: the final constrain's caps (twist/flex/shoulder) move the
     // held point off the target — the anchor sits far from the wrist, so a
     // few capped degrees are centimetres at the held point. Re-converge the
@@ -404,20 +425,40 @@ export class CcdArmRig {
         return Math.hypot(eb.x - targetWorld[0], eb.y - targetWorld[1], eb.z - targetWorld[2]);
       };
       const e0 = errOf();
-      if (e0 > 1e-2 && state.metrics && state.metrics.twistDeg >= cfg.twistCapDeg - 0.5) {
+      const sat = state.metrics && state.metrics.iterations >= (cfg.maxIterations || 40);
+      if (e0 > 5e-2 && sat && state.metrics && state.metrics.twistDeg >= cfg.twistCapDeg - 0.5) {
         const base = this.lower.getWorldQuaternion(new T.Quaternion());
         const uU = this.upper.getWorldQuaternion(new T.Quaternion());
-        let bestQ = null, bestE = e0;
-        for (let deg = 0; deg <= 60; deg += 5) {
-          const loW = qAxisAngle(T, hingeF, deg * Math.PI / 180).multiply(base);
-          this.lower.quaternion.copy(uU.clone().invert().multiply(loW));
-          this.lower.updateMatrixWorld(true);
-          this.mesh.updateMatrixWorld(true);
-          const e = errOf();
-          if (e < bestE) { bestE = e; bestQ = loW; }
+        const uL0 = this.lower.getWorldQuaternion(new T.Quaternion());
+        const du0 = new T.Vector3(0, -1, 0).applyQuaternion(uU);
+        const dl0 = new T.Vector3(0, -1, 0).applyQuaternion(uL0);
+        const flex0 = Math.atan2(new T.Vector3().crossVectors(du0, dl0).dot(hingeF), du0.dot(dl0));
+        // never sweep past the flex gate — the clamp would undo the sweep
+        const spanDeg = Math.min(60, cfg.flexMaxDeg - flex0 * 180 / Math.PI);
+        const spanNeg = Math.min(60, flex0 * 180 / Math.PI);
+        // The stall is out-of-plane too: roll the upper arm around the
+        // shoulder-target axis to bring the hinge plane onto the target,
+        // then re-sweep the flex inside the new plane.
+        const S = this.upper.getWorldPosition(new T.Vector3());
+        const dAxis = new T.Vector3(targetWorld[0] - S.x, targetWorld[1] - S.y, targetWorld[2] - S.z).normalize();
+        let bestQ = null, bestE = e0, bestU = null;
+        for (let roll = -30; roll <= 30; roll += 5) {
+          const uW = qAxisAngle(T, dAxis, roll * Math.PI / 180).multiply(uU);
+          this.upper.quaternion.copy(uU.clone().invert().multiply(uW));
+          this.upper.updateMatrixWorld(true);
+          for (let deg = -spanNeg; deg <= spanDeg; deg += 5) {
+            const loW = qAxisAngle(T, hingeF, deg * Math.PI / 180).multiply(base);
+            this.lower.quaternion.copy(uW.clone().invert().multiply(loW));
+            this.lower.updateMatrixWorld(true);
+            this.mesh.updateMatrixWorld(true);
+            const e = errOf();
+            if (e < bestE) { bestE = e; bestQ = loW; bestU = uW; }
+          }
         }
         if (bestQ) {
-          this.lower.quaternion.copy(uU.clone().invert().multiply(bestQ));
+          this.upper.quaternion.copy(uU.clone().invert().multiply(bestU));
+          this.upper.updateMatrixWorld(true);
+          this.lower.quaternion.copy(bestU.clone().invert().multiply(bestQ));
           this.lower.updateMatrixWorld(true);
           this.mesh.updateMatrixWorld(true);
         }
