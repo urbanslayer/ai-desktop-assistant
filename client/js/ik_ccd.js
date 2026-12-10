@@ -368,7 +368,7 @@ export class CcdArmRig {
         this.mesh.updateMatrixWorld(true);
       }
     }
-    const hingeF = this._hingeAxis(fwd, opts.seed);   // hinge on the final solved arm
+    let hingeF = this._hingeAxis(fwd, opts.seed);   // hinge on the final solved arm
     // Anchor grabs keep the held point fixed under this rotation (the anchor
     // lies on the shoulder->effector line); wrist grabs re-converge via the
     // final update instead, so the extra pass is anchor-only.
@@ -387,6 +387,7 @@ export class CcdArmRig {
       const eW = Math.hypot(ebW.x - targetWorld[0], ebW.y - targetWorld[1], ebW.z - targetWorld[2]);
       if (effWhich === 'hand' && ef > 0.02 && eW > 5e-2) {
         limLink.limitation = this.hingeLimitation(fwd, hingeA.clone().negate());
+        hingeF = hingeA.clone().negate();
         for (let k = 0; k < 20; k++) this.solver.update(1.0);
         this.mesh.updateMatrixWorld(true);
         state = this._constrain(opts, hingeF);
@@ -426,7 +427,7 @@ export class CcdArmRig {
       };
       const e0 = errOf();
       const sat = state.metrics && state.metrics.iterations >= (cfg.maxIterations || 40);
-      if (e0 > 5e-2 && sat && state.metrics && state.metrics.twistDeg >= cfg.twistCapDeg - 0.5) {
+      if (e0 > 5e-2 && sat) {
         const base = this.lower.getWorldQuaternion(new T.Quaternion());
         const uU = this.upper.getWorldQuaternion(new T.Quaternion());
         const uL0 = this.lower.getWorldQuaternion(new T.Quaternion());
