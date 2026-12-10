@@ -430,6 +430,36 @@ export function hangScene(h, T, vrm) {
 }
 
 /**
+ * Post-solve elbow straightening (fix2): the grab CCD keeps its anatomical
+ * pole, which folds the elbow (~87 deg) when the target is near-full reach
+ * straight overhead. While hanging, rotate the held lower arm's WORLD quat
+ * back toward collinearity with the upper arm until the flex is at most
+ * HANG.ELBOW_MAX, and write it back as a local (parentWorldQ inverse).
+ * Runs after vrm.update (raw bones hold the rendered pose) and before
+ * hangPin measures the hand. Returns the removed flex in rad, or 0.
+ */
+export function hangStraightenElbow(h, T, vrm) {
+  if ((h.phase !== 'in' && h.phase !== 'hang') || !vrm?.humanoid) return 0;
+  const upN = vrm.humanoid.getRawBoneNode?.(`${h.side}UpperArm`);
+  const loN = vrm.humanoid.getRawBoneNode?.(`${h.side}LowerArm`);
+  if (!upN || !loN || !loN.parent) return 0;
+  const wu = upN.getWorldQuaternion(new T.Quaternion());
+  const wl = loN.getWorldQuaternion(new T.Quaternion());
+  const axU = new T.Vector3(0, -1, 0).applyQuaternion(wu);
+  const axL = new T.Vector3(0, -1, 0).applyQuaternion(wl);
+  const flex = Math.acos(clamp(axU.dot(axL), -1, 1));
+  if (flex <= HANG.ELBOW_MAX) return 0;
+  const axis = axU.clone().cross(axL);
+  if (axis.lengthSq() < 1e-8) return 0;      // hyperextended: leave it
+  axis.normalize();
+  const wl2 = new T.Quaternion().setFromAxisAngle(axis, -(flex - HANG.ELBOW_MAX))
+    .multiply(wl);
+  const pq = loN.parent.getWorldQuaternion(new T.Quaternion());
+  loN.quaternion.copy(pq.invert().multiply(wl2));
+  return flex - HANG.ELBOW_MAX;
+}
+
+/**
  * Scene-level lift/pin (fix2), run AFTER vrm.update: measure the RAW held
  * hand's world position (vrm.humanoid.getRawBoneNode — what the skinned
  * mesh actually draws) and translate the scene by (pivot - rawHand) so the
