@@ -57,7 +57,7 @@ export const HANG = {
   LIFT_MAX: 0.9,                     // lift clamp, m
   ELBOW_MAX: 15 * Math.PI / 180,     // held-elbow flex clamp (spec: <=15°)
   ELBOW_OUT_MAX: 90 * Math.PI / 180, // landing-blend elbow cap (spec: <=90°)
-  SHRUG: 0.18,                       // held-shoulder raise (m): the hand is
+  SHRUG: 0.24,                       // held-shoulder raise (m): the hand is
                                      // pinned to the pivot, so raising the
                                      // shoulder is the only lever that puts
                                      // arm length into the hand-over-crown
