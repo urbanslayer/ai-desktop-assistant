@@ -54,6 +54,7 @@ export const HANG = {
   STALE_S: 1.5,                      // no sample + pointerup -> page ends
   LIFT_MAX: 0.9,                     // lift clamp, m
   ELBOW_MAX: 15 * Math.PI / 180,     // held-elbow flex clamp (spec: <=15°)
+  ELBOW_OUT_MAX: 90 * Math.PI / 180, // landing-blend elbow cap (spec: <=90°)
   LAG_K: 0.16,                       // secondary-lag gain (rad per rad/s)
   LAG_TAU: 0.12,                     // secondary-lag smoothing, s
   ARM_REACH: 0.97,                   // held-arm target: 0.97 x full arm length
@@ -478,7 +479,11 @@ export function hangScene(h, T, vrm) {
  * rendered elbow afterwards. Returns the removed flex in rad, or 0.
  */
 export function hangStraightenElbow(h, T, vrm) {
-  if ((h.phase !== 'in' && h.phase !== 'hang') || !vrm?.humanoid) return 0;
+  if ((h.phase !== 'in' && h.phase !== 'hang' && h.phase !== 'out')
+      || !vrm?.humanoid) return 0;
+  // during the landing blend the grab IK eases toward rest and can fold
+  // past the hang cap; the spec only demands <= 90 deg there
+  const cap = h.phase === 'out' ? HANG.ELBOW_OUT_MAX : HANG.ELBOW_MAX;
   const upN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}UpperArm`);
   const loN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}LowerArm`);
   const handN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}Hand`);
@@ -494,16 +499,16 @@ export function hangStraightenElbow(h, T, vrm) {
   if (v1.lengthSq() < 1e-10 || !v2 || v2.lengthSq() < 1e-10) return 0;
   v1.normalize(); v2.normalize();
   const flex = Math.acos(clamp(v1.dot(v2), -1, 1));
-  if (flex <= HANG.ELBOW_MAX) return 0;
+  if (flex <= cap) return 0;
   const axis = v1.clone().cross(v2);
   if (axis.lengthSq() < 1e-8) return 0;      // hyperextended: leave it
   axis.normalize();
   const wl = loN.getWorldQuaternion(new T.Quaternion());
-  const wl2 = new T.Quaternion().setFromAxisAngle(axis, -(flex - HANG.ELBOW_MAX))
+  const wl2 = new T.Quaternion().setFromAxisAngle(axis, -(flex - cap))
     .multiply(wl);
   const pq = loN.parent.getWorldQuaternion(new T.Quaternion());
   loN.quaternion.copy(pq.invert().multiply(wl2));
-  return flex - HANG.ELBOW_MAX;
+  return flex - cap;
 }
 
 /**

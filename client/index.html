@@ -1154,6 +1154,8 @@ import { solveHopLegs } from './js/legs.js';
         const g = pose.grabs.get(grabId);
         if (g && g.limitsUpper !== undefined) delete g.limitsUpper;
       }
+      // landing blend: keep the held elbow under the 90 deg out-cap
+      if (hangState.phase === 'out') hangStraightenElbow(hangState, THREE, vrm);
       if (hangStale(hangState, performance.now() / 1000)) hangRelease();
     }
     // fix2: AFTER vrm.update — translate the scene so the RAW held hand
