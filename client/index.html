@@ -1274,7 +1274,12 @@ import { solveHopLegs } from './js/legs.js';
       // setTarget of the grab carries it (IK1-A's pose.setTarget 3rd arg);
       // later calls during the drag keep it. Missing anchor = today's
       // wrist/ankle behaviour.
-      const anchRaw = _grabAnchor && _grabAnchor.part === part ? _grabAnchor : null;
+      // ?ik=analytic is FROZEN pre-round behaviour (contract): no hold-point
+      // anchors at all — w0 is the bone origin and setTarget gets no anchor,
+      // exactly the bd6b135 path. Raycast PICKING still runs in both modes
+      // (it selects the part); only the anchor seam is off.
+      const anchRaw = IK_PARAM !== 'analytic' && _grabAnchor && _grabAnchor.part === part
+        ? _grabAnchor : null;
       // null-guard: a rig without the anchor's normalized bone falls back to
       // the bone-origin path (no anchor).
       const anchN = anchRaw ? vrm.humanoid.getNormalizedBoneNode(anchRaw.bone) : null;

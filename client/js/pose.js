@@ -297,14 +297,18 @@ export class PoseLayer {
    *  (capped at the child bone). Hand/foot anchors add their offset to the
    *  wrist reach, capped at 1.15 x (l1 + l2). Upper-arm/upper-leg anchors
    *  never reach here: the page drops upper-arm anchors at grab start and
-   *  setTarget ignores them. Returns null for unknown ids or non-limb
-   *  chains (the page falls back to its old radius). */
+   *  setTarget ignores them. In 'analytic' solver mode the anchor is ignored
+   *  entirely and the FULL reach is returned (pre-round contract). Returns
+   *  null for unknown ids or non-limb chains (the page falls back to its
+   *  old radius). */
   grabReach(id) {
     const kind = GRAB_KIND[id];
     if (!kind || (kind.chain !== 'arm' && kind.chain !== 'leg')) return null;
     const side = kind.side;
     const g = this.grabs.get(id);
-    const a = g && g.anchor;
+    // Analytic mode ignores anchors: the reach is always the full l1 + l2
+    // (pre-round radius), even if an anchor somehow got stored.
+    const a = this.solverMode === 'analytic' ? null : (g && g.anchor);
     if (kind.chain === 'arm') {
       const arm = this.motion?.rig?.arms?.[side];
       if (!arm) return null;
@@ -333,7 +337,9 @@ export class PoseLayer {
    *  today's wrist behaviour. An UPPER-ARM anchor is IGNORED (wrist
    *  behaviour — reviewer decision: upper-arm hold points pointed the arm
    *  the wrong way; forearm/hand anchors stay). CCD arm grabs drive the
-   *  anchor as their effector; the analytic fallback and legs ignore it. */
+   *  anchor as their effector; in 'analytic' solver mode the anchor is
+   *  DROPPED at setTarget (pre-round contract: no hold points at all) and
+   *  legs ignore it. */
   setTarget(id, worldPos, opts = {}) {
     if (!GRAB_KIND[id] || !this.vrm) return false;
     const p = Array.isArray(worldPos) ? worldPos
@@ -343,7 +349,11 @@ export class PoseLayer {
     if (!g || g.state === 'out') {
       g = { state: 'in', w: 0, raw: p.slice(), cur: p.slice(), shake: false, outT: 0 };
       const a = opts && opts.anchor;
-      if (a && typeof a.bone === 'string' && Array.isArray(a.local)
+      // Analytic mode is frozen pre-round behaviour: NO hold-point anchors
+      // (the page also stops sending them; this is the belt-and-braces half
+      // of the contract, so a stray anchor can never leak into the solve).
+      if (this.solverMode !== 'analytic'
+          && a && typeof a.bone === 'string' && Array.isArray(a.local)
           && a.local.length === 3 && a.local.every(Number.isFinite)
           && a.bone !== `${GRAB_KIND[id].side}UpperArm`) {
         g.anchor = { bone: a.bone, local: a.local.slice() };

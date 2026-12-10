@@ -519,4 +519,35 @@ if (THREE) {
     assert.ok(pose.grabReach('hand_l') < arm.l1 + arm.l2,
       'forearm anchor shortens the reach');
   });
+
+  // ── ?ik=analytic is FROZEN pre-round behaviour: setTarget drops anchors
+  // and grabReach returns the full l1 + l2 even if an anchor leaked in. ──
+  test('analytic solver: setTarget drops anchors; grabReach stays full', need, () => {
+    const { motion, pose } = makePoseRig();
+    sim(motion, pose, 0.3);
+    const arm = motion.rig.arms.left;
+    assert.equal(pose.setSolver('analytic'), true);
+    // a forearm anchor arriving in analytic mode is DROPPED (pre-round
+    // contract: no hold points at all).
+    pose.setTarget('hand_l', live(motion, 'leftHand'),
+                  { anchor: { bone: 'leftLowerArm', local: [0, -0.1, 0] } });
+    const g = pose.grabs.get('hand_l');
+    assert.ok(g, 'grab started');
+    assert.equal(g.anchor, undefined, 'analytic mode must drop anchors');
+    assert.equal(pose.grabReach('hand_l'), arm.l1 + arm.l2,
+      'analytic reach is the full pre-round radius');
+    // even a leaked anchor stored on the grab is ignored by grabReach.
+    g.anchor = { bone: 'leftLowerArm', local: [0, -0.1, 0] };
+    assert.equal(pose.grabReach('hand_l'), arm.l1 + arm.l2,
+      'analytic grabReach ignores a stored anchor');
+    // back to ccd: the anchor seam works again (shortened forearm reach).
+    pose.setSolver('ccd');
+    pose.release('hand_l');
+    pose.setTarget('hand_l', live(motion, 'leftHand'),
+                  { anchor: { bone: 'leftLowerArm', local: [0, -0.1, 0] } });
+    assert.deepEqual(pose.grabs.get('hand_l').anchor,
+                     { bone: 'leftLowerArm', local: [0, -0.1, 0] });
+    assert.ok(pose.grabReach('hand_l') < arm.l1 + arm.l2,
+      'ccd mode keeps the shortened forearm reach');
+  });
 }
