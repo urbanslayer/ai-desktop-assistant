@@ -132,6 +132,68 @@ viewer local route /stream/<token> ◄── page <audio src> (progressive, anal
    code with only the page faked (records when the first audio byte reaches the page route).
    Prints time-to-first-audio for a 250-char reply via the stream path vs the old path.
 
+### VS3 — cut-off recovery (owner: hub-side child; files `hub/**`, `tests/test_hub_*`, `docs/API.md`, this doc's VS3 notes)
+
+Status: **agreed 2026-12-10, queued**. Dispatch after the desktop-avatar work running in the
+other session has merged (owner decision).
+
+**Problem (measured 2026-12-10).** Breeze sometimes ends a clip early (an early end-of-speech),
+and the hub treats that as a clean end. Reply 1123 (Jahoda, 381 spoken chars, emotion `thinking`
+→ style hint `slow, thoughtful, musing`, fixed seed) came out at 13.12 s instead of ~22 s and
+stopped after "…just sits there saying not_home." The rest was never spoken, and the short clip
+was cached. The result is deterministic: identical on `--parallel 1` and `--parallel 2`. The same
+text with no hint gives 21.84 s. Other hints give 21.1–25.8 s, except `surprised` at 17.76 s (not
+transcribed, so it may just be fast speech).
+
+**Why streaming stays.** Breeze runs at ~3x real time, so when its stream ends, roughly 2/3 of the
+produced audio has not been played yet (reply 1123: 13.1 s of audio done after 4.3 s, leaving
+~8.8 s of buffer). The recovery happens inside that buffer, on the SAME open response. Going back
+to whole-clip synthesis, or re-synthesising the whole reply and seeking to the cut point (takes
+don't align word for word), are rejected.
+
+1. **Shortness check on every Breeze clip end** in the shared synth paths: the streamed route,
+   the non-streamed `/audio`, `POST /api/tts` (read-aloud chunks) and greetings. Expected
+   duration = spoken chars × a measured s/char ratio (~0.057 s/char for her voices at cfg 1;
+   make it a named constant with that measurement in a comment). A clip below
+   `CUTOFF_RATIO` (start at 0.70; the slowest healthy hint measured 0.81) is a SUSPECT. Clips
+   under ~40 chars are exempt (the ratio is noisy there).
+2. **Confirm with ASR, never on length alone:** transcribe the produced PCM with eve's ASR
+   server. The hub has NO ASR wiring today: add `RIKO_ASR_URL` / `RIKO_ASR_KEY` env vars under
+   `environment:` in `hub/compose.yaml` (blank = feature off, example values only in tracked
+   files; the reviewer adds the real keys to eve's hub `.env`, the ASR container is reached by
+   its docker-network/host address the reviewer checks from inside the hub container). If ASR is
+   unconfigured or fails, log it and treat the clip as complete, i.e. today's behaviour. Align the transcript to the spoken text
+   (normalised words, tolerant fuzzy match) and find the last spoken word. When the transcript
+   reaches the final ~3 words, the clip is complete: do nothing.
+3. **Synthesise the remainder** = the spoken text after the last matched word, starting at that
+   word's sentence boundary only if the cut was mid-word, otherwise right after the word. Use the
+   same voice and seed WITHOUT the emotion style hint (the hint is what tipped this case). Append
+   its PCM to the same response (streamed route: keep writing to the open client stream;
+   blocking routes: concatenate before returning). Apply the check once more to the remainder;
+   never more than ONE recovery per reply. If that also comes up short, finish with what you have
+   and log it.
+4. **Stream format:** the streamed WAV header must stay valid with the extra samples appended
+   (Breeze sends a max/unknown-length header; confirm, and if any length field is real, rewrite
+   it for the cached file and keep the open stream's header as sent). Sample rate and format of
+   the remainder must match the first part (24 kHz mono s16le); assert it rather than assume it.
+5. **Cache only the complete joined clip.** A reply whose recovery failed is still cached (as
+   today), but with a log line `[voice] cut-off unrecovered id=… expected=…s got=…s`.
+6. **Logging:** one line per suspect `[voice] cut-off suspect id=… chars=… expected=…s got=…s`,
+   plus the outcome (`complete per ASR` / `recovered +N chars in M ms` / `unrecovered`), so the
+   owner's reports can be checked from `docker logs`.
+7. **Tests** (`tests/test_hub_voice_cutoff.py`, fake Breeze + fake ASR): the reply-1123 text as a
+   fixture (fake Breeze cuts after "not_home." when the hint is present, full without it) proves
+   (a) streamed route: the first bytes arrive before the cut is detected, the remainder is appended
+   to the same response, the client receives first part + remainder; (b) the cached file = the joined
+   clip; (c) `/audio`, `POST /api/tts` and greetings recover the same way; (d) a healthy slow clip
+   (ratio 0.81) triggers no ASR call; (e) a suspect that ASR says is complete triggers no
+   re-synthesis; (f) ASR down → today's behaviour, no crash; (g) at most one recovery per reply;
+   (h) the remainder request carries no emotion hint and the same seed/voice.
+8. **Live check after deploy (reviewer):** delete the cached clip for reply 1123 on eve (or use
+   `POST /api/tts` with its exact text and the `thinking` hint through a probe file), confirm the
+   joined clip's duration is ~22 s, transcribe it with eve's ASR (all words present), and read the
+   `[voice] cut-off` log lines.
+
 ## Out of scope (backlog)
 
 - Android Show and the web chat page streaming their replies (they keep `audio_url`; the hub's
