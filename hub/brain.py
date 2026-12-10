@@ -17,7 +17,10 @@ import time
 
 from openai import OpenAI
 
-from hub import runaway as _rg
+try:  # package import (repo root: `from hub.brain import ...`)
+    from . import runaway as _rg
+except ImportError:  # standalone: modules sit next to this file (Docker: /app)
+    import runaway as _rg  # type: ignore[no-redef]
 
 # Reasoning models sometimes leave their thinking inline instead of in a separate field.
 _THINK = re.compile(r"<think.*?</think>", re.DOTALL | re.IGNORECASE)
