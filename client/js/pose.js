@@ -290,6 +290,40 @@ export class PoseLayer {
     return [...this.grabs.entries()].filter(([, g]) => g.state !== 'out').map(([id]) => id);
   }
 
+  /** Effective effector reach (m) for the CURRENT grab of `id`: the greatest
+   *  distance from the shoulder/hip joint to the grab's effector point at
+   *  full extension. Wrist/ankle grabs: l1 + l2. A forearm/lower-leg anchor
+   *  sits |local| from the elbow/knee origin, so its reach is l1 + |local|;
+   *  an upper-arm/upper-leg anchor is rigid to the first bone and can only
+   *  ever sit |local| from the joint. Hand/foot anchors add their offset to
+   *  the wrist reach, capped at 1.15 x (l1 + l2). Returns null for unknown
+   *  ids or non-limb chains (the page falls back to its old radius). */
+  grabReach(id) {
+    const kind = GRAB_KIND[id];
+    if (!kind || (kind.chain !== 'arm' && kind.chain !== 'leg')) return null;
+    const side = kind.side;
+    const g = this.grabs.get(id);
+    const a = g && g.anchor;
+    if (kind.chain === 'arm') {
+      const arm = this.motion?.rig?.arms?.[side];
+      if (!arm) return null;
+      const full = arm.l1 + arm.l2;
+      if (!a) return full;
+      const d = Math.hypot(a.local[0], a.local[1], a.local[2]);
+      if (a.bone === `${side}LowerArm`) return arm.l1 + Math.min(d, arm.l2);
+      if (a.bone === `${side}UpperArm`) return d;
+      return Math.min(full + d, full * 1.15);
+    }
+    const leg = this._legRest?.[side];
+    if (!leg) return null;
+    const full = leg.l1 + leg.l2;
+    if (!a) return full;
+    const d = Math.hypot(a.local[0], a.local[1], a.local[2]);
+    if (a.bone === `${side}LowerLeg`) return leg.l1 + Math.min(d, leg.l2);
+    if (a.bone === `${side}UpperLeg`) return d;
+    return Math.min(full + d, full * 1.15);
+  }
+
   /** Start or steer a grab. worldPos = [x, y, z] (page: pointer ray onto the
    *  plane at the limb's depth). Non-finite input is ignored.
    *  opts.anchor = { bone, local: [x, y, z] }: the normalized bone name and
@@ -1201,7 +1235,11 @@ export class PoseLayer {
                    upper: m._rest.get(`${side}UpperArm`),
                    lower: m._rest.get(`${side}LowerArm`),
                    hand: m._rest.get(`${side}Hand`) },
-      limits: { upper: GRAB_LIMITS[`${side}UpperArm`], lower: GRAB_LIMITS[`${side}LowerArm`],
+      // upper free to converge: the rest-relative copy-out cap fought the
+      // solve (a raised arm needs >2.4 rad from rest). lower keeps its 2.2 rad
+      // (126 deg) cap — under the 145 deg flex gate; the hand box and the
+      // solver's own caps (twist/flex/seed) bound the written pose.
+      limits: { upper: Math.PI, lower: GRAB_LIMITS[`${side}LowerArm`],
                 hand: GRAB_LIMITS[`${side}UpperArm`] },
       // the QA harness re-checks every bone's LOCAL euler against its
       // KEYFRAME_LIMITS box; the hand is the bone that violates it under CCD,

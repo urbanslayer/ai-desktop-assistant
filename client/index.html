@@ -1251,7 +1251,23 @@ import { solveHopLegs } from './js/legs.js';
       const out = clampGrabTarget(camera.position.toArray(),
                              raw.clone().sub(camera.position).toArray(),
                              jointN.getWorldPosition(new THREE.Vector3()).toArray(),
-                             (l1 + l2) * 0.999, raw.toArray());
+                             (pose.grabReach(part) ?? (l1 + l2)) * 0.999, raw.toArray());
+      // An upper-arm/upper-leg anchor is rigid to the first bone: its held
+      // point can ONLY sit |local| from the joint, so a cursor ray landing
+      // inside that radius must be pushed OUT onto the sphere (the along-ray
+      // clamp alone would park the held point short of every cursor).
+      const gAnch = pose.grabs.get(part)?.anchor;
+      if (gAnch && (gAnch.bone === `${kind.side}UpperArm` || gAnch.bone === `${kind.side}UpperLeg`)) {
+        const J = jointN.getWorldPosition(new THREE.Vector3()).toArray();
+        const dOut = Math.hypot(out[0] - J[0], out[1] - J[1], out[2] - J[2]);
+        const reach = (pose.grabReach(part) ?? (l1 + l2)) * 0.999;
+        if (dOut < reach - 1e-6 && dOut > 1e-9) {
+          const k = reach / dOut;
+          out[0] = J[0] + (out[0] - J[0]) * k;
+          out[1] = J[1] + (out[1] - J[1]) * k;
+          out[2] = J[2] + (out[2] - J[2]) * k;
+        }
+      }
       if (CAPTURE) {
         const v3 = (v) => `[${v.map((x) => x.toFixed(3)).join(',')}]`;
         console.log(`[grab-clamp] ${part} raw=${v3(raw.toArray())} out=${v3(out)} ` +
@@ -1266,7 +1282,6 @@ import { solveHopLegs } from './js/legs.js';
       if (!b) return;
       if (CAPTURE) console.log(`[touch] GRAB ${part} at ${Math.round(x)},${Math.round(y)}`);
       pose.stopKeyframes();               // a grab interrupts a custom animation
-      const w0 = b.getWorldPosition(new THREE.Vector3());
       // Grab anchor (docs/IK_CCD.md seam): the ray hit point in the hit
       // bone's LOCAL frame, captured at pointerdown. Only the FIRST
       // setTarget of the grab carries it (IK1-A's pose.setTarget 3rd arg);
@@ -1277,12 +1292,21 @@ import { solveHopLegs } from './js/legs.js';
         console.log(`[pick] anchor ${part} bone=${anch.bone} ` +
                     `local=${anch.local.map((v) => v.toFixed(3)).join(',')}`);
       }
+      // The grab's held point is the ANCHOR when one was picked: the first
+      // target, the QA rest frame and the grab depth must all be measured at
+      // the anchor's world point, not at the bone origin (for arm_* that is
+      // the ELBOW — seeding the mid-forearm anchor with the elbow position
+      // parked the held point ~16 cm off target).
+      const w0 = anch
+        ? vrm.humanoid.getNormalizedBoneNode(anch.bone)
+            .localToWorld(new THREE.Vector3().fromArray(anch.local))
+        : b.getWorldPosition(new THREE.Vector3());
       pose.setTarget(part, w0.toArray(),
                     anch ? { anchor: { bone: anch.bone, local: anch.local } }
                          : undefined);
       _grabQA.set(part, {
         cursorPx: [x, y],
-        restPx: _pxOf(w0.toArray()),        // where the limb sits at grab start
+        restPx: _pxOf(w0.toArray()),        // where the HELD POINT sits at start
         rawWorld: w0.toArray(), restWorld: w0.toArray(),
         anchor: anch ? { bone: anch.bone, local: anch.local } : null,
       });

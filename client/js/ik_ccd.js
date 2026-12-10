@@ -49,6 +49,12 @@ export const CCD_DEFAULTS = {
 const qAxisAngle = (T, axis, ang) =>
   new T.Quaternion().setFromAxisAngle(axis.clone().normalize(), ang);
 
+const effB0 = (effWhich, rig, effLocal) => {
+  const b = effWhich === 'upper' ? rig.upper : effWhich === 'lower' ? rig.lower : rig.hand;
+  return b.localToWorld(new rig.T.Vector3().fromArray(effLocal || [0, 0, 0]))
+    .toArray().map((v) => v.toFixed(2));
+};
+
 /** Axis-angle of a unit quaternion, with the short-arc branch forced. */
 function axisAngleOf(T, q) {
   const w = clamp(q.w, -1, 1);
@@ -273,6 +279,7 @@ export class CcdArmRig {
       let parentW = putW(this.upper, opts.seed.upper, midW);
       putW(this.lower, opts.seed.lower, parentW);
       this.mesh.updateMatrixWorld(true);
+      if (this.cfg.trace) console.log('  tr afterSeed: effB=', effB0(effWhich, this, effLocal));
     }
     // elbow hinge via the CCD limitation (positive = flexion). links order is
     // [hand, lower, upper, (mid)] — the lowerArm link is always index 1.
@@ -317,9 +324,11 @@ export class CcdArmRig {
       }
     };
     postPass();
+    if (this.cfg.trace) console.log('  tr afterSeed+post: effB=', effB0(effWhich, this, effLocal));
     this.solver.update(1.0);
     this.mesh.updateMatrixWorld(true);
     let state = this._constrain(opts, hingeA);
+    if (this.cfg.trace) console.log('  tr afterConstrain1: effB=', effB0(effWhich, this, effLocal));
     // pass 2: write the constrained locals back into the proxy and let CCD
     // re-converge the effector, then constrain again — the post-pass caps
     // (twist, shoulder) perturb the effector, so one extra pass keeps the
@@ -328,8 +337,10 @@ export class CcdArmRig {
     this.mesh.updateMatrixWorld(true);
     this.solver.update(1.0);
     this.mesh.updateMatrixWorld(true);
+    if (this.cfg.trace) console.log('  tr afterUpd2: effB=', effB0(effWhich, this, effLocal));
     this.solver.update(1.0);
     this.mesh.updateMatrixWorld(true);
+    if (this.cfg.trace) console.log('  tr afterUpd3: effB=', effB0(effWhich, this, effLocal), 'target', targetWorld.map((v) => v.toFixed(2)));
     // SEED CAP (absolute, per solve, vs the SEED — never vs last frame): the
     // upper arm may not rotate more than seedCapDeg away from the analytic
     // seed. Keeps the solved chain on the twist-locked anatomical branch even
@@ -363,6 +374,38 @@ export class CcdArmRig {
     // final update instead, so the extra pass is anchor-only.
     if (effWhich !== 'hand') postPass();
     state = this._constrain(opts, hingeF);
+    // Anchor grabs: the final constrain's caps (twist/flex/shoulder) move the
+    // held point off the target — the anchor sits far from the wrist, so a
+    // few capped degrees are centimetres at the held point. Re-converge the
+    // effector after the last constrain (until the held point is on target)
+    // so the copied-out pose keeps the held point within the gate.
+    if (effWhich !== 'hand') {
+      // re-converge until the held point is on the target (the single extra
+      // update left it off by whatever the caps moved on shoulder-linked
+      // rigs), then flex-clamp so the written pose never hyperextends.
+      for (let k = 0; k < 4; k++) {
+        this.solver.update(1.0);
+        this.mesh.updateMatrixWorld(true);
+        const eb = (effWhich === 'upper' ? this.upper : effWhich === 'lower' ? this.lower : this.hand)
+          .localToWorld(new T.Vector3().fromArray(effLocal || [0, 0, 0]));
+        const e = Math.hypot(eb.x - targetWorld[0], eb.y - targetWorld[1],
+                             eb.z - targetWorld[2]);
+        if (e < 1e-3) break;
+        if (this.cfg.trace) console.log('  tr reconver k', k, 'e', e.toFixed(4));
+      }
+      const uU = this.upper.getWorldQuaternion(new T.Quaternion());
+      const uL = this.lower.getWorldQuaternion(new T.Quaternion());
+      const du = new T.Vector3(0, -1, 0).applyQuaternion(uU);
+      const dl = new T.Vector3(0, -1, 0).applyQuaternion(uL);
+      const flex = Math.atan2(new T.Vector3().crossVectors(du, dl).dot(hingeF), du.dot(dl));
+      const flexC = Math.min(flex, cfg.flexMaxDeg * Math.PI / 180);
+      if (flexC !== flex) {
+        const loWc = qAxisAngle(T, hingeF, flexC - flex).multiply(uL);
+        this.lower.quaternion.copy(uU.clone().invert().multiply(loWc));
+        this.lower.updateMatrixWorld(true);
+        this.mesh.updateMatrixWorld(true);
+      }
+    }
     const { upperWc, lowerWc, midWc, metrics } = state;
 
     // ── copy-out: solved LOCAL quats blended by ew onto the normalized bones ──

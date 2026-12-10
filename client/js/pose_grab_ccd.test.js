@@ -156,8 +156,14 @@ if (THREE) {
       const ew = norm(sub(wr, el));
       const f = dot(sub(aw, el), ew) / Math.hypot(wr[0] - el[0], wr[1] - el[1], wr[2] - el[2]);
       assert.ok(f > 0.2 && f < 0.8, `${rname}: anchor not mid-forearm (f=${f})`);
-      const T = [aw[0] + 0.15, aw[1] + 0.1, aw[2] + fwd[2] * 0.15];
-      pose.setTarget('hand_r', T, { anchor: { bone: 'rightLowerArm', local: anchorLocal } });
+      // reachable target: on the anchor's reach sphere (l1 + |local|), pushed
+      // forward-up like a cursor drag — inside pose.grabReach by construction
+      pose.setTarget('hand_r', aw, { anchor: { bone: 'rightLowerArm', local: anchorLocal } });
+      const reachA = pose.grabReach('hand_r');
+      const shA = liveW(motion, 'rightUpperArm');
+      const dirA = norm([fwd[0] * 0.6, 0.35, fwd[2] * 0.6]);
+      const T = shA.map((v, i) => v + dirA[i] * reachA * 0.9);
+      pose.setTarget('hand_r', T);
       sim(motion, pose, 1.2);
       const qa = pose.debug().grabs.hand_r;
       assert.ok(qa, `${rname}: no grab QA`);
@@ -181,6 +187,111 @@ if (THREE) {
         `${rname}: elbow flex ${qa.elbowFlexDeg}`);
       // the HELD point (forearm anchor) is on the clamped target; the wrist
       // deliberately is not.
+      const gA = pose.grabs.get('hand_r');
+      const reach = pose.grabReach('hand_r');
+      assert.ok(reach > 0.2, `${rname}: grabReach ${reach}`);
+      const shW = liveW(motion, 'rightUpperArm');
+      const dT = Math.hypot(T[0] - shW[0], T[1] - shW[1], T[2] - shW[2]);
+      assert.ok(dT <= reach + 1e-9, `${rname}: target ${dT} m outside grabReach ${reach}`);
+      const heldErr = Math.hypot(held[0] - gA.clamped[0], held[1] - gA.clamped[1], held[2] - gA.clamped[2]);
+      assert.ok(heldErr <= 0.02, `${rname}: held point ${heldErr.toFixed(4)} m off target`);
+    });
+
+    // upper-arm ANCHOR variant (ccd only): the held point is rigid to the
+    // upper arm, so it can only ever sit |local| from the shoulder joint;
+    // the target is placed ON that sphere and the held point must land there.
+    test(`upper-arm anchor on ${rname} rig (ccd): held point on target sphere`, () => {
+      const { motion, pose } = makePoseRig(opts);
+      assert.equal(pose.solverMode, 'ccd');
+      sim(motion, pose, 0.3);
+      const ua = motion._node('rightUpperArm');
+      const l1 = motion.rig.arms.right.l1;
+      const anchorLocal = [0, -l1 / 2, 0];   // mid upper arm, upperArm frame
+      ua.updateMatrixWorld(true);
+      const aw = new THREE.Vector3().fromArray(anchorLocal)
+        .applyMatrix4(ua.matrixWorld).toArray();
+      const shW = liveW(motion, 'rightUpperArm');
+      pose.setTarget('hand_r', shW, { anchor: { bone: 'rightUpperArm', local: anchorLocal } });
+      const reach = pose.grabReach('hand_r');
+      assert.ok(Math.abs(reach - l1 / 2) < 1e-9, `${rname}: upper-arm reach ${reach}`);
+      // target ON the anchor sphere, pushed forward-up like a cursor drag
+      const dir = norm([fwd[0] * 0.5, 0.35, fwd[2] * 0.5]);
+      const T = shW.map((v, i) => v + dir[i] * reach);
+      pose.setTarget('hand_r', T);
+      sim(motion, pose, 1.0);
+      const qa = pose.debug().grabs.hand_r;
+      assert.ok(qa, `${rname}: no grab QA`);
+      assert.equal(qa.solver, 'ccd');
+      ua.updateMatrixWorld(true);
+      const held = new THREE.Vector3().fromArray(anchorLocal)
+        .applyMatrix4(ua.matrixWorld).toArray();
+      const gA = pose.grabs.get('hand_r');
+      const heldErr = Math.hypot(held[0] - gA.clamped[0], held[1] - gA.clamped[1], held[2] - gA.clamped[2]);
+      assert.ok(heldErr <= 0.02, `${rname}: upper-arm held point ${heldErr.toFixed(4)} m off target`);
+      const elw = liveW(motion, 'rightLowerArm');
+      const fwv = pose._rigFrame().fwd;
+      const axv = norm(sub(held, shW));
+      const ov = sub(elw, shW);
+      const efA = dot(sub(ov, axv.map((v) => v * dot(axv, ov))), fwv);
+      assert.ok(efA <= FWD_GATE, `${rname}: elbow ${efA} m FORWARD of shoulder-held line`);
+      assert.ok(qa.elbowFlexDeg <= 145.5 && qa.elbowFlexDeg >= -0.5,
+        `${rname}: elbow flex ${qa.elbowFlexDeg}`);
+    });
+  }
+
+  // ── R2/R3 comparative gates: CCD vs analytic on IDENTICAL inputs ──
+  // Same rig shape, same target path, gaze override zero, per-frame:
+  //  - wrist-to-target error: ccd <= analytic + 5 mm
+  //  - upper-arm roll step:  ccd <= analytic + 1.5 deg
+  const lcg = (seed) => { let s = seed >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; };
+  const rollStep = (motion, prev) => {
+    const b = motion._node('rightUpperArm');
+    const q = b.getWorldQuaternion(new THREE.Quaternion());
+    if (!prev) return { step: 0, q: q.clone() };
+    const d = q.clone().multiply(prev.q.clone().invert());
+    const w = Math.min(1, Math.abs(d.w));
+    const ang = 2 * Math.acos(w);
+    const s = Math.sqrt(Math.max(1e-12, 1 - w * w));
+    const sign = d.w < 0 ? -1 : 1;
+    const ax = new THREE.Vector3(sign * d.x / s, sign * d.y / s, sign * d.z / s);
+    const boneAxis = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+    return { step: Math.abs(ang * ax.dot(boneAxis)), q: q.clone() };
+  };
+
+  for (const [rname, opts] of [['normal', {}], ['apose', { straightArms: true }]]) {
+    test(`tracking + roll gates on ${rname} rig: ccd <= analytic + 5mm / +1.5deg`, () => {
+      const A = makePoseRig(opts);
+      const B = makePoseRig(opts);
+      assert.equal(A.pose.setSolver('ccd'), true);
+      assert.equal(B.pose.setSolver('analytic'), true);
+      for (const R of [A, B]) R.motion.setGazeOverride({ yaw: 0, pitch: 0 });
+      const fwd = [0, 0, 1];
+      const restW = liveW(A.motion, 'rightHand');
+      const T1 = restW.map((v, i) => v + [fwd[0] * 0.3, 0.18, fwd[2] * 0.3][i]);
+      let prevA = null, prevB = null;
+      let maxExcess = 0, maxRollExcess = 0;
+      for (let i = 0; i < 120; i++) {
+        const t = i / 60;
+        const u = Math.min(1, t / 0.7);           // fast drag, then parked
+        const T = restW.map((v, k) => v + (T1[k] - v) * u);
+        A.pose.setTarget('hand_r', T); B.pose.setTarget('hand_r', T);
+        Math.random = lcg(1000 + i);              // identical idle draws
+        A.motion.update(1 / 60); A.pose.apply(1 / 60);
+        Math.random = lcg(1000 + i);
+        B.motion.update(1 / 60); B.pose.apply(1 / 60);
+        const gA = A.pose.grabs.get('hand_r'), gB = B.pose.grabs.get('hand_r');
+        const wA = liveW(A.motion, 'rightHand'), wB = liveW(B.motion, 'rightHand');
+        const eA = Math.hypot(wA[0] - gA.clamped[0], wA[1] - gA.clamped[1], wA[2] - gA.clamped[2]);
+        const eB = Math.hypot(wB[0] - gB.clamped[0], wB[1] - gB.clamped[1], wB[2] - gB.clamped[2]);
+        maxExcess = Math.max(maxExcess, eA - eB);
+        const rA = rollStep(A.motion, prevA), rB = rollStep(B.motion, prevB);
+        prevA = rA; prevB = rB;
+        maxRollExcess = Math.max(maxRollExcess, rA.step - rB.step);
+      }
+      assert.ok(maxExcess <= 0.005,
+        `ccd wrist error exceeded analytic by ${maxExcess.toFixed(4)} m`);
+      assert.ok(maxRollExcess <= 1.5 * Math.PI / 180,
+        `ccd roll step exceeded analytic by ${(maxRollExcess * 180 / Math.PI).toFixed(2)} deg`);
     });
   }
 }
