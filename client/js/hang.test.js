@@ -8,7 +8,7 @@ import * as THREE from 'three';
 
 const { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
         hangStep, hangBones, hangScene, hangPin, hangArmTarget, hangLiftM,
-        hangStale, partSide }
+        hangStale, hangPhi0, hangStraightenElbow, partSide }
   = await import('./hang.js');
 
 const DEG = Math.PI / 180;
@@ -257,7 +257,8 @@ for (const [rname, opts] of [
       assert.ok(perp <= 0.35 * dist,
         `${rname}: hips off the pendulum line by ${perp} m`);
       // the grab-IK target (fix2 contract): straight up over the held
-      // shoulder by 0.97 x the full arm length, along the model's up axis
+      // shoulder by 0.97 x the full arm length, along the MODEL's up axis
+      // (the scene's world up, which phi0 tilts with the swing)
       const t = hangArmTarget(h, THREE, motion, 'right');
       assert.ok(t, `${rname}: no arm target`);
       const sh = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
@@ -266,8 +267,12 @@ for (const [rname, opts] of [
       const arm = motion.rig.arms.right;
       assert.ok(Math.abs(dl - HANG.ARM_REACH * (arm.l1 + arm.l2)) < 1e-6,
         `${rname}: target length ${dl} != 0.97 x arm`);
-      assert.ok(dv[1] / dl > 0.999,
-        `${rname}: target not straight up (${dv[1] / dl})`);
+      const sup = new THREE.Vector3(0, 1, 0)
+        .applyQuaternion(motion.vrm.scene.getWorldQuaternion(new THREE.Quaternion()))
+        .normalize();
+      const dvN = new THREE.Vector3(...dv).normalize();
+      assert.ok(dvN.dot(sup) > 0.999,
+        `${rname}: target not along the model up axis (${dvN.dot(sup)})`);
     });
 
   test(`${rname}: exact rest restore after exit`, async () => {
@@ -328,11 +333,14 @@ test('real-rig conventions: world-space hang with 180° base yaw', async () => {
   const sq = motion.vrm.scene.getWorldQuaternion(new THREE.Quaternion());
   const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sq).normalize();
   assert.ok(fwd.dot(baseFwd) > 0.99, `facing flipped (dot ${fwd.dot(baseFwd)})`);
-  // scene quaternion is COMPOSED with the base (R · baseQuat), not R alone
+  // scene quaternion is COMPOSED with the base (R(theta+phi0) · baseQuat),
+  // not R alone: phi0 puts the hips under the hand at theta=0 (fix2 D1)
   const expect = new THREE.Quaternion()
-    .setFromAxisAngle(new THREE.Vector3(0, 0, 1), h.theta).multiply(baseQ);
+    .setFromAxisAngle(new THREE.Vector3(0, 0, 1),
+                      h.theta + hangPhi0(h, THREE, motion.vrm))
+    .multiply(baseQ);
   assert.ok(motion.vrm.scene.quaternion.angleTo(expect) < 1e-6,
-    'scene quaternion != R · baseQuat');
+    'scene quaternion != R(theta+phi0) · baseQuat');
 });
 
 test('hangLiftM: overhead hand lifts, clamped, never negative', () => {
@@ -488,4 +496,101 @@ test('R1: raw hand pinned at the pivot after the scene translate; facing kept; n
     }
     assert.equal(snap(vrm), snap(vrm2), 'bone state diverged across runs');
     assert.equal(h.theta, h2.theta, 'pendulum state diverged across runs');
+  });
+
+// ── fix2 D1/D2 regression gates ─────────────────────────────────────────
+// The grab IK leaves the held elbow folded and the hand off the plumb line
+// over the hips; hangScene's phi0 must put the hips under the hand at
+// theta=0 and on the pendulum line at any theta, and the elbow straighten
+// (last write before vrm.update) must keep the RENDERED flex <= 15 deg.
+function foldHeldArm(motion, foldRad) {
+  const ua = motion._node('rightUpperArm');
+  const la = motion._node('rightLowerArm');
+  if (ua) ua.quaternion.copy(
+    new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1),
+                                            Math.PI));
+  if (la) la.quaternion.copy(
+    new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0),
+                                            foldRad));
+}
+
+test('D1: hips hang under the held hand at theta=0, on the pendulum line at theta',
+  async () => {
+    const { motion } = await makeRig({});
+    const h = beginHang(motion, 'right');
+    // blend in with the CCD-style folded elbow so hand->hips is off-plumb
+    for (let i = 0; i < 40; i++) {
+      hangStep(h, 1 / 60);
+      hangBones(h, THREE, motion);
+      foldHeldArm(motion, 78 * DEG);
+      hangScene(h, THREE, motion.vrm);
+      hangPin(h, THREE, motion.vrm);
+      motion.vrm.scene.updateMatrixWorld(true);
+    }
+    for (const theta of [0, 0.3]) {
+      h.phase = 'hang'; h.w = 1; h.theta = theta; h.omega = 0;
+      hangBones(h, THREE, motion);
+      foldHeldArm(motion, 78 * DEG);
+      hangScene(h, THREE, motion.vrm);
+      hangPin(h, THREE, motion.vrm);
+      motion.vrm.scene.updateMatrixWorld(true);
+      const handW = worldOf(motion, 'rightHand');
+      const hipW = worldOf(motion, 'hips');
+      if (theta === 0) {
+        assert.ok(Math.abs(hipW[0] - handW[0]) < 0.02,
+          `hips x ${hipW[0]} not under hand x ${handW[0]} at theta=0`);
+      } else {
+        const vx = hipW[0] - handW[0], vy = hipW[1] - handW[1];
+        const ang = Math.atan2(vx, -vy);          // vs world-down
+        assert.ok(Math.abs(ang - theta) < 0.03,
+          `hand->hips angle ${ang} != theta ${theta}`);
+      }
+    }
+  });
+
+test('D2: rendered elbow flex <= 15 deg across the swing after straighten',
+  async () => {
+    const { AvatarMotion } = await import('./motion.js');
+    const vrm = fakeVRMDual();
+    const camera = new THREE.PerspectiveCamera(30, 1.6, 0.1, 20);
+    camera.position.set(0, 1.55, 2.0);
+    const motion = new AvatarMotion(THREE, { scene: vrm.scene, camera });
+    motion.attach(vrm);
+    motion.setGazeOverride({ yaw: 0, pitch: 0 });
+    const h = makeHang();
+    const handW = vrm.bones.rightHand.getWorldPosition(new THREE.Vector3());
+    const hipW = vrm.bones.hips.getWorldPosition(new THREE.Vector3());
+    hangBegin(h, {
+      t: 0, L: handW.distanceTo(hipW), pxPerM: 600,
+      pivotWorld: [hipW.x, handW.y, handW.z], basePos: [0, 0, 0],
+      baseQuat: vrm.scene.quaternion.toArray(), side: 'right',
+    });
+    for (let i = 0; i < 40; i++) {
+      hangStep(h, 1 / 60);
+      hangBones(h, THREE, motion);
+      foldHeldArm(motion, 78 * DEG);
+      hangScene(h, THREE, vrm);
+      vrm.propagate();
+      hangPin(h, THREE, vrm);
+      vrm.propagate();
+    }
+    for (const theta of [-0.4, -0.2, 0, 0.2, 0.4]) {
+      h.phase = 'hang'; h.w = 1; h.theta = theta; h.omega = 0;
+      hangBones(h, THREE, motion);
+      foldHeldArm(motion, 78 * DEG);      // the grab IK re-folds every frame
+      hangScene(h, THREE, vrm);
+      const removed = hangStraightenElbow(h, THREE, vrm);  // last write
+      vrm.propagate();                    // normalized -> raw (vrm.update)
+      hangPin(h, THREE, vrm);
+      vrm.propagate();
+      const up = vrm.rawBones.rightUpperArm.getWorldPosition(new THREE.Vector3());
+      const el = vrm.rawBones.rightLowerArm.getWorldPosition(new THREE.Vector3());
+      const hd = vrm.rawBones.rightHand.getWorldPosition(new THREE.Vector3());
+      const v1 = el.clone().sub(up), v2 = hd.clone().sub(el);
+      const flex = Math.acos(Math.min(1, Math.max(-1,
+        v1.normalize().dot(v2.normalize()))));
+      assert.ok(flex <= HANG.ELBOW_MAX + 1e-6,
+        `theta=${theta}: rendered elbow flex ${(flex / DEG).toFixed(1)} deg`);
+      assert.ok(removed >= 0, 'straighten returned negative flex');
+    }
   });

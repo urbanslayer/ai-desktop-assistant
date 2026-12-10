@@ -370,19 +370,22 @@ export function hangBones(h, T, m) {
 }
 
 /**
- * The grab-IK target for the held arm while hanging (fix2): the held
- * shoulder's world position + the model's UP axis · HANG.ARM_REACH ·
- * (upperArm + lowerArm length) — i.e. the arm straight up over her head,
- * computed in the MODEL's un-swung frame every frame (the up axis is the
- * scene quaternion's up, so it rides the swing; at theta = 0 it is world
- * up). The page feeds this to pose.setTarget, so the proven grab IK — not
- * hang.js's own arcs — renders the raised arm. Returns [x,y,z] or null.
+ * The grab-IK target for the held arm while hanging (fix2 D2): computed in
+ * the MODEL's local frame — held shoulder local + local up · HANG.ARM_REACH
+ * · (upperArm + lowerArm) — and converted with the CURRENT scene matrix at
+ * call time (the page converts/sets it in the same tick as pose.setTarget,
+ * after hangScene has applied this frame's swing). Working in the local
+ * frame keeps the IK problem theta-invariant: the target is always straight
+ * up over the shoulder in model space, so the CCD pole folds the same way
+ * at every swing angle instead of re-solving a different world-space
+ * problem each frame. Returns [x,y,z] world or null.
  */
 export function hangArmTarget(h, T, m, side) {
   if (!m || !m.vrm || !m.vrm.scene) return null;
   const upN = _nb(m, `${side}UpperArm`);
   if (!upN) return null;
-  m.vrm.scene.updateMatrixWorld(true);
+  const scene = m.vrm.scene;
+  scene.updateMatrixWorld(true);
   const S = upN.getWorldPosition(new T.Vector3());   // glenohumeral joint
   const arm = m.rig?.arms?.[side];
   let len = arm ? arm.l1 + arm.l2 : 0;
@@ -392,17 +395,51 @@ export function hangArmTarget(h, T, m, side) {
     len = handN ? S.distanceTo(handN.getWorldPosition(new T.Vector3())) : 0;
   }
   len = Math.max(0.2, len);
-  const wq = m.vrm.scene.getWorldQuaternion(new T.Quaternion());
-  const up = new T.Vector3(0, 1, 0).applyQuaternion(wq).normalize();
-  return S.addScaledVector(up, HANG.ARM_REACH * len).toArray();
+  // local frame: shoulder local + local up · reach; convert back to world
+  const local = scene.worldToLocal(S.clone());
+  local.y += HANG.ARM_REACH * len;
+  return scene.localToWorld(local).toArray();
 }
 
 /**
- * Scene-level swing (fix2): vrm.scene quaternion = R(theta about the
+ * phi0 (fix2 D1): the angle, measured in the model's un-rotated frame and
+ * projected on the camera plane (world xy for this page's camera), between
+ * world-down and the heldHand->hips vector with the arm in its hang pose.
+ * The grab IK leaves the held hand slightly off the plumb line over the
+ * hips, so at theta=0 the body hangs BESIDE the hand instead of under it;
+ * hangScene adds phi0 to the swing so the hips sit under the hand at
+ * theta=0 and on the pendulum line at any theta. Measured from the
+ * UN-ROTATED model frame every frame (scene quaternion briefly set to
+ * baseQuat), never from the previous frame's rotated result.
+ */
+export function hangPhi0(h, T, vrm) {
+  const scene = vrm?.scene;
+  const hb = vrm?.humanoid?.getNormalizedBoneNode?.(`${h.side}Hand`);
+  const hp = vrm?.humanoid?.getNormalizedBoneNode?.('hips');
+  if (!scene || !hb || !hp) return h.phi0 || 0;
+  const baseQ = h.baseQuat ? new T.Quaternion().fromArray(h.baseQuat)
+                           : new T.Quaternion();
+  const cur = scene.quaternion.clone();
+  scene.quaternion.copy(baseQ);
+  scene.updateMatrixWorld(true);
+  const a = hb.getWorldPosition(new T.Vector3());
+  const b = hp.getWorldPosition(new T.Vector3());
+  scene.quaternion.copy(cur);
+  scene.updateMatrixWorld(true);
+  const v = b.sub(a);
+  if (v.x * v.x + v.y * v.y < 1e-8) return h.phi0 || 0;
+  // signed angle from v (camera-plane) to world-down (0,-1): R(phi0)·v = down
+  h.phi0 = Math.atan2(-v.x, -v.y);
+  return h.phi0;
+}
+
+/**
+ * Scene-level swing (fix2): vrm.scene quaternion = R(theta + phi0 about the
  * camera view axis, world Z for this page's camera) COMPOSED with the
  * scene's base rotation captured at hangBegin — VRMUtils.rotateVRM0 puts
  * a 180° yaw on vrm.scene, and copying R alone threw that away (she hung
- * facing away), so the compose keeps the facing. The POSITION is owned by
+ * facing away), so the compose keeps the facing. phi0 (hangPhi0) puts the
+ * hips under the hand at theta=0. The POSITION is owned by
  * hangPin (it needs the post-vrm.update raw hand). On exit the quaternion
  * eases back to the exact base rotation. handWorld is no longer needed:
  * the pin measures the raw hand itself.
@@ -416,8 +453,9 @@ export function hangScene(h, T, vrm) {
   }
   const baseQ = h.baseQuat ? new T.Quaternion().fromArray(h.baseQuat)
                            : new T.Quaternion();
+  const phi0 = hangPhi0(h, T, vrm);
   const R = new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 0, 1),
-                                                h.theta);
+                                                h.theta + phi0);
   if (h.phase === 'out') {
     // landing: ease the rotation out over the drop window (spec)
     const k = clamp(h.dropT / HANG.DROP_S, 0, 1);
@@ -430,28 +468,37 @@ export function hangScene(h, T, vrm) {
 }
 
 /**
- * Post-solve elbow straightening (fix2): the grab CCD keeps its anatomical
- * pole, which folds the elbow (~87 deg) when the target is near-full reach
- * straight overhead. While hanging, rotate the held lower arm's WORLD quat
- * back toward collinearity with the upper arm until the flex is at most
- * HANG.ELBOW_MAX, and write it back as a local (parentWorldQ inverse).
- * Runs after vrm.update (raw bones hold the rendered pose) and before
- * hangPin measures the hand. Returns the removed flex in rad, or 0.
+ * Post-solve elbow straightening (fix2 D2): the grab CCD keeps its
+ * anatomical pole, which folds the elbow (~87 deg) when the target is
+ * near-full reach straight overhead. While hanging, rotate the held lower
+ * arm's WORLD quat back toward collinearity with the upper arm until the
+ * flex is at most HANG.ELBOW_MAX, and write it back as a local (parentWorldQ
+ * inverse) on the NORMALIZED bone — this is the LAST write to the held
+ * arm before vrm.update copies normalized -> raw, so nothing re-folds the
+ * rendered elbow afterwards. Returns the removed flex in rad, or 0.
  */
 export function hangStraightenElbow(h, T, vrm) {
   if ((h.phase !== 'in' && h.phase !== 'hang') || !vrm?.humanoid) return 0;
-  const upN = vrm.humanoid.getRawBoneNode?.(`${h.side}UpperArm`);
-  const loN = vrm.humanoid.getRawBoneNode?.(`${h.side}LowerArm`);
+  const upN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}UpperArm`);
+  const loN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}LowerArm`);
+  const handN = vrm.humanoid.getNormalizedBoneNode?.(`${h.side}Hand`);
   if (!upN || !loN || !loN.parent) return 0;
-  const wu = upN.getWorldQuaternion(new T.Quaternion());
-  const wl = loN.getWorldQuaternion(new T.Quaternion());
-  const axU = new T.Vector3(0, -1, 0).applyQuaternion(wu);
-  const axL = new T.Vector3(0, -1, 0).applyQuaternion(wl);
-  const flex = Math.acos(clamp(axU.dot(axL), -1, 1));
+  // flex measured from JOINT POSITIONS (upper->elbow, elbow->hand): that is
+  // what the render and the QA gate see; the bone-axis quaternion angle
+  // differs by the lower arm's local offset and left a few degrees over.
+  const upW = upN.getWorldPosition(new T.Vector3());
+  const elW = loN.getWorldPosition(new T.Vector3());
+  const hdW = handN ? handN.getWorldPosition(new T.Vector3()) : null;
+  const v1 = elW.clone().sub(upW);
+  const v2 = hdW ? hdW.clone().sub(elW) : null;
+  if (v1.lengthSq() < 1e-10 || !v2 || v2.lengthSq() < 1e-10) return 0;
+  v1.normalize(); v2.normalize();
+  const flex = Math.acos(clamp(v1.dot(v2), -1, 1));
   if (flex <= HANG.ELBOW_MAX) return 0;
-  const axis = axU.clone().cross(axL);
+  const axis = v1.clone().cross(v2);
   if (axis.lengthSq() < 1e-8) return 0;      // hyperextended: leave it
   axis.normalize();
+  const wl = loN.getWorldQuaternion(new T.Quaternion());
   const wl2 = new T.Quaternion().setFromAxisAngle(axis, -(flex - HANG.ELBOW_MAX))
     .multiply(wl);
   const pq = loN.parent.getWorldQuaternion(new T.Quaternion());

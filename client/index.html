@@ -1134,6 +1134,9 @@ import { solveHopLegs } from './js/legs.js';
     function hangFrame(dt) {
       hangStep(hangState, dt);
       hangBones(hangState, THREE, motion);
+      // fix2 D2: apply this frame's swing FIRST so the arm target below is
+      // converted with the CURRENT scene matrix (same tick as setTarget)
+      hangScene(hangState, THREE, vrm);
       // fix2: the held arm stays in the grab IK — steer its target to the
       // point straight above the held shoulder (model frame) every frame
       if (hangState.phase === 'in' || hangState.phase === 'hang') {
@@ -1144,17 +1147,18 @@ import { solveHopLegs } from './js/legs.js';
         // overhead — widen it for the held arm only while hanging
         const g = pose.grabs.get(grabId);
         if (g) g.limitsUpper = 3.0;
+        // fix2 D2: LAST write to the held arm before vrm.update copies
+        // normalized -> raw, so the CCD pole fold never reaches the render
+        hangStraightenElbow(hangState, THREE, vrm);
       } else if (grabId) {
         const g = pose.grabs.get(grabId);
         if (g && g.limitsUpper !== undefined) delete g.limitsUpper;
       }
-      hangScene(hangState, THREE, vrm);
       if (hangStale(hangState, performance.now() / 1000)) hangRelease();
     }
-    // fix2: AFTER vrm.update — straighten the held elbow the CCD folded,
-    // then translate the scene so the RAW held hand lands on the pivot
+    // fix2: AFTER vrm.update — translate the scene so the RAW held hand
+    // lands on the pivot (the elbow straightening now runs pre-vrm.update)
     function hangPinFrame() {
-      hangStraightenElbow(hangState, THREE, vrm);
       hangPin(hangState, THREE, vrm);
     }
     // samples are stamped with the PAGE clock (the desktop's now_ms epoch
