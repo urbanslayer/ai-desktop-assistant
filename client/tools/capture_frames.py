@@ -374,6 +374,65 @@ def evaluate_touch_gates(outdir):
     return fails
 
 
+def evaluate_hang_gates(outdir):
+    """Round HG1-A F6: per hang frame the held hand must sit on the pinned
+    pivot (<= 6 px), the body must hang plumb under it (hand above head
+    above hips), the free arm must hang DOWN beside the body, the feet must
+    be off the floor line while hanging, and the facing must not flip
+    (facingDot > 0.95 at |theta| < 5 deg). The after-release frame must be
+    rest pose with the facing unchanged. Logs every gate number per frame."""
+    fails = 0
+    frames = sorted(f for f in os.listdir(outdir)
+                    if f.startswith("hang-") and f.endswith(".json"))
+    if not frames:
+        print("[hang-gate] FAIL: no hang frames captured")
+        return 1
+    for name in frames:
+        with open(os.path.join(outdir, name)) as f:
+            m = json.load(f).get("metrics", {})
+        hq = m.get("hangQA")
+        if not hq:
+            print(f"[hang-gate] {name}: FAIL no hangQA")
+            fails += 1
+            continue
+        hh, pv = hq.get("heldHandPx"), hq.get("pivotPx")
+        head, hips = hq.get("headPx"), hq.get("hipsPx")
+        fh, fs = hq.get("freeHandPx"), hq.get("freeShoulderPx")
+        feet, floor = hq.get("feetLowestPx"), hq.get("floorPx")
+        fd, th = hq.get("facingDot"), hq.get("theta", 0)
+        phase, w = hq.get("phase"), hq.get("w", 0)
+        print(f"[hang-gate] {name}: phase={phase} w={w} theta={th} "
+              f"facingDot={fd} heldHand={hh} pivot={pv} head={head} "
+              f"hips={hips} freeHand={fh} freeSh={fs} feet={feet} floor={floor}")
+
+        def bad(cond, msg):
+            nonlocal fails
+            if cond:
+                print(f"[hang-gate] {name}: FAIL {msg}")
+                fails += 1
+
+        if not hh or not pv:
+            bad(True, "missing heldHandPx/pivotPx")
+        else:
+            d = math.hypot(hh[0] - pv[0], hh[1] - pv[1])
+            bad(d > 6, f"held hand off pivot by {d:.1f}px (> 6)")
+        if head and hips:
+            bad(not hh or hh[1] >= head[1], "held hand not above head")
+            bad(head[1] >= hips[1], "head not above hips")
+        if fh and fs:
+            bad(fh[1] <= fs[1], "free hand not below free shoulder")
+        hanging = phase in ("in", "hang")
+        if hanging and w >= 0.99 and feet and floor:
+            bad(feet[1] >= floor[1] - 10, "feet not lifted off floor line")
+        if hanging and abs(th) < 5:
+            bad(fd is None or fd <= 0.95, f"facing flipped (facingDot={fd})")
+        if phase in ("out", "idle"):
+            bad(fd is None or fd <= 0.95, f"post-release facing changed ({fd})")
+            if feet and floor:
+                bad(feet[1] < floor[1] - 10, "post-release feet not landed")
+    return fails
+
+
 CUSHION_M = 0.09        # legs.js HOP_LEGS.cushion: max sink under the doc
 CUSHION_FLOOR = -0.14   # legs.js HOP_LEGS.cushionFloor: hipsEff floor
 ANTICIP_MAX = 0.26      # legs.js HOP_LEGS.anticipMax: crouch dip before a jump
@@ -2956,6 +3015,8 @@ def main():
                     print(f"[pick] t={rec.get('t')} {rec.get('body', '')[:400]}",
                           flush=True)
     gate_fails = evaluate_touch_gates(args.outdir)
+    if args.scenario == "hang":
+        gate_fails += evaluate_hang_gates(args.outdir)
     if args.scenario in ("custom", "custom_say", "custom_say_inline",
                          "actions_preview_inline"):
         gate_fails += evaluate_custom_gates(args.outdir, Handler.anim_doc["animations"])

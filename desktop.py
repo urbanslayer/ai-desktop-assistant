@@ -40,7 +40,7 @@ import traceback
 from typing import Callable, Optional
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QGuiApplication,
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QCursor, QFont, QGuiApplication,
                            QIcon, QPainter, QPixmap, QRegion)
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -386,14 +386,43 @@ class AvatarWindow(QWebEngineView):
         elif (et == QEvent.Type.MouseButtonRelease
                 and event.button() == Qt.MouseButton.LeftButton):
             was_drag = self._arb.state == touch_desk.PressArbiter.MOVING
-            self._arb.release(touch_desk.now_ms())   # never consume it
+            act = self._arb.release(touch_desk.now_ms())   # never consume it
             if was_drag:
                 rel = getattr(self, "sit_release", None)
                 if rel:
                     rel()       # release = a NEW drag window (live fix)
                 elif self.sit_watch:
                     self.sit_watch()   # 3 more s: the drop settles
+            elif act == "hang-end":
+                # F4: the hang ends on release — stop the heartbeat feed,
+                # tell the page, and arm the sit watcher exactly like the
+                # MOVING release path so the drop settles.
+                tm = getattr(self, "_hang_timer", None)
+                if tm is not None:
+                    tm.stop()
+                self.js("window.rikoHangEnd && window.rikoHangEnd()")
+                rel = getattr(self, "sit_release", None)
+                if rel:
+                    rel()
+                elif self.sit_watch:
+                    self.sit_watch()
         return super().eventFilter(obj, event)
+
+    def _hang_tick(self):
+        """F4 heartbeat feed while HANGING (~60 Hz, reads only, no hyprctl).
+
+        During startSystemMove the compositor owns the pointer, so the page
+        gets no MouseMove and no pointerup; this pushes QCursor.pos() into
+        the pendulum every tick — also when unchanged — so hangStale's
+        deadline stays alive and the swing keeps tracking the cursor."""
+        if self._arb.state != touch_desk.PressArbiter.HANGING:
+            tm = getattr(self, "_hang_timer", None)
+            if tm is not None:
+                tm.stop()
+            return
+        p = QCursor.pos()
+        self.js(f"window.rikoHangMove && window.rikoHangMove("
+                f"{p.x()}, {p.y()}, {touch_desk.now_ms()})")
 
     def rebuild_band_mask(self):
         """Qt thread: shape the NORMAL window's INPUT region so the empty
@@ -2356,10 +2385,20 @@ def main():
                 handle = win.windowHandle()
                 if handle is not None:
                     handle.startSystemMove()
+                # F4: the compositor now owns the pointer — the page gets no
+                # MouseMove and no pointerup — so run the heartbeat feed
+                # (~60 Hz, reads only) that keeps the pendulum samples alive.
+                tm = getattr(win, "_hang_timer", None)
+                if tm is None:
+                    tm = QTimer(win)
+                    tm.setInterval(16)
+                    tm.timeout.connect(win._hang_tick)
+                    win._hang_timer = tm
+                tm.start()
                 return {"ok": True, "shift": [dx, dy]}
             if state == "end":
-                dx, dy = getattr(win, "hang_shift", (0.0, 0.0))
-                win.move(round(win.x() - dx), round(win.y() - dy))
+                # F5: NO shift-back — on release the window stays put and
+                # she drops inside it onto its floor (the 'out' phase).
                 win.hang_shift = (0.0, 0.0)
                 return {"ok": True}
             return {"ok": False, "error": "hang: state start|end"}

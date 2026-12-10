@@ -115,14 +115,17 @@ test('|theta| clamp holds under a violent flick', () => {
   }
 });
 
-test('stale-sample safety ends the hang only with pointerup seen', () => {
+test('stale-sample safety ends the hang even with no pointerup (dead feed)', () => {
   const h = makeHang();
   hangBegin(h, { t: 0, pivotWorld: [0, 1.8, 0] });
   hangStep(h, 0.1);
-  assert.equal(hangStale(h, 2.0), false, 'no pointerup yet');
-  h.pointerUp = true;
+  // F4: the desktop feed heartbeats while HANGING, so a dead feed (the
+  // compositor stole the pointer, no pointerup ever arrives) must still
+  // end the hang instead of freezing it mid-swing.
   assert.equal(hangStale(h, 1.0), false, 'sample still fresh');
-  assert.equal(hangStale(h, 2.0), true, 'stale + pointerup ends it');
+  assert.equal(hangStale(h, HANG.STALE_S + 0.2), true, 'stale ends it');
+  hangEnd(h);
+  assert.equal(h.phase, 'out');
 });
 
 // ── pose (fake rigs, real three) ────────────────────────────────────────
@@ -262,8 +265,54 @@ for (const [rname, opts] of [
     const sc = motion.vrm.scene;
     assert.ok(sc.position.length() < 1e-9,
       `${rname}: scene position ${sc.position.toArray()} not restored`);
+    const bq = new THREE.Quaternion().fromArray(h.baseQuat);
+    assert.ok(sc.quaternion.angleTo(bq) < 1e-9,
+      `${rname}: scene quaternion not restored`);
   });
 }
+
+// Real-rig conventions (F2): jahoda's normalized arms run along local -X
+// (not -Y like the fake rigs) and rotateVRM0 puts a 180° yaw on the scene.
+// The fake-rig-only tests passed while the real render hung her facing
+// away with T-posed arms — reproduce BOTH conventions and assert in WORLD
+// space (held hand over held shoulder, free hand down, facing unchanged).
+test('real-rig conventions: world-space hang pose with 180° base yaw', async () => {
+  const { motion } = await makeRig({ mirrored: true });
+  const h = beginHang(motion, 'right');
+  const hand0 = worldOf(motion, 'rightHand');
+  const sh0 = worldOf(motion, 'rightShoulder');
+  const armJ0 = worldOf(motion, 'rightUpperArm');   // arm joint at rest
+  // arm length = the arm SEGMENT (shoulder joint -> wrist), straightened —
+  // not the clavicle-to-wrist distance, which includes the shoulder offset
+  const armLen = Math.hypot(hand0[0] - armJ0[0], hand0[1] - armJ0[1],
+                            hand0[2] - armJ0[2]);
+  const baseQ = new THREE.Quaternion().fromArray(h.baseQuat);
+  const baseFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
+  simHang(motion, h, 0.6);
+  const hand = worldOf(motion, 'rightHand');
+  const sh = worldOf(motion, 'rightShoulder');
+  const armJ = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
+  const fHand = worldOf(motion, 'leftHand');
+  const fSh = worldOf(motion, 'leftShoulder');
+  // held hand straight up over the shoulder JOINT by >= 0.85 arm length
+  // (the 'rightShoulder' bone is the clavicle — it sits above the arm joint,
+  // so the joint is the anatomical shoulder for "hand above shoulder")
+  const above = hand[1] - armJ[1];
+  assert.ok(above >= 0.85 * armLen,
+    `held hand only ${above.toFixed(3)} m above shoulder joint (arm ${armLen.toFixed(3)})`);
+  assert.ok(hand[1] > sh[1], 'held hand not above the shoulder bone');
+  // free arm hangs DOWN relaxed beside the body
+  assert.ok(fHand[1] < fSh[1], 'free hand not below free shoulder');
+  // facing unchanged: forward vs base forward at theta = 0
+  const sq = motion.vrm.scene.getWorldQuaternion(new THREE.Quaternion());
+  const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sq).normalize();
+  assert.ok(fwd.dot(baseFwd) > 0.99, `facing flipped (dot ${fwd.dot(baseFwd)})`);
+  // scene quaternion is COMPOSED with the base (R · baseQuat), not R alone
+  const expect = new THREE.Quaternion()
+    .setFromAxisAngle(new THREE.Vector3(0, 0, 1), h.theta).multiply(baseQ);
+  assert.ok(motion.vrm.scene.quaternion.angleTo(expect) < 1e-6,
+    'scene quaternion != R · baseQuat');
+});
 
 test('hangLiftM: overhead hand lifts, clamped, never negative', () => {
   // hand at 1.2 m, shoulder 1.4 m, arm 0.6 m -> hang hand 1.97 m

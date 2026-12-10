@@ -1083,25 +1083,42 @@ import { solveHopLegs } from './js/legs.js';
         shN ? shN.getWorldPosition(new THREE.Vector3()) : handW) + 0.3);
       const lift = hangLiftM(handW.y, shoulderY, armLen);
       const pivot = [hipW.x, handW.y, handW.z];   // COM x = body midline
+      // F3: the hand is pinned at pivot + lift, so send the px of THAT
+      // point — and keep it inside the window (>= 8 px below the top edge;
+      // the 160 px headroom band is the room). Reduce the lift if it would
+      // poke above.
+      const ppm = hangPxPerM();
+      let liftAdj = lift;
+      let ppx = _pxOf([pivot[0], pivot[1] + lift, pivot[2]]);
+      if (ppx[1] < 8 && ppm > 0) {
+        liftAdj = Math.max(0, lift - (8 - ppx[1]) / ppm);
+        ppx = _pxOf([pivot[0], pivot[1] + liftAdj, pivot[2]]);
+      }
+      const lf = vrm.humanoid.getNormalizedBoneNode('leftFoot');
+      const rf = vrm.humanoid.getNormalizedBoneNode('rightFoot');
+      const footY = (lf && rf)
+        ? Math.min(lf.getWorldPosition(new THREE.Vector3()).y,
+                   rf.getWorldPosition(new THREE.Vector3()).y)
+        : ((lf || rf) ? (lf || rf).getWorldPosition(new THREE.Vector3()).y : 0);
       hangBegin(hangState, {
         t: performance.now() / 1000,
         L: Math.max(0.3, handW.distanceTo(hipW)),
-        pxPerM: hangPxPerM(),
+        pxPerM: ppm,
         pivotWorld: pivot,
         basePos: vrm.scene.position.toArray(),
         baseQuat: vrm.scene.quaternion.toArray(),
-        side, lift,
+        side, lift: liftAdj, floorY: footY,
       });
       hangBeyondPx = 0; hangBeyondSince = 0;
       const qa = _grabQA.get(grabId);
       fetch('/control/hang', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: 'start', pivot: _pxOf(pivot),
+        body: JSON.stringify({ state: 'start', pivot: ppx,
                                cursor: qa ? qa.cursorPx
                                           : [innerWidth / 2, innerHeight / 2],
-                               lift, scale: scaleShown }),
+                               lift: liftAdj, scale: scaleShown }),
       }).catch(() => {});
-      if (CAPTURE) console.log(`[hang] start side=${side} lift=${lift.toFixed(2)}`);
+      if (CAPTURE) console.log(`[hang] start side=${side} lift=${liftAdj.toFixed(2)}`);
     }
     function hangRelease() {
       if (hangState.phase === 'idle') return;
@@ -1528,6 +1545,13 @@ import { solveHopLegs } from './js/legs.js';
       // either (OrbitControls is disabled in this mode).
       if (ANDROID) return;
       if (e.button !== 0 || !vrm || !motion.rig) return;
+      // F4: any press while hanging ends the hang — the grab is gone, and
+      // the desktop feed may be dead (the compositor owns the pointer
+      // during startSystemMove, so no pointerup may ever reach the page).
+      if (hangState.phase === 'in' || hangState.phase === 'hang') {
+        hangRelease();
+        return;
+      }
       // The speech bubble covers the top of the window with pointer-events
       // while she talks (live bug: pats/grabs on her head or raised hands
       // died silently mid-line — the canvas never saw the press). Bubble
@@ -3933,6 +3957,45 @@ import { solveHopLegs } from './js/legs.js';
               standingM: head && ankles.length
                 ? +(head[1] + 0.09 - Math.min(...ankles.map((a) => a[1]))).toFixed(4) : null,
               hipsRestY: motion._restPos ? +motion._restPos.y.toFixed(4) : null,
+            };
+          })(),
+          // Hang QA (docs/HANG.md): live hang geometry for the capture
+          // gate — held-hand px vs the pinned pivot, head/hips/free-hand
+          // ordering, feet vs the floor line, facing vs the base rotation.
+          hangQA: (() => {
+            if (hangState.phase === 'idle' && !hangState.finalFrame) return null;
+            const side = hangState.side, other = side === 'right' ? 'left' : 'right';
+            const bw = (n) => { const b = vrm.humanoid.getNormalizedBoneNode(n);
+              return b ? b.getWorldPosition(new THREE.Vector3()) : null; };
+            const heldHand = bw(`${side}Hand`), heldSh = bw(`${side}Shoulder`);
+            const freeHand = bw(`${other}Hand`), freeSh = bw(`${other}Shoulder`);
+            const head = bw('head'), hips = bw('hips');
+            const lf = bw('leftFoot'), rf = bw('rightFoot');
+            const feet = lf && rf ? (lf.y < rf.y ? lf : rf) : (lf || rf);
+            const sq = vrm.scene.getWorldQuaternion(new THREE.Quaternion());
+            const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sq).normalize();
+            const baseQ = hangState.baseQuat
+              ? new THREE.Quaternion().fromArray(hangState.baseQuat)
+              : new THREE.Quaternion();
+            const baseFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
+            const pivotW = hangState.pivotWorld
+              ? [hangState.pivotWorld[0],
+                 hangState.pivotWorld[1] + hangState.lift0 + hangState.lift,
+                 hangState.pivotWorld[2]]
+              : null;
+            const floorW = hips && hangState.floorY != null
+              ? [hips.x, hangState.floorY, hips.z] : null;
+            const px = (v) => v ? _pxOf(v.toArray()).map((n) => +n.toFixed(1)) : null;
+            return {
+              phase: hangState.phase, w: +hangState.w.toFixed(3),
+              theta: +hangState.theta.toFixed(4),
+              heldHandPx: px(heldHand), pivotPx: pivotW ? _pxOf(pivotW).map((n) => +n.toFixed(1)) : null,
+              headPx: px(head), hipsPx: px(hips),
+              freeHandPx: px(freeHand), freeShoulderPx: px(freeSh),
+              heldShoulderPx: px(heldSh),
+              feetLowestPx: px(feet),
+              floorPx: floorW ? _pxOf(floorW).map((n) => +n.toFixed(1)) : null,
+              facingDot: +fwd.dot(baseFwd).toFixed(4),
             };
           })(),
           headFootPx: headPx && footPx ? Math.round(footPx[1] - headPx[1]) : null,

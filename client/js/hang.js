@@ -92,6 +92,7 @@ export function makeHang() {
     basePos: null, baseQuat: null,   // scene transform at begin (restore)
     side: 'right',
     lift0: 0,                 // lift at begin (drop reference)
+    floorY: null,             // rest foot-line world y (gate floor reference)
     dropT: 0, restPos: {}, plumbX: 0,
     lastSample: -1e9,         // s, page clock
     pointerUp: false,
@@ -109,6 +110,7 @@ export function hangBegin(h, o) {
   h.baseQuat = o.baseQuat ? o.baseQuat.slice() : null;
   h.side = o.side === 'left' ? 'left' : 'right';
   h.lift0 = Math.max(0, o.lift || 0);
+  h.floorY = o.floorY != null ? o.floorY : null;
   h.dropT = 0; h.pointerUp = false; h.restPos = {}; h.plumbX = 0;
   h.lastSample = o.t ?? 0;
 }
@@ -128,10 +130,15 @@ export function hangEnd(h) {
   }
 }
 
-/** Page-side safety: stale samples + a seen pointerup ends the hang. */
+/**
+ * Stale-sample safety: if no sample arrived for STALE_S the hang ends. This
+ * fires regardless of pointerUp — the desktop feed heartbeats while
+ * HANGING, so a dead feed (compositor stole the pointer, page lost the
+ * events) still ends the hang instead of freezing it mid-swing.
+ */
 export function hangStale(h, nowS) {
   return (h.phase === 'in' || h.phase === 'hang')
-    && h.pointerUp && nowS - h.lastSample > HANG.STALE_S;
+    && nowS - h.lastSample > HANG.STALE_S;
 }
 
 // ── pendulum (pure, fixed step, deterministic) ─────────────────────────
@@ -222,7 +229,17 @@ function _rest(m, h, bone, node) {
 }
 
 function _limbAxisWorld(node, T) {
-  // VRM normalized limb bones point along -Y in bone-local space
+  // The limb axis is the bone's OWN direction to its child joint (elbow /
+  // wrist / knee / ankle) measured in WORLD space. Rigs disagree on which
+  // local axis the chain extends along (jahoda's normalized arms run along
+  // -X, the fake test rigs along -Y), so measure it instead of assuming
+  // (0,-1,0) — the wrong axis made every real-rig arc land sideways.
+  const a = node.getWorldPosition(new T.Vector3());
+  for (const c of node.children || []) {
+    const b = c.getWorldPosition(new T.Vector3());
+    const d = b.sub(a);
+    if (d.lengthSq() > 1e-10) return d.normalize();
+  }
   const q = node.getWorldQuaternion(new T.Quaternion());
   return new T.Vector3(0, -1, 0).applyQuaternion(q).normalize();
 }
@@ -280,12 +297,29 @@ export function hangBones(h, T, m) {
     return null;
   }
   if (w <= 0 || !m || !m.vrm) return null;
+  // fresh world matrices: the arcs below measure live bone directions
+  m.vrm.scene.updateMatrixWorld(true);
   const side = h.side, other = side === 'right' ? 'left' : 'right';
   const up = new T.Vector3(0, 1, 0), down = new T.Vector3(0, -1, 0);
   const zAx = new T.Vector3(0, 0, 1);
   const sign = side === 'right' ? 1 : -1;   // screen-right for the held side
   const R = (bone, node) => _rest(m, h, bone, node);
 
+  // torso FIRST: the held arm's arc is written against its post-bend parent
+  // orientation, so a later torso write can no longer drag it off target.
+  const spN = _nb(m, 'spine');
+  if (spN) _writeLocal(spN, R('spine', spN),
+    new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.TORSO_BEND), w);
+  const chN = _nb(m, 'chest') || _nb(m, 'upperChest');
+  if (chN) _writeLocal(chN, R('chest', chN),
+    new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.TORSO_BEND * 0.5), w);
+  // shoulder: elevated toward the held side (before the arm arc — it is the
+  // arm's parent, so writing it later would rotate the solved arm away)
+  const shN = _nb(m, `${side}Shoulder`);
+  if (shN) {
+    _writeLocal(shN, R(`${side}Shoulder`, shN),
+      new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.SHOULDER_RAISE), w);
+  }
   // held arm: upper arm straight up over the head
   const upN = _nb(m, `${side}UpperArm`);
   let upArc = null;
@@ -302,19 +336,6 @@ export function hangBones(h, T, m) {
     _writeArc(loN, R(`${side}LowerArm`, loN),
       _arcTo(ax, want, HANG.ELBOW_MAX, T), w, T);
   }
-  // shoulder: elevated toward the held side
-  const shN = _nb(m, `${side}Shoulder`);
-  if (shN) {
-    _writeLocal(shN, R(`${side}Shoulder`, shN),
-      new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.SHOULDER_RAISE), w);
-  }
-  // torso: slight side bend toward the held arm (spine + chest, caps kept)
-  const spN = _nb(m, 'spine');
-  if (spN) _writeLocal(spN, R('spine', spN),
-    new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.TORSO_BEND), w);
-  const chN = _nb(m, 'chest') || _nb(m, 'upperChest');
-  if (chN) _writeLocal(chN, R('chest', chN),
-    new T.Quaternion().setFromAxisAngle(zAx, -sign * HANG.TORSO_BEND * 0.5), w);
   // head: tilts up and toward the held hand (no neck shear beyond caps)
   const hdN = _nb(m, 'head');
   if (hdN) {
@@ -390,10 +411,14 @@ export function hangBones(h, T, m) {
 
 /**
  * Root placement (spec "Placement"): the held hand stays at the pivot world
- * point for the whole hang (it never drifts from the cursor) and the whole
- * body rotates in the screen plane about it by θ. On exit the scene
- * transform eases back to the exact base transform captured at hangBegin.
- * handWorld = held hand's world position THIS frame (post hangBones).
+ * point — lifted by the hang lift + the a_y bob — for the whole hang, and
+ * the whole body rotates in the screen plane about it by θ. The swing R is
+ * about the CAMERA's view axis (world Z for this page's camera) and is
+ * COMPOSED with the scene's base rotation: VRMUtils.rotateVRM0 puts a 180°
+ * yaw on vrm.scene, and copying R alone threw that away (she hung facing
+ * away). On exit the scene transform eases back to the exact base transform
+ * captured at hangBegin. handWorld = held hand's world position THIS frame
+ * (post hangBones).
  */
 export function hangRoot(h, T, vrm, handWorld) {
   const scene = vrm.scene;
@@ -404,8 +429,10 @@ export function hangRoot(h, T, vrm, handWorld) {
   }
   scene.updateMatrixWorld(true);
   const P = new T.Vector3().fromArray(h.pivotWorld);
-  P.y += h.lift;
+  P.y += (h.lift0 || 0) + h.lift;      // pinned point: pivot + lift + bob
   const hl = scene.worldToLocal(new T.Vector3().fromArray(handWorld));
+  const baseQ = h.baseQuat ? new T.Quaternion().fromArray(h.baseQuat)
+                           : new T.Quaternion();
   const R = new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 0, 1),
                                                 h.theta);
   if (h.phase === 'out') {
@@ -414,18 +441,20 @@ export function hangRoot(h, T, vrm, handWorld) {
     const k = clamp(h.dropT / HANG.DROP_S, 0, 1);
     const e = k * k;
     const base = new T.Vector3().fromArray(h.basePos || [0, 0, 0]);
-    const baseHand = base.clone().add(hl);          // hand at base transform
+    const baseHand = base.clone().add(hl.clone().applyQuaternion(baseQ));
     const P2 = P.clone().lerp(baseHand, e);
     const R2 = new T.Quaternion().identity().slerp(R, 1 - e);
     const dip = h.dropT < HANG.DIP_S
       ? -HANG.DIP * Math.sin(Math.PI * h.dropT / HANG.DIP_S) : 0;
-    const rp2 = hl.clone().applyQuaternion(R2);
-    scene.quaternion.copy(R2);
+    const wq = R2.clone().multiply(baseQ);
+    const rp2 = hl.clone().applyQuaternion(wq);
+    scene.quaternion.copy(wq);
     scene.position.set(P2.x - rp2.x, P2.y - rp2.y + dip, P2.z - rp2.z);
     return;
   }
-  const rp = hl.clone().applyQuaternion(R);
-  scene.quaternion.copy(R);
+  const wq = R.clone().multiply(baseQ);
+  const rp = hl.clone().applyQuaternion(wq);
+  scene.quaternion.copy(wq);
   scene.position.set(P.x - rp.x, P.y - rp.y, P.z - rp.z);
 }
 
