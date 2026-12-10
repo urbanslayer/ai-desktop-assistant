@@ -8,10 +8,27 @@ import * as THREE from 'three';
 
 const { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
         hangStep, hangBones, hangScene, hangPin, hangArmTarget, hangLiftM,
-        hangStale, hangPhi0, hangStraightenElbow, partSide }
+        hangStale, hangPhi0, hangStraightenElbow, partSide, hangAllowed }
   = await import('./hang.js');
 
 const DEG = Math.PI / 180;
+
+// ── hang gate (round HG1 safety net): default-OFF until enabled ──────────
+test('hang gate is default-OFF', () => {
+  assert.equal(hangAllowed(''), false);                 // no params at all
+  assert.equal(hangAllowed('?desktop=1&texmax=1024'), false);
+  assert.equal(hangAllowed('?hang=0'), false);
+  assert.equal(hangAllowed('?hang=false'), false);
+  assert.equal(hangAllowed('?hang='), false);
+});
+
+test('hang gate enables on ?hang=1 (and true/yes/on)', () => {
+  assert.equal(hangAllowed('?hang=1'), true);
+  assert.equal(hangAllowed('?desktop=1&hang=1'), true); // desktop flag rides along
+  assert.equal(hangAllowed('?hang=true'), true);
+  assert.equal(hangAllowed('?hang=yes'), true);
+  assert.equal(hangAllowed('?hang=on'), true);
+});
 
 // ── trigger (pure) ──────────────────────────────────────────────────────
 test('in-reach grab never hangs', () => {

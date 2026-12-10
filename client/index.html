@@ -179,7 +179,7 @@ import { solveHopLegs } from './js/legs.js';
     import { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
              hangStep, hangBones, hangScene, hangPin, hangArmTarget,
              hangStraightenElbow, hangLiftM, hangStale, partSide,
-             ARM_PARTS } from './js/hang.js';
+             ARM_PARTS, hangAllowed } from './js/hang.js';
     import { registerInlineAnimations } from './js/inline_anim.js';
     import { validateAnimation } from './js/keyframes.js';
     import { releaseCpuAfterUpload, disposeVRMScene, releaseVoiceElement, texturesOf,
@@ -247,6 +247,12 @@ import { solveHopLegs } from './js/legs.js';
     // Scripted touch QA steps for the capture harness (docs/TOUCH.md): see
     // runTouchSpec() for the step grammar.
     const TOUCH_SPEC = new URLSearchParams(location.search).get('touch');
+    // Hand-hang gate (round HG1 safety net, docs/HANG.md): the hang pose is
+    // unfinished, so it ships DEFAULT-OFF — enabled by ?hang=1 (the desktop
+    // app appends it from desktop.hang, desktop.py avatar_page_url) or by the
+    // capture harness (its 'hang' QA scenario must keep exercising the full
+    // path). Off => grabs past reach just stay normal grabs.
+    const HANG_ON = hangAllowed(location.search) || !!CAPTURE;
     // ── Morph pruning (docs/MEMORY.md round 2): drop every morph target no
     // VRM expression binds, BEFORE the first render, and remap the binds'
     // indices. The page drives morphs ONLY through expressionManager presets
@@ -1072,6 +1078,7 @@ import { solveHopLegs } from './js/legs.js';
       return (innerHeight / 2) / (Math.tan(camera.fov * Math.PI / 360) * d);
     }
     function hangStart() {
+      if (!HANG_ON) return;   // gate: hang ships default-OFF (docs/HANG.md)
       const side = partSide(grabId);
       const handN = vrm?.humanoid?.getNormalizedBoneNode(`${side}Hand`);
       const hipN = vrm?.humanoid?.getNormalizedBoneNode('hips');
@@ -1650,7 +1657,15 @@ import { solveHopLegs } from './js/legs.js';
       _grabAnchor = null;             // press ended without a grab: drop it
       if (!end) return;
       _touchRec.expire(ms);
-      if (e.target !== renderer.domElement || !vrm || !motion.rig) return;
+      // Mirror the pointerdown guard (above): a press that started on the
+      // speech bubble passes through to touch, so its RELEASE must too —
+      // otherwise the press is consumed here and never recognised (the
+      // head-pat half of the live "pats died silently mid-line" bug: the
+      // down-side was fixed, the up-side still dropped bubble presses).
+      const _tgt = e.target;
+      if ((_tgt !== renderer.domElement &&
+           !(_tgt instanceof Element && _tgt.closest('#bubble')))
+          || !vrm || !motion.rig) return;
       const ev = end.kind === 'tap' ? _touchRec.tap(end.part, ms)
         : end.kind === 'stroke' ? _touchRec.stroke(end.part, end.holdMs, end.reversals)
         : null;

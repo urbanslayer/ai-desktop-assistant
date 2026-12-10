@@ -147,6 +147,29 @@ def _reset_body():
                "expressions": DEFAULT_BODY_EXPRESSIONS})
 
 
+# ── Turn gate: whose tool events move the avatar? ─────────────
+# The hub publishes tool_started/tool_finished for EVERY turn on its event
+# bus (web chat, phone, this desktop). The avatar's 'thinking' status and
+# the 'using <tool>' flash belong to the desktop's OWN turn only: the worker
+# emits 'idle' in its finally for its own turns, so a foreign turn's tool
+# events would otherwise leave her thinking forever (the stuck-'thinking'
+# bug). The desktop Session installs turn_active() -> bool here at startup;
+# no gate (no session) = no own turn = tool events stay invisible to the UI.
+_turn_gate = None
+
+
+def set_turn_gate(fn):
+    """Install fn() -> True while this desktop's session has a turn in flight."""
+    global _turn_gate
+    _turn_gate = fn
+
+
+def turn_gate_open():
+    """True when the turn in flight is THIS desktop's own (unset gate = no)."""
+    fn = _turn_gate
+    return bool(fn()) if fn is not None else False
+
+
 class ToolError(Exception):
     """The tool ran but failed: reported to the hub as {ok: false, error}."""
 
@@ -1175,13 +1198,26 @@ def start_desktop(cfg, hub, viewer_module=None):
         print(f"[approval] Can I {summary}?  (riko-ctl approve / deny, "
               f"Enter = yes, Esc in her window = no)")
 
+    # The page is 'thinking' because a tool event put it there: a turn that
+    # ends while no own turn is in flight must restore idle (the worker's
+    # finally only covers its OWN turns).
+    _tool_thinking = threading.Event()
+
     def on_event(kind, ev):
+        own = turn_gate_open()
         if kind == "tool_started":
-            viewer.emit("status", state="thinking")
-            viewer.emit("tool", phase="start", tool=str(ev.get("tool") or ""),
-                        label=str(ev.get("label") or ""))
+            if own:  # a web/phone turn's tools must not move our avatar
+                _tool_thinking.set()
+                viewer.emit("status", state="thinking")
+                viewer.emit("tool", phase="start", tool=str(ev.get("tool") or ""),
+                            label=str(ev.get("label") or ""))
         elif kind == "tool_finished":
-            viewer.emit("tool", phase="end", tool=str(ev.get("tool") or ""))
+            if own:
+                viewer.emit("tool", phase="end", tool=str(ev.get("tool") or ""))
+        elif kind == "turn_finished":
+            if not own and _tool_thinking.is_set():
+                _tool_thinking.clear()
+                viewer.emit("status", state="idle")
         elif kind == "approval_needed":
             pass  # the actual prompt arrives as a __approval__/needs_approval request
 

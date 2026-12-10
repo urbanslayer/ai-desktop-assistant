@@ -403,3 +403,191 @@ def test_bbox_post_roam_mask_gains_ticker_button_rect(qapp):
         assert roamc.x_extra is None
     # and the arbiter's source (last_bbox) still carries everything
     assert "parts" in win.last_bbox and "hips_y" in win.last_bbox
+
+
+# ── hang + touch control branches (round HG1: off-thread Qt fix) ───────────
+#
+# control() runs on the viewer's HTTP thread and never waits on Qt, so its
+# branches marshal via bridge.command instead of touching widgets. The hang
+# branch used to call win.move/startSystemMove/QTimer right here — undefined
+# behaviour off the GUI thread, the freeze the owner hit mid pull-away.
+
+from PySide6.QtCore import QPointF, QEvent, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
+
+
+class _FakeHandle:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def startSystemMove(self):
+        self.calls.append("sysmove")
+        return True
+
+
+class _FakeTimer:
+    """Stands in for QTimer: records interval/connections/starts."""
+
+    def __init__(self, parent=None, log=None):
+        self.parent = parent
+        self.log = log if log is not None else []
+        self.log.append(self)
+        self.interval = None
+        self.started = 0
+        self.connected = []
+        self.timeout = self
+
+    def connect(self, fn):
+        self.connected.append(fn)
+
+    def setInterval(self, ms):
+        self.interval = ms
+
+    def start(self):
+        self.started += 1
+
+    def stop(self):
+        pass
+
+
+def _hang_win(calls, timers):
+    """Duck-typed AvatarWindow for the hang Qt-side handler."""
+    win = FakeWin()
+    win._arb = touch_desk.PressArbiter()
+    win._arb.state = touch_desk.PressArbiter.GRABBED   # a live limb grab
+    win.x = lambda: 100
+    win.y = lambda: 200
+    win.move = lambda x, y: calls.append(("move", x, y))
+    win.windowHandle = lambda: _FakeHandle(calls)
+    win._hang_tick = lambda: calls.append("tick")
+    return win
+
+
+def test_hang_control_cmd_marshals_and_touches_no_widget():
+    """The HTTP-thread half: validate + emit, never a widget call."""
+    emitted = []
+    r = desktop.hang_control_cmd(
+        {"state": "start", "pivot": [10, 20], "cursor": [30, 40]},
+        emitted.append)
+    assert r == {"ok": True}
+    assert emitted == ["hang:start:[[10, 20], [30, 40]]"]
+    # pivot/cursor optional: the Qt side falls back to the window pos
+    assert desktop.hang_control_cmd({"state": "start"}, emitted.append) == {"ok": True}
+    assert emitted[-1] == "hang:start:[null, null]"
+    assert desktop.hang_control_cmd({"state": "end"}, emitted.append) == {"ok": True}
+    assert emitted[-1] == "hang:end"
+    # malformed input is rejected before anything is emitted
+    n = len(emitted)
+    assert desktop.hang_control_cmd({"state": "bogus"}, emitted.append)["ok"] is False
+    assert desktop.hang_control_cmd({"state": "start", "pivot": [1]},
+                                    emitted.append)["ok"] is False
+    assert desktop.hang_control_cmd({"state": "start", "cursor": "x"},
+                                    emitted.append)["ok"] is False
+    assert len(emitted) == n                        # nothing emitted on error
+
+
+def test_hang_start_qt_does_the_widget_work(qapp, monkeypatch):
+    """The Qt-thread half: shift + move + system move + heartbeat timer."""
+    calls, timers = [], []
+    monkeypatch.setattr(desktop, "QTimer",
+                        lambda parent=None: _FakeTimer(parent, timers))
+    win = _hang_win(calls, timers)
+    dx, dy = desktop.hang_start_qt(win, [100, 200], [130, 240])
+    assert (dx, dy) == (30.0, 40.0)
+    assert win.hang_shift == (30.0, 40.0)
+    assert ("move", 130, 240) in calls              # one window shift
+    assert "sysmove" in calls                       # system move started
+    assert win._arb.state == touch_desk.PressArbiter.HANGING
+    assert len(timers) == 1 and timers[0].started == 1
+    assert timers[0].interval == 16
+    assert win._hang_tick in timers[0].connected    # heartbeat feed wired
+    # a second start reuses the timer (no leak)
+    desktop.hang_start_qt(win, [130, 240], [130, 240])
+    assert len(timers) == 1 and timers[0].started == 2
+
+
+def test_hang_end_qt_clears_shift_only():
+    win = FakeWin()
+    win.hang_shift = (30.0, 40.0)
+    desktop.hang_end_qt(win)
+    assert win.hang_shift == (0.0, 0.0)             # F5: no shift-back
+
+
+def test_touch_control_forwards_exactly_one_pat():
+    """The /control/touch branch: one recognised touch = one forward."""
+    fwd = []
+    r = desktop.touch_control_cmd({"kind": "pat", "part": "head"},
+                                  lambda *a: fwd.append(a))
+    assert r == {"ok": True}
+    assert fwd == [("pat", "head", None)]           # exactly one pat notice
+    # unknown kinds never reach the hub
+    assert desktop.touch_control_cmd({"kind": "nope"},
+                                     lambda *a: fwd.append(a))["ok"] is False
+    assert len(fwd) == 1
+    # hold_ms passes through as a float; junk becomes None
+    desktop.touch_control_cmd({"kind": "pat", "part": "head", "hold_ms": 300},
+                              lambda *a: fwd.append(a))
+    assert fwd[-1] == ("pat", "head", 300.0)
+    desktop.touch_control_cmd({"kind": "pat", "part": "head", "hold_ms": "x"},
+                              lambda *a: fwd.append(a))
+    assert fwd[-1] == ("pat", "head", None)
+
+
+def test_head_click_desktop_path_yields_one_pat(qapp):
+    """Regression (owner: 'clicking her head gave no reaction'): a single
+    left click on the head through the REAL eventFilter must pass through
+    to the page (press AND release unconsumed, arbiter idle) so the page's
+    recogniser derives exactly one tap -> one pat; the touch branch then
+    forwards exactly one notice. No window move, no system move."""
+    desktop.QWebEngineView.eventFilter = lambda self, obj, event: False
+    # __new__-only AvatarWindow: no QWebEnginePage, no display — eventFilter()
+    # still runs the real glue branches (super().eventFilter is stubbed above).
+    win = desktop.AvatarWindow.__new__(desktop.AvatarWindow)
+    win._arb = touch_desk.PressArbiter()
+    win.approval_keys = None
+    win.input_open = False
+    win.roam_strip = False
+    win.sit_watch = None
+    win.sit_release = None
+    win.last_bbox = {"x": 0, "y": 0, "w": 420, "h": 800,
+                     "parts": {"head": [180, 60, 60, 60],
+                               "hand_r": [200, 300, 30, 30]}}
+    calls = []
+    win.move = lambda x, y: calls.append(("move", x, y))
+    win.x = lambda: 100
+    win.y = lambda: 200
+    win.windowHandle = lambda: _FakeHandle(calls)
+    win.js = lambda code: calls.append(("js", code))
+
+    def ev(t, x, y, btn, buttons):
+        return QMouseEvent(t, QPointF(x, y), btn, buttons,
+                           Qt.KeyboardModifier.NoModifier)
+
+    hx, hy = 210, 90                                # head-rect centre
+    r_press = win.eventFilter(None, ev(
+        QEvent.Type.MouseButtonPress, hx, hy,
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+    r_move = win.eventFilter(None, ev(              # real clicks jitter 1 px
+        QEvent.Type.MouseMove, hx + 1, hy,
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+    r_up = win.eventFilter(None, ev(
+        QEvent.Type.MouseButtonRelease, hx, hy,
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+    assert not r_press and not r_move and not r_up  # page saw the whole click
+    assert win._arb.state == touch_desk.PressArbiter.IDLE
+    assert calls == []                              # no move / sysmove / js
+    # the page derives one tap -> one pat, and the touch branch forwards it
+    fwd = []
+    assert desktop.touch_control_cmd({"kind": "pat", "part": "head"},
+                                     lambda *a: fwd.append(a)) == {"ok": True}
+    assert fwd == [("pat", "head", None)]           # exactly one pat notice
+
+
+def test_avatar_page_url_hang_gate_default_off():
+    """The hang ships default-OFF: no ?hang param unless desktop.hang."""
+    assert "hang" not in desktop.avatar_page_url({}, host="h", port=1)
+    assert "hang" not in desktop.avatar_page_url(
+        {"desktop": {"hang": False}}, host="h", port=1)
+    url = desktop.avatar_page_url({"desktop": {"hang": True}}, host="h", port=1)
+    assert url.endswith("&hang=1")
+    assert url.startswith("http://h:1/?desktop=1&texmax=")

@@ -85,6 +85,18 @@ export function hangShouldStart(st) {
   return st.beyondPx > thr && st.beyondMs >= HANG.PULL_MS;
 }
 
+/**
+ * The hang gate (round HG1 safety net): the hang pose is unfinished, so the
+ * page never starts a hang unless it is enabled. Enabled by ?hang=1 (the
+ * desktop app appends it from desktop.hang — desktop.py avatar_page_url);
+ * anything else (absent, 0, false, …) leaves grabs past reach as normal
+ * grabs. Pure + URLSearchParams-based so node --test can cover it.
+ */
+export function hangAllowed(search) {
+  const v = new URLSearchParams(search || '').get('hang');
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
 export function makeHang() {
   return {
     phase: 'idle',            // idle | in | hang | out

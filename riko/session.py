@@ -64,6 +64,10 @@ class Session:
         self._vad_holds = 0          # >0 = VAD paused (thinking/speaking/Space held)
         self._vad_lock = threading.Lock()
         self._spoke_last_turn = False  # worker-only: did the last turn make sound?
+        # The worker sets this for the whole life of one turn: client_tools
+        # gates the avatar's tool-progress UI ('thinking' + tool flash) on
+        # it, so hub tool events from ANOTHER client's turn never move her.
+        self._turn_busy = threading.Event()
         # Music phase 1 (docs/SPOTIFY_NOTES.md): desktop.py wires a ducking
         # hook around speech — fn(True) when she starts talking, fn(False)
         # when she stops. None = no ducking (hub-only runs).
@@ -121,7 +125,17 @@ class Session:
                 self.listen_mode = "push_to_talk"
             else:
                 print("[listen] always on")
+        # The client-tool channel asks 'is a turn of OURS in flight?' before
+        # it lets a hub tool event move the avatar (the stuck-'thinking' bug).
+        client_tools.set_turn_gate(lambda: self.turn_active)
         threading.Thread(target=self._worker, daemon=True, name="riko-session").start()
+
+    @property
+    def turn_active(self):
+        """True while the worker runs one of THIS session's turns. Sessions
+        built without __init__ (tests) have no worker: never active."""
+        busy = getattr(self, "_turn_busy", None)
+        return bool(busy.is_set()) if busy is not None else False
 
     # ── Listening mode ───────────────────────────────────────
     def _vad_cfg(self):
@@ -726,6 +740,7 @@ class Session:
     def _worker(self):
         while True:
             kind, payload = self._turns.get()
+            self._turn_busy.set()  # our turn is in flight: tool events are ours
             # narration waits on this until the turn has said its piece
             gate = threading.Event()
             self.turn_speech_gate = gate
@@ -741,6 +756,7 @@ class Session:
                 print(f"[error] {type(e).__name__}: {e}")
                 viewer.emit("error", text=f"{type(e).__name__}: {e}")
             finally:
+                self._turn_busy.clear()
                 # the turn's speech is done: narration may start now
                 gate.set()
                 # The ears come back the moment the echo settles — and only
@@ -1094,6 +1110,11 @@ class Session:
                         actions=reply.get("actions") or [])
         except Exception as e:  # a torn-down hub must not kill the touch path
             print(f"[touch] could not play her reaction: {type(e).__name__}: {e}")
+        # This thread is OUTSIDE the worker, so nothing else restores idle
+        # after her reaction ('speaking' would stick). When one of our turns
+        # is in flight the worker's finally owns the status — stay quiet.
+        if not self.turn_active:
+            viewer.emit("status", state="idle")
 
     def _greeting_audio_url(self, persona):
         """Where the hub keeps a persona's greeting audio (only with tts: hub);
