@@ -21,7 +21,7 @@ def _ratio(text: str) -> float:
 def test_loop_trips_by_compression_ratio():
     g = RG.RunawayGuard()
     # one highly repetitive paragraph, fed in realistic delta sizes
-    chunk = "the cat sat on the mat and the cat slept. "
+    chunk = "the cat sat on the mat and the cat slept "
     trips_at = None
     for i in range(60):
         if g.feed(chunk) == RG.REASON_LOOP:
@@ -282,6 +282,38 @@ def test_fixture_ratios_are_sane():
         assert _ratio(text) < 3.5
 
 
+def test_identical_sentences_do_not_trip():
+    # false-positive guard: N identical well-formed sentences are verbose,
+    # not a runaway (tests/test_hub_speech.py uses 72 of them as filler)
+    unit = "That is a perfectly fine sentence, senpai."
+    text = "\n\n".join([" ".join([unit] * 12)] * 6)   # 72 copies, ~3100 chars
+    g = RG.RunawayGuard()
+    for i in range(0, len(text), 40):
+        assert g.feed(text[i:i + 40]) is None, i
+    assert not g.tripped
+    # short repeats are NOT exempt: "OK. OK. …" x200 still trips by ratio
+    g2 = RG.RunawayGuard()
+    assert g2.feed("OK. " * 200) == RG.REASON_LOOP
+
+
+def test_sentence_exemption_shape():
+    unit = "Another perfectly ordinary sentence here."   # 40 chars
+    # exactly loop_repeats (6) space-separated copies: exempt, no trip
+    g = RG.RunawayGuard()
+    text = PROSE + " " + " ".join([unit] * 6)
+    for i in range(0, len(text), 40):
+        assert g.feed(text[i:i + 40]) is None
+    assert not g.tripped
+    # the same copies WITHOUT the separating space are a tail repeat: the
+    # exemption needs the whitespace separator, so this trips
+    g2 = RG.RunawayGuard()
+    text2 = PROSE + unit * 6
+    for i in range(0, len(text2), 40):
+        if g2.feed(text2[i:i + 40]):
+            break
+    assert g2.tripped == RG.REASON_LOOP
+
+
 # ── brain._attempt / _run hook (contract R2 + Tests) ───────────────────────
 
 import types
@@ -340,7 +372,7 @@ class FakeClient:
 
 
 def _loop_chunks(n=120):
-    chunk = "the cat sat on the mat and the cat slept. "
+    chunk = "the cat sat on the mat and the cat slept "
     return ([_Chunk(_Delta(content=chunk)) for _ in range(n)]
             + [_Chunk(finish="stop")])
 
@@ -396,7 +428,7 @@ def test_nonstream_fallback_checks_final_text():
             return types.SimpleNamespace(choices=[types.SimpleNamespace(
                 finish_reason="stop",
                 message=types.SimpleNamespace(
-                    content="the cat sat on the mat and the cat slept. " * 80,
+                    content="the cat sat on the mat and the cat slept " * 80,
                     reasoning_content=None, tool_calls=[]))])
 
     client = types.SimpleNamespace(

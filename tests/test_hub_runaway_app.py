@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from hub.runaway import RUNAWAY_NOTICE
 from hub.server import create_app
 
-LOOP_CHUNK = "the cat sat on the mat and the cat slept. "   # 42 chars
+LOOP_CHUNK = "the cat sat on the mat and the cat slept "   # 41 chars
 
 
 class FakeLLM:
