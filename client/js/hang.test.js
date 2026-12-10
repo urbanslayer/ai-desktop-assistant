@@ -8,7 +8,7 @@ import * as THREE from 'three';
 
 const { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
         hangStep, hangBones, hangScene, hangPin, hangArmTarget, hangLiftM,
-        hangStale, hangPhi0, hangStraightenElbow, partSide, hangAllowed,
+        hangStale, hangStraightenElbow, partSide, hangAllowed,
         hangSwingRoll }
   = await import('./hang.js');
 
@@ -274,11 +274,11 @@ for (const [rname, opts] of [
       const perp = Math.abs(vx * Math.cos(h.theta) - vy * Math.sin(h.theta));
       assert.ok(perp <= 0.35 * dist,
         `${rname}: hips off the pendulum line by ${perp} m`);
-      // the grab-IK target (fix2b contract): 0.97 x the full arm length
-      // straight up over the HIPS (the COM), along the MODEL's up axis —
-      // over the COM, not over the shoulder joint, so the pinned hand
-      // carries the body under it on every rig (the old over-shoulder
-      // length assertion encoded the pre-fix2b design)
+      // the grab-IK target (fix2c contract): 0.97 x the full arm length
+      // from the held SHOULDER joint, x moved 20% toward the hips midline
+      // (over its own shoulder, NOT the midline), z just FORWARD of the
+      // head; the 3D distance is <= 0.97 x arm (the rise shortens if the
+      // lateral offsets would exceed the reach)
       const t = hangArmTarget(h, THREE, motion, 'right');
       assert.ok(t, `${rname}: no arm target`);
       const sh = worldOf(motion, 'rightUpperArm');   // glenohumeral joint
@@ -287,12 +287,17 @@ for (const [rname, opts] of [
       const reach = HANG.ARM_REACH * (arm.l1 + arm.l2);
       const dv = [t[0] - sh[0], t[1] - sh[1], t[2] - sh[2]];
       const dl = Math.hypot(...dv);
-      assert.ok(Math.abs(dl - reach) < 1e-6,
-        `${rname}: target distance ${dl} != 0.97 x arm ${reach}`);
-      assert.ok(Math.abs(t[0] - hipT[0]) < 1e-6,
-        `${rname}: target x ${t[0]} not over the hips ${hipT[0]}`);
-      assert.ok(Math.abs(t[2] - sh[2]) < 1e-6,
-        `${rname}: target off the camera plane`);
+      assert.ok(dl <= reach + 1e-6,
+        `${rname}: target distance ${dl} > 0.97 x arm ${reach}`);
+      const sc = motion.vrm.scene;
+      const tL = sc.worldToLocal(new THREE.Vector3(...t));
+      const shL = sc.worldToLocal(new THREE.Vector3(...sh));
+      const hipL = sc.worldToLocal(new THREE.Vector3(...hipT));
+      const expectX = shL.x + 0.2 * (hipL.x - shL.x);
+      assert.ok(Math.abs(tL.x - expectX) < 1e-6,
+        `${rname}: target x ${tL.x} not over shoulder+20% ${expectX}`);
+      assert.ok(tL.z >= shL.z - 1e-6,
+        `${rname}: target z ${tL.z} behind shoulder ${shL.z}`);
     });
 
   test(`${rname}: exact rest restore after exit`, async () => {
@@ -694,5 +699,146 @@ test('D2: rendered elbow flex <= 15 deg across the swing after straighten',
       assert.ok(flex <= HANG.ELBOW_MAX + 1e-6,
         `theta=${theta}: rendered elbow flex ${(flex / DEG).toFixed(1)} deg`);
       assert.ok(removed >= 0, 'straighten returned negative flex');
+    }
+  });
+
+// ── fix2c: hand straight up over its OWN shoulder + constant body roll ───
+// The REAL frame order index.html runs: hangStep -> hangBones -> hangScene
+// -> hangArmTarget -> a two-bone analytic reach of the held arm to the
+// target -> hangStraightenElbow -> world update -> hangPin. Run on a VRM
+// 1.0-style AND a VRM 0.x-mirrored fake rig. The af4dc23 target put the
+// hand over the HIPS midline (arm crossing the face); fix2c puts it over
+// the shoulder and rolls the whole body by a CONSTANT phi0 so the hips
+// hang under the hand.
+function hangFrame(motion, h, vrm, dt = 1 / 60) {
+  hangStep(h, dt);
+  hangBones(h, THREE, motion);
+  hangScene(h, THREE, vrm);
+  const t = hangArmTarget(h, THREE, motion, h.side);
+  if (t) ikHeldArm(motion, t);
+  hangStraightenElbow(h, THREE, vrm);
+  vrm.scene.updateMatrixWorld(true);
+  hangPin(h, THREE, vrm);
+  vrm.scene.updateMatrixWorld(true);
+}
+
+function elbowFlexDeg(motion) {
+  const up = worldOf(motion, 'rightUpperArm');
+  const el = worldOf(motion, 'rightLowerArm');
+  const hd = worldOf(motion, 'rightHand');
+  const v1 = new THREE.Vector3(...el).sub(new THREE.Vector3(...up));
+  const v2 = new THREE.Vector3(...hd).sub(new THREE.Vector3(...el));
+  return Math.acos(Math.min(1, Math.max(-1,
+    v1.normalize().dot(v2.normalize())))) / DEG;
+}
+
+for (const [rname, opts] of [
+  ['vrm1', {}],
+  ['vrm0-mirrored', { mirrored: true }],
+]) {
+  test(`${rname}: fix2c settled hang (theta=0,w=1) — hand over its own shoulder, above the head, in front, hips under the hand, phi0 cached`,
+    async () => {
+      const { motion } = await makeRig(opts);
+      const h = beginHang(motion, 'right');
+      for (let i = 0; i < 150; i++) hangFrame(motion, h, motion.vrm);
+      assert.equal(h.phase, 'hang');
+      assert.equal(h.w, 1);
+      h.theta = 0; h.omega = 0;                 // freeze the settled frame
+      hangFrame(motion, h, motion.vrm, 0);
+      const scene = motion.vrm.scene;
+      const handW = worldOf(motion, 'rightHand');
+      const headW = worldOf(motion, 'head');
+      const hipW = worldOf(motion, 'hips');
+      const shW = worldOf(motion, 'rightUpperArm');
+      // hips x under the held hand x (world, camera plane xy)
+      assert.ok(Math.abs(hipW[0] - handW[0]) < 0.02,
+        `${rname}: hips x ${hipW[0]} not under hand x ${handW[0]}`);
+      // hand world y above head y by >= 0.5 * headLen
+      const headLen = motion.rig.headLen;
+      assert.ok(handW[1] >= headW[1] + 0.5 * headLen,
+        `${rname}: hand y ${handW[1]} not >= 0.5*headLen above head y ${headW[1]}`);
+      // hand not behind the head: measured along the model's OWN facing
+      // (baseFwd = scene-local +Z in world). For the +Z-facing VRM1 rig this
+      // is exactly hand world z >= head world z - 0.01; for the VRM0-mirrored
+      // rig (scene yawed 180 deg, faces world -Z) the same "in front of the
+      // face" test is the negated z, so a raw world-z compare would invert.
+      const baseQ = new THREE.Quaternion().fromArray(h.baseQuat);
+      const baseFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
+      const ahead = new THREE.Vector3(...handW)
+        .sub(new THREE.Vector3(...headW)).dot(baseFwd);
+      assert.ok(ahead >= -0.01,
+        `${rname}: hand ${ahead.toFixed(3)} m behind head along facing`);
+      // held hand's scene-local x over its OWN shoulder (not the midline)
+      const shL = scene.worldToLocal(new THREE.Vector3(...shW));
+      const hipL = scene.worldToLocal(new THREE.Vector3(...hipW));
+      const handL = scene.worldToLocal(new THREE.Vector3(...handW));
+      const expectX = shL.x + 0.2 * (hipL.x - shL.x);
+      assert.ok(Math.abs(handL.x - expectX) < 0.06,
+        `${rname}: hand local x ${handL.x} not over shoulder+20% ${expectX}`);
+      // elbow flex <= 15 deg
+      const flex = elbowFlexDeg(motion);
+      assert.ok(flex <= 15 + 1e-6,
+        `${rname}: elbow flex ${flex.toFixed(1)} deg > 15`);
+      // |phi0| between 3 and 25 deg
+      const phi0deg = Math.abs(h.phi0) / DEG;
+      assert.ok(phi0deg >= 3 && phi0deg <= 25,
+        `${rname}: |phi0| ${phi0deg.toFixed(1)} deg not in [3,25]`);
+    });
+}
+
+test('fix2c: phi0 is a cached constant across 600 frames of swing', async () => {
+  const { motion } = await makeRig({});
+  const h = beginHang(motion, 'right');
+  let first = null;
+  for (let i = 0; i < 600; i++) {
+    h.theta = 0.4 * Math.sin(i * 0.13); h.omega = 0;   // oscillate the swing
+    hangFrame(motion, h, motion.vrm);
+    assert.ok(h.phi0Set, `phi0 not computed at frame ${i}`);
+    if (first === null) first = h.phi0;
+    assert.equal(h.phi0, first, `phi0 changed at frame ${i}`);
+  }
+  assert.ok(first !== 0 && first !== null, 'phi0 was never computed');
+});
+
+test('fix2c: at theta=0.3 the hand->hips angle from world-down is 0.3 +/- 0.03',
+  async () => {
+    const { motion } = await makeRig({});
+    const h = beginHang(motion, 'right');
+    for (let i = 0; i < 150; i++) hangFrame(motion, h, motion.vrm);
+    h.theta = 0.3; h.omega = 0;
+    hangFrame(motion, h, motion.vrm, 0);
+    const handW = worldOf(motion, 'rightHand');
+    const hipW = worldOf(motion, 'hips');
+    const vx = hipW[0] - handW[0], vy = hipW[1] - handW[1];
+    const ang = Math.atan2(vx, -vy);          // vs world-down
+    assert.ok(Math.abs(ang - 0.3) < 0.03,
+      `hand->hips angle ${ang} != theta 0.3`);
+  });
+
+test('fix2c: out phase — tilt from baseQuat monotonically non-increasing',
+  async () => {
+    const { motion } = await makeRig({});
+    const h = beginHang(motion, 'right');
+    for (let i = 0; i < 150; i++) hangFrame(motion, h, motion.vrm);
+    hangEnd(h);
+    const baseQ = new THREE.Quaternion().fromArray(h.baseQuat);
+    // freeze the swing at the same sign as phi0 so the eased roll
+    // (w·phi0 + theta·(1-k²)) decays monotonically to baseQuat
+    const th = (h.phi0 >= 0 ? 1 : -1) * 0.25;
+    let prev = Infinity;
+    for (let i = 0; i < 60; i++) {
+      hangStep(h, 1 / 60);
+      h.theta = th; h.omega = 0;
+      hangBones(h, THREE, motion);
+      hangScene(h, THREE, motion.vrm);
+      const t = hangArmTarget(h, THREE, motion, h.side);
+      if (t) ikHeldArm(motion, t);
+      hangStraightenElbow(h, THREE, motion.vrm);
+      motion.vrm.scene.updateMatrixWorld(true);
+      hangPin(h, THREE, motion.vrm);
+      const tilt = motion.vrm.scene.quaternion.angleTo(baseQ);
+      assert.ok(tilt <= prev + 1e-9,
+        `out frame ${i}: tilt increased ${prev.toFixed(5)} -> ${tilt.toFixed(5)}`);
+      prev = tilt;
     }
   });

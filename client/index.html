@@ -1092,14 +1092,16 @@ import { solveHopLegs } from './js/legs.js';
       const lift = hangLiftM(handW.y, shoulderY, armLen);
       const pivot = [hipW.x, handW.y, handW.z];   // COM x = body midline
       // F3: the hand is pinned at pivot + lift, so send the px of THAT
-      // point — and keep it inside the window (>= 8 px below the top edge;
-      // the 160 px headroom band is the room). Reduce the lift if it would
+      // point — and keep it inside the window (>= max(8, 6% of the window
+      // height) px below the top edge, so her head is never cropped; the
+      // 160 px headroom band is the room). Reduce the lift if it would
       // poke above.
       const ppm = hangPxPerM();
+      const minTop = Math.max(8, Math.round(0.06 * innerHeight));
       let liftAdj = lift;
       let ppx = _pxOf([pivot[0], pivot[1] + lift, pivot[2]]);
-      if (ppx[1] < 8 && ppm > 0) {
-        liftAdj = Math.max(0, lift - (8 - ppx[1]) / ppm);
+      if (ppx[1] < minTop && ppm > 0) {
+        liftAdj = Math.max(0, lift - (minTop - ppx[1]) / ppm);
         ppx = _pxOf([pivot[0], pivot[1] + liftAdj, pivot[2]]);
       }
       const lf = vrm.humanoid.getNormalizedBoneNode('leftFoot');
@@ -4103,6 +4105,7 @@ import { solveHopLegs } from './js/legs.js';
               floorPx: floorW ? _pxOf(floorW).map((n) => +n.toFixed(1)) : null,
               facingDot: +fwd.dot(baseFwd).toFixed(4),
               elbowFlexDeg, headLenPx,
+              phi0: +(hangState.phi0 || 0).toFixed(4),
               lift0: +(hangState.lift0 || 0).toFixed(4),
               lift: +(hangState.lift || 0).toFixed(4),
               normHandW: (() => { const b = vrm.humanoid.getNormalizedBoneNode(`${side}Hand`);

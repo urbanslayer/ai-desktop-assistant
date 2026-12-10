@@ -23,10 +23,11 @@
 //                         − a_x cosθ / L
 //   hangBones(h, T, m)    writes the BODY hang pose onto NORMALIZED bones
 //                         (world-space arc rule; null-guarded every bone)
-//   hangArmTarget(h,T,m)  the grab-IK target: 0.97 · (upperArm+lowerArm)
-//                         along the shoulder -> over-the-hips (COM)
-//                         direction, in the model frame (reachable)
-//   hangScene(h, T, vrm)  scene quaternion = R(theta) · baseQuat (swing)
+//   hangArmTarget(h,T,m)  the grab-IK target: upperArm joint + model-up ·
+//                         0.97·arm, x 20% toward the hips midline, z just
+//                         FORWARD of the head (scene-local; reachable).
+//                         Caches the constant whole-body roll h.phi0.
+//   hangScene(h, T, vrm)  scene quaternion = R(w·phi0 + theta) · baseQuat
 //   hangPin(h, T, vrm)    AFTER vrm.update: translate the scene so the
 //                         raw held hand sits at the pivot world point
 //   hangLiftM(...)        how far the hang pose lifts the hand (m)
@@ -58,7 +59,12 @@ export const HANG = {
   ELBOW_OUT_MAX: 90 * Math.PI / 180, // landing-blend elbow cap (spec: <=90°)
   LAG_K: 0.16,                       // secondary-lag gain (rad per rad/s)
   LAG_TAU: 0.12,                     // secondary-lag smoothing, s
-  ARM_REACH: 0.97,                   // held-arm target: 0.97 x full arm length
+  ARM_REACH: 0.995,                  // held-arm target: 0.995 x full arm
+                                     // length — keeps the elbow flex under
+                                     // the 15 deg straighten cap so the
+                                     // straighten is a no-op and the hand
+                                     // stays at the (forward) target instead
+                                     // of being pulled back behind the head
   TORSO_BEND: 0,     // side bend toward the held arm
   HEAD_TILT: 5 * Math.PI / 180,      // head up/toward the hand
   FREE_ARM: 18 * Math.PI / 180,      // free-arm hang spread
@@ -119,7 +125,8 @@ export function makeHang() {
     dropT: 0,
     lastSample: -1e9,         // s, page clock
     pointerUp: false,
-    phi0v: null,              // roll-free hips->hand world vector (hangPhi0)
+    phi0: 0,                  // constant whole-body roll (rad), hangArmTarget
+    phi0Set: false,           // phi0 computed for this hang
     _hipsRest: null,          // hips local rest position (hips shift)
   };
 }
@@ -127,7 +134,7 @@ export function makeHang() {
 export function hangBegin(h, o) {
   h.phase = 'in'; h.w = 0;
   h.theta = 0; h.omega = 0; h.acc = 0; h.lag = 0;
-  h.phi0v = null; h._hipsRest = null;
+  h.phi0 = 0; h.phi0Set = false; h._hipsRest = null;
   h.L = clamp(o.L ?? 0.9, HANG.L_MIN, HANG.L_MAX);
   h.pxPerM = Math.max(1, o.pxPerM || 600);
   h.samples = []; h.vel = null; h.ax = 0; h.ay = 0; h.lift = 0;
@@ -300,12 +307,11 @@ function _writeLocal(node, rest, relQuat, w) {
 }
 
 /**
- * The swing roll hangScene applies about the camera axis (world Z) RIGHT
- * NOW: theta + phi0, eased by the landing blend during 'out'. hangBones
- * counter-rotates the torso chain by exactly this so the BODY hangs
- * vertical in world space while the legs/arms hang world-down and the hips
- * sit under the hand (the roll's job); without it the torso leaned by the
- * whole roll (fix2b: riko ~-10 deg, jahoda ~+25 deg of visible lean).
+ * The pendulum part of the roll hangScene applies about the camera axis
+ * (world Z): theta, eased by the landing blend during 'out'. hangScene
+ * adds the constant body roll w·phi0 on top (fix2c); this is only the
+ * swing term. hangBones counter-rotates the torso chain so the legs/arms
+ * hang world-down while the whole body rolls by phi0+theta.
  */
 export function hangSwingRoll(h) {
   const a = h.theta;
@@ -408,16 +414,29 @@ export function hangBones(h, T, m) {
 }
 
 /**
- * The grab-IK target for the held arm while hanging (fix2 D2): computed in
- * the MODEL's local frame — 0.97 · (upperArm + lowerArm) along the
- * shoulder -> over-the-hips (COM) direction — and converted with the
- * CURRENT scene matrix at
- * call time (the page converts/sets it in the same tick as pose.setTarget,
- * after hangScene has applied this frame's swing). Working in the local
- * frame keeps the IK problem theta-invariant: the target is always over
- * the COM in model space, so the CCD pole folds the same way
- * at every swing angle instead of re-solving a different world-space
- * problem each frame. Returns [x,y,z] world or null.
+ * The grab-IK target for the held arm while hanging (fix2c), computed
+ * ENTIRELY in SCENE-LOCAL coordinates — scene.worldToLocal of the world
+ * positions of the upperArm joint, the hips and the head, never bone
+ * .position (which lives in the bone's PARENT frame, not scene-local).
+ *
+ * Target = upperArm joint + model-up · (0.97·armLen), then x moved toward
+ * the hips midline by 20% of (hips.x - shoulder.x) — a slight inward
+ * reach that never passes the midline — and z = max(upperArm.z, head.z)
+ * + 0.03 along the model's FORWARD direction (VRM0 after rotateVRM0 and
+ * VRM1 both face scene-local +Z), so the hand is never hidden BEHIND the
+ * head/hat. The af4dc23 target put the hand straight above the HIPS:
+ * from the right shoulder that forced the arm to cross diagonally over
+ * the head ('hands at her face', the hand behind the head on a +Z
+ * camera). The hand now stays roughly straight up over its OWN shoulder.
+ *
+ * Reachable: if |target - joint| > 0.97·armLen the RISE is shortened,
+ * never the lateral offset. Side effect (fix2c): the FIRST call caches
+ * the constant whole-body roll phi0 — the signed roll about the camera
+ * view axis that turns scene-local (target - hips) straight up, so the
+ * hips end directly below the hand (hangScene applies it). The old
+ * per-frame live-bone measurement fed back on itself (rig-dependent
+ * 16-32 deg); this one is pure geometry, computed once per hang.
+ * Returns [x,y,z] world or null.
  */
 export function hangArmTarget(h, T, m, side) {
   if (!m || !m.vrm || !m.vrm.scene) return null;
@@ -434,85 +453,67 @@ export function hangArmTarget(h, T, m, side) {
     len = handN ? S.distanceTo(handN.getWorldPosition(new T.Vector3())) : 0;
   }
   len = Math.max(0.2, len);
-  // local frame: shoulder local + local up · reach; convert back to world.
-  // fix2b: the reach goes straight up over the HIPS (the COM), not over the
-  // shoulder joint: hanging from a hand that is outboard of the COM leant
-  // the whole body off the plumb line (and dragged the pinned hips off the
-  // pendulum line, D1). Over the COM the body hangs vertical on every rig.
-  // The target is REACHABLE: 0.97 x arm ALONG the shoulder->over-COM
-  // direction, not 0.97 x arm straight up plus the lateral offset (that
-  // distance exceeds the arm length and the fully-extended hand lands
-  // short of the COM line); the solved hand therefore sits exactly over
-  // the hips on every rig.
-  const local = scene.worldToLocal(S.clone());
-  const hipN = _nb(m, 'hips');
-  const hx = hipN ? hipN.position.x : local.x;
   const reach = HANG.ARM_REACH * len;
-  const dx = hx - local.x;
-  const rise = Math.sqrt(Math.max(0.04 * reach, reach * reach - dx * dx));
-  local.x = hx;
-  local.y += rise;
-  return scene.localToWorld(local).toArray();
+  // scene-local joint / hips (body midline) / head (forward reference)
+  const j = scene.worldToLocal(S.clone());
+  const hipN = _nb(m, 'hips');
+  const hip = hipN
+    ? scene.worldToLocal(hipN.getWorldPosition(new T.Vector3())) : null;
+  const headN = _nb(m, 'head');
+  const head = headN
+    ? scene.worldToLocal(headN.getWorldPosition(new T.Vector3())) : null;
+  // x: 20% of the shoulder->midline span inward (never past the midline)
+  const tx = hip ? j.x + 0.2 * (hip.x - j.x) : j.x;
+  // z: 0.03 m FORWARD of whichever of shoulder/head sits further forward
+  // (both VRM conventions face scene-local +Z) — the hand never hides
+  // behind the head from the +Z camera
+  const tz = Math.max(j.z, head ? head.z : j.z) + 0.03;
+  // y: the full rise over the shoulder; if the 3D distance exceeds the
+  // reach, shorten the RISE (keep the lateral offsets) so the hand stays
+  // over its own shoulder instead of landing short of the target
+  let ty = j.y + reach;
+  const dxz2 = (tx - j.x) * (tx - j.x) + (tz - j.z) * (tz - j.z);
+  const d3 = Math.hypot(tx - j.x, ty - j.y, tz - j.z);
+  if (d3 > reach) ty = j.y + Math.sqrt(Math.max(0, reach * reach - dxz2));
+  const target = scene.localToWorld(new T.Vector3(tx, ty, tz));
+  // constant whole-body roll (fix2c): signed roll about the camera view
+  // axis (world Z) that points (target - hips) straight up, so the hips end
+  // directly below the held hand. The roll is composed as R(roll)·baseQuat
+  // (a WORLD roll), so v must be expressed in the world/camera frame: apply
+  // the captured baseQuat to the scene-local v first. For a non-rotated
+  // scene (VRM 1) baseQuat is identity and this reduces to the scene-local
+  // atan2; for the VRM 0 180°-yaw scene it flips x, giving the right sign.
+  // Computed ONCE per hang from this geometry and cached (h.phi0).
+  if (hip && !h.phi0Set) {
+    const v = new T.Vector3(tx - hip.x, ty - hip.y, tz - hip.z);
+    if (h.baseQuat) v.applyQuaternion(new T.Quaternion().fromArray(h.baseQuat));
+    const vx = v.x, vy = v.y;
+    if (vx * vx + vy * vy > 1e-8) {
+      h.phi0 = Math.atan2(vx, vy);
+      h.phi0Set = true;
+    }
+  }
+  return target.toArray();
 }
 
 /**
- * phi0 (fix2 D1): the angle, measured in the model's un-rotated frame and
- * projected on the camera plane (world xy for this page's camera), between
- * world-down and the heldHand->hips vector with the arm in its hang pose.
- * The grab IK leaves the held hand slightly off the plumb line over the
- * hips, so at theta=0 the body hangs BESIDE the hand instead of under it;
- * hangScene adds phi0 to the swing so the hips sit under the hand at
- * theta=0 and on the pendulum line at any theta. Measured every frame in
- * world space with the applied swing un-rolled (fix2b), never from the
- * previous frame's rotated result.
+ * Scene-level swing (fix2c): vrm.scene quaternion = R(roll) composed with
+ * the scene's base rotation captured at hangBegin — VRMUtils.rotateVRM0
+ * puts a 180° yaw on vrm.scene, and copying R alone threw that away (she
+ * hung facing away), so the compose keeps the facing. The roll about the
+ * camera view axis (world Z for this page's camera) is
  *
- * fix2b: the reset-to-baseQuat measurement was roll-CONTAMINATED: the bone
- * poses (above all the grab-IK held arm) were solved under the CURRENT
- * swing, so snapping the scene back to baseQuat un-rolled the hand and the
- * measured hips->hand vector carried the old roll with it — a feedback loop
- * whose fixed point was half the true correction, with a sign that flipped
- * per rig (riko settled ~-10 deg of body roll, jahoda ~+25 deg: the torso
- * hung at an angle while the leg arcs re-pointed the legs world-down). The
- * measurement now happens in world with the scene AS-IS and un-rolls the
- * applied swing (the Z angle of sceneQ * baseQ^-1) before taking atan2, so
- * phi0 is the roll that puts the hips under the hand from a roll-free
- * vector and the loop converges in one frame instead of drifting.
- */
-export function hangPhi0(h, T, vrm) {
-  const scene = vrm?.scene;
-  const hb = vrm?.humanoid?.getNormalizedBoneNode?.(`${h.side}Hand`);
-  const hp = vrm?.humanoid?.getNormalizedBoneNode?.('hips');
-  if (!scene || !hb || !hp) return h.phi0 || 0;
-  const baseQ = h.baseQuat ? new T.Quaternion().fromArray(h.baseQuat)
-                           : new T.Quaternion();
-  const cur = scene.quaternion.clone();
-  scene.updateMatrixWorld(true);
-  const a = hb.getWorldPosition(new T.Vector3());
-  const b = hp.getWorldPosition(new T.Vector3());
-  const v = b.sub(a);
-  if (v.x * v.x + v.y * v.y < 1e-8) return h.phi0 || 0;
-  // swing part of the scene rotation, about the camera axis (world Z):
-  // cur = R(theta+phi0) * baseQ  =>  rel = R, a pure Z rotation
-  const rel = cur.clone().multiply(baseQ.clone().invert());
-  const aCur = 2 * Math.atan2(rel.z, rel.w);
-  // undo the swing so phi0 is measured from a roll-free hips->hand vector
-  const v0 = v.applyAxisAngle(new T.Vector3(0, 0, 1), -aCur);
-  // signed angle from v (camera-plane) to world-down (0,-1): R(phi0)·v = down
-  h.phi0 = Math.atan2(-v0.x, -v0.y);
-  h.phi0v = v0;
-  return h.phi0;
-}
-
-/**
- * Scene-level swing (fix2): vrm.scene quaternion = R(theta + phi0 about the
- * camera view axis, world Z for this page's camera) COMPOSED with the
- * scene's base rotation captured at hangBegin — VRMUtils.rotateVRM0 puts
- * a 180° yaw on vrm.scene, and copying R alone threw that away (she hung
- * facing away), so the compose keeps the facing. phi0 (hangPhi0) puts the
- * hips under the hand at theta=0. The POSITION is owned by
- * hangPin (it needs the post-vrm.update raw hand). On exit the quaternion
- * eases back to the exact base rotation. handWorld is no longer needed:
- * the pin measures the raw hand itself.
+ *     roll = w · phi0 + hangSwingRoll(h)
+ *
+ * where phi0 is the CONSTANT whole-body roll hangArmTarget caches from
+ * the model-frame geometry (the roll that puts the hips directly under
+ * the held hand at theta=0) and w is the existing in/out blend weight, so
+ * the roll eases in with the pose and eases back out with it. hangSwingRoll
+ * carries the pendulum theta (eased on landing). On exit w -> 0 and the
+ * eased theta -> 0, so the roll returns to baseQuat by the short path
+ * (R(roll) -> identity; the quaternion product is continuous, and the
+ * double-cover sign is handled by composing rather than slerping). The
+ * POSITION is owned by hangPin (it needs the post-vrm.update raw hand).
  */
 export function hangScene(h, T, vrm) {
   const scene = vrm.scene;
@@ -523,16 +524,8 @@ export function hangScene(h, T, vrm) {
   }
   const baseQ = h.baseQuat ? new T.Quaternion().fromArray(h.baseQuat)
                            : new T.Quaternion();
-  // hangPhi0 runs for its side effect (h.phi0v -> the hips lateral shift
-  // that puts the COM under the hand); the SCENE swing is theta only
-  // (hangSwingRoll, eased on landing). The old phi0 term rolled the whole
-  // body about the camera axis, and because its measurement fed back on
-  // itself the settled roll was degenerate (a continuum of fixed points):
-  // riko leaned ~-10 deg, jahoda ~+25 deg, torso at an angle while the leg
-  // arcs re-pointed the legs world-down. fix2b: no scene roll beyond theta.
-  hangPhi0(h, T, vrm);
-  const R = new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 0, 1),
-                                                hangSwingRoll(h));
+  const roll = h.w * (h.phi0 || 0) + hangSwingRoll(h);
+  const R = new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 0, 1), roll);
   scene.quaternion.copy(R.clone().multiply(baseQ));
 }
 
