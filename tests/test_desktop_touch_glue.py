@@ -533,6 +533,56 @@ def test_touch_control_forwards_exactly_one_pat():
     assert fwd[-1] == ("pat", "head", None)
 
 
+def test_head_click_desktop_path_yields_one_pat(qapp):
+    """Regression (owner: 'clicking her head gave no reaction'): a single
+    left click on the head through the REAL eventFilter must pass through
+    to the page (press AND release unconsumed, arbiter idle) so the page's
+    recogniser derives exactly one tap -> one pat; the touch branch then
+    forwards exactly one notice. No window move, no system move."""
+    desktop.QWebEngineView.eventFilter = lambda self, obj, event: False
+    # __new__-only AvatarWindow: no QWebEnginePage, no display — eventFilter()
+    # still runs the real glue branches (super().eventFilter is stubbed above).
+    win = desktop.AvatarWindow.__new__(desktop.AvatarWindow)
+    win._arb = touch_desk.PressArbiter()
+    win.approval_keys = None
+    win.input_open = False
+    win.roam_strip = False
+    win.sit_watch = None
+    win.sit_release = None
+    win.last_bbox = {"x": 0, "y": 0, "w": 420, "h": 800,
+                     "parts": {"head": [180, 60, 60, 60],
+                               "hand_r": [200, 300, 30, 30]}}
+    calls = []
+    win.move = lambda x, y: calls.append(("move", x, y))
+    win.x = lambda: 100
+    win.y = lambda: 200
+    win.windowHandle = lambda: _FakeHandle(calls)
+    win.js = lambda code: calls.append(("js", code))
+
+    def ev(t, x, y, btn, buttons):
+        return QMouseEvent(t, QPointF(x, y), btn, buttons,
+                           Qt.KeyboardModifier.NoModifier)
+
+    hx, hy = 210, 90                                # head-rect centre
+    r_press = win.eventFilter(None, ev(
+        QEvent.Type.MouseButtonPress, hx, hy,
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+    r_move = win.eventFilter(None, ev(              # real clicks jitter 1 px
+        QEvent.Type.MouseMove, hx + 1, hy,
+        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+    r_up = win.eventFilter(None, ev(
+        QEvent.Type.MouseButtonRelease, hx, hy,
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+    assert not r_press and not r_move and not r_up  # page saw the whole click
+    assert win._arb.state == touch_desk.PressArbiter.IDLE
+    assert calls == []                              # no move / sysmove / js
+    # the page derives one tap -> one pat, and the touch branch forwards it
+    fwd = []
+    assert desktop.touch_control_cmd({"kind": "pat", "part": "head"},
+                                     lambda *a: fwd.append(a)) == {"ok": True}
+    assert fwd == [("pat", "head", None)]           # exactly one pat notice
+
+
 def test_avatar_page_url_hang_gate_default_off():
     """The hang ships default-OFF: no ?hang param unless desktop.hang."""
     assert "hang" not in desktop.avatar_page_url({}, host="h", port=1)

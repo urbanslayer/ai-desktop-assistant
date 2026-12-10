@@ -1626,7 +1626,15 @@ import { solveHopLegs } from './js/legs.js';
       _grabAnchor = null;             // press ended without a grab: drop it
       if (!end) return;
       _touchRec.expire(ms);
-      if (e.target !== renderer.domElement || !vrm || !motion.rig) return;
+      // Mirror the pointerdown guard (above): a press that started on the
+      // speech bubble passes through to touch, so its RELEASE must too —
+      // otherwise the press is consumed here and never recognised (the
+      // head-pat half of the live "pats died silently mid-line" bug: the
+      // down-side was fixed, the up-side still dropped bubble presses).
+      const _tgt = e.target;
+      if ((_tgt !== renderer.domElement &&
+           !(_tgt instanceof Element && _tgt.closest('#bubble')))
+          || !vrm || !motion.rig) return;
       const ev = end.kind === 'tap' ? _touchRec.tap(end.part, ms)
         : end.kind === 'stroke' ? _touchRec.stroke(end.part, end.holdMs, end.reversals)
         : null;
