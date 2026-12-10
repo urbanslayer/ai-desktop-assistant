@@ -1871,7 +1871,7 @@ import { solveHopLegs } from './js/legs.js';
             // (x, y) — part name token or literal px, no press. Lands in
             // touch-log.jsonl via the /control/* seam and on the console
             // (chromium.log) as "[pick] x,y -> {...}".
-            const [x, y] = xy(tk[1], tk[2]);
+            const [x, y] = xy(tk[1], tk[2] || tk[1]);
             const r = window.rikoPick(x, y);
             if (CAPTURE) console.log(`[pick] ${Math.round(x)},${Math.round(y)} -> ${JSON.stringify(r)}`);
             fetch('/control/pick', {
@@ -4085,14 +4085,18 @@ import { solveHopLegs } from './js/legs.js';
             } catch { /* harness gone */ }
           }, 40);
         }
-        for (const s of String(CAPTURE).split(',').map(Number).filter((n) => n > 0)) {
-          setTimeout(async () => {
-            try {
-              if (/(^|;)taps? /.test(specTxt)) await waitFor(patPeak, 8000);
-              await postShot();
-            } catch { /* harness gone; whatever it captured is captured */ }
-          }, s * 1000);
-        }
+      }
+      // Fixed-time shots run REGARDLESS of the grab branch above: a grab
+      // spec used to disable them (they lived in the else), so a run that
+      // both grabs and photographs fixed seconds never shot. Name-qualified
+      // by t, so they coexist with the event-driven grab tiles.
+      for (const s of String(CAPTURE).split(',').map(Number).filter((n) => n > 0)) {
+        setTimeout(async () => {
+          try {
+            if (/(^|;)taps? /.test(specTxt)) await waitFor(patPeak, 8000);
+            await postShot();
+          } catch { /* harness gone; whatever it captured is captured */ }
+        }, s * 1000);
       }
     }
 
