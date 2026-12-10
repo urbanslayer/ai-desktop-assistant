@@ -204,14 +204,66 @@ def test_whole_multi_paragraph_reply_is_spoken(tmp_path, fake_llm, fake_breeze):
     assert fake_breeze.speech_requests[-1]["input"] == SPOKEN_LONG
 
 
+# varied, non-repetitive filler for the spoken-cap test: 72 distinct
+# sentences (~5400 chars). One sentence repeated 72x used to be the filler,
+# but a tail of identical sentences IS the runaway loop shape (RG1 round 2
+# removed the exemption), so the filler must not repeat: distinct words,
+# distinct sentence shapes, zlib ratio well under the loop threshold.
+FILLER_WORDS = (
+    "otter lantern meadow harbour quilt beacon ferry orchard candle willow harvest "
+    "pebble gannet thistle cobble fennel anchor pasture kettle satchel bramble paddock "
+    "spindle hatchet juniper trestle gossamer beetle clover quartz marlin gazebo fodder "
+    "sceptre cobalt warbler moss tundra cellar parlour brisket umbrel wicket heron kipper "
+    "mantle nook oriel pewter quiver riddle sable trews umbel vellum wizen zephyr abbey "
+    "bureau copse delft earwig fathom gimlet hansom junct knoll lagoon manger osier plinth "
+    "quay rampart sennight").split()
+FILLER_OPEN = ["Sentence number {i}", "Note {i} in the margin",
+               "Row {i} of the ledger", "Item {i} on the shelf",
+               "Line {i} of the letter", "Step {i} of the recipe",
+               "Page {i} of the atlas", "Song {i} on the record",
+               "Memo {i} to the desk", "Cart {i} at the gate",
+               "Verse {i} of the ballad", "Frame {i} of the set",
+               "Entry {i} in the diary", "Plate {i} by the window",
+               "Bench {i} at the fair", "Crate {i} in the loft",
+               "Bell {i} on the tower", "Map {i} in the case"]
+FILLER_MID = ["talks about the {w} in its own way",
+              "lists a {w} beside the usual entries",
+              "mentions the {w} only in passing",
+              "calls for a pinch of dried {w}",
+              "marks a quiet place called the {w}",
+              "ends with a long note on the {w}",
+              "was never part of the plan at all",
+              "is a little {w} nobody asked for",
+              "sits between the {w} and the door",
+              "was found near the {w} that morning",
+              "costs less than the bus fare to the {w}",
+              "smells faintly of {w} and rain",
+              "keeps the {w} company until dusk",
+              "hides the {w} behind the stairs",
+              "trades the {w} for a warm meal",
+              "drowns out the {w} at noon"]
+FILLER_CLOSE = [".", ". Nothing more.", ". That is all for now.",
+                ". And that is the truth of it.", ". I checked twice.",
+                ". The end of it.", ". So the story goes.",
+                ". Mind you, it rained."]
+FILLER_SENTENCES = [
+    f"{FILLER_OPEN[i % 18].format(i=i)} "
+    f"{FILLER_MID[(i * 5 + i // 18) % 16].format(w=FILLER_WORDS[i])}"
+    f"{FILLER_CLOSE[(i * 3 + i // 16) % 8]}"
+    for i in range(72)]
+assert len(set(FILLER_SENTENCES)) == 72
+FILLER_REPLY = "\n\n".join(" ".join(FILLER_SENTENCES[j * 12:(j + 1) * 12])
+                           for j in range(6))
+
+
 def test_spoken_text_is_capped_at_a_sentence_end(tmp_path, fake_llm, fake_breeze):
-    unit = "That is a perfectly fine sentence, senpai."
-    fake_llm.reply = "\n\n".join([" ".join([unit] * 12)] * 6)  # ~3000 chars
+    fake_llm.reply = FILLER_REPLY   # ~5400 chars, past MAX_SPOKEN_CHARS
     client = make_client(tmp_path, llm=fake_llm, tts=fake_breeze)
     res = client.post("/api/chat", json={"text": "go on"}).json()
     spoken = res["speech"]
     assert 0 < len(spoken) <= MAX_SPOKEN_CHARS
-    assert spoken.endswith(unit)               # cut exactly at a sentence end
+    # cut exactly at a sentence end: the last one generated
+    assert any(spoken.endswith(s) for s in FILLER_SENTENCES)
     client.get(res["audio_url"])
     assert fake_breeze.speech_requests[-1]["input"] == spoken
 

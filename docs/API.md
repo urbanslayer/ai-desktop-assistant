@@ -982,6 +982,51 @@ records `[hub-brain] reply looked cut off (<n> chars, finish=<f>); retrying
 once` and, on the server, `empty reply persona=<id>; storing the
 empty-reply placeholder`.
 
+#### Runaway reply guard (RG1, docs/RUNAWAY_GUARD.md)
+
+A degenerate reply — looping gibberish, an answer that never ends, one very
+long attempt — is stopped mid-stream by `hub/runaway.py` (pure detectors,
+thresholds in `llm.runaway_guard`, merged like every other llm setting;
+blank field on the settings page = default). Four trips, each with a reason
+id stored as `meta.runaway.reason`:
+
+- `loop` — judged once 600 chars are buffered, in a rolling window of the
+  last 8000 chars, when ANY of: the last 100 chars of the window occur
+  (overlapping count, including the tail itself) at least `loop_repeats`
+  (default 6) times within the window — the primary test, catching
+  long-period loops up to ~1300-char cycles while structured replies score
+  1-3 on it; OR an 8..200-char substring repeats back-to-back at least
+  `loop_repeats` times at the tail; OR the last 4000 chars compress worse
+  than `loop_ratio` (default 16.0, zlib) — a backstop only, since
+  structured replies measure up to ~9.5 on it while true loops measure
+  23-28. The recurrence/ratio scans run at most once per 200 newly fed
+  content chars. A tail of identical complete sentences is NOT exempt — N
+  copies of one sentence is the runaway loop shape itself, so it trips.
+  Realistic long replies (markdown lists, tables, fenced code with repeated
+  lines, `Sources:` lists, prose, 400-row price tables, hourly forecast
+  lists) never trip it — pinned by tests.
+- `content_ceiling` — the answer passes `max_reply_chars` (default 24000).
+  Streamed tool-call argument deltas count toward this ceiling too (the
+  loop detector never runs on arguments — JSON is legitimately repetitive).
+- `reasoning_ceiling` — hidden thinking passes `max_reasoning_chars`
+  (default 60000).
+- `wall_time` — the attempt runs past `max_attempt_seconds` (default 240)
+  after the first chunk.
+
+On trip the stream is closed, the trip is logged
+(`[hub-brain] runaway guard tripped: <reason> after <n> chars / <s> s`), and
+`RunawayReply` propagates with **no retry** (the doubling and cut-off
+retries also skip a `finish=length` reply whose text already loops). The
+server stores the hub's plain notice
+(`"Sorry, my reply went off the rails, so I stopped it. Could you ask me
+again?"`) as the assistant row with `meta.runaway = {reason, chars, seconds,
+model}`; the degenerate text is stored nowhere. Web chat: the partial bubble
+is replaced by the notice over the existing `replace` SSE event, and `done`
+carries the same notice as `reply`. Settings: `PUT /api/settings` with
+`llm.runaway_guard` validates each key (bounds: ratio 1..64, repeats 2..100,
+chars 500..500000 / 500..1000000, seconds 5..3600; unknown keys and wrong
+types are 422; a `null` value removes the override).
+
 
 ### GET /api/geocode
 
@@ -1006,7 +1051,11 @@ is what the page PUTs as `settings.location`.
 {
   "llm": {"base_url": "http://192.0.2.51:8000/v1", "model": "auto",
           "temperature": 0.8, "max_tokens": 4096, "max_history": 40,
-          "reasoning_effort": "", "extra_body": {}, "api_key_set": true},
+          "reasoning_effort": "", "extra_body": {}, "api_key_set": true,
+          "runaway_guard": {"enabled": true, "loop_ratio": 16.0,
+                            "loop_repeats": 6, "max_reply_chars": 24000,
+                            "max_reasoning_chars": 60000,
+                            "max_attempt_seconds": 240}},
   "tts": {"enabled": true, "base_url": "http://breeze-tts:8137",
           "timeout": 120, "parallel_note": ""},
   "tools": {"enabled": true, "max_steps": 8, "max_seconds": 120,
@@ -1041,7 +1090,11 @@ is what the page PUTs as `settings.location`.
                       "precipitation": "mm"},      // Weather: the units resolved right now
   "defaults": {"llm": {"base_url": "http://192.0.2.51:8000/v1", "model": "auto",
                        "temperature": 0.8, "max_tokens": 4096, "max_history": 40,
-                       "reasoning_effort": "", "extra_body": {}, "api_key_set": true},
+                       "reasoning_effort": "", "extra_body": {}, "api_key_set": true,
+                       "runaway_guard": {"enabled": true, "loop_ratio": 16.0,
+                                         "loop_repeats": 6, "max_reply_chars": 24000,
+                                         "max_reasoning_chars": 60000,
+                                         "max_attempt_seconds": 240}},
                "tts": {"enabled": true, "base_url": "http://breeze-tts:8137",
                        "timeout": 120, "parallel_note": ""},
                "tools": {"enabled": true, "max_steps": 8, "max_seconds": 120,
