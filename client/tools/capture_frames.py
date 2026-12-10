@@ -2517,8 +2517,12 @@ def main():
                          "the bubble rect unchanged between the shots. Use "
                          "with --headroom + a say:<text>#<secs> touch step.")
     ap.add_argument("--touch", default=None,
-                    help="page ?touch= scripted touch QA steps (grab/tap/taps/stroke/sit/"
-                         "stand/mode ops, '@ms' anchors after avatar attach) — see runTouchSpec")
+                    help="page ?touch= scripted touch QA steps (grab/cir/tap/taps/"
+                         "stroke/sit/stand/mode/say/face/orbit/custom ops, '@ms' anchors "
+                         "after avatar attach) — see runTouchSpec. 'pick <x|part>@ms' "
+                         "records window.rikoPick(x, y) (the raycast limb picker, "
+                         "docs/IK_CCD.md) into touch-log.jsonl as a /control/pick "
+                         "entry + a '[pick]' console line, without pressing anything")
     ap.add_argument("--kftime", default=None,
                     help="page ?kftime= doc-time shots '0.25,0.6,…' — event-driven "
                          "captures at keyframe-clock crossings, name-qualified "
@@ -2928,6 +2932,19 @@ def main():
         time.sleep(0.5)   # let the last /mem POSTs land
         write_memory_report(args.outdir, sampler)
     shots = sorted(p for p in os.listdir(args.outdir) if p.endswith(".png"))
+    # raycast picking QA (docs/IK_CCD.md): echo every recorded rikoPick
+    # result so a capture run doubles as pick evidence
+    picklog = os.path.join(args.outdir, "touch-log.jsonl")
+    if os.path.exists(picklog):
+        with open(picklog) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if rec.get("path") == "/control/pick":
+                    print(f"[pick] t={rec.get('t')} {rec.get('body', '')[:400]}",
+                          flush=True)
     gate_fails = evaluate_touch_gates(args.outdir)
     if args.scenario in ("custom", "custom_say", "custom_say_inline",
                          "actions_preview_inline"):
