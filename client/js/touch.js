@@ -15,11 +15,15 @@
 //   - quick press (< HOLD_MS, barely moved) -> 'tap' for the recogniser.
 //
 // Recogniser:
-//   pat    = 2+ taps on the head within TAP_GAP_MS, or a back-and-forth
-//            stroke whose dominant part is the head;
-//   poke   = a single quick tap on the body/arm (never the head); a lone
-//            head tap waits TAP_GAP_MS for a second tap, then fades away;
+//   pat    = a SINGLE tap on the head (HG1-B: one click is a headpat — the
+//            old "2+ taps within TAP_GAP_MS" chain is gone), or a
+//            back-and-forth stroke whose dominant part is the head; every
+//            head tap re-triggers the visual reaction, and /control/touch
+//            stays debounced by TouchPostGate (same part+kind <= 1 per
+//            1.5 s) so the hub is never spammed;
+//   poke   = a single quick tap on the body/arm (never the head);
 //   tickle = rapid (<= RAPID_MS) back-and-forth on the torso/hips.
+// A head still-hold >= HOLD_MS is still a head GRAB (PressTracker, unchanged).
 // A stroke is a press that reverses direction >= 2 times (each leg >=
 // REVERSAL_MIN_PX) while staying on her; the part visited most wins.
 //
@@ -30,7 +34,6 @@
 export const HOLD_MS = 250;          // still-hold that turns into a grab
 export const MOVE_SLOP = 6;          // px of travel that keeps a press a window drag
 export const TAP_MAX_MS = HOLD_MS;   // a press shorter than this is a tap candidate
-export const TAP_GAP_MS = 700;       // max gap between chained taps (pat)
 export const STROKE_MAX_MS = 1600;   // a back-and-forth slower than this is nothing
 export const RAPID_MS = 850;         // at/under this a stroke reads as "rapid" (tickle on torso)
 export const REVERSAL_MIN_PX = 12;   // travel a direction leg needs to count
@@ -166,37 +169,26 @@ export class PressTracker {
 }
 
 /**
- * Pat / poke / tickle recogniser. Pure state over completed presses:
+ * Pat / poke / tickle recogniser. Pure over completed presses:
  *   tap(part, ms)     -> event | null
  *   stroke(part, ms, reversals) -> event | null
- * Events: {kind:'pat'|'poke'|'tickle', part}. A lone head tap is remembered
- * for TAP_GAP_MS (a second one makes it a pat); after the gap it expires
- * silently via expire(ms) (which never emits).
+ * Events: {kind:'pat'|'poke'|'tickle', part}. Since HG1-B a SINGLE head tap
+ * is a pat (one click = headpat): EVERY head tap returns pat and each one
+ * re-triggers the page's visual reaction; /control/touch stays debounced by
+ * TouchPostGate (same part+kind <= 1 per 1.5 s), so the hub is not spammed.
+ * A lone body/arm tap is a poke; a head still-hold >= HOLD_MS is a grab
+ * (PressTracker, unchanged). `ms` is kept in the signatures for call-site
+ * compatibility; the recogniser is now stateless.
  */
 export class TouchRecogniser {
-  constructor() {
-    this._lastTapMs = -1e9;
-    this._lastTapPart = null;
-  }
-
   tap(part, ms) {
-    if (part === 'head') {
-      if (ms - this._lastTapMs <= TAP_GAP_MS && this._lastTapPart === 'head') {
-        this._reset();
-        return { kind: 'pat', part: 'head' };
-      }
-      this._lastTapMs = ms;
-      this._lastTapPart = 'head';
-      return null;                       // waiting for a second tap
-    }
-    this._reset();
+    if (part === 'head') return { kind: 'pat', part: 'head' };
     if (part == null) return null;
     // single quick click on the body/arm (not the head) -> poke
     return { kind: 'poke', part };
   }
 
   stroke(part, ms, reversals = 0) {
-    this._reset();                       // a stroke interrupts a tap chain
     if (!part || reversals < 2) return null;
     if (part === 'head') return { kind: 'pat', part };        // stroking her head
     if (part === 'torso' || part === 'hips') {
@@ -207,14 +199,9 @@ export class TouchRecogniser {
     return null;
   }
 
-  expire(ms) {
-    if (this._lastTapPart && ms - this._lastTapMs > TAP_GAP_MS) this._reset();
-  }
-
-  _reset() {
-    this._lastTapMs = -1e9;
-    this._lastTapPart = null;
-  }
+  // No-op since HG1-B: there is no pending lone head tap left to expire
+  // (the first tap pats immediately). Kept so the page's call sites stand.
+  expire(ms) {}
 }
 
 /**

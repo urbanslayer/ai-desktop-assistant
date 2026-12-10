@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   hitTest, PressTracker, TouchRecogniser, TouchPostGate, PART_PRIORITY,
-  HOLD_MS, MOVE_SLOP, TAP_GAP_MS, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
+  HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
 } from './touch.js';
 
 // a plausible parts map (window CSS px), non-overlapping except hand inside arm
@@ -108,15 +108,24 @@ test('back-and-forth press counts direction reversals', () => {
   assert.ok(e.reversals >= 3, `expected reversals, got ${e.reversals}`);
 });
 
-test('recogniser: two quick head taps = pat, spaced too far apart = nothing', () => {
+test('recogniser: a SINGLE head tap is a pat (HG1-B), every further tap pats again', () => {
   const r = new TouchRecogniser();
-  assert.equal(r.tap('head', 100), null);            // first tap waits
-  assert.deepEqual(r.tap('head', 100 + TAP_GAP_MS - 10), { kind: 'pat', part: 'head' });
-  assert.equal(r.tap('head', 5000), null);
-  r.expire(5000 + TAP_GAP_MS + 10);                  // lone tap expires silently
-  assert.equal(r.tap('head', 20000), null);
-  assert.equal(r.tap('head', 20000 + TAP_GAP_MS + 5), null);  // expired: still alone
-  r.expire(99999);
+  assert.deepEqual(r.tap('head', 100), { kind: 'pat', part: 'head' });   // first tap pats
+  assert.deepEqual(r.tap('head', 790), { kind: 'pat', part: 'head' });   // rapid repeat pats
+  assert.deepEqual(r.tap('head', 5000), { kind: 'pat', part: 'head' });  // gap no longer matters
+  r.expire(5000 + 710);                        // no-op: nothing pending to expire
+  assert.deepEqual(r.tap('head', 20000), { kind: 'pat', part: 'head' });
+  // the hub side stays debounced: same part+kind <= 1 per 1.5 s (gate test below)
+});
+
+test('recogniser: head still-hold >= 250 ms is still a head grab (unchanged)', () => {
+  const t = new PressTracker();
+  t.down(210, 70, 0);
+  t.setPart('head');
+  assert.equal(t.move(210, 71, 240), null);    // not yet 250 ms
+  assert.deepEqual(t.move(210, 71, 260),
+    { type: 'grab-start', part: 'head', ctrl: false });
+  assert.equal(t.up(900).kind, 'grab-release');
 });
 
 test('recogniser: single click on body/arm = poke, never for the head', () => {
@@ -125,7 +134,7 @@ test('recogniser: single click on body/arm = poke, never for the head', () => {
   assert.deepEqual(r.tap('torso', 300), { kind: 'poke', part: 'torso' });
   assert.deepEqual(r.tap('hips', 400), { kind: 'poke', part: 'hips' });
   assert.equal(r.tap(null, 500), null);
-  assert.equal(r.tap('head', 600), null);            // head alone is not a poke
+  assert.deepEqual(r.tap('head', 600), { kind: 'pat', part: 'head' });  // head taps pat, never poke
 });
 
 test('recogniser: strokes — head = pat, rapid torso = tickle, slow torso = nothing', () => {
