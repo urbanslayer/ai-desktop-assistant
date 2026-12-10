@@ -437,9 +437,24 @@ def evaluate_hang_gates(outdir):
                 bad(True, "missing heldHandPx/headPx")
             else:
                 need = hlen if hlen else 40.0
-                bad(not (hh[1] < head[1] - 0.5 * need),
-                    f"held hand not clearly above head (hand.y={hh[1]} "
-                    f"head.y={head[1]} need <{head[1] - 0.5 * need:.1f})")
+                # hand-over-head measured ALONG THE ROLLED BODY AXIS:
+                # (hand - head) . up(theta+phi0) >= 0.5 head-len. The plain
+                # y-gap is not roll-invariant — at |theta| ~ 0.7 the body
+                # rolls 40 deg and the head rises to the hand's height
+                # (captured: head y 32 vs hand 31.9) while the hand is
+                # still well above the crown in body frame. The y-gap is
+                # also checked, but only near settled (|theta| <= 0.25)
+                # where "above the head" is what the eye means.
+                a = th + (hq.get("phi0") or 0)
+                margin = ((hh[0] - head[0]) * math.sin(a)
+                          - (hh[1] - head[1]) * math.cos(a))
+                bad(margin < 0.5 * need,
+                    f"hand only {margin:.1f}px above head along the body "
+                    f"axis (< {0.5 * need:.1f})")
+                if abs(th) <= 0.25:
+                    bad(not (hh[1] < head[1] - 0.5 * need),
+                        f"held hand not clearly above head (hand.y={hh[1]} "
+                        f"head.y={head[1]} need <{head[1] - 0.5 * need:.1f})")
             if flex is not None:
                 bad(flex > 20, f"held elbow flex {flex} deg > 20")
             if hh and hips:
