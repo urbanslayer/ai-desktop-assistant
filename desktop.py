@@ -197,11 +197,15 @@ def avatar_page_url(cfg, host=None, port=None):
     """The avatar page URL: desktop=1 plus the configured texture cap.
 
     Pure string builder (host/port injectable for tests); the live call
-    uses viewer.HOST/PORT exactly like the old f-string did.
-    """
+    uses viewer.HOST/PORT exactly like the old f-string did. The hand-hang
+    pose is unfinished (round HG1): it ships DEFAULT-OFF behind desktop.hang
+    — with the flag off the page never starts a hang and grabs past reach
+    just stay normal grabs (client/js/hang.js hangAllowed)."""
     host = viewer.HOST if host is None else host
     port = viewer.PORT if port is None else port
-    return f"http://{host}:{port}/?desktop=1&texmax={avatar_texture_max(cfg)}"
+    hang = "&hang=1" if ((cfg or {}).get("desktop") or {}).get("hang") else ""
+    return (f"http://{host}:{port}/?desktop=1&texmax={avatar_texture_max(cfg)}"
+            + hang)
 
 
 # Commands that need the Qt thread (they poke the page or the window). 'wave'
@@ -1249,6 +1253,94 @@ def dance_state_cmd(args):
     return {"ok": True}
 
 
+# ── hang + touch control branches (docs/HANG.md, docs/TOUCH.md) ───────────
+#
+# control() runs on the viewer's HTTP thread and never waits on Qt, so its
+# branches must not touch widgets/timers/QWindows directly (off-thread Qt
+# calls are undefined behaviour — the hang branch did exactly that and froze
+# the app mid pull-away). The pattern every other branch follows: validate
+# here, marshal via bridge.command.emit, act on the Qt thread in on_command.
+
+def _num_pair(v):
+    """True for [x, y] numeric pairs (JSON numbers, not bools)."""
+    return (isinstance(v, (list, tuple)) and len(v) == 2
+            and all(isinstance(n, (int, float)) and not isinstance(n, bool)
+                    for n in v))
+
+
+def hang_control_cmd(args, emit):
+    """The /control/hang branch — HTTP thread. Validates the page's pull-away
+    report and marshals it onto the Qt thread via emit (bridge.command);
+    touches NO widget, so the hang start/end can never race the GUI thread.
+    pivot/cursor may be absent (the Qt side falls back to the window pos)."""
+    state = (args or {}).get("state")
+    if state == "start":
+        pivot = args.get("pivot")
+        cursor = args.get("cursor")
+        if pivot is not None and not _num_pair(pivot):
+            return {"ok": False, "error": "hang: pivot must be [x, y]"}
+        if cursor is not None and not _num_pair(cursor):
+            return {"ok": False, "error": "hang: cursor must be [x, y]"}
+        emit("hang:start:" + json.dumps([pivot, cursor]))
+        return {"ok": True}
+    if state == "end":
+        emit("hang:end")
+        return {"ok": True}
+    return {"ok": False, "error": "hang: state start|end"}
+
+
+def hang_start_qt(win, pivot, cursor):
+    """The hang START on the Qt thread (on_command 'hang:start:'). ONE window
+    shift puts the held hand's pivot under the cursor; the system move started
+    right after carries the window with the cursor for the rest of the drag.
+    Returns the (dx, dy) shift applied."""
+    if pivot is None:
+        pivot = [win.x(), win.y()]
+    if cursor is None:
+        cursor = pivot
+    dx, dy = touch_desk.hang_shift(pivot, cursor)
+    win.hang_shift = (dx, dy)
+    win.move(round(win.x() + dx), round(win.y() + dy))
+    win._arb.hang(touch_desk.now_ms())
+    handle = win.windowHandle()
+    if handle is not None:
+        handle.startSystemMove()
+    # F4: the compositor now owns the pointer — the page gets no MouseMove and
+    # no pointerup — so run the heartbeat feed (~60 Hz, reads only) that keeps
+    # the pendulum samples alive.
+    tm = getattr(win, "_hang_timer", None)
+    if tm is None:
+        tm = QTimer(win)
+        tm.setInterval(16)
+        tm.timeout.connect(win._hang_tick)
+        win._hang_timer = tm
+    tm.start()
+    return dx, dy
+
+
+def hang_end_qt(win):
+    """The hang END on the Qt thread (on_command 'hang:end'). F5: NO shift-back
+    — on release the window stays put and she drops inside it onto its floor
+    (the 'out' phase); only the recorded shift is cleared."""
+    win.hang_shift = (0.0, 0.0)
+
+
+def touch_control_cmd(args, forward):
+    """The /control/touch branch — HTTP thread. The page's gesture recogniser
+    (docs/TOUCH.md) posts one entry per recognised touch; forward it to the
+    hub on a worker thread (forward_touch) — this thread never waits on it."""
+    kind = str((args or {}).get("kind") or "")
+    if kind not in TOUCH_KINDS:
+        return {"ok": False, "error": f"unknown touch kind {kind!r}"}
+    part = args.get("part")
+    part = str(part)[:32] if part else None
+    hold = args.get("hold_ms")
+    hold_ms = (float(hold) if isinstance(hold, (int, float))
+               and not isinstance(hold, bool) else None)
+    forward(kind, part, hold_ms)
+    return {"ok": True}
+
+
 def _hyprland_rule(width, height):
     """Float + size + pin her through a runtime window rule (Hyprland 0.55+, Lua config).
 
@@ -1969,6 +2061,17 @@ def main():
                                      parts[4] if len(parts) > 4 and parts[4] else None)
             except (ValueError, IndexError):
                 pass
+        elif cmd.startswith("hang:start:"):  # the page's pull-away hang (HG1-A)
+            # marshalled from control() on the HTTP thread: the window shift,
+            # the system move and the heartbeat timer all happen HERE, on the
+            # Qt thread (off-thread Qt calls are undefined behaviour).
+            try:
+                pivot, cursor = json.loads(cmd[len("hang:start:"):])
+            except (ValueError, TypeError):
+                pivot = cursor = None
+            hang_start_qt(win, pivot, cursor)
+        elif cmd == "hang:end":  # the hang released: clear the recorded shift
+            hang_end_qt(win)
         elif cmd.startswith("sit:") or cmd == "stand":
             # sit-on-edge verdicts (docs/TOUCH.md): the page pins her hips
             # to the line / blends back to standing
@@ -2353,16 +2456,7 @@ def main():
         elif cmd == "touch":
             # the page's gesture recogniser (docs/TOUCH.md): forward to the
             # hub on a worker thread — this HTTP thread never waits on it
-            kind = str(args.get("kind") or "")
-            if kind not in TOUCH_KINDS:
-                return {"ok": False, "error": f"unknown touch kind {kind!r}"}
-            part = args.get("part")
-            part = str(part)[:32] if part else None
-            hold = args.get("hold_ms")
-            hold_ms = (float(hold) if isinstance(hold, (int, float))
-                       and not isinstance(hold, bool) else None)
-            forward_touch(kind, part, hold_ms)
-            return {"ok": True}
+            return touch_control_cmd(args, forward_touch)
         elif cmd == "sit-state":
             # the page finished blending the sit pose in/out (docs/TOUCH.md)
             win.sit_state["sitting"] = bool(args.get("sitting"))
@@ -2371,37 +2465,12 @@ def main():
             return {"ok": True}
         elif cmd == "hang":
             # Round HG1-A (docs/HANG.md): the page reports the pull-away
-            # hang. ONE window shift puts the held hand's pivot under the
-            # cursor; the system move started right after carries the
-            # window with the cursor for the rest of the drag.
-            state = args.get("state")
-            if state == "start":
-                pivot = args.get("pivot") or [win.x(), win.y()]
-                cursor = args.get("cursor") or pivot
-                dx, dy = touch_desk.hang_shift(pivot, cursor)
-                win.hang_shift = (dx, dy)
-                win.move(round(win.x() + dx), round(win.y() + dy))
-                win._arb.hang(touch_desk.now_ms())
-                handle = win.windowHandle()
-                if handle is not None:
-                    handle.startSystemMove()
-                # F4: the compositor now owns the pointer — the page gets no
-                # MouseMove and no pointerup — so run the heartbeat feed
-                # (~60 Hz, reads only) that keeps the pendulum samples alive.
-                tm = getattr(win, "_hang_timer", None)
-                if tm is None:
-                    tm = QTimer(win)
-                    tm.setInterval(16)
-                    tm.timeout.connect(win._hang_tick)
-                    win._hang_timer = tm
-                tm.start()
-                return {"ok": True, "shift": [dx, dy]}
-            if state == "end":
-                # F5: NO shift-back — on release the window stays put and
-                # she drops inside it onto its floor (the 'out' phase).
-                win.hang_shift = (0.0, 0.0)
-                return {"ok": True}
-            return {"ok": False, "error": "hang: state start|end"}
+            # hang. Module-level hang_control_cmd validates + marshals onto
+            # the Qt thread (bridge.command) — this HTTP thread touches no
+            # widget, so the hang can never race the GUI thread (the old
+            # inline version called win.move/startSystemMove/QTimer here and
+            # froze the app mid pull-away).
+            return hang_control_cmd(args, bridge.command.emit)
         elif cmd == "dance-state":
             # D3 page diagnostic: store (viewer already did) + mirror on change
             return dance_state_cmd(args)
