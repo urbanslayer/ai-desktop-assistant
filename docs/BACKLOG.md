@@ -416,6 +416,9 @@ Agreed with the owner on 2026-11-04. The order is the suggested order; the owner
 
 ## Loose ends
 
+- Flaky (pre-existing, ~1 in 4 runs, also on base): `tests/test_reading_narrator.py::test_fast_path_phrases_only_while_open` —
+  `resume reading` routes (True, None) after the narrator stopped on a `.chunk-0.tmp` -> `chunk-0.wav` rename race
+  (FileNotFoundError). Seen 2026-12-11; needs a look at the narrator's chunk cache writes.
 10. The status pill text during tool use is a stopgap: give the page a first-class `status(text=…)`.
 11. The thinking-pose fingers only curl on rigs that have weighted finger bones (the sample avatar doesn't).
 12. Test-run warnings (MCP SDK ping deprecation, FastAPI `on_event`); silence or migrate.
