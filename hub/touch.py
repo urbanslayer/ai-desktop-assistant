@@ -15,14 +15,15 @@ from datetime import datetime, timedelta, timezone
 MODES = ("off", "quiet", "chatty")
 KINDS = ("pat", "poke", "tickle", "grab", "hold", "release", "action",
          "sit", "stand")
-REASONS = ("llm", "zone_reply", "silent_kind", "mode_off", "cooldown",
+REASONS = ("llm", "silent_kind", "mode_off", "cooldown",
            "limit", "busy", "llm_error")
 
-# R3 (docs/TOUCH.md "R3 hub notes"): the two body zones with their own
-# verbatim reply setting, and the touch kinds the zone rule covers.
+# R3/R4 (docs/TOUCH.md "R3 hub notes" / "R4 zone feelings"): the two body
+# zones with their own FEELING setting the model reacts from, and the
+# touch kinds the zone rule covers.
 ZONE_PARTS = ("upper_chest", "lower_waist")
-ZONE_REPLY_KINDS = ("pat", "poke", "tickle")
-ZONE_REPLY_MAX = 300          # chars; longer -> 422, never truncated
+ZONE_KINDS = ("pat", "poke", "tickle")
+ZONE_FEELING_MAX = 300        # chars; longer -> 422, never truncated
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 # settings defaults (merged_settings / PUT /api/settings / web card).
@@ -31,10 +32,10 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 def defaults_for(mode: str) -> dict:
     if mode == "chatty":
         return {"mode": "chatty", "cooldown_s": 15.0, "max_per_10min": 12,
-                "zone_replies": {"upper_chest": "", "lower_waist": ""}}
+                "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
     return {"mode": mode if mode in MODES else "quiet",
             "cooldown_s": 45.0, "max_per_10min": 4,
-            "zone_replies": {"upper_chest": "", "lower_waist": ""}}
+            "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
 
 
 SETTINGS_DEFAULTS = defaults_for("quiet")
@@ -42,9 +43,9 @@ RATE_WINDOW_S = 600          # max_per_10min
 HOLD_RELEASE_MS = 3000       # quiet speaks for `release` only after this hold
 
 
-def clean_reply(text) -> str:
-    """Save-side cleanup for a zone reply (R3): drop control characters,
-    then trim. '' means off; the caller enforces ZONE_REPLY_MAX."""
+def clean_feeling(text) -> str:
+    """Save-side cleanup for a zone feeling (R4): drop control characters,
+    then trim. '' means off; the caller enforces ZONE_FEELING_MAX."""
     return _CTRL_RE.sub("", str(text or "")).strip()
 
 # kinds that NEVER speak (any mode): a limb grab is the page's own squishy
@@ -109,8 +110,8 @@ def gate(mode, kind, held_ms, *, cooldown_s, last_spoken_iso, now_epoch,
     """The fast decision (no LLM). Returns a REASONS value: 'llm' when the
     server should generate a line, else why she stays silent. Order per
     docs/TOUCH.md: mode -> cooldown -> limit -> busy -> silent kind.
-    force_speak (R3) skips ONLY the speech_allowed/silent_kind check — a
-    zone reply must speak even where the mode would stay quiet — while
+    force_speak (R3/R4) skips ONLY the speech_allowed/silent_kind check —
+    a zone feeling must speak even where the mode would stay quiet — while
     mode_off, cooldown, limit and busy still win."""
     if mode == "off":
         return "mode_off"
@@ -139,12 +140,17 @@ def note_text(kind: str, mode: str) -> str:
     return f"owner touched: {base} ({mode})"
 
 
-def reaction_prompt(kind: str, held_ms=None, part=None, hub_event=None) -> str:
+def reaction_prompt(kind: str, held_ms=None, part=None, hub_event=None,
+                    feeling=None) -> str:
     """The last user turn for the one-sentence reaction turn. The model gets
     the touch described here; tools are never offered (docs/TOUCH.md).
     hub_event (R2): the page zone's event payload — appended to the line so
     the Hub LLM actually sees the event string; absent keeps the pre-R2
-    prompt byte-identical."""
+    prompt byte-identical.
+    feeling (R4): the zone's saved feeling — a quoted line after the touch
+    description telling her to let it show in words, emotion tag and
+    gesture; None (or blank after cleaning) keeps the prompt byte-identical
+    to the no-feeling form."""
     line = _KIND_LINES.get(kind, f"The owner triggered a {kind} touch.")
     extra = ""
     if part:
@@ -156,7 +162,16 @@ def reaction_prompt(kind: str, held_ms=None, part=None, hub_event=None) -> str:
             pass
     if hub_event:
         extra += f" [hub event: {hub_event}]"
+    feel = ""
+    if feeling is not None:
+        cleaned = clean_feeling(feeling)
+        if cleaned:
+            feel = (f'How you feel about being touched there: "{cleaned}". '
+                    "Let that feeling show in your words, your emotion tag "
+                    "and your gesture — still ONE short spoken sentence, "
+                    "never more.\n")
     return (f"{line}{extra}\n"
+            f"{feel}"
             "React in character with ONE short spoken sentence about the "
             "touch itself. No tools, no questions back.")
 

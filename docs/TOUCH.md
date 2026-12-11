@@ -598,49 +598,69 @@ whatever rects the pure helper returns into the QWindow mask. Tests:
 `tests/test_bubble_band.py` (padding applied, clamped) + `tests/test_touch_desk.py`
 (`interactive_at` ring).
 
-### R3 hub notes
+### R3 hub notes (superseded by R4)
 
-Per-zone verbatim replies — "speak a custom reply I set as a setting on the
-hub with each zone having a separate setting under Touch".
+R3 shipped per-zone VERBATIM replies (`touch.zone_replies`, stored and
+spoken as-is with no LLM call); R4 replaced them with per-zone feelings
+the model reacts from — see "R4 zone feelings" below.
 
-**Settings shape.** `touch.zone_replies` is an object with exactly the two
+### R4 zone feelings
+
+Per-zone FEELINGS the model reacts from — "make it more natural and model
+driven; let it decide the response based on the emotions/feelings set for
+each area".
+
+**Settings shape.** `touch.zone_feelings` is an object with exactly the two
 zone keys `upper_chest` and `lower_waist`, each a string (default `""` =
-off). PUT `/api/settings` validates: the value must be an object, unknown
-keys are a 422, values must be strings, control characters are stripped and
-the value trimmed on save, more than 300 characters is a 422 (never
-truncated), partial updates merge per key (sending only `upper_chest` does
-not wipe `lower_waist`), and `""` clears that zone. `GET /api/settings`
-reports `touch.zone_replies` plus a per-zone `touch_source.zone_replies`
-(`saved`/`default`). The hub page's Touch card carries the two inputs
-(blank = off); a field changed to blank sends `""` so the hub clears it,
-and Save stays disabled until the settings loaded.
+off). PUT `/api/settings` validates exactly like R3's `zone_replies` did:
+the value must be an object, unknown keys are a 422, values must be
+strings, control characters are stripped and the value trimmed on save,
+more than 300 characters is a 422 (never truncated), partial updates merge
+per key, and `""` clears that zone. `GET /api/settings` reports
+`touch.zone_feelings` plus a per-zone `touch_source.zone_feelings`
+(`saved`/`default`). A PUT carrying `touch.zone_replies` is a 422 with
+"touch.zone_replies was replaced by touch.zone_feelings"; any stored R3
+leftover is dropped on the next touch PUT and ignored on read. The hub
+page's Touch card carries the two feeling inputs; a field changed to blank
+sends `""` so the hub clears it, and Save stays disabled until the
+settings loaded.
 
 **Zone rule** (`/api/touch`, part in the zone parts AND kind in
 pat/poke/tickle):
 
 | condition | behaviour |
 | --- | --- |
-| non-blank zone reply | speaks the reply VERBATIM — the gate runs with `force_speak=True`, no LLM call |
-| no reply, `speak: true` | the existing one-sentence LLM reaction turn |
-| no reply, `speak: false` | fast silent answer: reason `silent_kind`, note row, no LLM |
+| non-blank feeling | the one-sentence LLM reaction turn, gate run with `force_speak=True` — speaks regardless of `speak` (true/false/absent); the feeling is quoted into the reaction prompt |
+| no feeling, `speak: true` | the existing one-sentence LLM reaction turn |
+| no feeling, `speak: false` | fast silent answer: reason `silent_kind`, note row, no LLM |
 | `speak` absent | pre-R3 behaviour, unchanged |
 
-Non-zone parts, the other kinds (grab/hold/release/action/sit/stand — the
-NEVER_SPEAK kinds and hold/release keep the current gate) and `hub_event`
-(R2) are unaffected.
+The reply rides the normal `parse_emotion`/`parse_actions`/`speech_text`
+pipeline (reason/detail `llm`); both the note row and the assistant row
+carry `meta.touch.zone_feeling = true` — the feeling TEXT itself is never
+stored in meta. Non-zone parts, the other kinds and `hub_event` (R2, still
+folds into the prompt and note meta) are unaffected.
 
-**Verbatim path.** The saved text is stored as-is: no `parse_emotion`, no
-`parse_actions` (emotion neutral, actions []), speech = the cleaned
-`speech_text` of the reply; if the cleaned speech is empty she does not
-speak (no EMPTY_REPLY placeholder) and the row is marked
-`meta.touch.silent` so the rate window ignores it. The assistant row carries
-`meta.touch.zone_reply = true` plus the note id; the response reason is
-`zone_reply` (a new public reason). No LLM call happens on this path.
+**Cooldown is shared, mode off wins.** Zone reactions count as spoken
+touch reactions and ride the same `cooldown_s` / `max_per_10min` window as
+every other touch reaction; mode off, cooldown, limit and busy still beat
+the forced speech.
 
-**Cooldown is shared.** Zone replies count as spoken touch reactions and
-ride the same `cooldown_s` / `max_per_10min` window as LLM touch reactions:
-a recent pat can suppress a zone reply for up to `cooldown_s`. Mode off
-wins over everything — with `touch.mode = off` a zone reply never speaks.
+**Behaviour change: zone taps now wait for the LLM.** The verbatim path is
+gone, so a zone tap with a feeling set blocks on the model turn and can
+come back silent (`llm_error`) instead of always answering.
+
+**Every touch LLM turn now gets the emotion-tag rule and the action
+list** (deliberate behaviour change): the touch system message is
+persona prompt + `_emotion.PROMPT_RULE` (when the persona has emotes on) +
+the touch system line, and with a connected body client ONE system message
+after the history carries `_body.body_prompt(...)` with kept moves as
+`custom_actions` and drafts as `draft_actions` — the same split chat's
+volatile block makes — while `parse_actions` still receives every playable
+name.
+The touch prefix guarantee is "touch prefix identical across touch turns
+with/without a feeling" (the touch system message never shared chat's
+prompt cache, so bytes only need to be stable across touch turns).
 
 ### R3 client notes (round R3, 2026-12-11)
 
@@ -680,5 +700,5 @@ on `speak || hub_event`, so default zones never posted either.
    (absent = pre-R3 wire form), forward_touch_call passes it with the same
    signature-inspection shim as hub_event, and HubClient.touch(speak=None)
    puts it in the /api/touch body only when not None. Whether she answers
-   is the hub's call: its Settings → Touch zone reply (verbatim line) or
+   is the hub's call: its Settings → Touch zone feeling or
    speak:true — speak no longer gates the post itself.

@@ -736,15 +736,17 @@
         <div><label>Max spoken per 10 min (0-100)</label>
           <input id="tchmax" type="number" min="0" max="100" step="1"></div>
       </div>
-      <!-- R3 (docs/TOUCH.md "R3 hub notes"): per-zone verbatim replies.
-           Blank = off. A field changed to blank sends "" so the hub
-           clears it; Save stays disabled until the settings loaded. -->
+      <!-- R4 (docs/TOUCH.md "R4 zone feelings"): per-zone feelings the
+           model reacts from. Blank = off. A field changed to blank sends
+           "" so the hub clears it; Save stays disabled until the settings
+           loaded. -->
       <div class="row">
-        <div><label>Upper chest reply</label>
-          <input id="tchrup" type="text" maxlength="300" placeholder="blank = off"></div>
-        <div><label>Lower waist reply</label>
-          <input id="tchrlow" type="text" maxlength="300" placeholder="blank = off"></div>
+        <div><label>Upper chest feeling</label>
+          <input id="tchrup" type="text" maxlength="300" placeholder="shy and flustered, a little embarrassed"></div>
+        <div><label>Lower waist feeling</label>
+          <input id="tchrlow" type="text" maxlength="300" placeholder="shy and flustered, a little embarrassed"></div>
       </div>
+      <p class="hint">how she feels when touched here; she answers in her own words</p>
       <div style="margin-top:8px"><button class="btn primary small" id="tchsave" disabled>Save touch settings</button></div>
       <div class="err" id="tch-err"></div>
       <div class="hint" id="tch-ok"></div>
@@ -2569,19 +2571,22 @@ $("tddisconnect").onclick = async () => {
 };
 
 /* ── touch (docs/TOUCH.md "Settings" card) ───────────────────────────── */
-let tchZr = null;   // R3: last loaded zone replies (change detection)
+let tchZf = null;   // R4: last loaded zone feelings (change detection)
 function loadTouch() {
   return api("/api/settings").then((s) => {
     const t = s.touch || {}, src = s.touch_source || {};
     $("tchmode").value = ["off", "quiet", "chatty"].includes(t.mode) ? t.mode : "quiet";
     $("tchcool").value = t.cooldown_s == null ? "" : t.cooldown_s;
     $("tchmax").value = t.max_per_10min == null ? "" : t.max_per_10min;
-    const zr = t.zone_replies || {};
-    $("tchrup").value = zr.upper_chest || "";
-    $("tchrlow").value = zr.lower_waist || "";
-    tchZr = { upper_chest: zr.upper_chest || "", lower_waist: zr.lower_waist || "" };
+    const zf = t.zone_feelings || {};
+    $("tchrup").value = zf.upper_chest || "";
+    $("tchrlow").value = zf.lower_waist || "";
+    tchZf = { upper_chest: zf.upper_chest || "", lower_waist: zf.lower_waist || "" };
     $("tchsave").disabled = false;   // Save only after the settings loaded
-    $("tchsrc").textContent = Object.values(src).includes("saved")
+    // "saved overrides" must also count the per-zone zone_feelings object
+    $("tchsrc").textContent = Object.values(src).some((v) =>
+      v === "saved" || (v && typeof v === "object"
+                        && Object.values(v).includes("saved")))
       ? "· saved overrides" : "· defaults";
   }).catch(() => {});
 }
@@ -2591,15 +2596,15 @@ $("tchsave").onclick = async () => {
     const t = { mode: $("tchmode").value };
     if ($("tchcool").value !== "") t.cooldown_s = Number($("tchcool").value);
     if ($("tchmax").value !== "") t.max_per_10min = Number($("tchmax").value);
-    // R3 zone replies: only CHANGED fields are sent, and a field changed
+    // R4 zone feelings: only CHANGED fields are sent, and a field changed
     // to blank sends "" so the hub clears it (blank = off) — unlike the
     // number fields above, blanks are never skipped here.
-    const zr = {};
-    if (tchZr && $("tchrup").value !== tchZr.upper_chest)
-      zr.upper_chest = $("tchrup").value;
-    if (tchZr && $("tchrlow").value !== tchZr.lower_waist)
-      zr.lower_waist = $("tchrlow").value;
-    if (Object.keys(zr).length) t.zone_replies = zr;
+    const zf = {};
+    if (tchZf && $("tchrup").value !== tchZf.upper_chest)
+      zf.upper_chest = $("tchrup").value;
+    if (tchZf && $("tchrlow").value !== tchZf.lower_waist)
+      zf.lower_waist = $("tchrlow").value;
+    if (Object.keys(zf).length) t.zone_feelings = zf;
     await api("/api/settings", { method: "PUT", json: { touch: t } });
     $("tch-ok").textContent = "touch settings saved.";
     await loadTouch();

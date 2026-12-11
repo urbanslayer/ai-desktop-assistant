@@ -305,25 +305,32 @@ def test_forge_tab_controls():
         assert pair in pairs, pair
 
 
-def test_touch_zone_reply_controls():
-    """R3 (docs/TOUCH.md "R3 hub notes"): the Touch card carries the two
-    per-zone reply inputs (blank = off, maxlength 300), Save starts
-    disabled until the settings loaded, and a zone field changed to blank
-    is sent as "" (so the hub clears it) instead of being skipped like
-    the number fields."""
+def test_touch_zone_feeling_controls():
+    """R4 (docs/TOUCH.md "R4 zone feelings"): the Touch card carries the
+    two per-zone FEELING inputs (blank = off, maxlength 300, helper text),
+    Save starts disabled until the settings loaded, change detection is
+    keyed to t.zone_feelings, a zone field changed to blank is sent as ""
+    (so the hub clears it) instead of being skipped like the number
+    fields, and the saved-overrides label counts the nested per-zone
+    object. The R3 zone_replies token must be gone from the served page."""
     html = PAGE.read_text(encoding="utf-8")
     for el in ("tchrup", "tchrlow"):
-        assert f'id="{el}"' in html, f"zone reply input {el} missing"
-    for token in ("Upper chest reply", "Lower waist reply",
-                  'maxlength="300"', "blank = off"):
+        assert f'id="{el}"' in html, f"zone feeling input {el} missing"
+    for token in ("Upper chest feeling", "Lower waist feeling",
+                  "shy and flustered, a little embarrassed",
+                  "how she feels when touched here; she answers in her own words",
+                  'maxlength="300"'):
         assert token in html, f"touch zone UI token {token!r} missing"
     assert 'id="tchsave" disabled' in html   # Save until settings loaded
+    assert "zone_replies" not in html        # the R3 key is gone entirely
     script = page_script(html)
-    assert "tchZr" in script                 # change-detection state
+    assert "tchZf" in script                 # change-detection state
     # changed fields are sent — including blanks ("" clears the zone)
-    assert 'zr.upper_chest = $("tchrup").value' in script
-    assert 'zr.lower_waist = $("tchrlow").value' in script
-    assert 'if (Object.keys(zr).length) t.zone_replies = zr;' in script
+    assert 'zf.upper_chest = $("tchrup").value' in script
+    assert 'zf.lower_waist = $("tchrlow").value' in script
+    assert 'if (Object.keys(zf).length) t.zone_feelings = zf;' in script
+    # the saved-overrides label counts nested per-zone objects too
+    assert 'Object.values(v).includes("saved")' in script
 
 
 def test_dashboard_tile_picker_controls():

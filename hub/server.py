@@ -755,14 +755,15 @@ def create_app(data_dir, api_key: str | None = None,
             raw = saved.get(key)
             if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
                 merged[key] = raw
-        # R3 (docs/TOUCH.md "R3 hub notes"): per-zone verbatim replies.
-        # Saved values win per key; anything non-string falls back to ''.
-        zr = saved.get("zone_replies")
-        if isinstance(zr, dict):
+        # R4 (docs/TOUCH.md "R4 zone feelings"): per-zone feelings the
+        # model reacts from. Saved values win per key; anything non-string
+        # falls back to ''. A stored R3 zone_replies is ignored here.
+        zf = saved.get("zone_feelings")
+        if isinstance(zf, dict):
             for zone in _touch.ZONE_PARTS:
-                val = zr.get(zone)
+                val = zf.get(zone)
                 if isinstance(val, str):
-                    merged["zone_replies"][zone] = _touch.clean_reply(val)
+                    merged["zone_feelings"][zone] = _touch.clean_feeling(val)
         return merged
 
     # ── custom animation settings (docs/SELF_ANIMATION.md) ──────────────
@@ -1137,11 +1138,11 @@ def create_app(data_dir, api_key: str | None = None,
         saved_touch = stored_touch()
         touch_source: dict = {k: ("saved" if k in saved_touch else "default")
                               for k in TOUCH_SETTINGS_DEFAULTS}
-        # R3: zone_replies reports per-zone, not per-key (the flat loop above
-        # would only say whether ANY zone replies were saved)
-        saved_zr = saved_touch.get("zone_replies")
-        touch_source["zone_replies"] = {
-            z: ("saved" if isinstance(saved_zr, dict) and z in saved_zr
+        # R4: zone_feelings reports per-zone, not per-key (the flat loop
+        # above would only say whether ANY zone feeling were saved)
+        saved_zf = saved_touch.get("zone_feelings")
+        touch_source["zone_feelings"] = {
+            z: ("saved" if isinstance(saved_zf, dict) and z in saved_zf
                 else "default")
             for z in _touch.ZONE_PARTS
         }
@@ -4703,62 +4704,35 @@ def create_app(data_dir, api_key: str | None = None,
                 return ("err", 404, f"no persona '{pid}'")
             cfg = touch_settings()
             mode = str(cfg.get("mode") or "quiet")
-            # R3: the zone rule only fires for a zone part with a
-            # pat/poke/tickle; everything else keeps today's gate.
+            # R4 (docs/TOUCH.md "R4 zone feelings"): the zone rule only
+            # fires for a zone part with a pat/poke/tickle; a saved
+            # FEELING is what the model reacts from (the LLM path), and
+            # the R3 `speak` flag still decides when no feeling is set.
             zone_hit = (part in _touch.ZONE_PARTS
-                        and kind_ in _touch.ZONE_REPLY_KINDS)
-            zone_reply = (str((cfg.get("zone_replies") or {}).get(part) or "")
-                          if zone_hit else "")
+                        and kind_ in _touch.ZONE_KINDS)
+            zone_feeling = (str((cfg.get("zone_feelings") or {}).get(part)
+                                or "") if zone_hit else "")
+            zone_feel_flag = bool(zone_hit and zone_feeling)
+            note_meta = {"kind": kind_, "mode": mode, "held_ms": held_ms,
+                         "part": part}
+            if zone_feel_flag:
+                note_meta["zone_feeling"] = True
 
             def note_row(reason, spoken_row=None):
                 """System note + the short silent assistant line (or the
                 already-stored reaction), then bump. -> state_version."""
                 store.add_message(pid, "system", _touch.note_text(kind_, mode),
                                   "touch", meta={
-                                      "touch": {"kind": kind_, "mode": mode,
-                                                "held_ms": held_ms, "part": part,
-                                                "reason": reason, "note": True}})
+                                      "touch": {**note_meta, "reason": reason,
+                                                "note": True}})
                 if spoken_row is None:
                     store.add_message(pid, "assistant", _touch.silent_line(reason),
                                       "touch", meta={
-                                          "touch": {"kind": kind_, "mode": mode,
+                                          "touch": {**note_meta,
                                                     "silent": True,
                                                     "reason": reason}})
                 bump_state()
                 return store.version()
-
-            def speak_zone_reply(text):
-                """R3 verbatim path (docs/TOUCH.md "R3 hub notes"): the
-                saved zone reply is stored AS-IS — no parse_emotion, no
-                parse_actions, no LLM call. When the cleaned speech is
-                empty she does not speak (no EMPTY_REPLY placeholder) and
-                the row is marked silent so the rate window ignores it."""
-                spoken_text = _speech.speech_text(text)
-                speaks = bool(spoken_text.strip())
-                persona = store.get_persona(pid)
-                meta = {"kind": kind_, "mode": mode, "held_ms": held_ms,
-                        "part": part, "hub_event": hub_event}
-                note_id = store.add_message(
-                    pid, "system", _touch.note_text(kind_, mode), "touch",
-                    meta={"touch": {**meta, "reason": "zone_reply",
-                                    "note": True}})
-                extra = {"zone_reply": True, "note_id": note_id}
-                if not speaks:
-                    extra["silent"] = True
-                assistant_id = store.add_message(
-                    pid, "assistant", text, "touch", emotion=None,
-                    actions=[], speech=spoken_text if speaks else "",
-                    meta={"touch": {**meta, **extra}})
-                bump_state()
-                audio_url = None
-                if (speaks and tts_on()
-                        and ((persona or {}).get("voice") or {}).get("mode")
-                        != "off"):
-                    audio_url = f"/api/messages/{assistant_id}/audio"
-                return _touch.touch_reply(
-                    "zone_reply", store.version(), spoke=speaks, text=text,
-                    emotion="neutral", actions=[], audio_url=audio_url,
-                    audio_stream_url=stream_url_for(audio_url), mode=mode)
 
             lock = persona_lock_for(pid)
             have_lock = lock.acquire(blocking=False)
@@ -4775,19 +4749,18 @@ def create_app(data_dir, api_key: str | None = None,
                     spoken_in_window=sum(1 for iso in spoken if iso >= cutoff),
                     max_per_10min=cfg.get("max_per_10min"),
                     busy=not have_lock,
-                    # R3: a zone reply (or an explicit speak:true) skips
-                    # ONLY the speech_allowed check; mode_off/cooldown/
-                    # limit/busy still win above it.
+                    # R3/R4: a zone feeling (or an explicit speak:true)
+                    # skips ONLY the speech_allowed check; mode_off /
+                    # cooldown / limit / busy still win above it.
                     force_speak=zone_hit
-                    and (bool(zone_reply) or speak is True))
+                    and (bool(zone_feeling) or speak is True))
                 if reason != "llm":
                     return ("ok", _touch.touch_reply(
                         reason, note_row(reason), mode=mode))
 
-                # ── R3 zone rule: verbatim reply / speak flag ──────────
-                if zone_hit and zone_reply:
-                    return ("ok", speak_zone_reply(zone_reply))
-                if zone_hit and speak is False:
+                # ── R4 zone rule: a saved feeling forces the LLM path;
+                # without one the R3 speak flag still decides ──────────
+                if zone_hit and not zone_feeling and speak is False:
                     # fast silent answer: note row, no LLM
                     return ("ok", _touch.touch_reply(
                         "silent_kind", note_row("silent_kind"), mode=mode))
@@ -4798,17 +4771,50 @@ def create_app(data_dir, api_key: str | None = None,
                 touch_meta = {"kind": kind_, "mode": mode,
                               "held_ms": held_ms, "part": part,
                               "hub_event": hub_event}
+                if zone_feel_flag:
+                    touch_meta["zone_feeling"] = True
+                # custom animations split EXACTLY like chat's
+                # run_chat_turn: every name stays playable for
+                # parse_actions, but the body prompt offers only kept
+                # moves (custom_actions) and lists drafts separately
+                # (draft_actions) — docs/TOUCH.md R4
+                custom_rows = store.list_animations(pid, anim_sha(pid))
+                custom_playable = [r["name"] for r in custom_rows]
+                custom_moves = sorted(r["name"] for r in custom_rows
+                                      if r["status"] == "kept")
+                custom_drafts = sorted(r["name"] for r in custom_rows
+                                       if r["status"] != "kept")
+                body_actions = (clients_hub.body_actions()
+                                if persona.get("embodied", True) else [])
                 try:
+                    # R4: every touch turn gets the emotion-tag rule when
+                    # the persona has emotes on — same blocks chat leads
+                    # with (build_stable_system), bytes identical with and
+                    # without a zone feeling.
+                    sys_parts = [persona["system_prompt"]]
+                    if persona.get("emotes"):
+                        sys_parts.append(_emotion.PROMPT_RULE)
+                    sys_parts.append(_touch.system_line())
                     messages = [{"role": "system",
-                                 "content": persona["system_prompt"] + "\n\n"
-                                 + _touch.system_line()}]
+                                 "content": "\n\n".join(sys_parts)}]
                     max_history = int(settings.get("max_history") or 40)
                     messages += [{"role": m["role"], "content": m["content"]}
                                  for m in store.recent_messages(pid, max_history)
                                  if str(m.get("content") or "").strip()]
+                    if body_actions:
+                        # R4: the action list rides ONE system message
+                        # AFTER the history, mirroring chat's volatile
+                        # body block (run_chat_turn) — kept moves as
+                        # custom_actions, drafts as draft_actions
+                        messages.append({"role": "system",
+                                         "content": _body.body_prompt(
+                                             body_actions,
+                                             custom_actions=custom_moves,
+                                             draft_actions=custom_drafts)})
                     messages.append({"role": "user",
                                      "content": _touch.reaction_prompt(
-                                         kind_, held_ms, part, hub_event)})
+                                         kind_, held_ms, part, hub_event,
+                                         feeling=zone_feeling or None)})
                     raw = brain.chat(settings, messages)
                 except Exception as e:
                     log.info("[touch] LLM failed persona=%s kind=%s: %s",
@@ -4816,12 +4822,8 @@ def create_app(data_dir, api_key: str | None = None,
                     return ("ok", _touch.touch_reply(
                         "llm_error", note_row("llm_error"), mode=mode))
                 emotion, answer = _emotion.parse_emotion(raw)
-                body_actions = (clients_hub.body_actions()
-                                if persona.get("embodied", True) else [])
                 answer, actions, ignored = _body.parse_actions(
-                    answer, body_actions,
-                    custom_actions=[r["name"] for r in store.list_animations(
-                        pid, anim_sha(pid))])
+                    answer, body_actions, custom_actions=custom_playable)
                 if ignored:
                     log.info("[touch] ignored_actions persona=%s names=%s",
                              pid, ",".join(ignored))
@@ -5363,6 +5365,12 @@ def create_app(data_dir, api_key: str | None = None,
             if not isinstance(tch, dict):
                 return err(422, "touch must be an object")
             saved_tch = stored_touch()
+            if "zone_replies" in tch:
+                # R4: R3's verbatim zone replies are gone — say so exactly
+                return err(422, "touch.zone_replies was replaced by "
+                                "touch.zone_feelings")
+            # any stored R3 leftover goes on every touch PUT (never read)
+            saved_tch.pop("zone_replies", None)
             if "mode" in tch:
                 if tch["mode"] not in _touch.MODES:
                     return err(422, "touch.mode must be one of off, quiet, chatty")
@@ -5381,32 +5389,33 @@ def create_app(data_dir, api_key: str | None = None,
                     return err(422, "touch.max_per_10min must be an integer "
                                     "between 0 and 100")
                 saved_tch["max_per_10min"] = int(raw)
-            if "zone_replies" in tch:
-                # R3 (docs/TOUCH.md "R3 hub notes"): per-zone verbatim
-                # replies. Object of known zones only; strings, cleaned;
-                # > 300 chars is a 422 (never truncated); partial updates
-                # merge per key; "" clears that zone.
-                zr = tch["zone_replies"]
-                if not isinstance(zr, dict):
-                    return err(422, "touch.zone_replies must be an object")
-                for z in zr:
+            if "zone_feelings" in tch:
+                # R4 (docs/TOUCH.md "R4 zone feelings"): per-zone feelings
+                # the model reacts from. Same validation R3 gave
+                # zone_replies: object of known zones only; strings,
+                # cleaned; > 300 chars is a 422 (never truncated); partial
+                # updates merge per key; "" clears that zone.
+                zf = tch["zone_feelings"]
+                if not isinstance(zf, dict):
+                    return err(422, "touch.zone_feelings must be an object")
+                for z in zf:
                     if z not in _touch.ZONE_PARTS:
-                        return err(422, f"touch.zone_replies: unknown zone "
+                        return err(422, f"touch.zone_feelings: unknown zone "
                                         f"'{z}'")
-                saved_zr = saved_tch.get("zone_replies")
-                if not isinstance(saved_zr, dict):
-                    saved_zr = {}
-                for z, val in zr.items():
+                saved_zf = saved_tch.get("zone_feelings")
+                if not isinstance(saved_zf, dict):
+                    saved_zf = {}
+                for z, val in zf.items():
                     if not isinstance(val, str):
-                        return err(422, f"touch.zone_replies.{z} must be "
+                        return err(422, f"touch.zone_feelings.{z} must be "
                                         f"a string")
-                    cleaned = _touch.clean_reply(val)
-                    if len(cleaned) > _touch.ZONE_REPLY_MAX:
-                        return err(422, f"touch.zone_replies.{z} must be at "
-                                        f"most {_touch.ZONE_REPLY_MAX} "
+                    cleaned = _touch.clean_feeling(val)
+                    if len(cleaned) > _touch.ZONE_FEELING_MAX:
+                        return err(422, f"touch.zone_feelings.{z} must be at "
+                                        f"most {_touch.ZONE_FEELING_MAX} "
                                         f"characters")
-                    saved_zr[z] = cleaned
-                saved_tch["zone_replies"] = saved_zr
+                    saved_zf[z] = cleaned
+                saved_tch["zone_feelings"] = saved_zf
             store.set_json("touch", saved_tch)
         if "reading" in body:
             rdg = body["reading"]
