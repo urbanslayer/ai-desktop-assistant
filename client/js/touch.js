@@ -118,14 +118,19 @@ export const ZONE_PARTS = new Set(['upper_chest', 'lower_waist']);
 export function isZonePart(part) { return ZONE_PARTS.has(part); }
 
 /**
- * The zone reaction config for a part (docs/TOUCH.md TZ1):
- * zonesCfg[part] = {expression, animation, prompt, speak}. Inert values
- * ('', 'None', 'NONE', 'off', 'false', 'null', false, null, missing) all
- * normalise to null; real strings keep their ORIGINAL casing (the hub
- * decides case-sensitivity). `speak` is a bool: true, or the strings
- * 'true'/'on'/'yes' (case-insensitive). Non-zone parts -> null. `kind`
- * ('poke'/'pat'/'tickle') is kept for call-site symmetry; the config is
- * kind-independent today. Pure.
+ * The zone reaction config for a part (docs/TOUCH.md TZ1 + R2):
+ * zonesCfg[part] = {enabled, expression, animation, prompt, speak,
+ * hub_event, cooldown_ms}. Inert values ('', 'None', 'NONE', 'off',
+ * 'false', 'null', false, null, missing) all normalise to null; real
+ * strings keep their ORIGINAL casing (the hub decides case-sensitivity).
+ * `speak` is a bool: true, or the strings 'true'/'on'/'yes'
+ * (case-insensitive). `enabled` is the master switch: true when absent
+ * (zones ship enabled-but-inert), false only for false/'false'/'off'/'no'
+ * or the inert spellings. `hub_event` normalises like expression.
+ * `cooldown_ms` is the per-zone hub debounce in ms: 2000 when absent or
+ * invalid (non-numeric, negative, non-finite). Non-zone parts -> null.
+ * `kind` ('poke'/'pat'/'tickle') is kept for call-site symmetry; the
+ * config is kind-independent today. Pure.
  */
 export function zoneReaction(zonesCfg, part, kind) {
   if (!isZonePart(part)) return null;
@@ -140,12 +145,62 @@ export function zoneReaction(zonesCfg, part, kind) {
   const speakRaw = z.speak;
   const speak = speakRaw === true
     || ['true', 'on', 'yes'].includes(String(speakRaw ?? '').trim().toLowerCase());
+  // enabled: absent -> true (ship enabled-but-inert); explicit false, 0 or
+  // an inert/falsey spelling -> false; anything else -> true.
+  const enabledRaw = z.enabled;
+  const enabled = enabledRaw === undefined || enabledRaw === null
+    ? true
+    : enabledRaw === false
+      ? false
+      : typeof enabledRaw === 'number'
+        ? enabledRaw !== 0
+        : !['false', 'off', 'no', 'none', 'null', ''].includes(
+            String(enabledRaw).trim().toLowerCase());
+  const cdRaw = z.cooldown_ms == null || String(z.cooldown_ms).trim() === ''
+    ? NaN : Number(z.cooldown_ms);
+  const cooldown_ms = Number.isFinite(cdRaw) && cdRaw >= 0 ? cdRaw : 2000;
   return {
+    enabled,
     expression: normStr(z.expression),
     animation: normStr(z.animation),
     prompt: normStr(z.prompt),
     speak,
+    hub_event: normStr(z.hub_event),
+    cooldown_ms,
   };
+}
+
+/**
+ * Per-zone hub_event debounce (docs/TOUCH.md R2): true when the zone's
+ * hub_event may fire NOW — and stamps `now` into lastMap[part]; false
+ * while `now - lastMap[part] < cooldownMs`. lastMap is a plain object the
+ * page owns (one entry per zone part, e.g. `_zoneHubLast`). An invalid
+ * cooldownMs (non-numeric, negative, non-finite) falls back to the
+ * zoneReaction default of 2000 ms. Pure apart from the map write.
+ * R2 review fix: the stamp is consumed at CHECK time, so a post that
+ * never goes out (touchMode 'off' or the _touchGate debounce eating it
+ * in postTouch) would burn the zone's cooldown for nothing. The caller
+ * (index.html pointerup) therefore captures the previous stamp and calls
+ * zoneHubRestore() when postTouch returns false — the stamp only stands
+ * when the post actually went out.
+ */
+export function zoneHubDue(lastMap, part, now, cooldownMs) {
+  const cd = Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : 2000;
+  const last = lastMap[part];
+  if (last != null && now - last < cd) return false;
+  lastMap[part] = now;
+  return true;
+}
+
+/**
+ * Undo a zoneHubDue stamp whose post never went out (docs/TOUCH.md R2
+ * review fix): restore `prev` — the value captured before the due check —
+ * or delete the entry when there was none. Pure map write; the caller
+ * pairs it with `postTouch(...) === false`.
+ */
+export function zoneHubRestore(lastMap, part, prev) {
+  if (prev == null) delete lastMap[part];
+  else lastMap[part] = prev;
 }
 
 /**

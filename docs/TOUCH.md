@@ -36,9 +36,11 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
   Cadence: roam strip posts every 100 ms (walk housekeeping); NON-roam desktop mode samples at 10 Hz and
   posts only when the seam moved ≥ 2 px or once per second — the floating window needs the same
   `parts`/`hips_y` seam for limb-grab arbitration and the sit watcher, without walk state.
-- **`/control/touch`** `{part, kind, x, y, hold_ms?, strokes?}` — `part` ∈ the names above; `kind` ∈
+- **`/control/touch`** `{part, kind, x, y, hold_ms?, strokes?, hub_event?}` — `part` ∈ the names above; `kind` ∈
   `pat|poke|tickle|grab|release`. Posted once per recognised touch (page debounces: same part+kind ≤ 1 per 1.5 s,
-  except `grab`/`release` which always post).
+  except `grab`/`release` which always post). `hub_event` (R2): the zone config's hub-event payload, folded in
+  only when the zone's `cooldown_ms` has elapsed; the desktop truncates it to 200 chars and forwards it to the
+  hub's `/api/touch`.
 - **`/control/sit-state`** `{sitting: bool}` — the page's report after it finishes blending in/out.
 
 ### Desktop → page (bridge commands, existing `bridge.command.emit` → `on_command` in the page)
@@ -53,9 +55,11 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
 
 ### Desktop → hub
 
-- **`POST /api/touch`** `{persona_id, part, kind, hold_ms?, sitting?}` →
+- **`POST /api/touch`** `{persona_id, part, kind, hold_ms?, sitting?, hub_event?}` →
   `{reacted: bool, actions: [...same shape as ChatResult.actions...], text: str|"" , audio_url: str|null,
-    reason?: "cooldown"|"off"|"quiet"}`.
+    reason?: "cooldown"|"off"|"quiet"}`. `hub_event` (R2): folded into the reaction prompt the Hub LLM
+  sees (`[hub event: <payload>]` appended to the touch line) and recorded in the stored note's
+  `meta.touch.hub_event`; the server caps it at 200 chars.
   - The hub ALWAYS answers fast (< 50 ms) when it decides not to speak (cooldown/off/quiet) — no LLM call.
   - When it speaks, it calls the LLM with the persona prompt plus one line of context, e.g.
     `(The owner just patted your head. React in one short in-character sentence; no tool calls.)` — max 1 sentence,
@@ -457,6 +461,15 @@ implicit thirds (1/3, 2/3) to the exported constants `LOWER_WAIST_END = 0.3` /
    - `speak`: bool (accepts `true`/`on`/`yes` strings too) — when true, posts `/control/touch`
      to the hub for an in-character spoken reaction; when false, no `/control/touch` post is
      sent for that zone.
+   - `enabled` (R2): master switch — `false`/`off`/`no`/inert spellings make the zone fire
+     NOTHING (no expression, animation, prompt, speak or hub_event post). Absent = enabled.
+   - `hub_event` (R2): optional payload string posted to the hub as `hub_event` on
+     `/control/touch` (the point of the post when `speak` is false — a hub_event alone DOES
+     post). Debounced per zone by `cooldown_ms`.
+   - `cooldown_ms` (R2): per-zone hub_event debounce in ms; default 2000 when absent or
+     invalid. Repeated touches on the same zone never spam the Hub within the window.
+     Note: `_touchGate`'s 1.5 s per-part+kind floor overrides any `cooldown_ms` below
+     1500 for repeats of the same kind — the page never posts faster than that anyway.
    **All default to `none`/`false`** — unconfigured zones are completely inert (no generic poke
    flinch, no hub post, no `/say` fetch).
 3. **Hover cursor**: when `touchMode !== 'off'` (and outside `ANDROID`/`ROAM`), `pointermove`
@@ -492,7 +505,8 @@ implicit thirds (1/3, 2/3) to the exported constants `LOWER_WAIST_END = 0.3` /
   downward, so `upper_chest` is the TOP rect) — so hover rects and press rays agree;
   `parts.hips` is unchanged. `pointerdown` and
   `window.rikoPick` apply the same band remap. `pointerup` gates `postTouch` for zone parts on
-  `zoneReaction(...).speak` (never unconditionally posting for inert zones, never double-posting).
+  `zoneReaction(...).speak` (never unconditionally posting for inert zones, never double-posting);
+  R2 widened that gate to `enabled && (speak || hub_event-due)` — see the R2 section below.
   `reactTo` handles zone parts FIRST via `zoneReaction` and returns — never falling through to
   the generic poke flinch. `pointermove` throttles hover cursor updates to rAF and skips when
   `touchMode === 'off'`.
@@ -519,3 +533,67 @@ implicit thirds (1/3, 2/3) to the exported constants `LOWER_WAIST_END = 0.3` /
 | `character_config.yaml`, `character_config.local.example.yaml`, `tests/test_touch_zone_config.py` | TZ1-fix-cfg child |
 | `client/js/touch.js`, `client/js/pick.js`, `client/index.html`, `client/js/touch.test.js`, `client/js/pick.test.js` | TZ1-fix-client child |
 | `docs/TOUCH.md`, merge gates | reviewer only |
+
+## R2: configurable reaction hooks — review fixes (round R2, 2026-12-11)
+
+Chunk 1 (`1298170`) shipped `enabled` / `hub_event` / `cooldown_ms` in the zone config;
+Opus 5.5's review found five gaps, all fixed on `r2/fix`:
+
+1. **`hub_event` never reached the Hub.** `desktop.py` `touch_control_cmd` read only
+   `kind`/`part`/`hold_ms` and dropped the payload. It now reads `hub_event` from the
+   POST body, normalises it to `str(...)[:200]` (or None when absent/empty) and passes it
+   through `forward_touch` to the hub client's `touch()` — as a fourth argument only when
+   present, so the pre-R2 3-arg forward wire format is untouched for every other post. The
+   hub client receives it only when its signature accepts `hub_event` (an older hub client
+   drops it silently instead of raising). `tests/test_desktop_touch_glue.py` asserts the
+   payload survives `touch_control_cmd` (including truncation and non-string coercion).
+   **Hub chunk (this commit):** `HubClient.touch` now takes `hub_event=None` and puts it in
+   the `/api/touch` POST body; `/api/touch` reads it (200-char cap), appends
+   `[hub event: <payload>]` to the reaction prompt via `hub/touch.reaction_prompt` and
+   records it in the stored note's `meta.touch.hub_event` — the payload is now plumbed
+   end-to-end, page zone config → Hub LLM.
+2. **Double-post.** `pointerup` posted when `zr.speak`, and `reactTo` posted AGAIN when
+   `hub_event` was set. The fetch is removed from `reactTo`; `pointerup` is now the single
+   post site. The zone reaction is resolved ONCE in `pointerup` and passed to `reactTo`,
+   which only plays the local reaction (expression/animation/prompt).
+3. **`enabled: false` did not suppress the speak post.** `pointerup` now computes `zr`
+   once and gates on `zr.enabled && (zr.speak || hubDue)` — a disabled zone posts nothing.
+   **Explicit decision:** `hub_event` alone (with `speak: false`) DOES trigger a post —
+   the hub event is the point of the post; the post carries `hub_event` in its extra
+   payload and still goes through `postTouch`, so `_touchGate` (part+kind ≤ 1 per 1.5 s)
+   and the `touchMode === 'off'` check keep applying.
+4. **Cooldown logic unit-tested.** The per-zone debounce moved out of `index.html` into
+   the pure helper `zoneHubDue(lastMap, part, now, cooldownMs)` in `client/js/touch.js`:
+   returns true when the zone's hub_event may fire now and stamps `now` into the map;
+   false inside the window; invalid `cooldownMs` falls back to 2000 ms. Tested in
+   `touch.test.js` (first touch, inside window, window edge, cooldown 0, invalid values).
+   **Stamp fix (this commit):** the stamp is consumed at check time, so a post swallowed
+   by `touchMode === 'off'` or the `_touchGate` debounce would burn the zone's cooldown
+   for nothing. `postTouch` now returns a bool and `pointerup` restores the previous
+   stamp via `zoneHubRestore` when the post never went out — the stamp only stands when
+   the post actually went out.
+5. **Docs.** The `/control/touch` and `/api/touch` seam payload lists above now carry
+   `hub_event?`, and the zone field list carries `enabled` / `hub_event` / `cooldown_ms`.
+
+Ownership for this fix: `client/js/touch.js`, `client/index.html`, `client/js/touch.test.js`,
+`desktop.py`, `tests/test_desktop_touch_glue.py`, `docs/TOUCH.md`. The hub-side acceptance
+of `hub_event` in `/api/touch` (hub client, `hub/touch.py`, `hub/server.py`) landed in the
+same commit: `hub_event` is now plumbed end-to-end — `HubClient.touch(hub_event=...)` →
+POST body → `/api/touch` → reaction prompt + note meta. `forward_touch` keeps the
+signature shim so an older hub client still drops the payload silently instead of raising.
+
+**Chunk 2 — Wayland QRegion mask edge padding (round R2, 2026-12-11).** The band
+mask's input region padded only its TOP edge (`BAND_TOP_PAD = 16`); on Hyprland the
+`wl_surface.set_input_region` hand-cursor hover could register with 1-frame clipping
+at the mask edge between the ~10 Hz bbox rebuilds. The fix grows the `hit_extras`
+islands (speech bubble, ticker button) by `BAND_SIDE_PAD = 8` px left/right,
+`BAND_ISLAND_TOP_PAD = 8` px up and `BAND_BOTTOM_PAD = 8` px down, clamped to the
+window bounds. The main band rect needs no slack: it is full-width and
+bottom-flush, so her sides and bottom are never mask edges, and its top — the one
+edge that tracks her silhouette — already carries `BAND_TOP_PAD`.
+`interactive_at` is aligned with the padded island rects (same three pads), so a
+press in the 8 px ring around the bubble is treated as interactive (page), not as
+an off-limb window drag. `desktop.py:rebuild_band_mask` needs no change: it unions
+whatever rects the pure helper returns into the QWindow mask. Tests:
+`tests/test_bubble_band.py` (padding applied, clamped) + `tests/test_touch_desk.py`
+(`interactive_at` ring).

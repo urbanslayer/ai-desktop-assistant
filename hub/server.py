@@ -4668,6 +4668,12 @@ def create_app(data_dir, api_key: str | None = None,
         held_ms = (float(held) if isinstance(held, (int, float))
                    and not isinstance(held, bool) else None)
         part = str(body.get("part") or "").strip() or None
+        # R2: the page zone's hub_event payload — folded into the reaction
+        # prompt below so the Hub LLM sees the event string. Defensive
+        # truncation mirrors desktop.py's 200-char cap.
+        hub_raw = body.get("hub_event")
+        hub_event = (str(hub_raw).strip()[:200]
+                     if hub_raw not in (None, "") else None)
 
         def work():
             pid = (str(body.get("persona") or "")
@@ -4717,7 +4723,8 @@ def create_app(data_dir, api_key: str | None = None,
                 persona = store.get_persona(pid)
                 settings = llm_settings()
                 touch_meta = {"kind": kind_, "mode": mode,
-                              "held_ms": held_ms, "part": part}
+                              "held_ms": held_ms, "part": part,
+                              "hub_event": hub_event}
                 try:
                     messages = [{"role": "system",
                                  "content": persona["system_prompt"] + "\n\n"
@@ -4728,7 +4735,7 @@ def create_app(data_dir, api_key: str | None = None,
                                  if str(m.get("content") or "").strip()]
                     messages.append({"role": "user",
                                      "content": _touch.reaction_prompt(
-                                         kind_, held_ms, part)})
+                                         kind_, held_ms, part, hub_event)})
                     raw = brain.chat(settings, messages)
                 except Exception as e:
                     log.info("[touch] LLM failed persona=%s kind=%s: %s",

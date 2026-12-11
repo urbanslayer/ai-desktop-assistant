@@ -226,6 +226,42 @@ def test_silent_touch_still_lands_in_history(client, fake_llm):
     assert fake_llm.chat_requests == []
 
 
+def test_hub_event_rides_the_reaction_prompt(client, fake_llm):
+    """R2 hub chunk: the page zone's hub_event payload reaches the Hub LLM —
+    appended to the reaction prompt (the last user turn) and recorded in the
+    stored note's meta. An absent payload keeps the pre-R2 prompt shape."""
+    from hub.touch import reaction_prompt
+    # pure seam first: the event string is in the prompt when set, absent
+    # when not — and the no-event prompt is byte-identical to pre-R2.
+    p = reaction_prompt("poke", None, "upper_chest", "Chest_Patted")
+    assert "Chest_Patted" in p and "hub event" in p
+    assert reaction_prompt("poke", None, "upper_chest") == \
+        reaction_prompt("poke", None, "upper_chest", None)
+
+    fake_llm.reply = "[happy] Mrrrow!"
+    client.put("/api/settings", json={"touch": {"mode": "chatty"}})  # poke speaks only in chatty
+    r = touch(client, "poke", part="upper_chest",
+              hub_event="Chest_Patted").json()
+    assert r["ok"] and r["spoke"] and r["reason"] == "llm"
+
+    msgs = fake_llm.chat_requests[-1]["messages"]
+    assert msgs[-1]["role"] == "user"
+    assert "Chest_Patted" in msgs[-1]["content"]
+    assert "hub event" in msgs[-1]["content"]
+
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    note = next(m for m in hist if m["role"] == "system")
+    assert note["meta"]["touch"]["hub_event"] == "Chest_Patted"
+
+    # absent payload: the prompt carries no hub-event clause (pre-R2 shape)
+    fake_llm.chat_requests.clear()
+    client.put("/api/settings",
+               json={"touch": {"mode": "chatty", "cooldown_s": 0}})
+    touch(client, "pat")
+    msgs2 = fake_llm.chat_requests[-1]["messages"]
+    assert "hub event" not in msgs2[-1]["content"]
+
+
 def test_touch_uses_named_persona_not_active(client, fake_llm):
     add_persona(client, "Asuka")
     fake_llm.reply = "Hmph!"

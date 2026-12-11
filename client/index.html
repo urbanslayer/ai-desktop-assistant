@@ -173,7 +173,7 @@ import { solveHopLegs } from './js/legs.js';
     import {
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
       SeamPostPolicy, hoverCursorFor, CURSOR_GRAB,
-      isZonePart, zoneReaction, resolvePickPart,
+      isZonePart, zoneReaction, resolvePickPart, zoneHubDue, zoneHubRestore,
       UPPER_CHEST_START, LOWER_WAIST_END,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
@@ -1507,12 +1507,17 @@ import { solveHopLegs } from './js/legs.js';
     const part2arm = (id) => id.startsWith('hand') || id.startsWith('arm');
 
     function postTouch(part, kind, x, y, extra = {}) {
-      if (touchMode === 'off') return;
-      if (!_touchGate.allow(part, kind)) return;
+      // Returns false when the post is swallowed (touchMode off or the
+      // part+kind debounce gate) — R2: the pointerup zone branch needs
+      // that to undo a zoneHubDue cooldown stamp for a post that never
+      // went out. True = the fetch is on its way (fire-and-forget).
+      if (touchMode === 'off') return false;
+      if (!_touchGate.allow(part, kind)) return false;
       fetch('/control/touch', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ part, kind, x: Math.round(x), y: Math.round(y), ...extra }),
       }).catch(() => {});
+      return true;
     }
     function postSitState(sitting) {
       fetch('/control/sit-state', {
@@ -1609,19 +1614,32 @@ import { solveHopLegs } from './js/legs.js';
         else motion.applyEmotion(null, 0);
       }, 2600);
     }
-    function reactTo(ev, x, y) {
+    // R2: per-zone last hub_event fire time (ms) for the cooldown debounce —
+    // repeated touches on the same zone never spam the Hub within cooldown_ms.
+    // pointerup owns the /control/touch post (single post, no double-post);
+    // reactTo only plays the local reaction.
+    const _zoneHubLast = {};
+    function reactTo(ev, x, y, zrIn) {
       if (touchMode === 'off') return;
       // TZ1: zone parts are handled FIRST and return — never falling
       // through to the generic poke flinch. Everything comes from the
       // zone config (settings.touch.zones); inert zones fire nothing.
+      // R2: `enabled` is the master switch — a disabled zone fires nothing.
+      // pointerup passes the zone reaction it already resolved for the
+      // post decision; resolve it here only when called without one.
       if (isZonePart(ev.part)) {
-        const zr = zoneReaction(settings?.touch?.zones, ev.part, ev.kind);
-        if (zr?.expression) flashEmotion(zr.expression, 0.7);
-        if (zr?.animation) pose.react(zr.animation);
-        if (zr?.prompt) fetch('/say', {
+        const zr = zrIn !== undefined ? zrIn
+          : zoneReaction(settings?.touch?.zones, ev.part, ev.kind);
+        if (!zr?.enabled) return;
+        if (zr.expression) flashEmotion(zr.expression, 0.7);
+        if (zr.animation) pose.react(zr.animation);
+        if (zr.prompt) fetch('/say', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: zr.prompt }),
         }).catch(() => {});
+        // R2: the hub_event post itself lives in pointerup (single post,
+        // debounced per zone by cooldown_ms via zoneHubDue) — reactTo
+        // never posts, so a zone can never double-post.
         return;
       }
       const parts = computeParts();
@@ -1777,20 +1795,36 @@ import { solveHopLegs } from './js/legs.js';
         : end.kind === 'stroke' ? _touchRec.stroke(end.part, end.holdMs, end.reversals)
         : null;
       if (!ev) return;
-      // TZ1: zone parts post /control/touch ONLY when their zone config
-      // says speak; non-zone parts keep the unconditional post. (reactTo
-      // no longer posts — no double-post.)
-      if (!isZonePart(ev.part)
-          || zoneReaction(settings?.touch?.zones, ev.part, ev.kind)?.speak) {
-        postTouch(ev.part, ev.kind, e.clientX, e.clientY,
-                  end.kind === 'stroke' ? { strokes: end.reversals } : {});
+      // R2: resolve the zone reaction ONCE and post ONCE from here —
+      // reactTo never posts (no double-post). Gate: non-zone parts keep
+      // the unconditional post (TZ1); zone parts post when the zone is
+      // enabled AND (speak OR the hub_event cooldown has elapsed). A
+      // hub_event alone (speak: false) DOES post — the hub event is the
+      // point of the post. The post goes through postTouch, so
+      // _touchGate and the touchMode check still apply; hub_event folds
+      // into the extra payload only when the zone cooldown is due.
+      const zr = isZonePart(ev.part)
+        ? zoneReaction(settings?.touch?.zones, ev.part, ev.kind) : null;
+      // R2 review fix: zoneHubDue stamps at CHECK time, so capture the
+      // previous stamp and restore it when postTouch swallows the post
+      // (touchMode off / _touchGate debounce) — a blocked post must not
+      // burn the zone's hub_event cooldown.
+      const prevHub = _zoneHubLast[ev.part];
+      const hubDue = !!(zr?.enabled && zr.hub_event
+        && zoneHubDue(_zoneHubLast, ev.part, performance.now(), zr.cooldown_ms));
+      if (!zr || (zr.enabled && (zr.speak || hubDue))) {
+        const posted = postTouch(ev.part, ev.kind, e.clientX, e.clientY, {
+          ...(end.kind === 'stroke' ? { strokes: end.reversals } : {}),
+          ...(hubDue ? { hub_event: zr.hub_event } : {}),
+        });
+        if (hubDue && !posted) zoneHubRestore(_zoneHubLast, ev.part, prevHub);
       }
       // QA evidence (TOUCH_SPEC runs only): ring the recognised press spot
       // for a moment so ?capture frames show WHERE the touch landed even
       // for instant gestures (pat/tickle) that leave no persistent pose.
       if (TOUCH_SPEC) _qaMark = { x: e.clientX, y: e.clientY,
                                   until: performance.now() / 1000 + 1.5 };
-      reactTo(ev, e.clientX, e.clientY);
+      reactTo(ev, e.clientX, e.clientY, zr);
     }, true);
 
     // TZ1: the grabbing cursor never sticks — a cancelled press, a lost

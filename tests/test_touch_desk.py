@@ -70,6 +70,20 @@ def test_band_mask_covers_tall_head():
     assert min(r[1] for r in rects) <= 20            # head rect top covered
 
 
+def test_interactive_at_padded_island_ring():
+    # R2 chunk 2: interactive_at is aligned with the padded island rects —
+    # a press in the 8 px slack ring around a bubble island is interactive
+    # (page), not an off-limb window drag.
+    bbox = dict(BBOX, hit_extras=[[92, 10, 60, 40]])   # island: x 92..152, y 10..50
+    assert td.interactive_at(bbox, 120, 30) is True               # inside the island
+    assert td.interactive_at(bbox, 92 - 4, 30) is True            # left ring
+    assert td.interactive_at(bbox, 92 + 60 + 4, 30) is True       # right ring
+    assert td.interactive_at(bbox, 120, 10 - 4) is True           # top ring
+    assert td.interactive_at(bbox, 120, 10 + 40 + 4) is True      # bottom ring
+    assert td.interactive_at(bbox, 92 - 12, 30) is False          # past the ring
+    assert td.interactive_at(bbox, 120, 10 + 40 + 12) is False    # past the ring
+
+
 # ── arbitration: press elsewhere = instant move (the old feel) ────────────
 
 def test_press_outside_limb_moves_immediately():

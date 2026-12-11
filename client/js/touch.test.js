@@ -7,7 +7,7 @@ import {
   hitTest, PressTracker, TouchRecogniser, TouchPostGate, PART_PRIORITY,
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
   torsoBandAt, hoverCursorFor, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
-  ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart,
+  ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart, zoneHubDue,
   UPPER_CHEST_START, LOWER_WAIST_END,
 } from './touch.js';
 
@@ -326,7 +326,9 @@ test('isZonePart: only upper_chest and lower_waist are reaction zones', () => {
 });
 
 test('zoneReaction: inert defaults (missing/empty/None/off/false/null) -> null', () => {
-  const inert = { expression: null, animation: null, prompt: null, speak: false };
+  const inert = { enabled: true, expression: null, animation: null,
+                  prompt: null, speak: false, hub_event: null,
+                  cooldown_ms: 2000 };
   // no config at all for the part / no zonesCfg object
   assert.deepEqual(zoneReaction({}, 'upper_chest', 'poke'), inert);
   assert.deepEqual(zoneReaction(null, 'lower_waist', 'poke'), inert);
@@ -336,11 +338,12 @@ test('zoneReaction: inert defaults (missing/empty/None/off/false/null) -> null',
     'false', 'FALSE', 'null', 'NULL', false, null, undefined];
   for (const v of inertValues) {
     const r = zoneReaction(
-      { upper_chest: { expression: v, animation: v, prompt: v } },
+      { upper_chest: { expression: v, animation: v, prompt: v, hub_event: v } },
       'upper_chest', 'poke');
     assert.equal(r.expression, null, `expression ${JSON.stringify(v)}`);
     assert.equal(r.animation, null, `animation ${JSON.stringify(v)}`);
     assert.equal(r.prompt, null, `prompt ${JSON.stringify(v)}`);
+    assert.equal(r.hub_event, null, `hub_event ${JSON.stringify(v)}`);
     assert.equal(r.speak, false);
   }
 });
@@ -371,6 +374,77 @@ test('zoneReaction: speak is a bool — true plus true/on/yes strings', () => {
   }
 });
 
+// ── R2 open reaction fields: enabled / hub_event / cooldown_ms ───────────
+
+test('zoneReaction: enabled defaults true; false/off/no/inert spellings turn it off', () => {
+  const en = (v) => zoneReaction({ upper_chest: { enabled: v } },
+    'upper_chest', 'poke').enabled;
+  assert.equal(en(undefined), true);            // absent -> enabled
+  assert.equal(zoneReaction({}, 'upper_chest', 'poke').enabled, true);
+  assert.equal(en(true), true);
+  for (const t of ['true', 'on', 'yes', 'True', 'ON', ' true ']) {
+    assert.equal(en(t), true, `enabled ${JSON.stringify(t)} must be true`);
+  }
+  for (const f of [false, 'false', 'off', 'no', 'none', 'null', '', '   ', 0]) {
+    assert.equal(en(f), false, `enabled ${JSON.stringify(f)} must be false`);
+  }
+});
+
+test('zoneReaction: hub_event normalises like expression (casing kept)', () => {
+  const r = zoneReaction({ lower_waist: { hub_event: '  Chest_Patted  ' } },
+    'lower_waist', 'poke');
+  assert.equal(r.hub_event, 'Chest_Patted');
+  assert.equal(zoneReaction({ lower_waist: { hub_event: 'none' } },
+    'lower_waist', 'poke').hub_event, null);
+});
+
+test('zoneReaction: cooldown_ms defaults 2000; valid numbers pass through', () => {
+  const cd = (v) => zoneReaction({ upper_chest: { cooldown_ms: v } },
+    'upper_chest', 'poke').cooldown_ms;
+  assert.equal(cd(undefined), 2000);
+  assert.equal(zoneReaction({}, 'upper_chest', 'poke').cooldown_ms, 2000);
+  assert.equal(cd(500), 500);
+  assert.equal(cd('1200'), 1200);
+  assert.equal(cd(0), 0);                       // explicit 0 is valid
+  for (const bad of [null, '', '   ', 'abc', -5, NaN, Infinity]) {
+    assert.equal(cd(bad), 2000, `cooldown ${JSON.stringify(bad)} -> 2000`);
+  }
+});
+
+test('zoneHubDue: first touch fires; inside the window it does not; after it does', () => {
+  const map = {};
+  // first touch on a zone is always due and stamps the map
+  assert.equal(zoneHubDue(map, 'upper_chest', 1000, 2000), true);
+  assert.equal(map.upper_chest, 1000);
+  // second touch INSIDE the window: not due, map untouched
+  assert.equal(zoneHubDue(map, 'upper_chest', 2500, 2000), false);
+  assert.equal(map.upper_chest, 1000);
+  // exactly at the window edge: due again (>= cooldown), re-stamped
+  assert.equal(zoneHubDue(map, 'upper_chest', 3000, 2000), true);
+  assert.equal(map.upper_chest, 3000);
+  // zones are independent: lower_waist has its own clock
+  assert.equal(zoneHubDue(map, 'lower_waist', 3000, 2000), true);
+  assert.equal(zoneHubDue(map, 'lower_waist', 3500, 2000), false);
+});
+
+test('zoneHubDue: cooldown 0 always fires; invalid cooldown falls back to 2000', () => {
+  const map = {};
+  // cooldown 0: every touch is due, even at the same millisecond
+  assert.equal(zoneHubDue(map, 'upper_chest', 500, 0), true);
+  assert.equal(zoneHubDue(map, 'upper_chest', 500, 0), true);
+  assert.equal(zoneHubDue(map, 'upper_chest', 500, 0), true);
+  // invalid cooldowns fall back to the zoneReaction default (2000 ms)
+  for (const bad of [undefined, null, 'abc', -5, NaN, Infinity]) {
+    const m = {};
+    assert.equal(zoneHubDue(m, 'upper_chest', 100, bad), true,
+      `cooldown ${String(bad)}: first touch due`);
+    assert.equal(zoneHubDue(m, 'upper_chest', 2099, bad), false,
+      `cooldown ${String(bad)}: inside 2000 ms window`);
+    assert.equal(zoneHubDue(m, 'upper_chest', 2100, bad), true,
+      `cooldown ${String(bad)}: at the window edge`);
+  }
+});
+
 test('zoneReaction: non-zone parts return null; kind is irrelevant today', () => {
   const cfg = {
     upper_chest: { expression: 'A', animation: 'B', prompt: 'C', speak: true },
@@ -384,9 +458,11 @@ test('zoneReaction: non-zone parts return null; kind is irrelevant today', () =>
     assert.equal(zoneReaction(cfg, undefined, kind), null);
     // zone parts resolve the same config for every kind
     assert.deepEqual(zoneReaction(cfg, 'upper_chest', kind),
-      { expression: 'A', animation: 'B', prompt: 'C', speak: true });
+      { enabled: true, expression: 'A', animation: 'B', prompt: 'C',
+        speak: true, hub_event: null, cooldown_ms: 2000 });
     assert.deepEqual(zoneReaction(cfg, 'lower_waist', kind),
-      { expression: 'D', animation: 'E', prompt: 'F', speak: false });
+      { enabled: true, expression: 'D', animation: 'E', prompt: 'F',
+        speak: false, hub_event: null, cooldown_ms: 2000 });
   }
 });
 
