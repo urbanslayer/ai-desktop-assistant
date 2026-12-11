@@ -333,6 +333,27 @@ def test_touch_zone_feeling_controls():
     assert 'Object.values(v).includes("saved")' in script
 
 
+def test_touch_zone_cooldown_controls():
+    """R5 (docs/TOUCH.md "R5 zone cooldown"): the zone feelings row also
+    carries the zone lane's two number inputs (tchzcool/tchzmax) with the
+    helper text; they load/send exactly like tchcool/tchmax (blank =
+    skip)."""
+    html = PAGE.read_text(encoding="utf-8")
+    for el in ("tchzcool", "tchzmax"):
+        assert f'id="{el}"' in html, f"zone cooldown input {el} missing"
+    for token in ("Zone cooldown s (0-3600)", "Zone max per 10 min (0-100)",
+                  "seconds between replies to chest/waist taps; separate",
+                  "from the touch cooldown above"):
+        assert token in html, f"zone cooldown UI token {token!r} missing"
+    script = page_script(html)
+    # loaded like the general pair (blank when null) ...
+    assert '$("tchzcool").value = t.zone_cooldown_s == null ? "" : t.zone_cooldown_s;' in script
+    assert '$("tchzmax").value = t.zone_max_per_10min == null ? "" : t.zone_max_per_10min;' in script
+    # ... and sent only when non-blank
+    assert 'if ($("tchzcool").value !== "") t.zone_cooldown_s = Number($("tchzcool").value);' in script
+    assert 'if ($("tchzmax").value !== "") t.zone_max_per_10min = Number($("tchzmax").value);' in script
+
+
 def test_dashboard_tile_picker_controls():
     """The Settings-tab Dashboard card (docs/API.md "Dashboard (Android
     kiosk)") exists inside the settings section with status line, search +

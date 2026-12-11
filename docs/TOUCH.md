@@ -644,7 +644,8 @@ folds into the prompt and note meta) are unaffected.
 **Cooldown is shared, mode off wins.** Zone reactions count as spoken
 touch reactions and ride the same `cooldown_s` / `max_per_10min` window as
 every other touch reaction; mode off, cooldown, limit and busy still beat
-the forced speech.
+the forced speech. *(Superseded by R5 below: the zone lane now carries its
+own shorter cooldown set; mode off and busy still win in both lanes.)*
 
 **Behaviour change: zone taps now wait for the LLM.** The verbatim path is
 gone, so a zone tap with a feeling set blocks on the model turn and can
@@ -661,6 +662,53 @@ name.
 The touch prefix guarantee is "touch prefix identical across touch turns
 with/without a feeling" (the touch system message never shared chat's
 prompt cache, so bytes only need to be stable across touch turns).
+
+### R5 zone cooldown (round R5, 2026-12-11)
+
+**Live evidence:** most zone taps answered `cooldown` because
+`touch.cooldown_s` (45 s default) and `max_per_10min` (4) are shared by
+every spoken touch on any part — one head pat held the chest and waist
+zones back for 45 s. The zones now run in their own cooldown lane.
+
+**Lane choice** uses `zone_feel_flag`, not part alone: a tap is in the
+ZONE lane only when its part is in `ZONE_PARTS` (upper_chest,
+lower_waist), its kind is in `ZONE_KINDS` (pat/poke/tickle) AND the zone
+has a non-blank saved feeling. Both zones SHARE the one zone lane. Hold /
+grab / release on a zone, blank-feeling zone taps and R3 `speak:true`
+taps stay in the GENERAL lane. `_touch.gate`'s signature and order
+(mode -> cooldown -> limit -> busy) are unchanged; the server passes the
+lane's values for `cooldown_s`, `last_spoken_iso`, `spoken_in_window` and
+`max_per_10min`. Contract reasons are unchanged (`cooldown` / `limit`).
+Every note row and touch meta row records `"lane": "zone"|"general"`.
+
+**Settings** `touch.zone_cooldown_s` (number 0-3600, stored float) and
+`touch.zone_max_per_10min` (int 0-100) validate exactly like
+`cooldown_s` / `max_per_10min`; a 422 leaves the stored touch settings
+untouched. Defaults: `zone_cooldown_s` 10.0 and `zone_max_per_10min` 20
+in BOTH branches of `_touch.defaults_for` — the SAME in every mode — so
+`SETTINGS_DEFAULTS` / `TOUCH_SETTINGS_DEFAULTS` pick them up,
+`touch_source` reports them via the existing flat loop and
+`{"touch": true}` reset restores both. `zone_max_per_10min` 0 means the
+zone lane never speaks. The hub page's Touch card carries the two inputs
+(`tchzcool` / `tchzmax`) in the zone feelings row, loaded/sent exactly
+like `tchcool` / `tchmax` (blank = skip).
+
+**The lanes do not feed each other:** a zone reply counts toward the zone
+lane only (`meta.touch.zone_feeling` marks it), a general reply toward
+the general lane only. A zone tap speaks while the general cooldown is
+active and vice versa; the general limit being exhausted does not hold a
+zone tap, and the zone limit being exhausted does not hold a pat. Mode
+off and busy win in BOTH lanes (gate order unchanged).
+
+**Time-bounded window fix:** `store.spoken_touch_times(persona, *,
+lane="general", since_iso=None)` replaces the old newest-60-rows scan
+(including silent rows, which could push a spoken row out of view and
+silently expire the cooldown). The scan is bounded in SQL by
+`created_at >= since_iso`; the server passes since = now -
+max(RATE_WINDOW_S, that lane's cooldown_s). Lane "general" excludes rows
+with `meta.touch.zone_feeling` true, lane "zone" returns only those;
+`since_iso=None` means no bound (still correct). Default call
+`spoken_touch_times(pid)` = general lane.
 
 ### R3 client notes (round R3, 2026-12-11)
 

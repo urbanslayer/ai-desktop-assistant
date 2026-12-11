@@ -803,16 +803,27 @@ class Store:
             assert cur.lastrowid is not None
             return cur.lastrowid
 
-    def spoken_touch_times(self, persona: str, limit: int = 60) -> list[str]:
+    def spoken_touch_times(self, persona: str, *, lane: str = "general",
+                           since_iso: str | None = None) -> list[str]:
         """created_at (ISO-UTC) of the persona's SPOKEN touch reactions —
         assistant rows from POST /api/touch whose meta.touch is not silent
-        and not kind 'action' (docs/TOUCH.md rate-limit window). Newest
-        first; the caller filters by window."""
+        and not kind 'action' (docs/TOUCH.md rate-limit window).
+
+        R5 (docs/TOUCH.md "R5 zone cooldown"): `lane` picks which of the
+        two cooldown lanes the rows count for — "general" excludes rows
+        whose meta.touch.zone_feeling is true, "zone" returns ONLY those
+        rows. `since_iso` bounds the scan in SQL (created_at >= since_iso);
+        None means no bound (still correct, just a full scan). Newest
+        first; the caller passes since = now - max(window, lane cooldown)."""
+        sql = ("SELECT created_at, meta FROM messages WHERE persona=? "
+               "AND role='assistant' AND source='touch'")
+        args = [persona]
+        if since_iso:
+            sql += " AND created_at >= ?"
+            args.append(since_iso)
+        sql += " ORDER BY id DESC"
         with self._lock:
-            rows = self.db.execute(
-                "SELECT created_at, meta FROM messages WHERE persona=? "
-                "AND role='assistant' AND source='touch' ORDER BY id DESC LIMIT ?",
-                (persona, limit)).fetchall()
+            rows = self.db.execute(sql, args).fetchall()
         out = []
         for r in rows:
             try:
@@ -820,8 +831,12 @@ class Store:
             except ValueError:
                 continue
             t = meta.get("touch") if isinstance(meta, dict) else None
-            if isinstance(t, dict) and not t.get("silent") and t.get("kind") != "action":
-                out.append(r["created_at"])
+            if not (isinstance(t, dict) and not t.get("silent")
+                    and t.get("kind") != "action"):
+                continue
+            if bool(t.get("zone_feeling")) != (lane == "zone"):
+                continue
+            out.append(r["created_at"])
         return out
 
     def get_message(self, message_id: int) -> dict | None:
