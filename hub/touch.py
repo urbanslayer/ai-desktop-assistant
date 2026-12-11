@@ -24,7 +24,11 @@ REASONS = ("llm", "silent_kind", "mode_off", "cooldown",
 ZONE_PARTS = ("upper_chest", "lower_waist")
 ZONE_KINDS = ("pat", "poke", "tickle")
 ZONE_FEELING_MAX = 300        # chars; longer -> 422, never truncated
+# R7 (docs/TOUCH.md "R7 zone names"): the editable display name per zone —
+# read after "the" in the reaction prompt; blank = the built-in part name.
+ZONE_NAME_MAX = 40            # chars; longer -> 422, never truncated
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_WS_RE = re.compile(r"\s+")
 
 # settings defaults (merged_settings / PUT /api/settings / web card).
 # docs/TOUCH.md: quiet (and off) default to a 45 s cooldown / 4 per 10 min;
@@ -37,11 +41,13 @@ def defaults_for(mode: str) -> dict:
     if mode == "chatty":
         return {"mode": "chatty", "cooldown_s": 15.0, "max_per_10min": 12,
                 "zone_cooldown_s": 10.0, "zone_max_per_10min": 20,
-                "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
+                "zone_feelings": {"upper_chest": "", "lower_waist": ""},
+                "zone_names": {"upper_chest": "", "lower_waist": ""}}
     return {"mode": mode if mode in MODES else "quiet",
             "cooldown_s": 45.0, "max_per_10min": 4,
             "zone_cooldown_s": 10.0, "zone_max_per_10min": 20,
-            "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
+            "zone_feelings": {"upper_chest": "", "lower_waist": ""},
+            "zone_names": {"upper_chest": "", "lower_waist": ""}}
 
 
 SETTINGS_DEFAULTS = defaults_for("quiet")
@@ -53,6 +59,24 @@ def clean_feeling(text) -> str:
     """Save-side cleanup for a zone feeling (R4): drop control characters,
     then trim. '' means off; the caller enforces ZONE_FEELING_MAX."""
     return _CTRL_RE.sub("", str(text or "")).strip()
+
+
+def clean_zone_name(text) -> str:
+    """Save-side cleanup for a zone display name (R7): each control-char
+    run becomes a single space, whitespace collapses, then trim. '' means
+    the built-in name; the caller enforces ZONE_NAME_MAX."""
+    return _WS_RE.sub(" ", _CTRL_RE.sub(" ", str(text or ""))).strip()
+
+
+def zone_label(part, names) -> str:
+    """The display name for `part` (R7): the cleaned custom name when a
+    non-blank one is set, else the built-in part name. `names` None or a
+    non-dict is treated as empty."""
+    if part in ZONE_PARTS and isinstance(names, dict):
+        cleaned = clean_zone_name(names.get(part))
+        if cleaned:
+            return cleaned
+    return str(part).replace("_", " ")
 
 # kinds that NEVER speak (any mode): a limb grab is the page's own squishy
 # play; `action` is a gesture the page already plays on its own.
@@ -147,7 +171,7 @@ def note_text(kind: str, mode: str) -> str:
 
 
 def reaction_prompt(kind: str, held_ms=None, part=None, hub_event=None,
-                    feeling=None) -> str:
+                    feeling=None, part_label=None) -> str:
     """The last user turn for the one-sentence reaction turn. The model gets
     the touch described here; tools are never offered (docs/TOUCH.md).
     hub_event (R2): the page zone's event payload — appended to the line so
@@ -156,11 +180,19 @@ def reaction_prompt(kind: str, held_ms=None, part=None, hub_event=None,
     feeling (R4): the zone's saved feeling — a quoted line after the touch
     description telling her to let it show in words, emotion tag and
     gesture; None (or blank after cleaning) keeps the prompt byte-identical
-    to the no-feeling form."""
+    to the no-feeling form.
+    part_label (R7): the zone's custom display name — re-cleaned here and
+    rendered in place of the part name in '(the ... specifically)'; None (or
+    blank after cleaning) keeps the prompt byte-identical."""
     line = _KIND_LINES.get(kind, f"The owner triggered a {kind} touch.")
     extra = ""
     if part:
-        extra += f" (the {str(part).replace('_', ' ')} specifically)"
+        label = str(part).replace("_", " ")
+        if part_label is not None:
+            cleaned = clean_zone_name(part_label)
+            if cleaned:
+                label = cleaned
+        extra += f" (the {label} specifically)"
     if kind in ("hold", "release") and held_ms is not None:
         try:
             extra += f" (held about {float(held_ms) / 1000:.0f} s)"

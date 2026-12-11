@@ -22,7 +22,8 @@ import pytest
 from hub import body as _body
 from hub.animations import MODEL_DEFAULT
 from hub.emotion import PROMPT_RULE
-from hub.touch import ZONE_FEELING_MAX, gate, reaction_prompt
+from hub.touch import (ZONE_FEELING_MAX, ZONE_NAME_MAX, clean_zone_name,
+                       gate, reaction_prompt, zone_label)
 from test_hub_brain import FakeHubLLM
 from test_hub_api import add_persona, make_client  # noqa: F401
 
@@ -49,6 +50,11 @@ def touch(client, kind, **kw):
 def set_feeling(client, zone, text):
     return client.put("/api/settings",
                       json={"touch": {"zone_feelings": {zone: text}}})
+
+
+def set_name(client, zone, text):
+    return client.put("/api/settings",
+                      json={"touch": {"zone_names": {zone: text}}})
 
 
 def register_body(client):
@@ -783,3 +789,198 @@ def test_zone_long_cooldown_does_not_overcount_the_window(client, fake_llm):
     client.put("/api/settings", json={"touch": {"zone_cooldown_s": 1200}})
     r = touch(client, "poke", part="upper_chest").json()
     assert r["reason"] == "llm" and r["spoke"] is True
+
+
+# ── R7 (docs/TOUCH.md "R7 zone names"): editable display names ────────────
+
+def test_zone_names_defaults(client):
+    st = client.get("/api/settings").json()
+    assert st["touch"]["zone_names"] == {"upper_chest": "", "lower_waist": ""}
+    assert st["touch_source"]["zone_names"] == {"upper_chest": "default",
+                                                "lower_waist": "default"}
+
+
+def test_zone_names_validation(client):
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_names": "chest"}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_names": {"head": "x"}}}
+                      ).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_names": {"upper_chest": 7}}}
+                      ).status_code == 422
+    # over the cap is a 422, never a silent truncation
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_names":
+                                      {"upper_chest": "x" * (ZONE_NAME_MAX + 1)}}}
+                      ).status_code == 422
+    # exactly the cap is fine — and surrounding whitespace is cleaned away
+    # BEFORE the length check, so 40 chars + padding still passes
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_names":
+                                      {"upper_chest": "  " + "y" * ZONE_NAME_MAX
+                                       + "\t "}}}
+                      ).status_code == 200
+    st = client.get("/api/settings").json()["touch"]["zone_names"]
+    assert st["upper_chest"] == "y" * ZONE_NAME_MAX
+    assert st["lower_waist"] == ""
+
+
+def test_zone_names_merge_clear_and_clean(client):
+    assert set_name(client, "upper_chest", "chest").status_code == 200
+    assert set_name(client, "lower_waist", "tummy").status_code == 200
+    st = client.get("/api/settings").json()
+    assert st["touch"]["zone_names"] == {"upper_chest": "chest",
+                                         "lower_waist": "tummy"}
+    # per-zone touch_source (the R4 shape, not the flat loop's one value)
+    assert st["touch_source"]["zone_names"] == {"upper_chest": "saved",
+                                                "lower_waist": "saved"}
+    # partial update must not wipe the other zone
+    assert set_name(client, "upper_chest", "bust").status_code == 200
+    st = client.get("/api/settings").json()
+    assert st["touch"]["zone_names"] == {"upper_chest": "bust",
+                                         "lower_waist": "tummy"}
+    # "" clears that zone only (back to the built-in name)
+    assert set_name(client, "upper_chest", "").status_code == 200
+    st = client.get("/api/settings").json()
+    assert st["touch"]["zone_names"] == {"upper_chest": "",
+                                         "lower_waist": "tummy"}
+    # control-char runs become single spaces and whitespace collapses
+    assert set_name(client, "lower_waist", "  belly\n\nbutton\t").status_code == 200
+    st = client.get("/api/settings").json()
+    assert st["touch"]["zone_names"]["lower_waist"] == "belly button"
+    # "a\nb" saves as "a b"
+    assert set_name(client, "lower_waist", "a\nb").status_code == 200
+    st = client.get("/api/settings").json()
+    assert st["touch"]["zone_names"]["lower_waist"] == "a b"
+
+
+def test_clean_zone_name_and_zone_label_pure():
+    assert clean_zone_name("a\nb") == "a b"
+    assert clean_zone_name("  x\x00\x01  y\t z ") == "x y z"
+    assert clean_zone_name(None) == ""
+    assert zone_label("upper_chest", {"upper_chest": "chest"}) == "chest"
+    # blank-after-clean falls back to the built-in name
+    assert zone_label("upper_chest", {"upper_chest": " \x00 "}) == "upper chest"
+    # names None / non-dict are treated as empty
+    assert zone_label("upper_chest", None) == "upper chest"
+    assert zone_label("upper_chest", "chest") == "upper chest"
+    # non-zone parts always render the built-in name
+    assert zone_label("head", {"head": "x"}) == "head"
+
+
+def test_reaction_prompt_part_label():
+    # part_label=None keeps the prompt byte-identical (pinned exact string)
+    assert reaction_prompt("poke", None, "upper_chest",
+                           part_label=None) == _NO_FEELING_POKE
+    p = reaction_prompt("poke", None, "upper_chest", part_label="chest")
+    assert "(the chest specifically)" in p
+    # re-cleaned inside reaction_prompt, like the feeling
+    assert "(the belly button specifically)" in reaction_prompt(
+        "poke", None, "upper_chest", part_label="  belly\n\nbutton ")
+    # blank after cleaning falls back to the built-in bytes
+    assert reaction_prompt("poke", None, "upper_chest",
+                           part_label=" \x00 ") == _NO_FEELING_POKE
+    # non-zone parts: part_label=None keeps the old bytes
+    assert reaction_prompt("pat", None, "head",
+                           part_label=None) == reaction_prompt("pat", None, "head")
+
+
+def test_zone_name_reaches_the_model(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0}})
+    assert set_name(client, "upper_chest", "chest").status_code == 200
+    fake_llm.reply = "[happy] Mrrp!"
+    r = touch(client, "pat", part="upper_chest").json()   # no hub_event sent
+    assert r["ok"] and r["spoke"] is True and r["reason"] == "llm"
+    msgs = fake_llm.chat_requests[-1]["messages"]
+    assert "(the chest specifically)" in msgs[-1]["content"]
+    assert "upper chest" not in msgs[-1]["content"]
+    # meta carries the cleaned custom name on BOTH rows
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    note = next(m for m in hist if m["role"] == "system")
+    row = next(m for m in hist if m["role"] == "assistant")
+    assert note["meta"]["touch"]["part_label"] == "chest"
+    assert row["meta"]["touch"]["part_label"] == "chest"
+
+
+def test_zone_name_system_message_bytes_identical(client, fake_llm):
+    # two fresh personas sharing one system prompt: empty history both
+    # times, so the system message must be byte-identical with and
+    # without a custom zone name
+    add_persona(client, "NameA", system_prompt="You are the same.")
+    add_persona(client, "NameB", system_prompt="You are the same.")
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0}})
+    assert set_name(client, "upper_chest", "chest").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    touch(client, "pat", persona="namea")                       # no name
+    sys_without = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    touch(client, "pat", persona="nameb", part="upper_chest")   # custom name
+    sys_with = fake_llm.chat_requests[-1]["messages"][0]["content"]
+    assert sys_with == sys_without
+
+
+def test_zone_name_on_hold_and_release(client, fake_llm):
+    # hold/release are not ZONE_KINDS but still reach the LLM in chatty
+    # mode on a zone part — the custom name applies there too
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "zone_cooldown_s": 0}})
+    assert set_name(client, "upper_chest", "chest").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    r = touch(client, "hold", part="upper_chest", held_ms=4000).json()
+    assert r["reason"] == "llm" and r["spoke"] is True
+    assert "(the chest specifically)" in \
+        fake_llm.chat_requests[-1]["messages"][-1]["content"]
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    note = next(m for m in hist if m["role"] == "system")
+    assert note["meta"]["touch"]["part_label"] == "chest"
+    assert note["meta"]["touch"]["lane"] == "general"
+    fake_llm.chat_requests.clear()
+    r = touch(client, "release", part="upper_chest", held_ms=4000).json()
+    assert r["reason"] == "llm" and r["spoke"] is True
+    assert "(the chest specifically)" in \
+        fake_llm.chat_requests[-1]["messages"][-1]["content"]
+
+
+def test_non_zone_part_prompt_unchanged_by_names(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0}})
+    assert set_name(client, "upper_chest", "chest").status_code == 200
+    fake_llm.reply = "[happy] Mrrp!"
+    touch(client, "pat", part="head")
+    content = fake_llm.chat_requests[-1]["messages"][-1]["content"]
+    assert "(the head specifically)" in content      # the old bytes
+    assert "chest" not in content                    # the name never leaks
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    note = next(m for m in hist if m["role"] == "system")
+    assert "part_label" not in note["meta"]["touch"]
+
+
+def test_part_label_meta_absent_when_blank(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0}})
+    fake_llm.reply = "[happy] Mrrp!"
+    touch(client, "pat", part="upper_chest")         # blank name
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    note = next(m for m in hist if m["role"] == "system")
+    row = next(m for m in hist if m["role"] == "assistant")
+    assert "part_label" not in note["meta"]["touch"]
+    assert "part_label" not in row["meta"]["touch"]
+
+
+def test_part_label_on_a_cooldown_row(client, fake_llm):
+    # the gated (no-LLM) path records part_label on the note row too
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 60}})
+    assert set_name(client, "upper_chest", "chest").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "pat", part="upper_chest").json()["reason"] == "llm"
+    r = touch(client, "pat", part="upper_chest").json()
+    assert r["reason"] == "cooldown" and r["spoke"] is False
+    assert len(fake_llm.chat_requests) == 1          # no second LLM call
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    notes = [m for m in hist if m["role"] == "system"]
+    assert notes[-1]["meta"]["touch"]["reason"] == "cooldown"
+    assert notes[-1]["meta"]["touch"]["part_label"] == "chest"

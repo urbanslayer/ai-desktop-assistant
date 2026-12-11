@@ -765,6 +765,14 @@ def create_app(data_dir, api_key: str | None = None,
                 val = zf.get(zone)
                 if isinstance(val, str):
                     merged["zone_feelings"][zone] = _touch.clean_feeling(val)
+        # R7 (docs/TOUCH.md "R7 zone names"): per-zone display names —
+        # re-cleaned on read exactly like the feelings above.
+        zn = saved.get("zone_names")
+        if isinstance(zn, dict):
+            for zone in _touch.ZONE_PARTS:
+                val = zn.get(zone)
+                if isinstance(val, str):
+                    merged["zone_names"][zone] = _touch.clean_zone_name(val)
         return merged
 
     # ── custom animation settings (docs/SELF_ANIMATION.md) ──────────────
@@ -1144,6 +1152,14 @@ def create_app(data_dir, api_key: str | None = None,
         saved_zf = saved_touch.get("zone_feelings")
         touch_source["zone_feelings"] = {
             z: ("saved" if isinstance(saved_zf, dict) and z in saved_zf
+                else "default")
+            for z in _touch.ZONE_PARTS
+        }
+        # R7: zone_names reports per-zone too (the flat loop above would
+        # only say whether ANY zone name were saved)
+        saved_zn = saved_touch.get("zone_names")
+        touch_source["zone_names"] = {
+            z: ("saved" if isinstance(saved_zn, dict) and z in saved_zn
                 else "default")
             for z in _touch.ZONE_PARTS
         }
@@ -4720,10 +4736,23 @@ def create_app(data_dir, api_key: str | None = None,
             # other touch (blank-feeling zone taps, speak:true taps, hold/
             # grab/release, non-zone parts) stays in the general lane.
             lane = "zone" if zone_feel_flag else "general"
+            # R7 (docs/TOUCH.md "R7 zone names"): the zone's display name
+            # replaces the part name in '(the ... specifically)' for EVERY
+            # kind that reaches the LLM (hold/release included); blank =
+            # the built-in name. Non-zone parts pass part_label=None so
+            # their prompt stays byte-identical.
+            zone_names = cfg.get("zone_names")
+            zone_custom = (_touch.clean_zone_name(zone_names.get(part))
+                           if part in _touch.ZONE_PARTS
+                           and isinstance(zone_names, dict) else "")
+            part_label = (_touch.zone_label(part, zone_names)
+                          if part in _touch.ZONE_PARTS else None)
             note_meta = {"kind": kind_, "mode": mode, "held_ms": held_ms,
                          "part": part, "lane": lane}
             if zone_feel_flag:
                 note_meta["zone_feeling"] = True
+            if zone_custom:
+                note_meta["part_label"] = zone_custom
 
             def note_row(reason, spoken_row=None):
                 """System note + the short silent assistant line (or the
@@ -4799,6 +4828,8 @@ def create_app(data_dir, api_key: str | None = None,
                               "hub_event": hub_event, "lane": lane}
                 if zone_feel_flag:
                     touch_meta["zone_feeling"] = True
+                if zone_custom:
+                    touch_meta["part_label"] = zone_custom
                 # custom animations split EXACTLY like chat's
                 # run_chat_turn: every name stays playable for
                 # parse_actions, but the body prompt offers only kept
@@ -4840,7 +4871,8 @@ def create_app(data_dir, api_key: str | None = None,
                     messages.append({"role": "user",
                                      "content": _touch.reaction_prompt(
                                          kind_, held_ms, part, hub_event,
-                                         feeling=zone_feeling or None)})
+                                         feeling=zone_feeling or None,
+                                         part_label=part_label)})
                     raw = brain.chat(settings, messages)
                 except Exception as e:
                     log.info("[touch] LLM failed persona=%s kind=%s: %s",
@@ -5458,6 +5490,34 @@ def create_app(data_dir, api_key: str | None = None,
                                         f"characters")
                     saved_zf[z] = cleaned
                 saved_tch["zone_feelings"] = saved_zf
+            if "zone_names" in tch:
+                # R7 (docs/TOUCH.md "R7 zone names"): per-zone display
+                # names read after "the" in the reaction prompt. Same
+                # validation as zone_feelings: object of known zones only;
+                # strings, cleaned; > 40 chars is a 422 (never truncated);
+                # partial updates merge per key; "" clears that zone back
+                # to the built-in name.
+                znm = tch["zone_names"]
+                if not isinstance(znm, dict):
+                    return err(422, "touch.zone_names must be an object")
+                for z in znm:
+                    if z not in _touch.ZONE_PARTS:
+                        return err(422, f"touch.zone_names: unknown zone "
+                                        f"'{z}'")
+                saved_zn = saved_tch.get("zone_names")
+                if not isinstance(saved_zn, dict):
+                    saved_zn = {}
+                for z, val in znm.items():
+                    if not isinstance(val, str):
+                        return err(422, f"touch.zone_names.{z} must be "
+                                        f"a string")
+                    cleaned = _touch.clean_zone_name(val)
+                    if len(cleaned) > _touch.ZONE_NAME_MAX:
+                        return err(422, f"touch.zone_names.{z} must be at "
+                                        f"most {_touch.ZONE_NAME_MAX} "
+                                        f"characters")
+                    saved_zn[z] = cleaned
+                saved_tch["zone_names"] = saved_zn
             store.set_json("touch", saved_tch)
         if "reading" in body:
             rdg = body["reading"]

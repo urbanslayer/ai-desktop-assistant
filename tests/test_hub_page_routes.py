@@ -333,6 +333,30 @@ def test_touch_zone_feeling_controls():
     assert 'Object.values(v).includes("saved")' in script
 
 
+def test_touch_zone_name_controls():
+    """R7 (docs/TOUCH.md "R7 zone names"): the Touch card carries the two
+    per-zone NAME inputs (tchnup/tchnlow, maxlength 40, placeholder = the
+    built-in name) above the feeling inputs; the feeling labels (tchlup/
+    tchllow) read '<Name> feeling' and are rewritten via textContent;
+    change detection is keyed to t.zone_names and a blank sends ""."""
+    html = PAGE.read_text(encoding="utf-8")
+    for el in ("tchnup", "tchnlow", "tchlup", "tchllow"):
+        assert f'id="{el}"' in html, f"zone name control {el} missing"
+    for token in ('maxlength="40"', 'placeholder="upper chest"',
+                  'placeholder="lower waist"',
+                  'read after "the", e.g. "chest", "tummy"'):
+        assert token in html, f"zone name UI token {token!r} missing"
+    script = page_script(html)
+    assert "tchZn" in script                 # change-detection state
+    # changed fields are sent — including blanks ("" = built-in name)
+    assert 'zn.upper_chest = $("tchnup").value' in script
+    assert 'zn.lower_waist = $("tchnlow").value' in script
+    assert 'if (Object.keys(zn).length) t.zone_names = zn;' in script
+    # the feeling labels follow the name via textContent, never innerHTML
+    assert '$("tchlup").textContent' in script
+    assert '$("tchllow").textContent' in script
+
+
 def test_touch_zone_cooldown_controls():
     """R5 (docs/TOUCH.md "R5 zone cooldown"): the zone feelings row also
     carries the zone lane's two number inputs (tchzcool/tchzmax) with the
@@ -342,7 +366,7 @@ def test_touch_zone_cooldown_controls():
     for el in ("tchzcool", "tchzmax"):
         assert f'id="{el}"' in html, f"zone cooldown input {el} missing"
     for token in ("Zone cooldown s (0-3600)", "Zone max per 10 min (0-100)",
-                  "seconds between replies to chest/waist taps; separate",
+                  "seconds between replies to zone taps; separate",
                   "from the touch cooldown above"):
         assert token in html, f"zone cooldown UI token {token!r} missing"
     script = page_script(html)

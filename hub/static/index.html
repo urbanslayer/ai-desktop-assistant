@@ -741,19 +741,28 @@
            "" so the hub clears it; Save stays disabled until the settings
            loaded. R5 (docs/TOUCH.md "R5 zone cooldown"): the zone lane
            (feeling-set chest/waist taps) carries its own shorter cooldown
-           set, loaded/sent exactly like the general pair above. -->
+           set, loaded/sent exactly like the general pair above. R7
+           (docs/TOUCH.md "R7 zone names"): per-zone display names read
+           after "the" in the reaction prompt; the feeling label follows
+           the name. -->
       <div class="row">
-        <div><label>Upper chest feeling</label>
+        <div><label>Upper chest name</label>
+          <input id="tchnup" type="text" maxlength="40" placeholder="upper chest"></div>
+        <div><label>Lower waist name</label>
+          <input id="tchnlow" type="text" maxlength="40" placeholder="lower waist"></div>
+        <div><label id="tchlup">Upper chest feeling</label>
           <input id="tchrup" type="text" maxlength="300" placeholder="shy and flustered, a little embarrassed"></div>
-        <div><label>Lower waist feeling</label>
+        <div><label id="tchllow">Lower waist feeling</label>
           <input id="tchrlow" type="text" maxlength="300" placeholder="shy and flustered, a little embarrassed"></div>
         <div><label>Zone cooldown s (0-3600)</label>
           <input id="tchzcool" type="number" min="0" max="3600" step="1"></div>
         <div><label>Zone max per 10 min (0-100)</label>
           <input id="tchzmax" type="number" min="0" max="100" step="1"></div>
       </div>
+      <p class="hint">Zone names are read after "the", e.g. "chest", "tummy" —
+        blank keeps the built-in name.</p>
       <p class="hint">how she feels when touched here; she answers in her own words.
-        Zone cooldown: seconds between replies to chest/waist taps; separate
+        Zone cooldown: seconds between replies to zone taps; separate
         from the touch cooldown above.</p>
       <div style="margin-top:8px"><button class="btn primary small" id="tchsave" disabled>Save touch settings</button></div>
       <div class="err" id="tch-err"></div>
@@ -2580,6 +2589,13 @@ $("tddisconnect").onclick = async () => {
 
 /* ── touch (docs/TOUCH.md "Settings" card) ───────────────────────────── */
 let tchZf = null;   // R4: last loaded zone feelings (change detection)
+let tchZn = null;   // R7: last loaded zone names (change detection)
+/* R7: the feeling label reads '<Name> feeling' — capitalised custom name,
+   built-in name as fallback. Set via textContent on load and on input. */
+function zoneFeelingLabel(name, fallback) {
+  const n = (name || "").trim() || fallback;
+  return n.charAt(0).toUpperCase() + n.slice(1) + " feeling";
+}
 function loadTouch() {
   return api("/api/settings").then((s) => {
     const t = s.touch || {}, src = s.touch_source || {};
@@ -2589,10 +2605,17 @@ function loadTouch() {
     const zf = t.zone_feelings || {};
     $("tchrup").value = zf.upper_chest || "";
     $("tchrlow").value = zf.lower_waist || "";
+    // R7 zone names: loaded like the feelings, blank = built-in name
+    const zn = t.zone_names || {};
+    $("tchnup").value = zn.upper_chest || "";
+    $("tchnlow").value = zn.lower_waist || "";
+    $("tchlup").textContent = zoneFeelingLabel(zn.upper_chest, "upper chest");
+    $("tchllow").textContent = zoneFeelingLabel(zn.lower_waist, "lower waist");
     // R5 zone lane: loaded/sent exactly like tchcool/tchmax (blank = skip)
     $("tchzcool").value = t.zone_cooldown_s == null ? "" : t.zone_cooldown_s;
     $("tchzmax").value = t.zone_max_per_10min == null ? "" : t.zone_max_per_10min;
     tchZf = { upper_chest: zf.upper_chest || "", lower_waist: zf.lower_waist || "" };
+    tchZn = { upper_chest: zn.upper_chest || "", lower_waist: zn.lower_waist || "" };
     $("tchsave").disabled = false;   // Save only after the settings loaded
     // "saved overrides" must also count the per-zone zone_feelings object
     $("tchsrc").textContent = Object.values(src).some((v) =>
@@ -2601,6 +2624,13 @@ function loadTouch() {
       ? "· saved overrides" : "· defaults";
   }).catch(() => {});
 }
+// R7: the feeling label follows the name input live
+$("tchnup").oninput = () => {
+  $("tchlup").textContent = zoneFeelingLabel($("tchnup").value, "upper chest");
+};
+$("tchnlow").oninput = () => {
+  $("tchllow").textContent = zoneFeelingLabel($("tchnlow").value, "lower waist");
+};
 $("tchsave").onclick = async () => {
   $("tch-err").textContent = ""; $("tch-ok").textContent = "";
   try {
@@ -2619,6 +2649,14 @@ $("tchsave").onclick = async () => {
     if (tchZf && $("tchrlow").value !== tchZf.lower_waist)
       zf.lower_waist = $("tchrlow").value;
     if (Object.keys(zf).length) t.zone_feelings = zf;
+    // R7 zone names: same rule — only changed fields, blank sends ""
+    // (the hub falls back to the built-in name)
+    const zn = {};
+    if (tchZn && $("tchnup").value !== tchZn.upper_chest)
+      zn.upper_chest = $("tchnup").value;
+    if (tchZn && $("tchnlow").value !== tchZn.lower_waist)
+      zn.lower_waist = $("tchnlow").value;
+    if (Object.keys(zn).length) t.zone_names = zn;
     await api("/api/settings", { method: "PUT", json: { touch: t } });
     $("tch-ok").textContent = "touch settings saved.";
     await loadTouch();
