@@ -561,6 +561,45 @@ def test_touch_control_passes_hub_event_through():
     assert fwd[-1] == ("poke", "upper_chest", None, "42")
 
 
+def test_touch_control_reads_speak_for_zone_parts():
+    """R3: speak rides the forward as a bool in slot 5, but ONLY for zone
+    parts — other parts keep the pre-R3 wire form, and an absent speak
+    keeps the 3-arg forward (old behaviour)."""
+    fwd = []
+    f = lambda *a: fwd.append(a)
+    # zone parts: speak true/false ride as bools, hub_event stays in slot 4
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "speak": True}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None, None, True)
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "lower_waist", "speak": False}, f)
+    assert fwd[-1] == ("poke", "lower_waist", None, None, False)
+    # non-bool values coerce to bool, never crash the HTTP thread
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "speak": "yes"}, f)
+    assert fwd[-1][-1] is True
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "speak": 0}, f)
+    assert fwd[-1][-1] is False
+    # absent / explicit None speak keeps the 3-arg form (old behaviour)
+    desktop.touch_control_cmd({"kind": "poke", "part": "upper_chest"}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None)
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "speak": None}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None)
+    # non-zone parts ignore speak entirely (pre-R3 wire form)
+    desktop.touch_control_cmd({"kind": "pat", "part": "head", "speak": True}, f)
+    assert fwd[-1] == ("pat", "head", None)
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "torso", "speak": False}, f)
+    assert fwd[-1] == ("poke", "torso", None)
+    # hub_event + speak together: both ride, in their own slots
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "hub_event": "Chest_Patted",
+         "speak": True}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None, "Chest_Patted", True)
+
+
 def test_forward_touch_call_passes_hub_event_to_hub_client():
     """R2 hub chunk: forward_touch's worker path (forward_touch_call) hands
     hub_event to the hub client's touch() when its signature accepts it —
@@ -599,6 +638,42 @@ def test_forward_touch_call_passes_hub_event_to_hub_client():
     assert seen["hub_event"] is None
 
 
+def test_forward_touch_call_passes_speak_to_hub_client():
+    """R3: forward_touch_call hands speak to the hub client's touch() when
+    its signature accepts it — the same signature-inspection shim as
+    hub_event — and drops it silently for an older pre-R3 client."""
+    seen = {}
+
+    class NewClient:                       # R3 signature: accepts speak
+        def touch(self, kind, part=None, hold_ms=None, persona=None,
+                  sitting=None, hub_event=None, speak=None):
+            seen.update(kind=kind, part=part, hold_ms=hold_ms,
+                        hub_event=hub_event, speak=speak)
+            return {"ok": True, "spoke": False}
+
+    class OldClient:                       # pre-R3 signature: no speak
+        def touch(self, kind, part=None, hold_ms=None, persona=None,
+                  sitting=None, hub_event=None):
+            seen.clear()
+            seen.update(kind=kind, part=part, hold_ms=hold_ms,
+                        hub_event=hub_event)
+            return {"ok": True, "spoke": False}
+
+    assert desktop.forward_touch_call(
+        NewClient(), "poke", "upper_chest", None,
+        "Chest_Patted", True) == {"ok": True, "spoke": False}
+    assert seen == {"kind": "poke", "part": "upper_chest", "hold_ms": None,
+                    "hub_event": "Chest_Patted", "speak": True}
+    # older client: speak dropped, no TypeError
+    assert desktop.forward_touch_call(
+        OldClient(), "poke", "upper_chest", None, None, False)["ok"] is True
+    assert seen == {"kind": "poke", "part": "upper_chest", "hold_ms": None,
+                    "hub_event": None}
+    # speak None never rides the call, even on the new client
+    desktop.forward_touch_call(NewClient(), "pat", "head", None, None, None)
+    assert seen["speak"] is None
+
+
 def test_hub_client_touch_accepts_hub_event():
     """End-to-end wiring check: the real HubClient.touch signature carries
     hub_event, so forward_touch_call's shim passes it through to the POST
@@ -606,6 +681,14 @@ def test_hub_client_touch_accepts_hub_event():
     import inspect
     from riko.hub_client import HubClient
     assert "hub_event" in inspect.signature(HubClient.touch).parameters
+
+
+def test_hub_client_touch_accepts_speak():
+    """R3 wiring check: the real HubClient.touch signature carries speak,
+    so forward_touch_call's shim passes it through to the POST body."""
+    import inspect
+    from riko.hub_client import HubClient
+    assert "speak" in inspect.signature(HubClient.touch).parameters
 
 
 def test_head_click_desktop_path_yields_one_pat(qapp):

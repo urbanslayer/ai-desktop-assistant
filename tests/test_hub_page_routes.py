@@ -305,6 +305,27 @@ def test_forge_tab_controls():
         assert pair in pairs, pair
 
 
+def test_touch_zone_reply_controls():
+    """R3 (docs/TOUCH.md "R3 hub notes"): the Touch card carries the two
+    per-zone reply inputs (blank = off, maxlength 300), Save starts
+    disabled until the settings loaded, and a zone field changed to blank
+    is sent as "" (so the hub clears it) instead of being skipped like
+    the number fields."""
+    html = PAGE.read_text(encoding="utf-8")
+    for el in ("tchrup", "tchrlow"):
+        assert f'id="{el}"' in html, f"zone reply input {el} missing"
+    for token in ("Upper chest reply", "Lower waist reply",
+                  'maxlength="300"', "blank = off"):
+        assert token in html, f"touch zone UI token {token!r} missing"
+    assert 'id="tchsave" disabled' in html   # Save until settings loaded
+    script = page_script(html)
+    assert "tchZr" in script                 # change-detection state
+    # changed fields are sent — including blanks ("" clears the zone)
+    assert 'zr.upper_chest = $("tchrup").value' in script
+    assert 'zr.lower_waist = $("tchrlow").value' in script
+    assert 'if (Object.keys(zr).length) t.zone_replies = zr;' in script
+
+
 def test_dashboard_tile_picker_controls():
     """The Settings-tab Dashboard card (docs/API.md "Dashboard (Android
     kiosk)") exists inside the settings section with status line, search +

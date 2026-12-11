@@ -37,9 +37,11 @@ openai_tts:
 # what differs — the local file deep-merges over character_config.yaml key
 # by key, so this turns on just the chest band. Fields: enabled (bool master
 # switch), expression (blendshape name), animation (pose.react() name),
-# prompt (/say text), speak (bool, post the hub), hub_event (event string /
-# prompt payload sent to the Hub LLM on touch), cooldown_ms (debounce ms so
-# repeated touches don't spam the Hub).
+# prompt (/say text), speak (bool — R3: no longer gates the post; an enabled
+# zone always posts carrying it, and the hub's Settings → Touch zone reply
+# verbatim line or speak:true decides whether she answers), hub_event (event
+# string / prompt payload sent to the Hub LLM on touch), cooldown_ms
+# (debounce ms so repeated touches don't spam the Hub).
 # YAML gotcha: bare `on`/`off` read as booleans (True/False), not strings —
 # quote them (`speak: "on"`) if you mean the literal word.
 #

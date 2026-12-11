@@ -84,6 +84,107 @@ def test_interactive_at_padded_island_ring():
     assert td.interactive_at(bbox, 120, 10 + 40 + 12) is False    # past the ring
 
 
+# ── R3 reaction zones: upper_chest / lower_waist are interactive, not limbs ──
+# Live bug 2026-12 (owner: "tapping the chest/waist sometimes drags, she never
+# responds"): computeParts() posts parts.upper_chest / parts.lower_waist, but
+# LIMB_PARTS never grew them, so interactive_at() was always False over the
+# bands and desktop.py consumed every zone press as startSystemMove. The desk
+# side now accepts the zone rects (ZONE_PARTS) WITHOUT adding them to
+# LIMB_PARTS / limb_at() — other callers treat limbs as grabbable — and keeps
+# torso/hips out so the middle torso stays a drag.
+
+# A bbox shaped exactly like computeParts() output: the torso rect [140,120,
+# 120,200] split at the ROUNDED y1/y2 boundaries (y1 = 120 + round(0.3*200) =
+# 180, y2 = 120 + round(0.7*200) = 260) into three stacked, edge-adjacent
+# bands — upper_chest [140,120,120,60], torso [140,180,120,80], lower_waist
+# [140,260,120,60] — plus real limbs around them.
+ZONE_BBOX = {"x": 100, "y": 40, "w": 240, "h": 620, "hips_y": 470,
+             "parts": {"head": [170, 20, 60, 90],
+                       "hand_r": [250, 300, 30, 30],
+                       "upper_chest": [140, 120, 120, 60],
+                       "torso": [140, 180, 120, 80],
+                       "lower_waist": [140, 260, 120, 60],
+                       "hips": [150, 320, 100, 60]}}
+
+
+def test_zone_rects_and_zone_at():
+    # zone_rects keeps ONLY the zone parts (limbs/torso/hips stay out)
+    assert [(p, x, y, w, h) for p, x, y, w, h in td.zone_rects(ZONE_BBOX)] == [
+        ("upper_chest", 140.0, 120.0, 120.0, 60.0),
+        ("lower_waist", 140.0, 260.0, 120.0, 60.0)]
+    assert td.zone_at(ZONE_BBOX, 200, 150) == "upper_chest"   # centre
+    assert td.zone_at(ZONE_BBOX, 200, 290) == "lower_waist"   # centre
+    assert td.zone_at(ZONE_BBOX, 200, 220) is None            # torso band
+    assert td.zone_at(ZONE_BBOX, 200, 90) is None             # head, not a zone
+    # junk zone entries are skipped, never raised (same rules as limb_rects)
+    for junk in (None, {}, {"parts": None}, {"parts": {"upper_chest": "nope"}},
+                 {"parts": {"upper_chest": [1, 2]}},
+                 {"parts": {"upper_chest": [0, 0, 0, 10]}},
+                 {"parts": {"lower_waist": {"x": 0, "y": 0, "w": 5, "h": 0}}}):
+        assert td.zone_rects(junk) == []
+        assert td.zone_at(junk, 5, 5) is None
+    # the dict rect form works too
+    assert td.zone_at({"parts": {"upper_chest": {"x": 10, "y": 20,
+                                                 "w": 30, "h": 40}}},
+                      20, 30) == "upper_chest"
+
+
+def test_zones_are_not_limbs():
+    # R3: zones must NOT join LIMB_PARTS / limb_at() — other callers treat
+    # limbs as grabbable; a zone is a press target, not a grab anchor.
+    assert "upper_chest" not in td.LIMB_PARTS
+    assert "lower_waist" not in td.LIMB_PARTS
+    assert td.limb_at(ZONE_BBOX, 200, 150) is None
+    assert td.limb_at(ZONE_BBOX, 200, 290) is None
+
+
+def test_interactive_at_zone_centres_and_edges():
+    # centre of each zone: interactive (the page sees the press)
+    assert td.interactive_at(ZONE_BBOX, 200, 150) is True    # upper_chest mid
+    assert td.interactive_at(ZONE_BBOX, 200, 290) is True    # lower_waist mid
+    # all four edges of each zone (inclusive containment, exact rects)
+    for x, y in [(140, 120), (260, 120), (140, 180), (260, 180)]:
+        assert td.interactive_at(ZONE_BBOX, x, y) is True, (x, y)
+    for x, y in [(140, 260), (260, 260), (140, 320), (260, 320)]:
+        assert td.interactive_at(ZONE_BBOX, x, y) is True, (x, y)
+    # 1 px INTO the torso band: still the window drag, not a zone
+    assert td.interactive_at(ZONE_BBOX, 200, 181) is False   # below upper_chest
+    assert td.interactive_at(ZONE_BBOX, 200, 259) is False   # above lower_waist
+    # off the band span in x: never a zone
+    assert td.interactive_at(ZONE_BBOX, 139, 150) is False
+    assert td.interactive_at(ZONE_BBOX, 261, 290) is False
+
+
+def test_zone_press_defers_torso_press_moves():
+    # end-to-end through the arbiter: a zone press DEFERs (the page owns
+    # it), a torso press still MOVEs instantly (the middle torso stays a drag)
+    a = td.PressArbiter()
+    chest = td.interactive_at(ZONE_BBOX, 200, 150)
+    assert a.press(200, 150, 1000, inside_limb=chest) == td.DEFER
+    assert a.state == a.PENDING
+    assert a.release(1100) == "tap"          # a zone tap reaches the page
+    assert a.state == a.IDLE
+    torso = td.interactive_at(ZONE_BBOX, 200, 220)
+    assert torso is False
+    assert a.press(200, 220, 2000, inside_limb=torso) == td.MOVE
+    assert a.state == a.MOVING
+
+
+def test_zone_press_still_escalates_to_drag_and_hold_grabs():
+    # R3 intended behaviour (docs/TOUCH.md "R3 client notes"): zones go
+    # through DEFER, so a move > MOVE_PX within HOLD_MS still escalates to a
+    # window drag; a still hold >= HOLD_MS ends as the page's grab side.
+    a = td.PressArbiter()
+    inside = td.interactive_at(ZONE_BBOX, 200, 290)
+    assert a.press(200, 290, 0, inside_limb=inside) == td.DEFER
+    assert a.motion(207, 290, 240) == td.MOVE        # 7 px inside 250 ms: drag
+    assert a.state == a.MOVING
+    a2 = td.PressArbiter()
+    assert a2.press(200, 150, 0, inside_limb=inside) == td.DEFER
+    assert a2.motion(201, 150, 250) == "grab"        # still >= 250 ms
+    assert a2.state == a2.GRABBED
+
+
 # ── arbitration: press elsewhere = instant move (the old feel) ────────────
 
 def test_press_outside_limb_moves_immediately():

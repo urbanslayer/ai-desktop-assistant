@@ -597,3 +597,88 @@ an off-limb window drag. `desktop.py:rebuild_band_mask` needs no change: it unio
 whatever rects the pure helper returns into the QWindow mask. Tests:
 `tests/test_bubble_band.py` (padding applied, clamped) + `tests/test_touch_desk.py`
 (`interactive_at` ring).
+
+### R3 hub notes
+
+Per-zone verbatim replies — "speak a custom reply I set as a setting on the
+hub with each zone having a separate setting under Touch".
+
+**Settings shape.** `touch.zone_replies` is an object with exactly the two
+zone keys `upper_chest` and `lower_waist`, each a string (default `""` =
+off). PUT `/api/settings` validates: the value must be an object, unknown
+keys are a 422, values must be strings, control characters are stripped and
+the value trimmed on save, more than 300 characters is a 422 (never
+truncated), partial updates merge per key (sending only `upper_chest` does
+not wipe `lower_waist`), and `""` clears that zone. `GET /api/settings`
+reports `touch.zone_replies` plus a per-zone `touch_source.zone_replies`
+(`saved`/`default`). The hub page's Touch card carries the two inputs
+(blank = off); a field changed to blank sends `""` so the hub clears it,
+and Save stays disabled until the settings loaded.
+
+**Zone rule** (`/api/touch`, part in the zone parts AND kind in
+pat/poke/tickle):
+
+| condition | behaviour |
+| --- | --- |
+| non-blank zone reply | speaks the reply VERBATIM — the gate runs with `force_speak=True`, no LLM call |
+| no reply, `speak: true` | the existing one-sentence LLM reaction turn |
+| no reply, `speak: false` | fast silent answer: reason `silent_kind`, note row, no LLM |
+| `speak` absent | pre-R3 behaviour, unchanged |
+
+Non-zone parts, the other kinds (grab/hold/release/action/sit/stand — the
+NEVER_SPEAK kinds and hold/release keep the current gate) and `hub_event`
+(R2) are unaffected.
+
+**Verbatim path.** The saved text is stored as-is: no `parse_emotion`, no
+`parse_actions` (emotion neutral, actions []), speech = the cleaned
+`speech_text` of the reply; if the cleaned speech is empty she does not
+speak (no EMPTY_REPLY placeholder) and the row is marked
+`meta.touch.silent` so the rate window ignores it. The assistant row carries
+`meta.touch.zone_reply = true` plus the note id; the response reason is
+`zone_reply` (a new public reason). No LLM call happens on this path.
+
+**Cooldown is shared.** Zone replies count as spoken touch reactions and
+ride the same `cooldown_s` / `max_per_10min` window as LLM touch reactions:
+a recent pat can suppress a zone reply for up to `cooldown_s`. Mode off
+wins over everything — with `touch.mode = off` a zone reply never speaks.
+
+### R3 client notes (round R3, 2026-12-11)
+
+**Zone presses no longer drag the window; enabled zone taps always post.**
+Owner report: tapping upper_chest/lower_waist "sometimes a pointerdown line
+appears, sometimes it drags" and she never responds. Root cause: the page
+does post parts.upper_chest / parts.lower_waist via /control/bbox
+(computeParts splits the torso rect into three edge-adjacent bands), but
+riko/touch_desk.py's LIMB_PARTS allowlist never grew them, so limb_rects()/
+interactive_at() were always False over the bands and desktop.py consumed
+every zone press as startSystemMove; the page's post was additionally gated
+on `speak || hub_event`, so default zones never posted either.
+
+1. **Arbitration rule — LIMB_PARTS vs interactive zones.** touch_desk.py now
+   has `ZONE_PARTS = {upper_chest, lower_waist}` with `zone_rects()`/
+   `zone_at()`; `interactive_at()` accepts those rects, so a zone press
+   DEFERs exactly like a limb press. Zones are deliberately NOT in
+   LIMB_PARTS / limb_at() (other callers treat limbs as grabbable) and
+   torso/hips stay out, so the middle torso keeps its instant-drag feel.
+   Zone rects are tested with exact containment (no band slack): the bands
+   share their edges at the rounded y1/y2 boundaries, so slack would
+   swallow the torso drag band.
+2. **DEFER/drag escalation is intended.** A zone press that moves > MOVE_PX
+   (6 px) within HOLD_MS (250 ms) still escalates to startSystemMove —
+   zones are press targets, not drag anchors. A still hold >= 250 ms on a
+   zone ends as the page's press-end kind 'hold' (zones are not in
+   GRABBABLE): no grab, no post; the desk arbiter goes GRABBED and the
+   release is 'none'.
+3. **The speak flag wire.** pointerup resolves the zone reaction once and
+   posts through the pure helper `zonePostExtras` (client/js/touch.js): an
+   ENABLED zone always posts carrying speak (zoneReaction(...).speak, bool);
+   a DISABLED zone never posts; hub_event folds into the extra payload only
+   when zoneHubDue is true (zoneHubRestore for swallowed posts is kept);
+   _touchGate and the touchMode check still apply. The kind is the
+   recogniser's ev.kind (a zone tap reads 'poke') — nothing forces it.
+   desktop.py touch_control_cmd reads speak as a bool for zone parts only
+   (absent = pre-R3 wire form), forward_touch_call passes it with the same
+   signature-inspection shim as hub_event, and HubClient.touch(speak=None)
+   puts it in the /api/touch body only when not None. Whether she answers
+   is the hub's call: its Settings → Touch zone reply (verbatim line) or
+   speak:true — speak no longer gates the post itself.

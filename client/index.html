@@ -174,6 +174,7 @@ import { solveHopLegs } from './js/legs.js';
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
       SeamPostPolicy, hoverCursorFor, CURSOR_GRAB,
       isZonePart, zoneReaction, resolvePickPart, zoneHubDue, zoneHubRestore,
+      zonePostExtras,
       UPPER_CHEST_START, LOWER_WAIST_END,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
@@ -1795,14 +1796,16 @@ import { solveHopLegs } from './js/legs.js';
         : end.kind === 'stroke' ? _touchRec.stroke(end.part, end.holdMs, end.reversals)
         : null;
       if (!ev) return;
-      // R2: resolve the zone reaction ONCE and post ONCE from here —
-      // reactTo never posts (no double-post). Gate: non-zone parts keep
-      // the unconditional post (TZ1); zone parts post when the zone is
-      // enabled AND (speak OR the hub_event cooldown has elapsed). A
-      // hub_event alone (speak: false) DOES post — the hub event is the
-      // point of the post. The post goes through postTouch, so
-      // _touchGate and the touchMode check still apply; hub_event folds
-      // into the extra payload only when the zone cooldown is due.
+      // R3: resolve the zone reaction ONCE and post ONCE from here —
+      // reactTo never posts (no double-post). Post rule (zonePostExtras in
+      // touch.js is the pure, unit-tested form): non-zone parts keep the
+      // unconditional post (TZ1); an ENABLED zone ALWAYS posts — carrying
+      // speak (zoneReaction(...).speak) so the desktop forwards it and the
+      // hub decides whether she answers; a DISABLED zone never posts. The
+      // kind is the recogniser's ev.kind (a zone tap reads 'poke'); nothing
+      // forces it. hub_event folds into the extra payload only when the
+      // zone cooldown is due. The post goes through postTouch, so
+      // _touchGate and the touchMode check still apply.
       const zr = isZonePart(ev.part)
         ? zoneReaction(settings?.touch?.zones, ev.part, ev.kind) : null;
       // R2 review fix: zoneHubDue stamps at CHECK time, so capture the
@@ -1812,11 +1815,9 @@ import { solveHopLegs } from './js/legs.js';
       const prevHub = _zoneHubLast[ev.part];
       const hubDue = !!(zr?.enabled && zr.hub_event
         && zoneHubDue(_zoneHubLast, ev.part, performance.now(), zr.cooldown_ms));
-      if (!zr || (zr.enabled && (zr.speak || hubDue))) {
-        const posted = postTouch(ev.part, ev.kind, e.clientX, e.clientY, {
-          ...(end.kind === 'stroke' ? { strokes: end.reversals } : {}),
-          ...(hubDue ? { hub_event: zr.hub_event } : {}),
-        });
+      const extras = zonePostExtras(zr, hubDue, end.kind, end.reversals);
+      if (extras) {
+        const posted = postTouch(ev.part, ev.kind, e.clientX, e.clientY, extras);
         if (hubDue && !posted) zoneHubRestore(_zoneHubLast, ev.part, prevHub);
       }
       // QA evidence (TOUCH_SPEC runs only): ring the recognised press spot

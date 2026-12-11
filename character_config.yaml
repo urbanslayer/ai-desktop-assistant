@@ -213,7 +213,10 @@ desktop:
     # animation:  pose.react() name played on touch (none = off)
     # prompt:     optional text sent through the existing /say user-message
     #             path when set (none = off, zero network fetch)
-    # speak:      true = also post the hub for an in-character line
+    # speak:      R3: no longer gates the post — an enabled zone always
+    #             posts to /control/touch carrying speak; the hub's
+    #             Settings → Touch zone reply (verbatim line) or
+    #             speak:true decides whether she answers
     # hub_event:  optional event string / prompt payload dispatched to the
     #             Hub LLM on touch via /control/touch (none = off)
     # cooldown_ms: debounce timer in ms so repeated touches don't spam the
