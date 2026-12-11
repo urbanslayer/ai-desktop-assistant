@@ -1609,19 +1609,40 @@ import { solveHopLegs } from './js/legs.js';
         else motion.applyEmotion(null, 0);
       }, 2600);
     }
+    // R2: per-zone last hub_event fire time (ms) for the cooldown debounce —
+    // repeated touches on the same zone never spam the Hub within cooldown_ms.
+    const _zoneHubLast = {};
     function reactTo(ev, x, y) {
       if (touchMode === 'off') return;
       // TZ1: zone parts are handled FIRST and return — never falling
       // through to the generic poke flinch. Everything comes from the
       // zone config (settings.touch.zones); inert zones fire nothing.
+      // R2: `enabled` is the master switch — a disabled zone fires nothing.
       if (isZonePart(ev.part)) {
         const zr = zoneReaction(settings?.touch?.zones, ev.part, ev.kind);
-        if (zr?.expression) flashEmotion(zr.expression, 0.7);
-        if (zr?.animation) pose.react(zr.animation);
-        if (zr?.prompt) fetch('/say', {
+        if (!zr?.enabled) return;
+        if (zr.expression) flashEmotion(zr.expression, 0.7);
+        if (zr.animation) pose.react(zr.animation);
+        if (zr.prompt) fetch('/say', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: zr.prompt }),
         }).catch(() => {});
+        // R2: optional hub event — dispatched to the Hub LLM via
+        // /control/touch, debounced per zone by cooldown_ms. No dialogue
+        // here: the payload is whatever the config puts in hub_event.
+        if (zr.hub_event) {
+          const now = performance.now();
+          const last = _zoneHubLast[ev.part] ?? -Infinity;
+          if (now - last >= zr.cooldown_ms) {
+            _zoneHubLast[ev.part] = now;
+            fetch('/control/touch', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                kind: ev.kind, part: ev.part, hub_event: zr.hub_event,
+              }),
+            }).catch(() => {});
+          }
+        }
         return;
       }
       const parts = computeParts();

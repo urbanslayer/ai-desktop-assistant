@@ -118,14 +118,19 @@ export const ZONE_PARTS = new Set(['upper_chest', 'lower_waist']);
 export function isZonePart(part) { return ZONE_PARTS.has(part); }
 
 /**
- * The zone reaction config for a part (docs/TOUCH.md TZ1):
- * zonesCfg[part] = {expression, animation, prompt, speak}. Inert values
- * ('', 'None', 'NONE', 'off', 'false', 'null', false, null, missing) all
- * normalise to null; real strings keep their ORIGINAL casing (the hub
- * decides case-sensitivity). `speak` is a bool: true, or the strings
- * 'true'/'on'/'yes' (case-insensitive). Non-zone parts -> null. `kind`
- * ('poke'/'pat'/'tickle') is kept for call-site symmetry; the config is
- * kind-independent today. Pure.
+ * The zone reaction config for a part (docs/TOUCH.md TZ1 + R2):
+ * zonesCfg[part] = {enabled, expression, animation, prompt, speak,
+ * hub_event, cooldown_ms}. Inert values ('', 'None', 'NONE', 'off',
+ * 'false', 'null', false, null, missing) all normalise to null; real
+ * strings keep their ORIGINAL casing (the hub decides case-sensitivity).
+ * `speak` is a bool: true, or the strings 'true'/'on'/'yes'
+ * (case-insensitive). `enabled` is the master switch: true when absent
+ * (zones ship enabled-but-inert), false only for false/'false'/'off'/'no'
+ * or the inert spellings. `hub_event` normalises like expression.
+ * `cooldown_ms` is the per-zone hub debounce in ms: 2000 when absent or
+ * invalid (non-numeric, negative, non-finite). Non-zone parts -> null.
+ * `kind` ('poke'/'pat'/'tickle') is kept for call-site symmetry; the
+ * config is kind-independent today. Pure.
  */
 export function zoneReaction(zonesCfg, part, kind) {
   if (!isZonePart(part)) return null;
@@ -140,11 +145,28 @@ export function zoneReaction(zonesCfg, part, kind) {
   const speakRaw = z.speak;
   const speak = speakRaw === true
     || ['true', 'on', 'yes'].includes(String(speakRaw ?? '').trim().toLowerCase());
+  // enabled: absent -> true (ship enabled-but-inert); explicit false, 0 or
+  // an inert/falsey spelling -> false; anything else -> true.
+  const enabledRaw = z.enabled;
+  const enabled = enabledRaw === undefined || enabledRaw === null
+    ? true
+    : enabledRaw === false
+      ? false
+      : typeof enabledRaw === 'number'
+        ? enabledRaw !== 0
+        : !['false', 'off', 'no', 'none', 'null', ''].includes(
+            String(enabledRaw).trim().toLowerCase());
+  const cdRaw = z.cooldown_ms == null || String(z.cooldown_ms).trim() === ''
+    ? NaN : Number(z.cooldown_ms);
+  const cooldown_ms = Number.isFinite(cdRaw) && cdRaw >= 0 ? cdRaw : 2000;
   return {
+    enabled,
     expression: normStr(z.expression),
     animation: normStr(z.animation),
     prompt: normStr(z.prompt),
     speak,
+    hub_event: normStr(z.hub_event),
+    cooldown_ms,
   };
 }
 
