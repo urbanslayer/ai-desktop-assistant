@@ -32,7 +32,7 @@ openai_tts:
   url: http://192.0.2.51:8880/v1
 
 # Touch-zone reactions (docs/TOUCH.md round TZ1): `desktop.touch.zones`
-# ships inert (expression/animation/sound: none, speak: false) for the two
+# ships inert (expression/animation/prompt: none, speak: false) for the two
 # new torso bands. List only what differs — the local file deep-merges over
 # character_config.yaml key by key, so this turns on just the chest band.
 # YAML gotcha: bare `on`/`off` read as booleans (True/False), not strings —
