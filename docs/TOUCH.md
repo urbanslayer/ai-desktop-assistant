@@ -424,3 +424,69 @@ window). Required: crossing detection + landing band as above, slipped edges re-
 replay test with REALISTIC hips traces (hips samples 250 ms apart moving 40–200 px per tick across the edge,
 both directions, several speeds) proving: sits on every downward crossing, never on an upward pass, re-sits on
 the same window after standing/slipping/re-dragging, and today's monitor-edge behaviour unchanged.
+
+
+
+## Upper chest & lower waist touch zones + hover cursor (round TZ1 — 2026-12-11)
+
+Status: **contract written by the reviewer (Hermes main model) 2026-12-11**; implementation
+via delegate_task children on branch `feat/touch-zones-cursor`, one chunk at a time, each
+chunk's diff reviewed + gated before the next.
+
+### What the owner gets
+
+1. **Two new touch zones** split out of the torso band: `upper_chest` (chest/upperChest bone
+   down to the 1/3 point of the spine→chest axis) and `lower_waist` (1/3 point down to the
+   hips bone). The **middle torso (`torso`) keeps today's behaviour exactly**: still-hold is
+   `hold` (nothing special), a later move drags the window, rapid strokes tickle.
+2. **Configurable reactions** per zone — nothing hardcoded: `desktop.touch.zones.<zone>` in
+   `character_config.yaml` (and shown in `character_config.local.example.yaml`) with
+   `expression` (blendshape/expression name), `animation` (pose.react name), `sound` (TTS/
+   sound prompt trigger text) and `speak` (bool: also POST the hub for an in-character line).
+   **All default to `none`/`false`** — zones are inert until the owner configures them.
+3. **Hover cursor**: pointermove over `head`, `upper_chest` or `lower_waist` sets the canvas
+   cursor to `grab`; over the middle `torso`/`hips` to `move`; during a limb/torso drag
+   `grabbing`; back to `default` when leaving every interactive rect. The cursor words are
+   constants in `client/js/touch.js` (`CURSOR_HAND`, `CURSOR_DRAG`, `CURSOR_GRAB`), not
+   inline strings.
+
+### Seams
+
+- `client/js/touch.js`: `PART_PRIORITY` gains `upper_chest` and `lower_waist` (order:
+  `…, head, hips, upper_chest, lower_waist, torso` — the three torso bands are disjoint, so
+  their relative order never matters; `hips` keeps precedence over `lower_waist` so pelvis
+  taps stay `hips` and the sit watcher / edge detection are untouched). New pure helpers:
+  `torsoBandAt(t)` (axial position t∈[0,1] along the torso capsule → band name) and the
+  cursor constants. `hitTest` is unchanged (priority table drives it).
+- `client/js/pick.js`: the torso capsule stays ONE capsule (spine→chest/upperChest/neck);
+  the hit is classified by axial position via `torsoBandAt` in `pickRay`'s result (new
+  optional field `band` on torso hits; `part` stays `torso` for the capsule, the page
+  remaps). No new colliders, no radius changes.
+- `client/index.html`: `computeParts()` splits the torso rect into three stacked rects
+  (`upper_chest`, `torso`, `lower_waist`) sharing the torso rect's x-span, each 1/3 of its
+  height (6 px pad as today); the `hips` rect is unchanged. `pointerdown` remaps a torso
+  capsule hit by its band. `reactTo` gains the zone-reaction path: for `upper_chest` /
+  `lower_waist` taps it reads `settings.touch.zones[part]` and plays expression/animation/
+  sound accordingly (`speak: true` also posts `/control/touch` with the zone as part).
+  `pointermove` (non-grab path) drives the hover cursor from `hitTest(computeParts(), …)`.
+- Config: `desktop.touch.zones` rides the existing `/settings` seam wholesale
+  (`riko/viewer.py:_desktop_settings` already passes the whole `desktop:` section — no
+  viewer change needed). `desktop.py` needs no parsing of zones (the page owns them).
+
+### Rules
+
+- Middle-torso drag/hold/tickle behaviour is regression-gated: existing `touch.test.js`,
+  `touch_parts.test.js`, `pick.test.js`, `tests/test_touch_desk.py`,
+  `tests/test_desktop_touch_glue.py` must stay green UNCHANGED in assertions.
+- `parts.hips` rect and `hips_y` seam unchanged (sit watcher depends on them).
+- No new runtime network fetches; zones are pure config.
+- YAML reads bare `on`/`off` as bools — loaders accept bool and string.
+- Commit after each green chunk on `feat/touch-zones-cursor`.
+
+### Ownership (round TZ1)
+
+| Path | Owner |
+|---|---|
+| `character_config.yaml`, `character_config.local.example.yaml`, config test | TZ1-cfg child |
+| `client/js/touch.js`, `client/js/pick.js`, `client/index.html`, their tests | TZ1-zone child (chunks 3+4) |
+| `docs/TOUCH.md`, merge gates | reviewer only |
