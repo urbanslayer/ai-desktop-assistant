@@ -122,13 +122,19 @@ def interactive_at(bbox, x, y) -> bool:
     """A press at (x, y) (page CSS px) belongs to the PAGE, not to a window
     drag: it is on a limb rect or on one of the bbox post's extra islands
     (see interactive_rects: the song ticker's button, the speech bubble).
+    The islands are tested GROWN by the same edge slack band_mask_rects gives
+    them (R2 chunk 2: BAND_SIDE_PAD/BAND_ISLAND_TOP_PAD/BAND_BOTTOM_PAD), so
+    a press in the slack ring around the bubble is interactive too — the
+    mask and the press arbiter agree on where an island ends.
     Live bug 2026-11-12: the floating window's press arbitration consumed
     every off-limb press as a window move, so the ticker button never saw a
     click and /control/music-control was never POSTed."""
     if limb_at(bbox, x, y) is not None:
         return True
     for ex, ey, ew, eh in interactive_rects(bbox):
-        if ew > 0 and eh > 0 and ex <= x <= ex + ew and ey <= y <= ey + eh:
+        if (ew > 0 and eh > 0
+                and ex - BAND_SIDE_PAD <= x <= ex + ew + BAND_SIDE_PAD
+                and ey - BAND_ISLAND_TOP_PAD <= y <= ey + eh + BAND_BOTTOM_PAD):
             return True
     return False
 
@@ -139,6 +145,18 @@ def interactive_at(bbox, x, y) -> bool:
 # the seam samples.
 BAND_TOP_PAD = 16
 
+# R2 chunk 2 (Wayland hover audit, docs/TOUCH.md): edge slack for the band
+# mask. Hyprland switches the hand cursor at the wl_surface input-region
+# edge; the main band rect is full-width and bottom-flush, so her sides and
+# bottom are never mask edges — only its TOP tracks her silhouette (already
+# padded by BAND_TOP_PAD). The slack therefore grows the `hit_extras` islands
+# (bubble, ticker button) by 8 px on every side, top included, so the hover
+# never clips at an island's edges during the ~10 Hz bbox rebuilds. Clamped
+# to the window bounds.
+BAND_SIDE_PAD = 8
+BAND_BOTTOM_PAD = 8
+BAND_ISLAND_TOP_PAD = 8
+
 
 def band_mask_rects(bbox, headroom: int, w: int, h: int) -> list | None:
     """Input/paint rects for the NORMAL window's permanent bubble band
@@ -147,6 +165,11 @@ def band_mask_rects(bbox, headroom: int, w: int, h: int) -> list | None:
     passes clicks through to the windows behind. Returns a list of
     (x, y, w, h) rects, or None = no mask at all (whole window interactive):
     no band (headroom <= 0), no usable bbox yet, or a degenerate window.
+    The island rects carry BAND_SIDE_PAD/BAND_ISLAND_TOP_PAD/BAND_BOTTOM_PAD
+    edge slack (R2 chunk 2, clamped to the window bounds) so Hyprland's
+    hand-cursor hover never clips at the islands' edges between bbox
+    rebuilds; the main band rect needs none (full-width, bottom-flush, top
+    already padded by BAND_TOP_PAD).
 
     The caller (desktop.py) ORs these into a QRegion on the Qt thread from
     the newest /control/bbox post; the roam strip does NOT use this — it
@@ -172,14 +195,26 @@ def band_mask_rects(bbox, headroom: int, w: int, h: int) -> list | None:
     if top >= h:                        # everything slid below the window
         return None
     rects = [(0, int(top), int(w), int(h - int(top)))]
+    islands = []
     for ex, ey, ew, eh in interactive_rects(bbox):
         # islands poking into the band above the main rect (the bubble):
         # clipped to the window, kept even when tiny (they are the point)
         x0, y0 = max(0.0, ex), max(0.0, ey)
         x1, y1 = min(float(w), ex + ew), min(float(h), ey + eh)
         if x1 > x0 and y1 > y0 and y0 < top:
-            rects.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
-    return rects
+            islands.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
+    # R2 chunk 2: edge slack on the ISLAND rects only, clamped to the window
+    # bounds (the main band rect is full-width and bottom-flush: its sides and
+    # bottom are never mask edges, and its top already carries BAND_TOP_PAD —
+    # see BAND_SIDE_PAD/BAND_ISLAND_TOP_PAD/BAND_BOTTOM_PAD).
+    padded = []
+    for x, y, rw, rh in islands:
+        px0 = max(0, x - BAND_SIDE_PAD)
+        px1 = min(w, x + rw + BAND_SIDE_PAD)
+        py0 = max(0, y - BAND_ISLAND_TOP_PAD)
+        py1 = min(h, y + rh + BAND_BOTTOM_PAD)
+        padded.append((px0, py0, px1 - px0, py1 - py0))
+    return rects + padded
 
 
 class PressArbiter:
