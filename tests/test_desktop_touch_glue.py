@@ -533,6 +533,34 @@ def test_touch_control_forwards_exactly_one_pat():
     assert fwd[-1] == ("pat", "head", None)
 
 
+def test_touch_control_passes_hub_event_through():
+    """R2: the page's zone hub_event payload survives touch_control_cmd —
+    truncated to 200 chars, empty/absent keeps the pre-R2 3-arg forward,
+    non-strings are str()'d — so the Hub LLM actually receives the event."""
+    fwd = []
+    f = lambda *a: fwd.append(a)
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "hub_event": "Chest_Patted"}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None, "Chest_Patted")
+    # truncation to 200 chars
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "lower_waist", "hub_event": "x" * 500}, f)
+    assert fwd[-1][3] == "x" * 200
+    # empty string, explicit None and absent key all keep the 3-arg form
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "hub_event": ""}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None)
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "hub_event": None}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None)
+    desktop.touch_control_cmd({"kind": "pat", "part": "head"}, f)
+    assert fwd[-1] == ("pat", "head", None)
+    # non-string payloads are str()'d, never crash the HTTP thread
+    desktop.touch_control_cmd(
+        {"kind": "poke", "part": "upper_chest", "hub_event": 42}, f)
+    assert fwd[-1] == ("poke", "upper_chest", None, "42")
+
+
 def test_head_click_desktop_path_yields_one_pat(qapp):
     """Regression (owner: 'clicking her head gave no reaction'): a single
     left click on the head through the REAL eventFilter must pass through

@@ -36,9 +36,11 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
   Cadence: roam strip posts every 100 ms (walk housekeeping); NON-roam desktop mode samples at 10 Hz and
   posts only when the seam moved ≥ 2 px or once per second — the floating window needs the same
   `parts`/`hips_y` seam for limb-grab arbitration and the sit watcher, without walk state.
-- **`/control/touch`** `{part, kind, x, y, hold_ms?, strokes?}` — `part` ∈ the names above; `kind` ∈
+- **`/control/touch`** `{part, kind, x, y, hold_ms?, strokes?, hub_event?}` — `part` ∈ the names above; `kind` ∈
   `pat|poke|tickle|grab|release`. Posted once per recognised touch (page debounces: same part+kind ≤ 1 per 1.5 s,
-  except `grab`/`release` which always post).
+  except `grab`/`release` which always post). `hub_event` (R2): the zone config's hub-event payload, folded in
+  only when the zone's `cooldown_ms` has elapsed; the desktop truncates it to 200 chars and forwards it to the
+  hub's `/api/touch`.
 - **`/control/sit-state`** `{sitting: bool}` — the page's report after it finishes blending in/out.
 
 ### Desktop → page (bridge commands, existing `bridge.command.emit` → `on_command` in the page)
@@ -53,7 +55,7 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
 
 ### Desktop → hub
 
-- **`POST /api/touch`** `{persona_id, part, kind, hold_ms?, sitting?}` →
+- **`POST /api/touch`** `{persona_id, part, kind, hold_ms?, sitting?, hub_event?}` →
   `{reacted: bool, actions: [...same shape as ChatResult.actions...], text: str|"" , audio_url: str|null,
     reason?: "cooldown"|"off"|"quiet"}`.
   - The hub ALWAYS answers fast (< 50 ms) when it decides not to speak (cooldown/off/quiet) — no LLM call.
@@ -457,6 +459,13 @@ implicit thirds (1/3, 2/3) to the exported constants `LOWER_WAIST_END = 0.3` /
    - `speak`: bool (accepts `true`/`on`/`yes` strings too) — when true, posts `/control/touch`
      to the hub for an in-character spoken reaction; when false, no `/control/touch` post is
      sent for that zone.
+   - `enabled` (R2): master switch — `false`/`off`/`no`/inert spellings make the zone fire
+     NOTHING (no expression, animation, prompt, speak or hub_event post). Absent = enabled.
+   - `hub_event` (R2): optional payload string posted to the hub as `hub_event` on
+     `/control/touch` (the point of the post when `speak` is false — a hub_event alone DOES
+     post). Debounced per zone by `cooldown_ms`.
+   - `cooldown_ms` (R2): per-zone hub_event debounce in ms; default 2000 when absent or
+     invalid. Repeated touches on the same zone never spam the Hub within the window.
    **All default to `none`/`false`** — unconfigured zones are completely inert (no generic poke
    flinch, no hub post, no `/say` fetch).
 3. **Hover cursor**: when `touchMode !== 'off'` (and outside `ANDROID`/`ROAM`), `pointermove`
@@ -492,7 +501,8 @@ implicit thirds (1/3, 2/3) to the exported constants `LOWER_WAIST_END = 0.3` /
   downward, so `upper_chest` is the TOP rect) — so hover rects and press rays agree;
   `parts.hips` is unchanged. `pointerdown` and
   `window.rikoPick` apply the same band remap. `pointerup` gates `postTouch` for zone parts on
-  `zoneReaction(...).speak` (never unconditionally posting for inert zones, never double-posting).
+  `zoneReaction(...).speak` (never unconditionally posting for inert zones, never double-posting);
+  R2 widened that gate to `enabled && (speak || hub_event-due)` — see the R2 section below.
   `reactTo` handles zone parts FIRST via `zoneReaction` and returns — never falling through to
   the generic poke flinch. `pointermove` throttles hover cursor updates to rAF and skips when
   `touchMode === 'off'`.
@@ -519,3 +529,39 @@ implicit thirds (1/3, 2/3) to the exported constants `LOWER_WAIST_END = 0.3` /
 | `character_config.yaml`, `character_config.local.example.yaml`, `tests/test_touch_zone_config.py` | TZ1-fix-cfg child |
 | `client/js/touch.js`, `client/js/pick.js`, `client/index.html`, `client/js/touch.test.js`, `client/js/pick.test.js` | TZ1-fix-client child |
 | `docs/TOUCH.md`, merge gates | reviewer only |
+
+## R2: configurable reaction hooks — review fixes (round R2, 2026-12-11)
+
+Chunk 1 (`1298170`) shipped `enabled` / `hub_event` / `cooldown_ms` in the zone config;
+Opus 5.5's review found five gaps, all fixed on `r2/fix`:
+
+1. **`hub_event` never reached the Hub.** `desktop.py` `touch_control_cmd` read only
+   `kind`/`part`/`hold_ms` and dropped the payload. It now reads `hub_event` from the
+   POST body, normalises it to `str(...)[:200]` (or None when absent/empty) and passes it
+   through `forward_touch` to the hub client's `touch()` — as a fourth argument only when
+   present, so the pre-R2 3-arg forward wire format is untouched for every other post. The
+   hub client receives it only when its signature accepts `hub_event` (an older hub client
+   drops it silently instead of raising). `tests/test_desktop_touch_glue.py` asserts the
+   payload survives `touch_control_cmd` (including truncation and non-string coercion).
+2. **Double-post.** `pointerup` posted when `zr.speak`, and `reactTo` posted AGAIN when
+   `hub_event` was set. The fetch is removed from `reactTo`; `pointerup` is now the single
+   post site. The zone reaction is resolved ONCE in `pointerup` and passed to `reactTo`,
+   which only plays the local reaction (expression/animation/prompt).
+3. **`enabled: false` did not suppress the speak post.** `pointerup` now computes `zr`
+   once and gates on `zr.enabled && (zr.speak || hubDue)` — a disabled zone posts nothing.
+   **Explicit decision:** `hub_event` alone (with `speak: false`) DOES trigger a post —
+   the hub event is the point of the post; the post carries `hub_event` in its extra
+   payload and still goes through `postTouch`, so `_touchGate` (part+kind ≤ 1 per 1.5 s)
+   and the `touchMode === 'off'` check keep applying.
+4. **Cooldown logic unit-tested.** The per-zone debounce moved out of `index.html` into
+   the pure helper `zoneHubDue(lastMap, part, now, cooldownMs)` in `client/js/touch.js`:
+   returns true when the zone's hub_event may fire now and stamps `now` into the map;
+   false inside the window; invalid `cooldownMs` falls back to 2000 ms. Tested in
+   `touch.test.js` (first touch, inside window, window edge, cooldown 0, invalid values).
+5. **Docs.** The `/control/touch` and `/api/touch` seam payload lists above now carry
+   `hub_event?`, and the zone field list carries `enabled` / `hub_event` / `cooldown_ms`.
+
+Ownership for this fix: `client/js/touch.js`, `client/index.html`, `client/js/touch.test.js`,
+`desktop.py`, `tests/test_desktop_touch_glue.py`, `docs/TOUCH.md`. The hub-side acceptance
+of `hub_event` in `/api/touch` (hub client, `hub/touch.py`, `hub/server.py`) is a separate
+chunk; until it lands, `forward_touch` drops the payload on older clients.

@@ -7,7 +7,7 @@ import {
   hitTest, PressTracker, TouchRecogniser, TouchPostGate, PART_PRIORITY,
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
   torsoBandAt, hoverCursorFor, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
-  ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart,
+  ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart, zoneHubDue,
   UPPER_CHEST_START, LOWER_WAIST_END,
 } from './touch.js';
 
@@ -408,6 +408,40 @@ test('zoneReaction: cooldown_ms defaults 2000; valid numbers pass through', () =
   assert.equal(cd(0), 0);                       // explicit 0 is valid
   for (const bad of [null, '', '   ', 'abc', -5, NaN, Infinity]) {
     assert.equal(cd(bad), 2000, `cooldown ${JSON.stringify(bad)} -> 2000`);
+  }
+});
+
+test('zoneHubDue: first touch fires; inside the window it does not; after it does', () => {
+  const map = {};
+  // first touch on a zone is always due and stamps the map
+  assert.equal(zoneHubDue(map, 'upper_chest', 1000, 2000), true);
+  assert.equal(map.upper_chest, 1000);
+  // second touch INSIDE the window: not due, map untouched
+  assert.equal(zoneHubDue(map, 'upper_chest', 2500, 2000), false);
+  assert.equal(map.upper_chest, 1000);
+  // exactly at the window edge: due again (>= cooldown), re-stamped
+  assert.equal(zoneHubDue(map, 'upper_chest', 3000, 2000), true);
+  assert.equal(map.upper_chest, 3000);
+  // zones are independent: lower_waist has its own clock
+  assert.equal(zoneHubDue(map, 'lower_waist', 3000, 2000), true);
+  assert.equal(zoneHubDue(map, 'lower_waist', 3500, 2000), false);
+});
+
+test('zoneHubDue: cooldown 0 always fires; invalid cooldown falls back to 2000', () => {
+  const map = {};
+  // cooldown 0: every touch is due, even at the same millisecond
+  assert.equal(zoneHubDue(map, 'upper_chest', 500, 0), true);
+  assert.equal(zoneHubDue(map, 'upper_chest', 500, 0), true);
+  assert.equal(zoneHubDue(map, 'upper_chest', 500, 0), true);
+  // invalid cooldowns fall back to the zoneReaction default (2000 ms)
+  for (const bad of [undefined, null, 'abc', -5, NaN, Infinity]) {
+    const m = {};
+    assert.equal(zoneHubDue(m, 'upper_chest', 100, bad), true,
+      `cooldown ${String(bad)}: first touch due`);
+    assert.equal(zoneHubDue(m, 'upper_chest', 2099, bad), false,
+      `cooldown ${String(bad)}: inside 2000 ms window`);
+    assert.equal(zoneHubDue(m, 'upper_chest', 2100, bad), true,
+      `cooldown ${String(bad)}: at the window edge`);
   }
 });
 

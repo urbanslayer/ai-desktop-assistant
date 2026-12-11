@@ -171,6 +171,22 @@ export function zoneReaction(zonesCfg, part, kind) {
 }
 
 /**
+ * Per-zone hub_event debounce (docs/TOUCH.md R2): true when the zone's
+ * hub_event may fire NOW — and stamps `now` into lastMap[part]; false
+ * while `now - lastMap[part] < cooldownMs`. lastMap is a plain object the
+ * page owns (one entry per zone part, e.g. `_zoneHubLast`). An invalid
+ * cooldownMs (non-numeric, negative, non-finite) falls back to the
+ * zoneReaction default of 2000 ms. Pure apart from the map write.
+ */
+export function zoneHubDue(lastMap, part, now, cooldownMs) {
+  const cd = Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : 2000;
+  const last = lastMap[part];
+  if (last != null && now - last < cd) return false;
+  lastMap[part] = now;
+  return true;
+}
+
+/**
  * Resolve the part id for a press from a raycast hit OR the 2D rects:
  * a torso ray hit carries its axial `band` (TZ1), which IS the part the
  * page should act on (upper_chest/lower_waist zones); any other ray hit

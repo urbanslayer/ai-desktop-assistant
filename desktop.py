@@ -28,6 +28,7 @@ bin/riko-ctl hits her local port from a keybind or script (see its --help),
 and desktop/hyprland/ ships example Hyprland binds that stay off Super too.
 """
 import argparse
+import inspect
 import json
 import os
 import shutil
@@ -1337,7 +1338,16 @@ def touch_control_cmd(args, forward):
     hold = args.get("hold_ms")
     hold_ms = (float(hold) if isinstance(hold, (int, float))
                and not isinstance(hold, bool) else None)
-    forward(kind, part, hold_ms)
+    # R2: the page's zone config may carry a hub_event payload — the point
+    # of the post when `speak` is false. Pass it through truncated; the hub
+    # client drops it when its /api/touch does not accept it yet. Absent
+    # payload keeps the pre-R2 3-arg forward wire format untouched.
+    hub_raw = (args or {}).get("hub_event")
+    hub_event = str(hub_raw)[:200] if hub_raw not in (None, "") else None
+    if hub_event is None:
+        forward(kind, part, hold_ms)
+    else:
+        forward(kind, part, hold_ms, hub_event)
     return {"ok": True}
 
 
@@ -1974,10 +1984,17 @@ def main():
     # drags and at startup only (4 Hz, 3 s — never continuously).
     touch_cfg = (((cfg.get("desktop") or {}).get("touch")) or {})
 
-    def forward_touch(kind, part=None, hold_ms=None):
+    def forward_touch(kind, part=None, hold_ms=None, hub_event=None):
         def worker():
             try:
-                reply = hub_client.get().touch(kind, part=part, hold_ms=hold_ms)
+                client = hub_client.get()
+                # R2: hub_event rides the touch when the hub client speaks
+                # it; an older client (pre-R2 /api/touch) simply drops it.
+                extra = ({"hub_event": hub_event}
+                         if hub_event is not None
+                         and "hub_event" in inspect.signature(client.touch).parameters
+                         else {})
+                reply = client.touch(kind, part=part, hold_ms=hold_ms, **extra)
             except Exception as e:  # hub down / old hub: local reaction stands alone
                 print(f"[touch] forward {kind} failed: {type(e).__name__}: {e}",
                       flush=True)
