@@ -175,6 +175,7 @@ import { solveHopLegs } from './js/legs.js';
       SeamPostPolicy,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
+    import { headCorners } from './js/touch_parts.js';
     import { PoseLayer, GRAB_KIND, GRAB_LIMITS, clampGrabTarget } from './js/pose.js';
     import { HANG, makeHang, hangShouldStart, hangBegin, hangMove, hangEnd,
              hangStep, hangBones, hangScene, hangPin, hangArmTarget,
@@ -1303,7 +1304,10 @@ import { solveHopLegs } from './js/legs.js';
       const rig = motion.rig;
       const parts = {};
       const head = bone('head');
-      if (head) parts.head = _rectOf(_boxAround(wp(head), (rig.headLen || 0.12) * 0.55), 6);
+      // Visible head, not the skull-bone cube: chin to hair/hat top and
+      // wide enough for hair sides (touch_parts.js), so a pat on the top of
+      // her head lands on the head rect instead of dragging the window.
+      if (head) parts.head = _rectOf(headCorners(wp(head), rig.headLen || 0.12, rig), 6);
       for (const [S, s] of [['l', 'left'], ['r', 'right']]) {
         const hand = wp(bone(`${s}Hand`)), elb = wp(bone(`${s}LowerArm`)), foot = wp(bone(`${s}Foot`));
         if (hand) parts[`hand_${S}`] = _rectOf(_boxAround(hand, 0.055), 6);

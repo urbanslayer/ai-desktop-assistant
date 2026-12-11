@@ -30,6 +30,9 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
   `parts: {head, hand_l, hand_r, arm_l, arm_r, foot_l, foot_r, torso, hips}` → each `[x, y, w, h]` in window CSS px
   (projected screen rect of that body part, padded ~6 px), plus `hips_y` (CSS px of the hips bone) and
   `feet_y` (lowest foot). Absent fields = unknown. Desktop must ignore unknown keys.
+  The `head` rect covers the VISIBLE head — chin to hair/hat top (bone + 0.62·headLen + hair/hat pad,
+  half-width 0.65·headLen; client/js/touch_parts.js) — so a pat on the top of her head is a head press,
+  not a window drag (the pick.js head capsule uses the same measure).
   Cadence: roam strip posts every 100 ms (walk housekeeping); NON-roam desktop mode samples at 10 Hz and
   posts only when the seam moved ≥ 2 px or once per second — the floating window needs the same
   `parts`/`hips_y` seam for limb-grab arbitration and the sit watcher, without walk state.

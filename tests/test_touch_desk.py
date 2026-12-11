@@ -34,6 +34,42 @@ def test_limb_at_junk_bbox():
         assert td.limb_at(junk, 5, 5) is None
 
 
+# ── the tall head rect: hair/hat presses are interactive, not window drags ──
+# Live bug 2026-12: parts.head was a cube on the skull bone, so a pat on the
+# TOP of her head fell off every limb rect and desktop.py's arbiter consumed
+# it as startSystemMove. The page now reports a tall rect (client/js/
+# touch_parts.js: chin -> hair/hat top); these assert the desk side keeps it
+# interactive and the arbiter DEFERs instead of moving.
+
+TALL_HEAD = {"x": 100, "y": 40, "w": 200, "h": 500, "hips_y": 470,
+             "parts": {"head": [170, 20, 60, 100],    # tall: hat area above
+                       "torso": [150, 130, 100, 150]}}
+
+
+def test_interactive_at_tall_head_rect():
+    # hair/hat top of the head rect (above the old bone-centred cube)
+    assert td.interactive_at(TALL_HEAD, 200, 30) is True
+    assert td.interactive_at(TALL_HEAD, 200, 90) is True    # mid-head
+    assert td.interactive_at(TALL_HEAD, 120, 30) is False   # beside the head
+    assert td.interactive_at(TALL_HEAD, 200, 300) is False  # below, window
+
+
+def test_head_press_defers_not_moves():
+    a = td.PressArbiter()
+    inside = td.interactive_at(TALL_HEAD, 200, 30)   # the arbiter's input
+    assert a.press(200, 30, 1000, inside_limb=inside) == td.DEFER
+    assert a.state == a.PENDING
+    assert a.motion(202, 31, 1100) == "none"         # tiny move: still deciding
+
+
+def test_band_mask_covers_tall_head():
+    # band_mask_rects takes the min of the parts' y, so the taller head rect
+    # keeps the hat area input-interactive (the band starts above it)
+    rects = td.band_mask_rects(TALL_HEAD, 40, 300, 600)
+    assert rects
+    assert min(r[1] for r in rects) <= 20            # head rect top covered
+
+
 # ── arbitration: press elsewhere = instant move (the old feel) ────────────
 
 def test_press_outside_limb_moves_immediately():

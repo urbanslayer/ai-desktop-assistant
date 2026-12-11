@@ -27,6 +27,8 @@
 
 // Collider table: bone -> part id. Order = build order (irrelevant: nearest
 // hit wins, not table order).
+import { HEAD_TOP, headHatPad } from './touch_parts.js';
+
 export const PICK_BONES = [
   { bone: 'leftUpperArm', part: 'arm_l' },
   { bone: 'leftLowerArm', part: 'arm_l' },
@@ -82,7 +84,14 @@ export function buildColliders(THREE, vrm, rig = null) {
     if (kind === 'hand' || kind === 'foot') {
       w1 = null;                       // sphere (degenerate capsule)
     } else if (kind === 'head') {
-      w1 = w0.clone().add(new THREE.Vector3(0, 0.55 * headLen, 0));
+      // axis reaches the VISIBLE head top (skull + hair/hat pad — the same
+      // measure the 2D head rect uses, touch_parts.js) minus the cap radius,
+      // so the sphere cap covers hair/hat: a press on the top of her head
+      // must pick 'head' (pat), not miss to the window behind.
+      const rr = r ?? RADII[kind];
+      const top = HEAD_TOP * headLen + headHatPad(rig);
+      w1 = w0.clone().add(new THREE.Vector3(
+        0, Math.max(0.55 * headLen, top - rr), 0));
     } else {
       // child joint: upperArm->lowerArm, lowerArm->hand, legs likewise
       const childName = { upperArm: 'LowerArm', lowerArm: 'Hand',

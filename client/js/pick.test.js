@@ -269,6 +269,22 @@ test('VRM 0.x rig missing chest/shoulders: null-guarded, no throw', () => {
   assert.ok(!cols.some((c) => c.part === 'torso'));
 });
 
+test('press on the top of the head (hair/hat) picks head', () => {
+  const { vrm, bones, rig } = makeRig();
+  const cols = buildColliders(THREE, vrm, rig);
+  const cam = makeCamera();
+  const head = bones.head.getWorldPosition(new THREE.Vector3());
+  // visible top: skull (0.62*headLen, touch_parts HEAD_TOP) + the fallback
+  // hair/hat pad (rig has no bboxTop/headTop), pushed 3 cm toward the camera
+  const top = head.clone()
+    .add(new THREE.Vector3(0, 0.62 * rig.headLen + 0.08, 0))
+    .add(new THREE.Vector3(0, 0, 0.03));
+  const [x, y] = pxOf(cam, W, H, top);
+  const r = pickAt(THREE, cols, cam, x, y, W, H);
+  assert.ok(r, 'top-of-head press must hit');
+  assert.equal(r.part, 'head');
+});
+
 test('colliders are plain data, never scene objects', () => {
   const { vrm, rig } = makeRig();
   const cols = buildColliders(THREE, vrm, rig);
