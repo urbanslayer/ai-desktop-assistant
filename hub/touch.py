@@ -120,9 +120,12 @@ def note_text(kind: str, mode: str) -> str:
     return f"owner touched: {base} ({mode})"
 
 
-def reaction_prompt(kind: str, held_ms=None, part=None) -> str:
+def reaction_prompt(kind: str, held_ms=None, part=None, hub_event=None) -> str:
     """The last user turn for the one-sentence reaction turn. The model gets
-    the touch described here; tools are never offered (docs/TOUCH.md)."""
+    the touch described here; tools are never offered (docs/TOUCH.md).
+    hub_event (R2): the page zone's event payload — appended to the line so
+    the Hub LLM actually sees the event string; absent keeps the pre-R2
+    prompt byte-identical."""
     line = _KIND_LINES.get(kind, f"The owner triggered a {kind} touch.")
     extra = ""
     if part:
@@ -132,6 +135,8 @@ def reaction_prompt(kind: str, held_ms=None, part=None) -> str:
             extra += f" (held about {float(held_ms) / 1000:.0f} s)"
         except (TypeError, ValueError):
             pass
+    if hub_event:
+        extra += f" [hub event: {hub_event}]"
     return (f"{line}{extra}\n"
             "React in character with ONE short spoken sentence about the "
             "touch itself. No tools, no questions back.")

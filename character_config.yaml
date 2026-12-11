@@ -204,25 +204,37 @@ desktop:
     # sit_window_min_overlap: 40  # her hips centre must sit at least this
                          # many px inside both the window's left and right
                          # edges for its top to count as a surface
-    # Touch-zone reactions (docs/TOUCH.md round TZ1): configurable, inert
-    # by default. upper_chest/lower_waist are the two new torso bands; the
-    # middle torso keeps its drag/hold/tickle behaviour and is not here.
+    # Touch-zone reactions (docs/TOUCH.md rounds TZ1/TZ2-R2): configurable,
+    # inert by default. upper_chest/lower_waist are the two new torso bands;
+    # the middle torso keeps its drag/hold/tickle behaviour and is not here.
+    # enabled:    bool master switch for the whole zone reaction (default true
+    #             when absent; false/'off' turns the zone inert)
     # expression: blendshape/expression name flashed on touch (none = off)
     # animation:  pose.react() name played on touch (none = off)
     # prompt:     optional text sent through the existing /say user-message
     #             path when set (none = off, zero network fetch)
     # speak:      true = also post the hub for an in-character line
+    # hub_event:  optional event string / prompt payload dispatched to the
+    #             Hub LLM on touch via /control/touch (none = off)
+    # cooldown_ms: debounce timer in ms so repeated touches don't spam the
+    #             Hub (default 2000 when absent or invalid)
     zones:
       upper_chest:
+        enabled: true
         expression: none
         animation: none
         prompt: none
         speak: false
+        hub_event: none
+        cooldown_ms: 2000
       lower_waist:
+        enabled: true
         expression: none
         animation: none
         prompt: none
         speak: false
+        hub_event: none
+        cooldown_ms: 2000
 
   # Spotify playback on this PC (docs/SPOTIFY_NOTES.md + docs/SOLOIST.md).
   # The hub only steers Spotify Connect (Web API); the sound here comes

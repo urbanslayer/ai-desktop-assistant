@@ -32,8 +32,9 @@ REPO = Path(__file__).resolve().parent.parent
 
 ZONES = ("upper_chest", "lower_waist")
 
-INERT = {"expression": "none", "animation": "none", "prompt": "none",
-         "speak": False}
+INERT = {"enabled": True, "expression": "none", "animation": "none",
+         "prompt": "none", "speak": False, "hub_event": "none",
+         "cooldown_ms": 2000}
 
 
 def _cfg():
@@ -55,12 +56,42 @@ def test_touch_zones_present_and_inert():
     assert set(zones) == set(ZONES)
     for name in ZONES:
         z = zones[name]
+        assert z["enabled"] is True       # R2: master switch ships on
         assert z["expression"] == "none"
         assert z["animation"] == "none"
         assert z["prompt"] == "none"
         assert "sound" not in z            # renamed sound -> prompt (TZ1 review)
         # speak accepts bool and string (YAML reads bare on/off as bools)
         assert z["speak"] is False or z["speak"] == "false"
+        # R2 open reaction fields: inert hub event, 2 s hub debounce
+        assert z["hub_event"] == "none"
+        assert z["cooldown_ms"] == 2000
+
+
+def test_merged_loader_passes_r2_fields_through_desktop_settings(tmp_path):
+    """R2: enabled/hub_event/cooldown_ms ride the merged loader and the
+    /settings seam to the page unchanged."""
+    merged = _merged_with(tmp_path, """\
+desktop:
+  touch:
+    zones:
+      upper_chest:
+        enabled: false
+        hub_event: chest_patted
+        cooldown_ms: 500
+""")
+    zones = merged["desktop"]["touch"]["zones"]
+    assert zones["upper_chest"]["enabled"] is False
+    assert zones["upper_chest"]["hub_event"] == "chest_patted"
+    assert zones["upper_chest"]["cooldown_ms"] == 500
+    settings_zones = _desktop_settings(merged)["touch"]["zones"]
+    assert settings_zones["upper_chest"]["enabled"] is False
+    assert settings_zones["upper_chest"]["hub_event"] == "chest_patted"
+    assert settings_zones["upper_chest"]["cooldown_ms"] == 500
+    # untouched zone keeps the shipped inert R2 defaults
+    assert settings_zones["lower_waist"]["enabled"] is True
+    assert settings_zones["lower_waist"]["hub_event"] == "none"
+    assert settings_zones["lower_waist"]["cooldown_ms"] == 2000
 
 
 # ── the real merged loader: local override over the shipped base ──
@@ -115,6 +146,10 @@ def test_local_example_parses_and_shows_override():
     zones = parsed["desktop"]["touch"]["zones"]
     assert zones["upper_chest"]["expression"] == "happy"
     assert zones["upper_chest"]["speak"] is True
+    # R2: the example also shows the new open reaction fields
+    assert zones["upper_chest"]["enabled"] is True
+    assert zones["upper_chest"]["hub_event"] == "chest_patted"
+    assert zones["upper_chest"]["cooldown_ms"] == 2000
 
 
 # ── runtime seams accept the new part names ───────────────────
