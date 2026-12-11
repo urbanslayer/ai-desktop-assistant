@@ -2,10 +2,11 @@
 // pat/poke/tickle recogniser (docs/TOUCH.md). Pure module, no three needed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   hitTest, PressTracker, TouchRecogniser, TouchPostGate, PART_PRIORITY,
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
-  torsoBandAt, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
+  torsoBandAt, hoverCursorFor, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
 } from './touch.js';
 
 // a plausible parts map (window CSS px), non-overlapping except hand inside
@@ -254,4 +255,41 @@ test('cursor constants (TZ1 chunk 4)', () => {
   assert.equal(CURSOR_HAND, 'grab');
   assert.equal(CURSOR_DRAG, 'move');
   assert.equal(CURSOR_GRAB, 'grabbing');
+});
+
+test('hoverCursorFor: part classes, grabbing override, null reset (TZ1 chunk 4)', () => {
+  // hand cursor over the grabbable zones
+  assert.equal(hoverCursorFor('head', false), CURSOR_HAND);
+  assert.equal(hoverCursorFor('upper_chest', false), CURSOR_HAND);
+  assert.equal(hoverCursorFor('lower_waist', false), CURSOR_HAND);
+  // move cursor over the middle-torso drag band
+  assert.equal(hoverCursorFor('torso', false), CURSOR_DRAG);
+  assert.equal(hoverCursorFor('hips', false), CURSOR_DRAG);
+  // everything else (and null) resets to the browser default
+  assert.equal(hoverCursorFor('hand_l', false), '');
+  assert.equal(hoverCursorFor('arm_r', false), '');
+  assert.equal(hoverCursorFor('foot_l', false), '');
+  assert.equal(hoverCursorFor(null, false), '');
+  assert.equal(hoverCursorFor(undefined, false), '');
+  // a drag in progress wins over every part class
+  assert.equal(hoverCursorFor('head', true), CURSOR_GRAB);
+  assert.equal(hoverCursorFor('torso', true), CURSOR_GRAB);
+  assert.equal(hoverCursorFor(null, true), CURSOR_GRAB);
+  assert.equal(hoverCursorFor('hips', 'yes'), CURSOR_GRAB);  // truthy counts
+});
+
+// ── page wiring (source scan, docs/TOUCH.md TZ1): the cursor words must
+// come from the touch.js constants — no inline 'grab'/'move'/'grabbing'
+// string at any style.cursor call site in index.html.
+test('TZ1: index.html drives the cursor only via hoverCursorFor / CURSOR_* constants', () => {
+  const src = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const inline = src.match(/style\.cursor\s*=\s*[^;\n]*(['"])(?:grab|move|grabbing)\1/);
+  assert.equal(inline, null, `inline cursor literal found: ${inline?.[0]}`);
+  // the hover path and the grab path are wired through the constants
+  assert.match(src, /hoverCursorFor\(hitTest\(computeParts\(\), e\.clientX, e\.clientY\), false\)/,
+    'pointermove/pointerup must compute the hover cursor via hoverCursorFor');
+  assert.match(src, /style\.cursor = CURSOR_GRAB/,
+    'the grab branch must set CURSOR_GRAB, not an inline string');
+  assert.match(src, /import \{[^}]*hoverCursorFor[^}]*\} from '\.\/js\/touch\.js'/,
+    'index.html must import hoverCursorFor from touch.js');
 });

@@ -68,6 +68,20 @@ export function torsoBandAt(t) {
   return 'torso';
 }
 
+/**
+ * Which cursor word the page shows for a pointer over her (docs/TOUCH.md
+ * TZ1 item 3): a drag in progress always shows CURSOR_GRAB; over head /
+ * upper_chest / lower_waist the hand cursor invites a grab; over the
+ * middle torso / hips (the drag band) it shows move; anything else —
+ * null part, off-body — resets to '' (browser default). Pure.
+ */
+export function hoverCursorFor(part, grabbing) {
+  if (grabbing) return CURSOR_GRAB;
+  if (part === 'head' || part === 'upper_chest' || part === 'lower_waist') return CURSOR_HAND;
+  if (part === 'torso' || part === 'hips') return CURSOR_DRAG;
+  return '';
+}
+
 // Parts a still-hold grabs (docs/TOUCH.md: hand, forearm, foot, head).
 export const GRABBABLE = new Set([
   'head', 'hand_l', 'hand_r', 'arm_l', 'arm_r', 'foot_l', 'foot_r',

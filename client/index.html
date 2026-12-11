@@ -172,7 +172,7 @@ import { solveHopLegs } from './js/legs.js';
     import { AvatarMotion } from './js/motion.js';
     import {
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
-      SeamPostPolicy,
+      SeamPostPolicy, hoverCursorFor, CURSOR_GRAB,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
     import { headCorners } from './js/touch_parts.js';
@@ -1680,6 +1680,7 @@ import { solveHopLegs } from './js/legs.js';
       _lastPt.x = e.clientX; _lastPt.y = e.clientY;
       const ms = e.timeStamp || performance.now();
       if (grabId) {                       // drive the IK in the grab plane
+        renderer.domElement.style.cursor = CURSOR_GRAB;  // TZ1: drag in progress
         const w = _grabWorldPoint(e.clientX, e.clientY, grabDepth ?? 2);
         const solved = _grabIKTarget(grabId, w);
         // fix2: while hanging the grab IK target is owned by hangFrame
@@ -1706,6 +1707,18 @@ import { solveHopLegs } from './js/legs.js';
         if (qa) { qa.cursorPx = [e.clientX, e.clientY]; qa.rawWorld = w.toArray(); }
         return;
       }
+      // TZ1 hover cursor (docs/TOUCH.md TZ1 item 3): hand over
+      // head/upper_chest/lower_waist, move over the middle torso/hips drag
+      // band, '' (default) when the pointer is off her. Same target guard
+      // as pointerdown; ANDROID and the ROAM strip own their pointers.
+      if (!ANDROID && !ROAM) {
+        const _ht = e.target;
+        const _over = _ht === renderer.domElement ||
+          (_ht instanceof Element && _ht.closest('#bubble'));
+        renderer.domElement.style.cursor = _over
+          ? hoverCursorFor(hitTest(computeParts(), e.clientX, e.clientY), false)
+          : '';
+      }
       const ev = _touchPress.move(e.clientX, e.clientY, ms);
       if (CAPTURE && _touchPress.active) console.log(`[touch] move -> ${ev ? ev.type : 'null'}`);
       if (ev?.type === 'grab-start') startGrab(ev.part, e.clientX, e.clientY);
@@ -1713,7 +1726,15 @@ import { solveHopLegs } from './js/legs.js';
     addEventListener('pointerup', (e) => {
       const ms = e.timeStamp || performance.now();
       const end = _touchPress.up(ms);
-      if (grabId) { hangRelease(); endGrab(e.clientX, e.clientY); return; }
+      if (grabId) {
+        hangRelease(); endGrab(e.clientX, e.clientY);
+        // TZ1: the drag ended — the cursor follows the hover state under
+        // the pointer again ('' when the pointer is off her).
+        if (!ANDROID && !ROAM)
+          renderer.domElement.style.cursor =
+            hoverCursorFor(hitTest(computeParts(), e.clientX, e.clientY), false);
+        return;
+      }
       _grabAnchor = null;             // press ended without a grab: drop it
       if (!end) return;
       _touchRec.expire(ms);
