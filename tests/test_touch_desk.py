@@ -70,6 +70,18 @@ def test_band_mask_covers_tall_head():
     assert min(r[1] for r in rects) <= 20            # head rect top covered
 
 
+def test_band_mask_edge_padding_applied_and_clamped():
+    # R2 chunk 2 (Wayland hover audit): band-mask rects grow by BAND_SIDE_PAD
+    # left/right and BAND_BOTTOM_PAD down, clamped to the window bounds.
+    bbox = dict(BBOX, hit_extras=[[92, 10, 60, 40]])   # island inside the band
+    rects = td.band_mask_rects(bbox, 40, 300, 600)
+    assert [92 - td.BAND_SIDE_PAD, 10,
+            60 + 2 * td.BAND_SIDE_PAD, 40 + td.BAND_BOTTOM_PAD] in [list(r) for r in rects]
+    edge = dict(BBOX, hit_extras=[[0, 10, 40, 700]])   # flush left, past bottom
+    rects = td.band_mask_rects(edge, 40, 300, 600)
+    assert [0, 10, 40 + td.BAND_SIDE_PAD, 600 - 10] in [list(r) for r in rects]
+
+
 # ── arbitration: press elsewhere = instant move (the old feel) ────────────
 
 def test_press_outside_limb_moves_immediately():

@@ -139,6 +139,16 @@ def interactive_at(bbox, x, y) -> bool:
 # the seam samples.
 BAND_TOP_PAD = 16
 
+# R2 chunk 2 (Wayland hover audit, docs/TOUCH.md): side/bottom slack for the
+# band mask. Hyprland switches the hand cursor at the wl_surface input-region
+# edge; with the sides/bottom flush to the silhouette, the ~10 Hz bbox
+# rebuild could clip the pointer for a frame at her edges mid-switch. Applied
+# to every rect band_mask_rects returns, clamped to the window bounds (the
+# full-width main band rect already touches all three edges, so only the
+# bubble/island rects actually grow).
+BAND_SIDE_PAD = 8
+BAND_BOTTOM_PAD = 8
+
 
 def band_mask_rects(bbox, headroom: int, w: int, h: int) -> list | None:
     """Input/paint rects for the NORMAL window's permanent bubble band
@@ -147,6 +157,9 @@ def band_mask_rects(bbox, headroom: int, w: int, h: int) -> list | None:
     passes clicks through to the windows behind. Returns a list of
     (x, y, w, h) rects, or None = no mask at all (whole window interactive):
     no band (headroom <= 0), no usable bbox yet, or a degenerate window.
+    Every rect carries BAND_SIDE_PAD/BAND_BOTTOM_PAD edge slack (R2 chunk 2,
+    clamped to the window bounds) so Hyprland's hand-cursor hover never
+    clips at her silhouette edges between bbox rebuilds.
 
     The caller (desktop.py) ORs these into a QRegion on the Qt thread from
     the newest /control/bbox post; the roam strip does NOT use this — it
@@ -179,7 +192,16 @@ def band_mask_rects(bbox, headroom: int, w: int, h: int) -> list | None:
         x1, y1 = min(float(w), ex + ew), min(float(h), ey + eh)
         if x1 > x0 and y1 > y0 and y0 < top:
             rects.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
-    return rects
+    # R2 chunk 2: side/bottom slack around every rect, clamped to the window
+    # bounds (the main band rect is already full-width and bottom-flush, so
+    # this only grows the islands — see BAND_SIDE_PAD/BAND_BOTTOM_PAD).
+    padded = []
+    for x, y, rw, rh in rects:
+        px0 = max(0, x - BAND_SIDE_PAD)
+        px1 = min(w, x + rw + BAND_SIDE_PAD)
+        py1 = min(h, y + rh + BAND_BOTTOM_PAD)
+        padded.append((px0, y, px1 - px0, py1 - y))
+    return padded
 
 
 class PressArbiter:
