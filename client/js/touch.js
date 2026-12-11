@@ -40,18 +40,19 @@ export const REVERSAL_MIN_PX = 12;   // travel a direction leg needs to count
 export const HOLD_GRACE_MS = 40;     // jitter allowance when testing "still"
 
 // Small parts first: a tap over her hand must hit 'hand_l', not the arm or
-// torso rect drawn underneath it. The three torso bands (TZ1) are disjoint,
-// so their order among themselves never matters; `hips` keeps precedence
-// over `lower_waist` so pelvis taps stay `hips` (sit watcher untouched).
+// torso rect drawn underneath it. The three torso bands (TZ1) are disjoint;
+// `lower_waist` sits AHEAD of the padded `hips` rect so a hover over the
+// waist band reads 'lower_waist' (the zone cursor) instead of being shadowed
+// by 'hips' (the drag cursor). `torso` stays last of the three bands.
 export const PART_PRIORITY = [
   'hand_l', 'hand_r', 'foot_l', 'foot_r',
-  'arm_l', 'arm_r', 'head', 'hips',
-  'upper_chest', 'lower_waist', 'torso',
+  'arm_l', 'arm_r', 'head',
+  'upper_chest', 'lower_waist', 'hips', 'torso',
 ];
 
 // Hover-cursor words for the touch zones (docs/TOUCH.md round TZ1 chunk 4):
 // constants, never inline strings at the call sites.
-export const CURSOR_HAND = 'grab';      // head / upper_chest / lower_waist
+export const CURSOR_HAND = 'pointer';   // head / upper_chest / lower_waist
 export const CURSOR_DRAG = 'move';      // middle torso / hips
 export const CURSOR_GRAB = 'grabbing';  // during a limb/torso drag
 
@@ -98,6 +99,59 @@ export function hitTest(parts, x, y) {
     if (x >= rx && x <= rx + rw && y >= ry && y <= ry + rh) return name;
   }
   return null;
+}
+
+// ── TZ1 touch zones: pure reaction/pick resolution helpers ───────────────
+// The page feeds these raw seam facts; every rule is unit-testable here.
+
+/** The two torso bands that carry a /control/touch zone reaction (TZ1). */
+export const ZONE_PARTS = new Set(['upper_chest', 'lower_waist']);
+
+/** Is this part id a reaction zone? Pure. */
+export function isZonePart(part) { return ZONE_PARTS.has(part); }
+
+/**
+ * The zone reaction config for a part (docs/TOUCH.md TZ1):
+ * zonesCfg[part] = {expression, animation, prompt, speak}. Inert values
+ * ('', 'None', 'NONE', 'off', 'false', 'null', false, null, missing) all
+ * normalise to null; real strings keep their ORIGINAL casing (the hub
+ * decides case-sensitivity). `speak` is a bool: true, or the strings
+ * 'true'/'on'/'yes' (case-insensitive). Non-zone parts -> null. `kind`
+ * ('poke'/'pat'/'tickle') is kept for call-site symmetry; the config is
+ * kind-independent today. Pure.
+ */
+export function zoneReaction(zonesCfg, part, kind) {
+  if (!isZonePart(part)) return null;
+  const z = zonesCfg?.[part] || {};
+  const normStr = (v) => {
+    if (v == null || v === false) return null;
+    const s = String(v).trim();
+    const low = s.toLowerCase();
+    if (!low || low === 'none' || low === 'off' || low === 'false' || low === 'null') return null;
+    return s;                      // preserve original casing
+  };
+  const speakRaw = z.speak;
+  const speak = speakRaw === true
+    || ['true', 'on', 'yes'].includes(String(speakRaw ?? '').trim().toLowerCase());
+  return {
+    expression: normStr(z.expression),
+    animation: normStr(z.animation),
+    prompt: normStr(z.prompt),
+    speak,
+  };
+}
+
+/**
+ * Resolve the part id for a press from a raycast hit OR the 2D rects:
+ * a torso ray hit carries its axial `band` (TZ1), which IS the part the
+ * page should act on (upper_chest/lower_waist zones); any other ray hit
+ * passes through; with no ray hit, fall back to the 2D hitTest. Pure.
+ */
+export function resolvePickPart(rayHit, parts, x, y) {
+  if (rayHit) {
+    return rayHit.part === 'torso' && rayHit.band ? rayHit.band : rayHit.part;
+  }
+  return hitTest(parts, x, y);
 }
 
 /**
