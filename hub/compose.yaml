@@ -34,6 +34,12 @@ services:
       # Empty RIKO_TTS_BASE_URL = voice off (audio_url stays null everywhere).
       RIKO_TTS_BASE_URL: "${RIKO_TTS_BASE_URL:-http://breeze-tts:8137}"
       RIKO_TTS_ENABLED: "${RIKO_TTS_ENABLED:-1}"
+      # Voice cut-off recovery ASR (docs/VOICE_STREAM.md VS3): the whisper
+      # server that confirms a suspect-short Breeze clip before its unspoken
+      # remainder is re-synthesised. Blank RIKO_ASR_URL = recovery off
+      # (suspect clips are cached as today); RIKO_ASR_KEY optional bearer.
+      RIKO_ASR_URL: "${RIKO_ASR_URL:-}"
+      RIKO_ASR_KEY: "${RIKO_ASR_KEY:-}"
       # Built-in web tools (docs/API.md). Empty RIKO_SEARXNG_URL = web_search
       # off (the tool stays listed but reports unavailable). Point it at a
       # SearXNG instance, e.g. http://192.0.2.101:8989 or a `riko`-network

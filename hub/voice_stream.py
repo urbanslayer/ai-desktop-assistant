@@ -20,17 +20,27 @@ closes the connection early when generation fails after the first chunk)
 marks the flight failed: readers abort their response (the client sees a
 body cut short, never a clean end) and no cache file is written.
 
+VS3 cut-off recovery (docs/VOICE_STREAM.md VS3): `produce`/`start_producer`
+take an optional `extend: Callable[[bytes], Iterable[bytes]] | None` hook.
+After the upstream ends cleanly it is called with the bytes so far; every
+chunk it yields is `flight.feed()`-ed (joiners see it on the same open
+response) and joins the bytes `on_complete` receives, so the cache file is
+the joined clip. An exception inside `extend` is logged and the flight still
+completes cleanly with the first-take bytes. Default None = no recovery.
+
 The plain `/audio` route registers a `plain` flight too (no buffer readers),
 so a stream request arriving while `/audio` synthesises waits for that file
 instead of starting a second breeze request.
 """
 from __future__ import annotations
 
+import io
 import logging
 import threading
 import time
-from typing import Callable
+from typing import Callable, Iterable
 
+import numpy as np
 import requests
 import soundfile as sf
 
@@ -51,6 +61,76 @@ def wav_seconds(path) -> float | None:
         return round(info.frames / float(info.samplerate), 2)
     except Exception:  # noqa: BLE001
         return None
+
+
+def wav_bytes_seconds(raw: bytes) -> float | None:
+    """Exact duration of WAV bytes with a real header, or None."""
+    try:
+        info = sf.info(io.BytesIO(raw))
+        return round(info.frames / float(info.samplerate), 2)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def wav_pcm(raw: bytes) -> tuple[bytes, int]:
+    """(PCM payload, sample rate) of a WAV, found by walking the RIFF chunk
+    headers — breeze's progressive header carries placeholder sizes but a
+    real fmt chunk, and the payload may be short of the declared size.
+    Raises ValueError on anything that is not RIFF/WAVE with a data chunk."""
+    if len(raw) < 20 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError("not a RIFF/WAVE stream")
+    pos, rate = 12, 0
+    while pos + 8 <= len(raw):
+        cid = raw[pos:pos + 4]
+        size = int.from_bytes(raw[pos + 4:pos + 8], "little")
+        body = pos + 8
+        if cid == b"fmt " and size >= 8:
+            rate = int.from_bytes(raw[body + 4:body + 8], "little")
+        elif cid == b"data":
+            end = len(raw) if size >= 0xFFFFFFFF else min(body + size, len(raw))
+            return raw[body:end], rate
+        pos = body + size + (size & 1)
+    raise ValueError("no data chunk in WAV")
+
+
+def stream_pcm(response, expect_rate: int | None = None):
+    """PCM chunks of a streamed WAV response: buffer until the header is
+    walked, then yield everything after the 'data' chunk header as it
+    arrives. Raises ValueError when the format is not `expect_rate` Hz."""
+    buf = bytearray()
+    started = False
+    for chunk in response.iter_content(chunk_size=None):
+        if not chunk:
+            continue
+        buf += chunk
+        if not started:
+            try:
+                pcm, rate = wav_pcm(bytes(buf))
+            except ValueError:
+                if len(buf) < 64:      # header may simply not have arrived
+                    continue
+                raise
+            started = True
+            if expect_rate is not None and rate != expect_rate:
+                raise ValueError(f"stream rate {rate} Hz != expected {expect_rate} Hz")
+            buf = bytearray(pcm)
+        if buf:
+            yield bytes(buf)
+            buf = bytearray()
+
+
+def join_wavs(a: bytes, b: bytes) -> bytes:
+    """Concatenate the PCM of two WAVs into one proper WAV, asserting both
+    are the same mono format (breeze output is 24 kHz mono s16le)."""
+    da, ra = sf.read(io.BytesIO(a))
+    db, rb = sf.read(io.BytesIO(b))
+    if ra != rb:
+        raise ValueError(f"sample rate mismatch: {ra} vs {rb} Hz")
+    if da.ndim > 1 or db.ndim > 1:
+        raise ValueError("expected mono audio on both sides")
+    out = io.BytesIO()
+    sf.write(out, np.concatenate([da, db]), ra, format="WAV", subtype="PCM_16")
+    return out.getvalue()
 
 
 def estimate_seconds(spoken_text: str) -> float:
@@ -154,11 +234,16 @@ class Flights:
 
 def produce(flights: Flights, flight: Flight,
             open_upstream: Callable[[], requests.Response],
-            on_complete: Callable[[bytes], None]) -> None:
+            on_complete: Callable[[bytes], None],
+            extend: Callable[[bytes], Iterable[bytes]] | None = None) -> None:
     """Producer body (run in its own daemon thread). Reads the upstream
-    response to the end, teeing into `flight`; on a clean end hands the raw
-    bytes to `on_complete` (re-encode + cache write) BEFORE releasing the
-    key, so anyone who finds no flight afterwards finds the file."""
+    response to the end, teeing into `flight`; on a clean end runs the
+    optional `extend` hook (VS3 cut-off recovery: it yields extra PCM for
+    the same flight) and hands the raw bytes — first take plus anything
+    `extend` fed — to `on_complete` (re-encode + cache write) BEFORE
+    releasing the key, so anyone who finds no flight afterwards finds the
+    file. An exception inside `extend` is logged; the flight still completes
+    cleanly with the bytes fed so far."""
     error: Exception | None = None
     try:
         response = open_upstream()
@@ -174,7 +259,17 @@ def produce(flights: Flights, flight: Flight,
             response.close()
         if not flight.buf:
             raise StreamTruncated("breeze-tts stream was empty")
-        on_complete(bytes(flight.buf))
+        raw = bytearray(flight.buf)
+        if extend is not None:
+            try:
+                for chunk in extend(bytes(raw)):
+                    if chunk:
+                        flight.feed(chunk)
+                        raw += chunk
+            except Exception as e:  # noqa: BLE001 — recovery never fails the clip
+                log.warning("[voice-stream] %s cut-off extend failed: %s: %s",
+                            flight.name, type(e).__name__, e)
+        on_complete(bytes(raw))
     except Exception as e:  # noqa: BLE001 — every failure ends the flight
         error = e
         log.warning("[voice-stream] %s failed: %s: %s", flight.name, type(e).__name__, e)
@@ -185,8 +280,10 @@ def produce(flights: Flights, flight: Flight,
 
 def start_producer(flights: Flights, flight: Flight,
                    open_upstream: Callable[[], requests.Response],
-                   on_complete: Callable[[bytes], None]) -> threading.Thread:
-    t = threading.Thread(target=produce, args=(flights, flight, open_upstream, on_complete),
-                         name=f"voice-stream-{flight.name}", daemon=True)
+                   on_complete: Callable[[bytes], None],
+                   extend: Callable[[bytes], Iterable[bytes]] | None = None) -> threading.Thread:
+    t = threading.Thread(
+        target=produce, args=(flights, flight, open_upstream, on_complete, extend),
+        name=f"voice-stream-{flight.name}", daemon=True)
     t.start()
     return t

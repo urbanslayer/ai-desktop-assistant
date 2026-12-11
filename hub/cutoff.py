@@ -22,8 +22,9 @@ the pure-logic half of the recovery:
 - ``check_and_plan`` — runs the suspect check, calls ASR only for suspects,
   and returns the outcome dict + logs the contract-item-6 lines.
 
-Wiring into hub/server.py / voice_stream.py is a later round; this module has
-no side effects on import.
+Wired into hub/server.py (blocking synth + the streamed producer's `extend`
+hook) and hub/voice_stream.py in round VS3-B; this module itself has no side
+effects on import.
 """
 from __future__ import annotations
 
@@ -34,8 +35,12 @@ import re
 import numpy as np
 import requests
 
-from hub.voice import encode_wav
-from hub.voice_stream import SPOKEN_CHARS_PER_S
+try:  # package import (repo root: tests do `from hub import cutoff`)
+    from .voice import encode_wav
+    from .voice_stream import SPOKEN_CHARS_PER_S
+except ImportError:  # standalone: modules sit next to this file (Docker: /app)
+    from voice import encode_wav  # type: ignore[no-redef]
+    from voice_stream import SPOKEN_CHARS_PER_S  # type: ignore[no-redef]
 
 # Measured on reply 1123 (Jahoda, "slow, thoughtful, musing" hint): 381 chars
 # expected ~22 s, came out 13.12 s (ratio 0.60). The slowest HEALTHY hint on

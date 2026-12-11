@@ -37,6 +37,7 @@ try:  # package import (repo root: `from hub.server import create_app`)
     from . import brain as _brain
     from . import clients as _clients
     from . import attachments as _att
+    from . import cutoff as _cutoff
     from . import doc_extract as _doc
     from . import conversations as _conv
     from . import model_caps as _model_caps
@@ -89,6 +90,7 @@ except ImportError:  # standalone: modules sit next to this file (Docker: /app)
     import brain as _brain  # type: ignore[no-redef]
     import clients as _clients  # type: ignore[no-redef]
     import attachments as _att  # type: ignore[no-redef]
+    import cutoff as _cutoff  # type: ignore[no-redef]
     import doc_extract as _doc  # type: ignore[no-redef]
     import conversations as _conv  # type: ignore[no-redef]
     import model_caps as _model_caps  # type: ignore[no-redef]
@@ -1341,12 +1343,48 @@ def create_app(data_dir, api_key: str | None = None,
             instructions = (instructions + " " + style).strip()
         return call(breezy, instructions=instructions, seed=seed, cfg_scale=cfg)
 
+    def cutoff_recover(persona: dict, text: str, emotion: str | None,
+                       wav: bytes) -> bytes:
+        """VS3 cut-off recovery for the blocking paths (docs/VOICE_STREAM.md
+        VS3 items 1-5): suspect shortness -> ASR confirmation -> synthesise
+        the remainder WITHOUT the style hint (same voice/seed) and append
+        its PCM. At most ONE recovery per clip; if the joined clip is still
+        suspect it is kept and logged. Any failure returns the first take
+        untouched — a request that works today never starts failing."""
+        try:
+            seconds = _vstream.wav_bytes_seconds(wav)
+            if seconds is None:
+                return wav
+            plan = _cutoff.check_and_plan(
+                text, seconds, wav, getattr(app.state, "asr_client", None))
+            if plan["outcome"] != "remainder":
+                return wav
+            t0 = time.monotonic()
+            rest = breeze_call(persona, None,
+                               lambda b, **kw: b.speech(plan["remainder"], **kw))
+            joined = _vstream.join_wavs(wav, rest)
+            got = _vstream.wav_bytes_seconds(joined)
+            if got is not None and _cutoff.is_suspect(text, got):
+                print(f"[voice] cut-off unrecovered expected={plan['expected_s']}s "
+                      f"got={got}s", flush=True)
+            else:
+                print(f"[voice] cut-off recovered "
+                      f"+{len(plan['remainder'])} chars "
+                      f"in {int((time.monotonic() - t0) * 1000)} ms", flush=True)
+            return joined
+        except Exception as e:  # noqa: BLE001 — recovery never fails a request
+            log.warning("[voice] cut-off recovery failed: %s: %s",
+                        type(e).__name__, e)
+            return wav
+
     def synth(persona: dict, text: str, emotion: str | None = None) -> bytes:
         """Blocking: one breeze utterance in this persona's voice. Returns
         proper WAV bytes. Raises _voice.TtsError subclasses (caller maps to
-        HTTP)."""
-        return breeze_call(persona, emotion,
-                           lambda b, **kw: b.speech(text, **kw))
+        HTTP). VS3: a suspect-short clip gets its unspoken remainder
+        synthesised (no style hint) and appended — at most one recovery."""
+        wav = breeze_call(persona, emotion,
+                          lambda b, **kw: b.speech(text, **kw))
+        return cutoff_recover(persona, text, emotion, wav)
 
     def synth_stream_open(persona: dict, text: str, emotion: str | None = None):
         """Blocking until breeze answers 200: the OPEN streaming response of
@@ -1391,6 +1429,12 @@ def create_app(data_dir, api_key: str | None = None,
     # (tests) never share keys.
     audio_flights = _vstream.Flights()
     app.state.audio_flights = audio_flights
+
+    # Voice cut-off recovery (docs/VOICE_STREAM.md VS3): ONE ASR client per
+    # app, built from RIKO_ASR_URL / RIKO_ASR_KEY at startup (blank URL =
+    # recovery off, clips cache as before). Tests swap in a fake via
+    # app.state.asr_client.
+    app.state.asr_client = _cutoff.AsrClient()
 
     def write_audio_cache(path: Path, wav: bytes) -> None:
         tmp = path.with_name(path.name + ".tmp")
@@ -5629,9 +5673,43 @@ def create_app(data_dir, api_key: str | None = None,
             def on_complete(raw: bytes) -> None:
                 write_audio_cache(path, _voice.reencode_wav(raw))
 
+            def extend(raw: bytes):
+                """VS3 cut-off recovery (docs/VOICE_STREAM.md VS3): suspect
+                shortness -> ASR -> a second breeze stream for the unspoken
+                remainder (same voice/seed, NO style hint); its PCM chunks
+                join the same flight, so the open response AND the cache
+                file carry the joined clip. Any failure here is logged by
+                produce() and the flight still completes with the first
+                take, cached as before."""
+                pcm, rate = _vstream.wav_pcm(raw)
+                seconds = round(len(pcm) / 2.0 / rate, 2) if rate else 0.0
+                plan = _cutoff.check_and_plan(
+                    text, seconds, _cutoff.pcm_to_wav(pcm, rate),
+                    getattr(app.state, "asr_client", None))
+                if plan["outcome"] != "remainder":
+                    return
+                t0 = time.monotonic()
+                rest = synth_stream_open(persona, plan["remainder"], None)
+                extra = 0
+                try:
+                    for chunk in _vstream.stream_pcm(rest, rate):
+                        extra += len(chunk)
+                        yield chunk
+                finally:
+                    rest.close()
+                got = round(seconds + extra / 2.0 / rate, 2) if rate else None
+                if got is not None and _cutoff.is_suspect(text, got):
+                    print(f"[voice] cut-off unrecovered "
+                          f"expected={plan['expected_s']}s got={got}s", flush=True)
+                else:
+                    print(f"[voice] cut-off recovered "
+                          f"+{len(plan['remainder'])} chars "
+                          f"in {int((time.monotonic() - t0) * 1000)} ms", flush=True)
+
             _vstream.start_producer(
                 audio_flights, flight,
-                lambda: synth_stream_open(persona, text, emotion), on_complete)
+                lambda: synth_stream_open(persona, text, emotion),
+                on_complete, extend)
         elif flight.kind == "plain":
             # a plain /audio is synthesising this file: wait, then serve it
             await run_in_threadpool(flight.wait_done, tts_wait_s())
