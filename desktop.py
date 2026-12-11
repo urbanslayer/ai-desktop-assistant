@@ -1344,22 +1344,34 @@ def touch_control_cmd(args, forward):
     # payload keeps the pre-R2 3-arg forward wire format untouched.
     hub_raw = (args or {}).get("hub_event")
     hub_event = str(hub_raw)[:200] if hub_raw not in (None, "") else None
-    if hub_event is None:
+    # R3: zone parts carry a speak flag end to end — the page posts
+    # zoneReaction(...).speak for every enabled zone post. Read it as a
+    # bool, ONLY for zone parts (other parts keep the pre-R3 wire form);
+    # absent stays None = old behaviour.
+    speak_raw = (args or {}).get("speak")
+    speak = (bool(speak_raw)
+             if part in touch_desk.ZONE_PARTS and speak_raw is not None
+             else None)
+    if hub_event is None and speak is None:
         forward(kind, part, hold_ms)
-    else:
+    elif speak is None:
         forward(kind, part, hold_ms, hub_event)
+    else:
+        forward(kind, part, hold_ms, hub_event, speak)
     return {"ok": True}
 
 
-def forward_touch_call(client, kind, part, hold_ms, hub_event):
-    """One hub touch forward (docs/TOUCH.md R2): hub_event rides the call
-    only when the hub client's touch() signature accepts it — an older
-    client (pre-R2 /api/touch) simply drops the payload instead of raising.
-    Returns the client's reply dict."""
-    extra = ({"hub_event": hub_event}
-             if hub_event is not None
-             and "hub_event" in inspect.signature(client.touch).parameters
-             else {})
+def forward_touch_call(client, kind, part, hold_ms, hub_event, speak=None):
+    """One hub touch forward (docs/TOUCH.md R2/R3): hub_event and speak
+    ride the call only when the hub client's touch() signature accepts
+    them — an older client (pre-R2 / pre-R3 /api/touch) simply drops the
+    payloads instead of raising. Returns the client's reply dict."""
+    params = inspect.signature(client.touch).parameters
+    extra = {}
+    if hub_event is not None and "hub_event" in params:
+        extra["hub_event"] = hub_event
+    if speak is not None and "speak" in params:
+        extra["speak"] = speak
     return client.touch(kind, part=part, hold_ms=hold_ms, **extra)
 
 
@@ -1996,14 +2008,15 @@ def main():
     # drags and at startup only (4 Hz, 3 s — never continuously).
     touch_cfg = (((cfg.get("desktop") or {}).get("touch")) or {})
 
-    def forward_touch(kind, part=None, hold_ms=None, hub_event=None):
+    def forward_touch(kind, part=None, hold_ms=None, hub_event=None,
+                      speak=None):
         def worker():
             try:
                 client = hub_client.get()
-                # R2: hub_event rides the touch when the hub client speaks
-                # it; an older client (pre-R2 /api/touch) simply drops it.
+                # R2/R3: hub_event and speak ride the touch when the hub
+                # client speaks them; an older client simply drops them.
                 reply = forward_touch_call(client, kind, part, hold_ms,
-                                           hub_event)
+                                           hub_event, speak)
             except Exception as e:  # hub down / old hub: local reaction stands alone
                 print(f"[touch] forward {kind} failed: {type(e).__name__}: {e}",
                       flush=True)

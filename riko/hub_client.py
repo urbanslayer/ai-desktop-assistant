@@ -164,7 +164,7 @@ class HubClient:
         return self._json("POST", "/api/chat", json=body, timeout=CHAT_TIMEOUT)
 
     def touch(self, kind, part=None, hold_ms=None, persona=None, sitting=None,
-              hub_event=None):
+              hub_event=None, speak=None):
         """One physical touch from the owner's mouse (docs/TOUCH.md).
         Returns {reacted, spoke, text, emotion, actions, audio_url, reason,
         detail, state_version}. Fast (< 50 ms) whenever the hub decides not
@@ -172,7 +172,10 @@ class HubClient:
         UI thread. kind ∈ pat|poke|tickle|grab|hold|release|action|sit|stand.
         hub_event (R2): the page zone config's event payload — rides the
         POST body when set and lands in the hub's reaction prompt so the
-        Hub LLM sees the event string; absent keeps the pre-R2 body."""
+        Hub LLM sees the event string; absent keeps the pre-R2 body.
+        speak (R3): the zone's speak flag — rides the body only when not
+        None; the hub decides whether she answers (its Settings → Touch
+        zone reply verbatim line, or speak:true). Absent = pre-R3 body."""
         body = {"kind": kind}
         if part:
             body["part"] = part
@@ -184,6 +187,8 @@ class HubClient:
             body["sitting"] = bool(sitting)
         if hub_event:
             body["hub_event"] = hub_event
+        if speak is not None:
+            body["speak"] = bool(speak)
         return self._json("POST", "/api/touch", json=body, timeout=CHAT_TIMEOUT)
 
     def settings(self):

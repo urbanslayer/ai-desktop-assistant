@@ -6,7 +6,8 @@ SitWatcher, and calls Qt's startSystemMove() when the arbiter says so. The
 state machine here is unit-tested with synthetic event sequences.
 
 Press arbitration (docs/TOUCH.md "Arbitration"):
-    press on a limb rect  -> defer: the PAGE sees the press (we never consume
+    press on a limb rect OR a reaction zone (ZONE_PARTS: upper_chest /
+    lower_waist) -> defer: the PAGE sees the press (we never consume
                              it); a move > MOVE_PX within HOLD_MS escalates
                              to a window drag (startSystemMove is legal while
                              the button is held), a still hold >= HOLD_MS
@@ -32,6 +33,14 @@ LIMB_PARTS = frozenset({"head", "hand_l", "hand_r", "arm_l", "arm_r",
                         "foot_l", "foot_r",
                         "hand_left", "hand_right", "arm_left", "arm_right",
                         "foot_left", "foot_right"})
+
+# R3 (docs/TOUCH.md "R3 client notes"): the two torso-band reaction zones the
+# page posts in bbox.parts (computeParts splits the torso rect into three
+# stacked bands). They are INTERACTIVE — a press on one DEFERs instead of
+# dragging the window — but deliberately NOT limbs: LIMB_PARTS / limb_at()
+# stay grabbable-only for their other callers, and torso/hips stay out so the
+# middle torso keeps its instant-drag feel.
+ZONE_PARTS = frozenset({"upper_chest", "lower_waist"})
 
 # ── sit-on-edge defaults (docs/TOUCH.md) ────────────────────────────
 SIT_DELTA = 8        # hips within this many px of the screen edge -> sit
@@ -66,15 +75,20 @@ def _is_limb_part(part) -> bool:
     return str(part) in LIMB_PARTS
 
 
-def limb_rects(bbox) -> list:
-    """[(part, x, y, w, h)] from a bbox post's `parts` dict. A part may be
-    [x,y,w,h] or {x,y,w,h}; junk entries are skipped, never raised."""
+def _is_zone_part(part) -> bool:
+    return str(part) in ZONE_PARTS
+
+
+def _parts_rects(bbox, accept) -> list:
+    """[(part, x, y, w, h)] for every bbox post `parts` entry `accept` keeps.
+    A part may be [x,y,w,h] or {x,y,w,h}; junk entries are skipped, never
+    raised."""
     out = []
     parts = (bbox or {}).get("parts")
     if not isinstance(parts, dict):
         return out
     for part, rect in parts.items():
-        if not _is_limb_part(part):
+        if not accept(part):
             continue
         if isinstance(rect, dict):
             raw = [rect.get(k) for k in ("x", "y", "w", "h")]
@@ -90,9 +104,31 @@ def limb_rects(bbox) -> list:
     return out
 
 
+def limb_rects(bbox) -> list:
+    """[(part, x, y, w, h)] from a bbox post's `parts` dict (limbs only)."""
+    return _parts_rects(bbox, _is_limb_part)
+
+
+def zone_rects(bbox) -> list:
+    """[(part, x, y, w, h)] from a bbox post's `parts` dict — the reaction
+    zones only (R3). Same rect shapes and junk rules as limb_rects."""
+    return _parts_rects(bbox, _is_zone_part)
+
+
 def limb_at(bbox, x, y):
     """The limb part whose rect contains (x, y) (page CSS px), else None."""
     for part, rx, ry, rw, rh in limb_rects(bbox):
+        if rx <= x <= rx + rw and ry <= y <= ry + rh:
+            return part
+    return None
+
+
+def zone_at(bbox, x, y):
+    """The reaction zone whose rect contains (x, y) (page CSS px), else None
+    (R3). Exact rect containment — no band slack: the page's computeParts
+    bands share their edges at the rounded y1/y2 boundaries, so a press 1 px
+    into the torso band belongs to the drag, not to a zone."""
+    for part, rx, ry, rw, rh in zone_rects(bbox):
         if rx <= x <= rx + rw and ry <= y <= ry + rh:
             return part
     return None
@@ -120,16 +156,26 @@ def interactive_rects(bbox) -> list:
 
 def interactive_at(bbox, x, y) -> bool:
     """A press at (x, y) (page CSS px) belongs to the PAGE, not to a window
-    drag: it is on a limb rect or on one of the bbox post's extra islands
-    (see interactive_rects: the song ticker's button, the speech bubble).
+    drag: it is on a limb rect, on a reaction zone rect (R3: upper_chest /
+    lower_waist — a zone press DEFERs like a limb press, but a move > MOVE_PX
+    within HOLD_MS still escalates to a window drag, by design), or on one of
+    the bbox post's extra islands (see interactive_rects: the song ticker's
+    button, the speech bubble).
     The islands are tested GROWN by the same edge slack band_mask_rects gives
     them (R2 chunk 2: BAND_SIDE_PAD/BAND_ISLAND_TOP_PAD/BAND_BOTTOM_PAD), so
     a press in the slack ring around the bubble is interactive too — the
-    mask and the press arbiter agree on where an island ends.
+    mask and the press arbiter agree on where an island ends. Zone rects are
+    tested EXACT (no slack): the torso bands share their edges, so slack
+    would swallow the middle-torso drag band.
     Live bug 2026-11-12: the floating window's press arbitration consumed
     every off-limb press as a window move, so the ticker button never saw a
-    click and /control/music-control was never POSTed."""
+    click and /control/music-control was never POSTed.
+    Live bug 2026-12 (R3): zone presses were consumed as window moves too —
+    LIMB_PARTS never grew the zone parts, so interactive_at was always False
+    over the chest/waist bands and she never reacted."""
     if limb_at(bbox, x, y) is not None:
+        return True
+    if zone_at(bbox, x, y) is not None:
         return True
     for ex, ey, ew, eh in interactive_rects(bbox):
         if (ew > 0 and eh > 0
