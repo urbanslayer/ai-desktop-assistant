@@ -57,7 +57,9 @@ animations) follows after T1 is merged and tested, and reuses the posing code bu
 
 - **`POST /api/touch`** `{persona_id, part, kind, hold_ms?, sitting?, hub_event?}` →
   `{reacted: bool, actions: [...same shape as ChatResult.actions...], text: str|"" , audio_url: str|null,
-    reason?: "cooldown"|"off"|"quiet"}`.
+    reason?: "cooldown"|"off"|"quiet"}`. `hub_event` (R2): folded into the reaction prompt the Hub LLM
+  sees (`[hub event: <payload>]` appended to the touch line) and recorded in the stored note's
+  `meta.touch.hub_event`; the server caps it at 200 chars.
   - The hub ALWAYS answers fast (< 50 ms) when it decides not to speak (cooldown/off/quiet) — no LLM call.
   - When it speaks, it calls the LLM with the persona prompt plus one line of context, e.g.
     `(The owner just patted your head. React in one short in-character sentence; no tool calls.)` — max 1 sentence,
@@ -466,6 +468,8 @@ implicit thirds (1/3, 2/3) to the exported constants `LOWER_WAIST_END = 0.3` /
      post). Debounced per zone by `cooldown_ms`.
    - `cooldown_ms` (R2): per-zone hub_event debounce in ms; default 2000 when absent or
      invalid. Repeated touches on the same zone never spam the Hub within the window.
+     Note: `_touchGate`'s 1.5 s per-part+kind floor overrides any `cooldown_ms` below
+     1500 for repeats of the same kind — the page never posts faster than that anyway.
    **All default to `none`/`false`** — unconfigured zones are completely inert (no generic poke
    flinch, no hub post, no `/say` fetch).
 3. **Hover cursor**: when `touchMode !== 'off'` (and outside `ANDROID`/`ROAM`), `pointermove`
@@ -543,6 +547,11 @@ Opus 5.5's review found five gaps, all fixed on `r2/fix`:
    hub client receives it only when its signature accepts `hub_event` (an older hub client
    drops it silently instead of raising). `tests/test_desktop_touch_glue.py` asserts the
    payload survives `touch_control_cmd` (including truncation and non-string coercion).
+   **Hub chunk (this commit):** `HubClient.touch` now takes `hub_event=None` and puts it in
+   the `/api/touch` POST body; `/api/touch` reads it (200-char cap), appends
+   `[hub event: <payload>]` to the reaction prompt via `hub/touch.reaction_prompt` and
+   records it in the stored note's `meta.touch.hub_event` — the payload is now plumbed
+   end-to-end, page zone config → Hub LLM.
 2. **Double-post.** `pointerup` posted when `zr.speak`, and `reactTo` posted AGAIN when
    `hub_event` was set. The fetch is removed from `reactTo`; `pointerup` is now the single
    post site. The zone reaction is resolved ONCE in `pointerup` and passed to `reactTo`,
@@ -558,10 +567,17 @@ Opus 5.5's review found five gaps, all fixed on `r2/fix`:
    returns true when the zone's hub_event may fire now and stamps `now` into the map;
    false inside the window; invalid `cooldownMs` falls back to 2000 ms. Tested in
    `touch.test.js` (first touch, inside window, window edge, cooldown 0, invalid values).
+   **Stamp fix (this commit):** the stamp is consumed at check time, so a post swallowed
+   by `touchMode === 'off'` or the `_touchGate` debounce would burn the zone's cooldown
+   for nothing. `postTouch` now returns a bool and `pointerup` restores the previous
+   stamp via `zoneHubRestore` when the post never went out — the stamp only stands when
+   the post actually went out.
 5. **Docs.** The `/control/touch` and `/api/touch` seam payload lists above now carry
    `hub_event?`, and the zone field list carries `enabled` / `hub_event` / `cooldown_ms`.
 
 Ownership for this fix: `client/js/touch.js`, `client/index.html`, `client/js/touch.test.js`,
 `desktop.py`, `tests/test_desktop_touch_glue.py`, `docs/TOUCH.md`. The hub-side acceptance
-of `hub_event` in `/api/touch` (hub client, `hub/touch.py`, `hub/server.py`) is a separate
-chunk; until it lands, `forward_touch` drops the payload on older clients.
+of `hub_event` in `/api/touch` (hub client, `hub/touch.py`, `hub/server.py`) landed in the
+same commit: `hub_event` is now plumbed end-to-end — `HubClient.touch(hub_event=...)` →
+POST body → `/api/touch` → reaction prompt + note meta. `forward_touch` keeps the
+signature shim so an older hub client still drops the payload silently instead of raising.

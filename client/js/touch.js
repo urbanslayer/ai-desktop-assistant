@@ -177,6 +177,12 @@ export function zoneReaction(zonesCfg, part, kind) {
  * page owns (one entry per zone part, e.g. `_zoneHubLast`). An invalid
  * cooldownMs (non-numeric, negative, non-finite) falls back to the
  * zoneReaction default of 2000 ms. Pure apart from the map write.
+ * R2 review fix: the stamp is consumed at CHECK time, so a post that
+ * never goes out (touchMode 'off' or the _touchGate debounce eating it
+ * in postTouch) would burn the zone's cooldown for nothing. The caller
+ * (index.html pointerup) therefore captures the previous stamp and calls
+ * zoneHubRestore() when postTouch returns false — the stamp only stands
+ * when the post actually went out.
  */
 export function zoneHubDue(lastMap, part, now, cooldownMs) {
   const cd = Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : 2000;
@@ -184,6 +190,17 @@ export function zoneHubDue(lastMap, part, now, cooldownMs) {
   if (last != null && now - last < cd) return false;
   lastMap[part] = now;
   return true;
+}
+
+/**
+ * Undo a zoneHubDue stamp whose post never went out (docs/TOUCH.md R2
+ * review fix): restore `prev` — the value captured before the due check —
+ * or delete the entry when there was none. Pure map write; the caller
+ * pairs it with `postTouch(...) === false`.
+ */
+export function zoneHubRestore(lastMap, part, prev) {
+  if (prev == null) delete lastMap[part];
+  else lastMap[part] = prev;
 }
 
 /**

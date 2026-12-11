@@ -561,6 +561,53 @@ def test_touch_control_passes_hub_event_through():
     assert fwd[-1] == ("poke", "upper_chest", None, "42")
 
 
+def test_forward_touch_call_passes_hub_event_to_hub_client():
+    """R2 hub chunk: forward_touch's worker path (forward_touch_call) hands
+    hub_event to the hub client's touch() when its signature accepts it —
+    the real HubClient does since R2 — and drops it silently for an older
+    pre-R2 client instead of raising TypeError."""
+    seen = {}
+
+    class NewClient:                       # R2 signature: accepts hub_event
+        def touch(self, kind, part=None, hold_ms=None, persona=None,
+                  sitting=None, hub_event=None):
+            seen.update(kind=kind, part=part, hold_ms=hold_ms,
+                        hub_event=hub_event)
+            return {"ok": True, "spoke": False}
+
+    class OldClient:                       # pre-R2 signature: no hub_event
+        def touch(self, kind, part=None, hold_ms=None, persona=None,
+                  sitting=None):
+            seen.clear()
+            seen.update(kind=kind, part=part, hold_ms=hold_ms)
+            return {"ok": True, "spoke": False}
+
+    assert desktop.forward_touch_call(
+        NewClient(), "poke", "upper_chest", 120.0,
+        "Chest_Patted") == {"ok": True, "spoke": False}
+    assert seen == {"kind": "poke", "part": "upper_chest",
+                    "hold_ms": 120.0, "hub_event": "Chest_Patted"}
+
+    # older client: payload dropped, no TypeError
+    assert desktop.forward_touch_call(
+        OldClient(), "poke", "upper_chest", None,
+        "Chest_Patted")["ok"] is True
+    assert seen == {"kind": "poke", "part": "upper_chest", "hold_ms": None}
+
+    # hub_event None never rides the call, even on the new client
+    desktop.forward_touch_call(NewClient(), "pat", "head", None, None)
+    assert seen["hub_event"] is None
+
+
+def test_hub_client_touch_accepts_hub_event():
+    """End-to-end wiring check: the real HubClient.touch signature carries
+    hub_event, so forward_touch_call's shim passes it through to the POST
+    body (riko/hub_client.py) instead of dropping it."""
+    import inspect
+    from riko.hub_client import HubClient
+    assert "hub_event" in inspect.signature(HubClient.touch).parameters
+
+
 def test_head_click_desktop_path_yields_one_pat(qapp):
     """Regression (owner: 'clicking her head gave no reaction'): a single
     left click on the head through the REAL eventFilter must pass through

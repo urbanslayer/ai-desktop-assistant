@@ -1351,6 +1351,18 @@ def touch_control_cmd(args, forward):
     return {"ok": True}
 
 
+def forward_touch_call(client, kind, part, hold_ms, hub_event):
+    """One hub touch forward (docs/TOUCH.md R2): hub_event rides the call
+    only when the hub client's touch() signature accepts it — an older
+    client (pre-R2 /api/touch) simply drops the payload instead of raising.
+    Returns the client's reply dict."""
+    extra = ({"hub_event": hub_event}
+             if hub_event is not None
+             and "hub_event" in inspect.signature(client.touch).parameters
+             else {})
+    return client.touch(kind, part=part, hold_ms=hold_ms, **extra)
+
+
 def _hyprland_rule(width, height):
     """Float + size + pin her through a runtime window rule (Hyprland 0.55+, Lua config).
 
@@ -1990,11 +2002,8 @@ def main():
                 client = hub_client.get()
                 # R2: hub_event rides the touch when the hub client speaks
                 # it; an older client (pre-R2 /api/touch) simply drops it.
-                extra = ({"hub_event": hub_event}
-                         if hub_event is not None
-                         and "hub_event" in inspect.signature(client.touch).parameters
-                         else {})
-                reply = client.touch(kind, part=part, hold_ms=hold_ms, **extra)
+                reply = forward_touch_call(client, kind, part, hold_ms,
+                                           hub_event)
             except Exception as e:  # hub down / old hub: local reaction stands alone
                 print(f"[touch] forward {kind} failed: {type(e).__name__}: {e}",
                       flush=True)

@@ -173,7 +173,7 @@ import { solveHopLegs } from './js/legs.js';
     import {
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
       SeamPostPolicy, hoverCursorFor, CURSOR_GRAB,
-      isZonePart, zoneReaction, resolvePickPart, zoneHubDue,
+      isZonePart, zoneReaction, resolvePickPart, zoneHubDue, zoneHubRestore,
       UPPER_CHEST_START, LOWER_WAIST_END,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
@@ -1507,12 +1507,17 @@ import { solveHopLegs } from './js/legs.js';
     const part2arm = (id) => id.startsWith('hand') || id.startsWith('arm');
 
     function postTouch(part, kind, x, y, extra = {}) {
-      if (touchMode === 'off') return;
-      if (!_touchGate.allow(part, kind)) return;
+      // Returns false when the post is swallowed (touchMode off or the
+      // part+kind debounce gate) — R2: the pointerup zone branch needs
+      // that to undo a zoneHubDue cooldown stamp for a post that never
+      // went out. True = the fetch is on its way (fire-and-forget).
+      if (touchMode === 'off') return false;
+      if (!_touchGate.allow(part, kind)) return false;
       fetch('/control/touch', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ part, kind, x: Math.round(x), y: Math.round(y), ...extra }),
       }).catch(() => {});
+      return true;
     }
     function postSitState(sitting) {
       fetch('/control/sit-state', {
@@ -1800,13 +1805,19 @@ import { solveHopLegs } from './js/legs.js';
       // into the extra payload only when the zone cooldown is due.
       const zr = isZonePart(ev.part)
         ? zoneReaction(settings?.touch?.zones, ev.part, ev.kind) : null;
+      // R2 review fix: zoneHubDue stamps at CHECK time, so capture the
+      // previous stamp and restore it when postTouch swallows the post
+      // (touchMode off / _touchGate debounce) — a blocked post must not
+      // burn the zone's hub_event cooldown.
+      const prevHub = _zoneHubLast[ev.part];
       const hubDue = !!(zr?.enabled && zr.hub_event
         && zoneHubDue(_zoneHubLast, ev.part, performance.now(), zr.cooldown_ms));
       if (!zr || (zr.enabled && (zr.speak || hubDue))) {
-        postTouch(ev.part, ev.kind, e.clientX, e.clientY, {
+        const posted = postTouch(ev.part, ev.kind, e.clientX, e.clientY, {
           ...(end.kind === 'stroke' ? { strokes: end.reversals } : {}),
           ...(hubDue ? { hub_event: zr.hub_event } : {}),
         });
+        if (hubDue && !posted) zoneHubRestore(_zoneHubLast, ev.part, prevHub);
       }
       // QA evidence (TOUCH_SPEC runs only): ring the recognised press spot
       // for a moment so ?capture frames show WHERE the touch landed even
