@@ -8,28 +8,44 @@ tests assert against the fake server.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 # contract enums (docs/TOUCH.md)
 MODES = ("off", "quiet", "chatty")
 KINDS = ("pat", "poke", "tickle", "grab", "hold", "release", "action",
          "sit", "stand")
-REASONS = ("llm", "silent_kind", "mode_off", "cooldown", "limit", "busy",
-           "llm_error")
+REASONS = ("llm", "zone_reply", "silent_kind", "mode_off", "cooldown",
+           "limit", "busy", "llm_error")
+
+# R3 (docs/TOUCH.md "R3 hub notes"): the two body zones with their own
+# verbatim reply setting, and the touch kinds the zone rule covers.
+ZONE_PARTS = ("upper_chest", "lower_waist")
+ZONE_REPLY_KINDS = ("pat", "poke", "tickle")
+ZONE_REPLY_MAX = 300          # chars; longer -> 422, never truncated
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 # settings defaults (merged_settings / PUT /api/settings / web card).
 # docs/TOUCH.md: quiet (and off) default to a 45 s cooldown / 4 per 10 min;
 # chatty to 15 s / 12. A saved value always wins over the mode default.
 def defaults_for(mode: str) -> dict:
     if mode == "chatty":
-        return {"mode": "chatty", "cooldown_s": 15.0, "max_per_10min": 12}
+        return {"mode": "chatty", "cooldown_s": 15.0, "max_per_10min": 12,
+                "zone_replies": {"upper_chest": "", "lower_waist": ""}}
     return {"mode": mode if mode in MODES else "quiet",
-            "cooldown_s": 45.0, "max_per_10min": 4}
+            "cooldown_s": 45.0, "max_per_10min": 4,
+            "zone_replies": {"upper_chest": "", "lower_waist": ""}}
 
 
 SETTINGS_DEFAULTS = defaults_for("quiet")
 RATE_WINDOW_S = 600          # max_per_10min
 HOLD_RELEASE_MS = 3000       # quiet speaks for `release` only after this hold
+
+
+def clean_reply(text) -> str:
+    """Save-side cleanup for a zone reply (R3): drop control characters,
+    then trim. '' means off; the caller enforces ZONE_REPLY_MAX."""
+    return _CTRL_RE.sub("", str(text or "")).strip()
 
 # kinds that NEVER speak (any mode): a limb grab is the page's own squishy
 # play; `action` is a gesture the page already plays on its own.
@@ -89,13 +105,16 @@ def speech_allowed(mode: str, kind: str, held_ms=None) -> bool:
 
 
 def gate(mode, kind, held_ms, *, cooldown_s, last_spoken_iso, now_epoch,
-         spoken_in_window, max_per_10min, busy) -> str:
+         spoken_in_window, max_per_10min, busy, force_speak=False) -> str:
     """The fast decision (no LLM). Returns a REASONS value: 'llm' when the
     server should generate a line, else why she stays silent. Order per
-    docs/TOUCH.md: mode -> cooldown -> limit -> busy -> silent kind."""
+    docs/TOUCH.md: mode -> cooldown -> limit -> busy -> silent kind.
+    force_speak (R3) skips ONLY the speech_allowed/silent_kind check — a
+    zone reply must speak even where the mode would stay quiet — while
+    mode_off, cooldown, limit and busy still win."""
     if mode == "off":
         return "mode_off"
-    if speech_allowed(mode, kind, held_ms):
+    if force_speak or speech_allowed(mode, kind, held_ms):
         now = datetime.fromtimestamp(float(now_epoch), tz=timezone.utc)
         if last_spoken_iso:
             try:

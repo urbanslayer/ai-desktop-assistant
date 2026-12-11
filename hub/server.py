@@ -755,6 +755,14 @@ def create_app(data_dir, api_key: str | None = None,
             raw = saved.get(key)
             if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
                 merged[key] = raw
+        # R3 (docs/TOUCH.md "R3 hub notes"): per-zone verbatim replies.
+        # Saved values win per key; anything non-string falls back to ''.
+        zr = saved.get("zone_replies")
+        if isinstance(zr, dict):
+            for zone in _touch.ZONE_PARTS:
+                val = zr.get(zone)
+                if isinstance(val, str):
+                    merged["zone_replies"][zone] = _touch.clean_reply(val)
         return merged
 
     # ── custom animation settings (docs/SELF_ANIMATION.md) ──────────────
@@ -1127,8 +1135,16 @@ def create_app(data_dir, api_key: str | None = None,
         tidal_source = {k: ("saved" if k in saved_tidal else "default")
                         for k in TIDAL_SETTINGS_DEFAULTS}
         saved_touch = stored_touch()
-        touch_source = {k: ("saved" if k in saved_touch else "default")
-                        for k in TOUCH_SETTINGS_DEFAULTS}
+        touch_source: dict = {k: ("saved" if k in saved_touch else "default")
+                              for k in TOUCH_SETTINGS_DEFAULTS}
+        # R3: zone_replies reports per-zone, not per-key (the flat loop above
+        # would only say whether ANY zone replies were saved)
+        saved_zr = saved_touch.get("zone_replies")
+        touch_source["zone_replies"] = {
+            z: ("saved" if isinstance(saved_zr, dict) and z in saved_zr
+                else "default")
+            for z in _touch.ZONE_PARTS
+        }
         saved_reading = stored_reading()
         reading_source = {k: ("saved" if k in saved_reading else "default")
                           for k in _reading.READING_SETTINGS_DEFAULTS}
@@ -4674,14 +4690,25 @@ def create_app(data_dir, api_key: str | None = None,
         hub_raw = body.get("hub_event")
         hub_event = (str(hub_raw).strip()[:200]
                      if hub_raw not in (None, "") else None)
+        # R3 (docs/TOUCH.md "R3 hub notes"): the desktop sends `speak` for
+        # zone parts only — True asks for the spoken path, False for a fast
+        # silent answer; absent keeps the pre-R3 behaviour byte-for-byte.
+        speak_raw = body.get("speak")
+        speak = speak_raw if isinstance(speak_raw, bool) else None
 
-        def work():
+        def work() -> tuple:
             pid = (str(body.get("persona") or "")
                    or str(body.get("persona_id") or "") or store.active())
             if not store.persona_exists(pid):
                 return ("err", 404, f"no persona '{pid}'")
             cfg = touch_settings()
             mode = str(cfg.get("mode") or "quiet")
+            # R3: the zone rule only fires for a zone part with a
+            # pat/poke/tickle; everything else keeps today's gate.
+            zone_hit = (part in _touch.ZONE_PARTS
+                        and kind_ in _touch.ZONE_REPLY_KINDS)
+            zone_reply = (str((cfg.get("zone_replies") or {}).get(part) or "")
+                          if zone_hit else "")
 
             def note_row(reason, spoken_row=None):
                 """System note + the short silent assistant line (or the
@@ -4700,6 +4727,39 @@ def create_app(data_dir, api_key: str | None = None,
                 bump_state()
                 return store.version()
 
+            def speak_zone_reply(text):
+                """R3 verbatim path (docs/TOUCH.md "R3 hub notes"): the
+                saved zone reply is stored AS-IS — no parse_emotion, no
+                parse_actions, no LLM call. When the cleaned speech is
+                empty she does not speak (no EMPTY_REPLY placeholder) and
+                the row is marked silent so the rate window ignores it."""
+                spoken_text = _speech.speech_text(text)
+                speaks = bool(spoken_text.strip())
+                persona = store.get_persona(pid)
+                meta = {"kind": kind_, "mode": mode, "held_ms": held_ms,
+                        "part": part, "hub_event": hub_event}
+                note_id = store.add_message(
+                    pid, "system", _touch.note_text(kind_, mode), "touch",
+                    meta={"touch": {**meta, "reason": "zone_reply",
+                                    "note": True}})
+                extra = {"zone_reply": True, "note_id": note_id}
+                if not speaks:
+                    extra["silent"] = True
+                assistant_id = store.add_message(
+                    pid, "assistant", text, "touch", emotion=None,
+                    actions=[], speech=spoken_text if speaks else "",
+                    meta={"touch": {**meta, **extra}})
+                bump_state()
+                audio_url = None
+                if (speaks and tts_on()
+                        and ((persona or {}).get("voice") or {}).get("mode")
+                        != "off"):
+                    audio_url = f"/api/messages/{assistant_id}/audio"
+                return _touch.touch_reply(
+                    "zone_reply", store.version(), spoke=speaks, text=text,
+                    emotion="neutral", actions=[], audio_url=audio_url,
+                    audio_stream_url=stream_url_for(audio_url), mode=mode)
+
             lock = persona_lock_for(pid)
             have_lock = lock.acquire(blocking=False)
             try:
@@ -4714,10 +4774,23 @@ def create_app(data_dir, api_key: str | None = None,
                     now_epoch=time.time(),
                     spoken_in_window=sum(1 for iso in spoken if iso >= cutoff),
                     max_per_10min=cfg.get("max_per_10min"),
-                    busy=not have_lock)
+                    busy=not have_lock,
+                    # R3: a zone reply (or an explicit speak:true) skips
+                    # ONLY the speech_allowed check; mode_off/cooldown/
+                    # limit/busy still win above it.
+                    force_speak=zone_hit
+                    and (bool(zone_reply) or speak is True))
                 if reason != "llm":
                     return ("ok", _touch.touch_reply(
                         reason, note_row(reason), mode=mode))
+
+                # ── R3 zone rule: verbatim reply / speak flag ──────────
+                if zone_hit and zone_reply:
+                    return ("ok", speak_zone_reply(zone_reply))
+                if zone_hit and speak is False:
+                    # fast silent answer: note row, no LLM
+                    return ("ok", _touch.touch_reply(
+                        "silent_kind", note_row("silent_kind"), mode=mode))
 
                 # ── the one-sentence reaction turn (persona lock held) ──
                 persona = store.get_persona(pid)
@@ -5308,6 +5381,32 @@ def create_app(data_dir, api_key: str | None = None,
                     return err(422, "touch.max_per_10min must be an integer "
                                     "between 0 and 100")
                 saved_tch["max_per_10min"] = int(raw)
+            if "zone_replies" in tch:
+                # R3 (docs/TOUCH.md "R3 hub notes"): per-zone verbatim
+                # replies. Object of known zones only; strings, cleaned;
+                # > 300 chars is a 422 (never truncated); partial updates
+                # merge per key; "" clears that zone.
+                zr = tch["zone_replies"]
+                if not isinstance(zr, dict):
+                    return err(422, "touch.zone_replies must be an object")
+                for z in zr:
+                    if z not in _touch.ZONE_PARTS:
+                        return err(422, f"touch.zone_replies: unknown zone "
+                                        f"'{z}'")
+                saved_zr = saved_tch.get("zone_replies")
+                if not isinstance(saved_zr, dict):
+                    saved_zr = {}
+                for z, val in zr.items():
+                    if not isinstance(val, str):
+                        return err(422, f"touch.zone_replies.{z} must be "
+                                        f"a string")
+                    cleaned = _touch.clean_reply(val)
+                    if len(cleaned) > _touch.ZONE_REPLY_MAX:
+                        return err(422, f"touch.zone_replies.{z} must be at "
+                                        f"most {_touch.ZONE_REPLY_MAX} "
+                                        f"characters")
+                    saved_zr[z] = cleaned
+                saved_tch["zone_replies"] = saved_zr
             store.set_json("touch", saved_tch)
         if "reading" in body:
             rdg = body["reading"]

@@ -59,15 +59,22 @@ def test_bad_body_400(client):
 
 def test_touch_settings_defaults_and_round_trip(client):
     st = client.get("/api/settings").json()
-    # docs/TOUCH.md defaults: quiet -> 45 s / 4 per 10 min
-    assert st["touch"] == {"mode": "quiet", "cooldown_s": 45, "max_per_10min": 4}
-    assert all(v == "default" for v in st["touch_source"].values())
+    # docs/TOUCH.md defaults: quiet -> 45 s / 4 per 10 min; R3 zone replies
+    # default to blank (= off)
+    assert st["touch"] == {"mode": "quiet", "cooldown_s": 45, "max_per_10min": 4,
+                           "zone_replies": {"upper_chest": "", "lower_waist": ""}}
+    assert all(v == "default" for k, v in st["touch_source"].items()
+               if k != "zone_replies")
+    assert st["touch_source"]["zone_replies"] == {"upper_chest": "default",
+                                                  "lower_waist": "default"}
     assert st["defaults"]["touch"] == st["touch"]
 
     # chatty with NO saved numbers gets the chatty defaults (15 s / 12)
     r = client.put("/api/settings", json={"touch": {"mode": "chatty"}})
     assert r.json()["touch"] == {"mode": "chatty", "cooldown_s": 15,
-                                 "max_per_10min": 12}
+                                 "max_per_10min": 12,
+                                 "zone_replies": {"upper_chest": "",
+                                                  "lower_waist": ""}}
     assert r.json()["touch_source"]["mode"] == "saved"
 
     r = client.put("/api/settings", json={"touch": {"mode": "chatty",
@@ -75,12 +82,17 @@ def test_touch_settings_defaults_and_round_trip(client):
                                                     "max_per_10min": 2}})
     assert r.status_code == 200
     assert r.json()["touch"] == {"mode": "chatty", "cooldown_s": 2.5,
-                                 "max_per_10min": 2}
-    assert all(v == "saved" for v in r.json()["touch_source"].values())
+                                 "max_per_10min": 2,
+                                 "zone_replies": {"upper_chest": "",
+                                                  "lower_waist": ""}}
+    assert all(v == "saved" for k, v in r.json()["touch_source"].items()
+               if k != "zone_replies")
     # reset returns to defaults
     r = client.post("/api/settings/reset", json={"touch": True})
     assert r.json()["touch"] == {"mode": "quiet", "cooldown_s": 45,
-                                 "max_per_10min": 4}
+                                 "max_per_10min": 4,
+                                 "zone_replies": {"upper_chest": "",
+                                                  "lower_waist": ""}}
 
 
 def test_touch_settings_validation(client):
