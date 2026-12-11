@@ -1319,9 +1319,18 @@ import { solveHopLegs } from './js/legs.js';
         || bone('neck') || bone('spine');   // same endpoint chain as pick.js
       const hipsW = wp(hips), chestW = wp(chest);
       const half = (rig.shoulderWidth || 0.3) * 0.5;
-      if (hipsW && chestW) parts.torso = _rectOf(
-        _boxAround({ x: hipsW.x, y: (hipsW.y + chestW.y) / 2, z: hipsW.z },
-                   half * 0.85, (chestW.y - hipsW.y) / 2 + 0.05), 6);
+      if (hipsW && chestW) {
+        const tr = _rectOf(
+          _boxAround({ x: hipsW.x, y: (hipsW.y + chestW.y) / 2, z: hipsW.z },
+                     half * 0.85, (chestW.y - hipsW.y) / 2 + 0.05), 6);
+        // TZ1: split the torso rect into three stacked bands sharing its
+        // x-span, each 1/3 of the (already 6 px-padded, as today) height.
+        const [tx, ty, tw, th] = tr;
+        const y1 = ty + Math.round(th / 3), y2 = ty + Math.round((2 * th) / 3);
+        parts.upper_chest = [tx, ty, tw, y1 - ty];
+        parts.torso = [tx, y1, tw, y2 - y1];
+        parts.lower_waist = [tx, y2, tw, ty + th - y2];
+      }
       if (hipsW) parts.hips = _rectOf(_boxAround(hipsW, half * 0.8, 0.09), 6);
       for (const k of Object.keys(parts)) if (!parts[k]) delete parts[k];
       return parts;
@@ -1579,7 +1588,7 @@ import { solveHopLegs } from './js/legs.js';
         else motion.applyEmotion(null, 0);
       }, 2600);
     }
-    function reactTo(ev) {
+    function reactTo(ev, x, y) {
       if (touchMode === 'off') return;
       const parts = computeParts();
       const hx = parts?.head ? parts.head[0] + parts.head[2] / 2 : innerWidth / 2;
@@ -1591,6 +1600,28 @@ import { solveHopLegs } from './js/legs.js';
         pose.react('flinch', { dir: side });
         motion.lookAway(0.8);
         flashEmotion('surprised', 0.8);
+        // TZ1 zone reactions (docs/TOUCH.md): configurable per zone, inert
+        // by default. `settings` was fetched at page load; every field
+        // defaults to 'none'/false. YAML reads bare on/off as bools, so
+        // `speak` accepts bool AND the strings 'true'/'on'.
+        if (ev.part === 'upper_chest' || ev.part === 'lower_waist') {
+          const z = settings?.touch?.zones?.[ev.part] || {};
+          const set = (v) => v != null && v !== 'none' && v !== false;
+          if (set(z.expression)) flashEmotion(String(z.expression), 0.7);
+          if (set(z.animation)) pose.react(String(z.animation));
+          if (set(z.sound)) {
+            // existing local speak path: the page's text input already posts
+            // /say (viewer -> session.submit_text) — the minimal one to reuse
+            fetch('/say', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ text: String(z.sound) }),
+            }).catch(() => {});
+          }
+          const sp = z.speak;
+          if (sp === true || sp === 'true' || sp === 'on') {
+            postTouch(ev.part, 'poke', x ?? _lastPt.x, y ?? _lastPt.y);
+          }
+        }
       } else if (ev.kind === 'tickle') { // happy + giggle wiggle
         pose.react('giggle');
         flashEmotion('happy', 0.6);
@@ -1629,9 +1660,13 @@ import { solveHopLegs } from './js/legs.js';
                  innerWidth, innerHeight)
         : null;
       const _hp = computeParts();
-      const _hit = _hitRay ? _hitRay.part : hitTest(_hp, e.clientX, e.clientY);
+      let _hit = _hitRay ? _hitRay.part : hitTest(_hp, e.clientX, e.clientY);
       _grabAnchor = _hitRay && _hitRay.part === _hit
         ? { part: _hit, bone: _hitRay.bone, local: _hitRay.local } : null;
+      // TZ1: a torso capsule hit carries its axial band; remap the resolved
+      // part to the band (upper_chest/lower_waist) before setPart/reactTo.
+      // The 2D hitTest fallback already returns band names via PART_PRIORITY.
+      if (_hitRay && _hitRay.part === 'torso' && _hitRay.band) _hit = _hitRay.band;
       const gs = _touchPress.setPart(_hit);
       // A press that starts ON a grabbable part belongs to touch, never to
       // the camera: stop it before OrbitControls (a bubble-phase listener on
@@ -1702,7 +1737,7 @@ import { solveHopLegs } from './js/legs.js';
       // for instant gestures (pat/tickle) that leave no persistent pose.
       if (TOUCH_SPEC) _qaMark = { x: e.clientX, y: e.clientY,
                                   until: performance.now() / 1000 + 1.5 };
-      reactTo(ev);
+      reactTo(ev, e.clientX, e.clientY);
     }, true);
 
     // QA seam (docs/IK_CCD.md): window.rikoPick(x, y) runs the SAME decision

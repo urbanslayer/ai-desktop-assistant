@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import {
   hitTest, PressTracker, TouchRecogniser, TouchPostGate, PART_PRIORITY,
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
+  torsoBandAt, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
 } from './touch.js';
 
-// a plausible parts map (window CSS px), non-overlapping except hand inside arm
+// a plausible parts map (window CSS px), non-overlapping except hand inside
+// arm; the three torso bands tile the torso rect's span (TZ1)
 const PARTS = {
   head:  [180, 40, 60, 70],
   hand_l: [236, 300, 28, 28],
@@ -17,6 +19,8 @@ const PARTS = {
   foot_l: [216, 600, 34, 30],
   foot_r: [150, 600, 34, 30],
   torso: [140, 120, 120, 200],
+  upper_chest: [140, 120, 120, 67],   // top third of the torso span
+  lower_waist: [140, 253, 120, 67],   // bottom third of the torso span
   hips:  [150, 320, 100, 60],
 };
 
@@ -211,4 +215,43 @@ test('SeamPostPolicy: first post always; then only >=2 px moves or 1 s beats', (
   assert.equal(p.shouldPost(seamPayload({ hips_y: 300 }), 2.01), true);  // 1 s heartbeat
   p.reset();
   assert.equal(p.shouldPost(seamPayload(), 5.0), true);        // persona swap re-posts
+});
+
+// ── TZ1 torso bands (docs/TOUCH.md round TZ1) ────────────────────────────
+
+test('PART_PRIORITY: hips beats lower_waist; the bands precede torso', () => {
+  const at = (n) => PART_PRIORITY.indexOf(n);
+  assert.ok(at('hips') < at('lower_waist'), 'pelvis taps stay hips');
+  assert.ok(at('upper_chest') < at('torso'));
+  assert.ok(at('lower_waist') < at('torso'));
+  // the bands are disjoint, so their order among themselves is free
+  assert.ok(at('upper_chest') >= 0 && at('lower_waist') >= 0);
+});
+
+test('hitTest: the three torso bands resolve inside the torso span', () => {
+  assert.equal(hitTest(PARTS, 200, 153), 'upper_chest');   // top third
+  assert.equal(hitTest(PARTS, 200, 220), 'torso');         // middle third
+  assert.equal(hitTest(PARTS, 200, 286), 'lower_waist');   // bottom third
+  // hips keeps the pelvis even where the lower band would reach
+  assert.equal(hitTest(PARTS, 200, 350), 'hips');
+});
+
+test('torsoBandAt: 1/3 and 2/3 boundaries, clamping, non-finite', () => {
+  assert.equal(torsoBandAt(0), 'lower_waist');
+  assert.equal(torsoBandAt(0.32), 'lower_waist');
+  assert.equal(torsoBandAt(1 / 3), 'torso');               // boundary: not <
+  assert.equal(torsoBandAt(0.5), 'torso');
+  assert.equal(torsoBandAt(2 / 3), 'torso');               // boundary: not >
+  assert.equal(torsoBandAt(0.68), 'upper_chest');
+  assert.equal(torsoBandAt(1), 'upper_chest');
+  assert.equal(torsoBandAt(-3), 'lower_waist');            // clamped low
+  assert.equal(torsoBandAt(7), 'upper_chest');             // clamped high
+  assert.equal(torsoBandAt(NaN), 'lower_waist');           // clamped to 0
+  assert.equal(torsoBandAt(Infinity), 'upper_chest');      // clamped to 1
+});
+
+test('cursor constants (TZ1 chunk 4)', () => {
+  assert.equal(CURSOR_HAND, 'grab');
+  assert.equal(CURSOR_DRAG, 'move');
+  assert.equal(CURSOR_GRAB, 'grabbing');
 });

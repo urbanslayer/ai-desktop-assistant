@@ -40,11 +40,33 @@ export const REVERSAL_MIN_PX = 12;   // travel a direction leg needs to count
 export const HOLD_GRACE_MS = 40;     // jitter allowance when testing "still"
 
 // Small parts first: a tap over her hand must hit 'hand_l', not the arm or
-// torso rect drawn underneath it.
+// torso rect drawn underneath it. The three torso bands (TZ1) are disjoint,
+// so their order among themselves never matters; `hips` keeps precedence
+// over `lower_waist` so pelvis taps stay `hips` (sit watcher untouched).
 export const PART_PRIORITY = [
   'hand_l', 'hand_r', 'foot_l', 'foot_r',
-  'arm_l', 'arm_r', 'head', 'hips', 'torso',
+  'arm_l', 'arm_r', 'head', 'hips',
+  'upper_chest', 'lower_waist', 'torso',
 ];
+
+// Hover-cursor words for the touch zones (docs/TOUCH.md round TZ1 chunk 4):
+// constants, never inline strings at the call sites.
+export const CURSOR_HAND = 'grab';      // head / upper_chest / lower_waist
+export const CURSOR_DRAG = 'move';      // middle torso / hips
+export const CURSOR_GRAB = 'grabbing';  // during a limb/torso drag
+
+/**
+ * Which torso band an axial position falls in (docs/TOUCH.md TZ1): t is the
+ * position along the torso capsule from the HIP end (t=0) to the CHEST end
+ * (t=1). t < 1/3 -> 'lower_waist', t > 2/3 -> 'upper_chest', else 'torso'.
+ * Out-of-range t is clamped. Pure.
+ */
+export function torsoBandAt(t) {
+  const x = Number.isNaN(t) ? 0 : Math.min(1, Math.max(0, t));
+  if (x < 1 / 3) return 'lower_waist';
+  if (x > 2 / 3) return 'upper_chest';
+  return 'torso';
+}
 
 // Parts a still-hold grabs (docs/TOUCH.md: hand, forearm, foot, head).
 export const GRABBABLE = new Set([

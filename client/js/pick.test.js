@@ -127,6 +127,42 @@ test('torso and hips presses pick torso / hips', () => {
   assert.equal(rh.part, 'hips');
 });
 
+test('TZ1: torso capsule hits carry the axial band; limb hits carry none', () => {
+  const { vrm, bones, rig } = makeRig();
+  const cols = buildColliders(THREE, vrm, rig);
+  const cam = makeCamera();
+  const press = (p) => {
+    const [x, y] = pxOf(cam, W, H, p.clone().add(new THREE.Vector3(0, 0, 0.05)));
+    const r = pickAt(THREE, cols, cam, x, y, W, H);
+    assert.ok(r, 'press must hit');
+    return r;
+  };
+  // the capsule axis runs spine (HIP end, t=0) -> chest (t=1)
+  const spine = bones.spine.getWorldPosition(new THREE.Vector3());
+  const chest = bones.chest.getWorldPosition(new THREE.Vector3());
+  const rChest = press(chest);
+  assert.equal(rChest.part, 'torso');            // part stays 'torso'
+  assert.equal(rChest.band, 'upper_chest');
+  const rSpine = press(spine);
+  assert.equal(rSpine.part, 'torso');
+  assert.equal(rSpine.band, 'lower_waist');
+  const rMid = press(spine.clone().add(chest).multiplyScalar(0.5));
+  assert.equal(rMid.part, 'torso');
+  assert.equal(rMid.band, 'torso');
+  // limb/head hits carry no band field at all
+  const elb = bones.leftLowerArm.getWorldPosition(new THREE.Vector3());
+  const wri = bones.leftHand.getWorldPosition(new THREE.Vector3());
+  const rArm = press(elb.clone().add(wri).multiplyScalar(0.5));
+  assert.equal(rArm.part, 'arm_l');
+  assert.equal(rArm.band, undefined);
+  const rHead = press(bones.head.getWorldPosition(new THREE.Vector3()));
+  assert.equal(rHead.part, 'head');
+  assert.equal(rHead.band, undefined);
+  const rHip = press(bones.hips.getWorldPosition(new THREE.Vector3()));
+  assert.equal(rHip.part, 'hips');
+  assert.equal(rHip.band, undefined);
+});
+
 test('sparse rig (hips+spine+neck only): torso collider via neck fallback', () => {
   // VRM 0.x / sparse PMX conversions export no chest/upperChest: the torso
   // capsule endpoint must fall back to the neck bone (neck base), or such
