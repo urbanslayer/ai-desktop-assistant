@@ -56,7 +56,8 @@ def test_import_server_works_as_bare_script(tmp_path):
     # the M2 modules must be reachable BOTH ways after the fix
     proc2 = subprocess.run(
         [sys.executable, "-c",
-         "import recall, memory_worker, episodes, embed"],
+         "import recall, memory_worker, episodes, embed, cutoff, voice, "
+         "voice_stream"],
         cwd=str(HUB), env=env, capture_output=True, text=True, timeout=120)
     assert proc2.returncode == 0, (
         f"M2 module import failed in script mode:\n"

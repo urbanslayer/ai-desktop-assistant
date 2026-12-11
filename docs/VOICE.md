@@ -88,6 +88,9 @@ desktop side: docs/VOICE_STREAM.md; wire details: docs/API.md.
 `{"enabled": true, "base_url": "http://breeze-tts:8137", "timeout": 120, "parallel_note": ""}`
 plus `defaults.tts` and `llm_source`-style `tts_source`. Env defaults: `RIKO_TTS_BASE_URL`
 (empty = TTS off), `RIKO_TTS_ENABLED` (default `1` when a base URL is set).
+Voice cut-off recovery (docs/VOICE_STREAM.md VS3) reads `RIKO_ASR_URL` (the
+whisper server that confirms a suspect-short Breeze clip; blank = recovery
+off) and optional `RIKO_ASR_KEY` (bearer token).
 `POST /api/settings/test` also reports `{"tts": {"ok": bool, "error"?: str}}` (GET /health).
 
 ## New / changed hub routes (all need the hub key, like the rest of /api)

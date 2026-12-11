@@ -202,3 +202,52 @@ don't align word for word), are rejected.
   a bigger change to the "one Breeze request per reply" rule; revisit after VS1/VS2 are measured.
 - Q6_K / Q4_K model and cfg_scale changes (owner kept them as they are). `--parallel` went
   from 1 to 2 later (2026-12-10, see the update under "Why").
+
+#### VS3-A notes (2026-12-11)
+
+Pure-logic half of VS3 landed in `hub/cutoff.py` (no server/voice_stream wiring yet):
+`is_suspect` (CUTOFF_RATIO 0.70, MIN_CHARS 40, reuses `voice_stream.SPOKEN_CHARS_PER_S`),
+`align_remainder` (difflib fuzzy word alignment from the END of the ASR transcript;
+tolerates 1-2 garbled words at the cut; None = complete or too weak to trust),
+`AsrClient` (RIKO_ASR_URL / RIKO_ASR_KEY bearer, never raises), `pcm_to_wav`, and
+`check_and_plan` (outcome dict + the item-6 `[voice] cut-off` log lines). The remainder
+starts right after the last matched word — a sentence restart is allowed by the contract
+but not required. Tests: `tests/test_hub_cutoff.py` with the reply-1123 fixture.
+
+#### VS3-B notes (2026-12-11)
+
+Wiring landed. `hub/cutoff.py` now uses the repo's dual-import style (the flattened
+hub container imports it bare) and is imported by `server.py` the same way.
+
+- **Blocking paths** (`/api/messages/{id}/audio`, `POST /api/tts`, greetings — all
+  through `synth()`): `synth()` runs `cutoff.check_and_plan` on the first take; on
+  `remainder` it synthesises the remainder with the same persona/voice/seed but
+  `emotion=None` (no style hint), asserts the same sample rate via
+  `voice_stream.join_wavs` and returns one joined proper WAV. At most ONE recovery;
+  a still-suspect joined clip is kept and logged `[voice] cut-off unrecovered ...`;
+  success logs `[voice] cut-off recovered +N chars in M ms`; any recovery exception
+  returns the first take (a request that works today never starts failing).
+- **Streamed path**: `voice_stream.produce`/`start_producer` take an optional
+  `extend: Callable[[bytes], Iterable[bytes]] | None = None` hook — called after the
+  upstream ends cleanly with the bytes so far, BEFORE `on_complete`; every chunk it
+  yields is `flight.feed()`-ed (joiners on the same open response see it) and joins
+  the bytes `on_complete` receives, so the cache file is the joined clip. An
+  exception inside `extend` is logged and the flight still completes cleanly with
+  the first-take bytes. `get_message_audio_stream` passes an `extend` that parses
+  the raw stream by RIFF chunk walk (`voice_stream.wav_pcm`, not a 44-byte assume),
+  runs `check_and_plan` on `cutoff.pcm_to_wav` of the PCM, and on `remainder` opens
+  `synth_stream_open(persona, remainder, None)` and yields its header-stripped PCM
+  chunks (`voice_stream.stream_pcm`) as they arrive. Breeze's 0xFFFFFFFF header
+  sizes keep the open stream's header valid; the cache is re-encoded from the joined
+  bytes by the existing `reencode_wav`.
+- **ASR client**: one `cutoff.AsrClient()` per app at `create_app` time
+  (`app.state.asr_client`, built from `RIKO_ASR_URL` / `RIKO_ASR_KEY`; blank URL =
+  recovery off). Tests inject a fake via `app.state.asr_client`.
+- **Env**: `hub/compose.yaml` forwards `RIKO_ASR_URL` / `RIKO_ASR_KEY` (blank = off);
+  documented in docs/VOICE.md "Hub settings".
+- **Tests**: `tests/test_hub_voice_cutoff.py` (fake per-request Breeze + fake ASR,
+  reply-1123 fixture) proves items (a)-(i): one-response recovery, joined cache
+  duration, blocking `/audio` + `POST /api/tts`, healthy clip → no ASR/no second
+  request, ASR-complete → no re-synthesis, ASR off/erroring → today's behaviour,
+  at most one recovery, remainder request without hint and same seed, extend
+  exception → first take cached.
