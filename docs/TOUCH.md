@@ -429,9 +429,9 @@ the same window after standing/slipping/re-dragging, and today's monitor-edge be
 
 ## Upper chest & lower waist touch zones + hover cursor (round TZ1 — 2026-12-11)
 
-Status: **contract written by the reviewer (Hermes main model) 2026-12-11**; implementation
-via delegate_task children on branch `feat/touch-zones-cursor`, one chunk at a time, each
-chunk's diff reviewed + gated before the next.
+Status: **merged to main 2026-12-11** (round TZ1 complete: contract 4de1f16, cfg 86d4c69,
+zones be9118f, cursor 1bc440a; gates: pytest 4271 passed, node js 490/490, browser-ext
+59/59).
 
 ### What the owner gets
 
