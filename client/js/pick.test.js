@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { buildColliders, pickRay, pickAt, rayCapsule, PICK_BONES } from './pick.js';
+import { hitTest } from './touch.js';
 
 // ── fake rig: T-pose humanoid, known lengths ─────────────────────────
 // hips(0,1,0) -> spine -> chest -> neck -> head; arms along +x/-x,
@@ -161,6 +162,44 @@ test('TZ1: torso capsule hits carry the axial band; limb hits carry none', () =>
   const rHip = press(bones.hips.getWorldPosition(new THREE.Vector3()));
   assert.equal(rHip.part, 'hips');
   assert.equal(rHip.band, undefined);
+});
+
+test('TZ1: the 2D band rects agree with the ray band along spine->chest', () => {
+  // The page falls back to 2D rects when the ray misses; both paths must
+  // classify the SAME axial position into the SAME band, or a hover would
+  // flicker between zone and drag cursor. Stack three 1/3 rects over the
+  // projected spine->chest axis and compare band-for-band at low/mid/high.
+  const { vrm, bones, rig } = makeRig();
+  const cols = buildColliders(THREE, vrm, rig);
+  const cam = makeCamera();
+  const spine = bones.spine.getWorldPosition(new THREE.Vector3());
+  const chest = bones.chest.getWorldPosition(new THREE.Vector3());
+  // project the capsule axis endpoints to viewport px
+  const [sx, sy] = pxOf(cam, W, H, spine);
+  const [cx, cy] = pxOf(cam, W, H, chest);
+  const at = (t) => [sx + (cx - sx) * t, sy + (cy - sy) * t];
+  const bandRect = (t0, t1) => {
+    const [x0, y0] = at(t0), [x1, y1] = at(t1);
+    const pad = 12;                       // width slack only: y ranges stay disjoint
+    return [Math.min(x0, x1) - pad, Math.min(y0, y1),
+            Math.abs(x1 - x0) + 2 * pad, Math.abs(y1 - y0)];
+  };
+  const rects = {
+    upper_chest: bandRect(2 / 3, 1),
+    torso: bandRect(1 / 3, 2 / 3),
+    lower_waist: bandRect(0, 1 / 3),
+  };
+  const cases = [[0.15, 'lower_waist'], [0.5, 'torso'], [0.85, 'upper_chest']];
+  for (const [t, band] of cases) {
+    const p = spine.clone().add(chest.clone().sub(spine).multiplyScalar(t))
+      .add(new THREE.Vector3(0, 0, 0.05));   // push toward the camera
+    const [x, y] = pxOf(cam, W, H, p);
+    const r = pickAt(THREE, cols, cam, x, y, W, H);
+    assert.ok(r, `t=${t} must hit the torso capsule`);
+    assert.equal(r.part, 'torso');
+    assert.equal(r.band, band, `ray band at t=${t}`);
+    assert.equal(hitTest(rects, x, y), band, `rect band at t=${t}`);
+  }
 });
 
 test('sparse rig (hips+spine+neck only): torso collider via neck fallback', () => {
