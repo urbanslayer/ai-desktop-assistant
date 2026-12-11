@@ -429,49 +429,61 @@ the same window after standing/slipping/re-dragging, and today's monitor-edge be
 
 ## Upper chest & lower waist touch zones + hover cursor (round TZ1 — 2026-12-11)
 
-Status: **merged to main 2026-12-11** (round TZ1 complete: contract 4de1f16, cfg 86d4c69,
-zones be9118f, cursor 1bc440a; gates: pytest 4271 passed, node js 490/490, browser-ext
-59/59).
+Status: **in progress on `feat/touch-zones-cursor` (addressing Opus 5.5 review feedback)** —
+do not merge to `main` until Opus 5.5 (`claude-opus-5-5` via Anthropic) signs off.
 
 ### What the owner gets
 
-1. **Two new touch zones** split out of the torso band: `upper_chest` (chest/upperChest bone
-   down to the 1/3 point of the spine→chest axis) and `lower_waist` (1/3 point down to the
-   hips bone). The **middle torso (`torso`) keeps today's behaviour exactly**: still-hold is
-   `hold` (nothing special), a later move drags the window, rapid strokes tickle.
+1. **Two new touch zones** split out of the torso band: `upper_chest` (top third of the
+   `spine→chest` axis) and `lower_waist` (bottom third of the `spine→chest` axis). The
+   **middle torso (`torso`) keeps today's behaviour exactly**: still-hold is `hold` (nothing
+   special), a later move drags the window, rapid strokes tickle. Note: the middle-torso drag
+   area is now the middle third of the torso band (owners who previously dragged from the upper
+   chest or lower waist now land in those touch zones instead).
 2. **Configurable reactions** per zone — nothing hardcoded: `desktop.touch.zones.<zone>` in
-   `character_config.yaml` (and shown in `character_config.local.example.yaml`) with
-   `expression` (blendshape/expression name), `animation` (pose.react name), `sound` (TTS/
-   sound prompt trigger text) and `speak` (bool: also POST the hub for an in-character line).
-   **All default to `none`/`false`** — zones are inert until the owner configures them.
-3. **Hover cursor**: pointermove over `head`, `upper_chest` or `lower_waist` sets the canvas
-   cursor to `grab`; over the middle `torso`/`hips` to `move`; during a limb/torso drag
-   `grabbing`; back to `default` when leaving every interactive rect. The cursor words are
-   constants in `client/js/touch.js` (`CURSOR_HAND`, `CURSOR_DRAG`, `CURSOR_GRAB`), not
-   inline strings.
+   `character_config.yaml` (and shown in `character_config.local.example.yaml`) with:
+   - `expression`: blendshape/expression name flashed on touch (`none` = off)
+   - `animation`: `pose.react()` name played on touch (`none` = off)
+   - `prompt`: optional text sent through the existing `/say` user-message path when set
+     (`none` = off; zero network fetch when off)
+   - `speak`: bool (accepts `true`/`on`/`yes` strings too) — when true, posts `/control/touch`
+     to the hub for an in-character spoken reaction; when false, no `/control/touch` post is
+     sent for that zone.
+   **All default to `none`/`false`** — unconfigured zones are completely inert (no generic poke
+   flinch, no hub post, no `/say` fetch).
+3. **Hover cursor**: when `touchMode !== 'off'` (and outside `ANDROID`/`ROAM`), `pointermove`
+   over `head`, `upper_chest` or `lower_waist` sets the canvas cursor to `pointer`
+   (`CURSOR_HAND`, keeping tap zones distinct from drags); over the middle `torso`/`hips` to
+   `move` (`CURSOR_DRAG`); during an active grab to `grabbing` (`CURSOR_GRAB`, set immediately
+   in `startGrab` and cleared in `endGrab`/`hangRelease`/`pointercancel`/`blur`/`pointerleave`);
+   and resets to `''` (default) when leaving interactive zones. Cursor words are constants in
+   `client/js/touch.js`, never inline strings.
 
 ### Seams
 
 - `client/js/touch.js`: `PART_PRIORITY` gains `upper_chest` and `lower_waist` (order:
-  `…, head, hips, upper_chest, lower_waist, torso` — the three torso bands are disjoint, so
-  their relative order never matters; `hips` keeps precedence over `lower_waist` so pelvis
-  taps stay `hips` and the sit watcher / edge detection are untouched). New pure helpers:
-  `torsoBandAt(t)` (axial position t∈[0,1] along the torso capsule → band name) and the
-  cursor constants. `hitTest` is unchanged (priority table drives it).
-- `client/js/pick.js`: the torso capsule stays ONE capsule (spine→chest/upperChest/neck);
-  the hit is classified by axial position via `torsoBandAt` in `pickRay`'s result (new
-  optional field `band` on torso hits; `part` stays `torso` for the capsule, the page
-  remaps). No new colliders, no radius changes.
-- `client/index.html`: `computeParts()` splits the torso rect into three stacked rects
-  (`upper_chest`, `torso`, `lower_waist`) sharing the torso rect's x-span, each 1/3 of its
-  height (6 px pad as today); the `hips` rect is unchanged. `pointerdown` remaps a torso
-  capsule hit by its band. `reactTo` gains the zone-reaction path: for `upper_chest` /
-  `lower_waist` taps it reads `settings.touch.zones[part]` and plays expression/animation/
-  sound accordingly (`speak: true` also posts `/control/touch` with the zone as part).
-  `pointermove` (non-grab path) drives the hover cursor from `hitTest(computeParts(), …)`.
+  `…, head, upper_chest, lower_waist, hips, torso` — `upper_chest` and `lower_waist` sit on
+  the `spine→chest` axis above the pelvis so they don't lose to `hips` overlap on hover while
+  pelvis below `spine` still hits `hips`; `parts.hips` rect and `hips_y` seam are untouched).
+  Pure exports: `torsoBandAt(t)`, `isZonePart(part)`, `zoneReaction(zonesCfg, part, kind)`
+  (normalises string values via `trim().toLowerCase()`, rejects `''/'none'/'off'/'false'/'null'`),
+  `hoverCursorFor(part, grabbing)`, and `CURSOR_HAND`/`CURSOR_DRAG`/`CURSOR_GRAB`.
+- `client/js/pick.js`: the torso capsule stays ONE capsule (`spine`→`chest`/`upperChest`/`neck`,
+  with `hips` fallback if no `spine`); `pickRay` attaches `band: torsoBandAt(t)` on torso
+  capsule hits (`part` stays `'torso'`; `pointerdown` and `window.rikoPick` both remap it).
+- `client/index.html`: `computeParts()` builds the three stacked torso rects (`upper_chest`,
+  `torso`, `lower_waist`) from the SAME `spine→chest` axis as `pick.js` (hips fallback when no
+  spine) so hover rects and press rays agree; `parts.hips` is unchanged. `pointerdown` and
+  `window.rikoPick` apply the same band remap. `pointerup` gates `postTouch` for zone parts on
+  `zoneReaction(...).speak` (never unconditionally posting for inert zones, never double-posting).
+  `reactTo` handles zone parts FIRST via `zoneReaction` and returns — never falling through to
+  the generic poke flinch. `pointermove` throttles hover cursor updates to rAF and skips when
+  `touchMode === 'off'`.
 - Config: `desktop.touch.zones` rides the existing `/settings` seam wholesale
-  (`riko/viewer.py:_desktop_settings` already passes the whole `desktop:` section — no
-  viewer change needed). `desktop.py` needs no parsing of zones (the page owns them).
+  (`riko/viewer.py:_desktop_settings` passes `desktop:` through; tested with the merged config
+  loader). Both `desktop.py` (`touch_control_cmd`) and `hub/server.py` (`post_touch`) accept
+  arbitrary part names with no whitelist. `parts.torso` has no other runtime consumers
+  (`pose.torso` is a separate 3D capsule; `touch_desk` reads `LIMB_PARTS` and `bbox['y']`).
 
 ### Rules
 
@@ -479,7 +491,7 @@ zones be9118f, cursor 1bc440a; gates: pytest 4271 passed, node js 490/490, brows
   `touch_parts.test.js`, `pick.test.js`, `tests/test_touch_desk.py`,
   `tests/test_desktop_touch_glue.py` must stay green UNCHANGED in assertions.
 - `parts.hips` rect and `hips_y` seam unchanged (sit watcher depends on them).
-- No new runtime network fetches; zones are pure config.
+- No network fetch when zones are inert (`prompt: none`, `speak: false`).
 - YAML reads bare `on`/`off` as bools — loaders accept bool and string.
 - Commit after each green chunk on `feat/touch-zones-cursor`.
 
@@ -487,6 +499,6 @@ zones be9118f, cursor 1bc440a; gates: pytest 4271 passed, node js 490/490, brows
 
 | Path | Owner |
 |---|---|
-| `character_config.yaml`, `character_config.local.example.yaml`, config test | TZ1-cfg child |
-| `client/js/touch.js`, `client/js/pick.js`, `client/index.html`, their tests | TZ1-zone child (chunks 3+4) |
+| `character_config.yaml`, `character_config.local.example.yaml`, `tests/test_touch_zone_config.py` | TZ1-fix-cfg child |
+| `client/js/touch.js`, `client/js/pick.js`, `client/index.html`, `client/js/touch.test.js`, `client/js/pick.test.js` | TZ1-fix-client child |
 | `docs/TOUCH.md`, merge gates | reviewer only |
