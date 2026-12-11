@@ -60,14 +60,18 @@ def test_bad_body_400(client):
 def test_touch_settings_defaults_and_round_trip(client):
     st = client.get("/api/settings").json()
     # docs/TOUCH.md defaults: quiet -> 45 s / 4 per 10 min; R4 zone
-    # feelings default to blank (= off); R5 zone lane -> 10 s / 20
+    # feelings default to blank (= off); R5 zone lane -> 10 s / 20;
+    # R7 zone names default to blank (= built-in name)
     assert st["touch"] == {"mode": "quiet", "cooldown_s": 45, "max_per_10min": 4,
                            "zone_cooldown_s": 10, "zone_max_per_10min": 20,
-                           "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
+                           "zone_feelings": {"upper_chest": "", "lower_waist": ""},
+                           "zone_names": {"upper_chest": "", "lower_waist": ""}}
     assert all(v == "default" for k, v in st["touch_source"].items()
-               if k != "zone_feelings")
+               if k not in ("zone_feelings", "zone_names"))
     assert st["touch_source"]["zone_feelings"] == {"upper_chest": "default",
                                                    "lower_waist": "default"}
+    assert st["touch_source"]["zone_names"] == {"upper_chest": "default",
+                                                "lower_waist": "default"}
     assert st["defaults"]["touch"] == st["touch"]
 
     # chatty with NO saved numbers gets the chatty defaults (15 s / 12);
@@ -77,7 +81,9 @@ def test_touch_settings_defaults_and_round_trip(client):
                                  "max_per_10min": 12,
                                  "zone_cooldown_s": 10, "zone_max_per_10min": 20,
                                  "zone_feelings": {"upper_chest": "",
-                                                   "lower_waist": ""}}
+                                                   "lower_waist": ""},
+                                 "zone_names": {"upper_chest": "",
+                                                "lower_waist": ""}}
     assert r.json()["touch_source"]["mode"] == "saved"
 
     r = client.put("/api/settings", json={"touch": {"mode": "chatty",
@@ -88,20 +94,32 @@ def test_touch_settings_defaults_and_round_trip(client):
                                  "max_per_10min": 2,
                                  "zone_cooldown_s": 10, "zone_max_per_10min": 20,
                                  "zone_feelings": {"upper_chest": "",
-                                                   "lower_waist": ""}}
+                                                   "lower_waist": ""},
+                                 "zone_names": {"upper_chest": "",
+                                                "lower_waist": ""}}
     assert all(v == "saved" for k, v in r.json()["touch_source"].items()
-               if k not in ("zone_feelings", "zone_cooldown_s",
-                            "zone_max_per_10min"))
+               if k not in ("zone_feelings", "zone_names",
+                            "zone_cooldown_s", "zone_max_per_10min"))
     # the zone lane keys were not sent, so they stay "default" (R5)
     assert r.json()["touch_source"]["zone_cooldown_s"] == "default"
     assert r.json()["touch_source"]["zone_max_per_10min"] == "default"
-    # reset returns to defaults
+    # R7: a saved zone name reports per-zone, not per-key
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_names": {"upper_chest": "chest"}}}
+                      ).status_code == 200
+    assert client.get("/api/settings").json()["touch_source"]["zone_names"] == \
+        {"upper_chest": "saved", "lower_waist": "default"}
+    # reset returns to defaults (R7: zone_names back to blanks)
     r = client.post("/api/settings/reset", json={"touch": True})
     assert r.json()["touch"] == {"mode": "quiet", "cooldown_s": 45,
                                  "max_per_10min": 4,
                                  "zone_cooldown_s": 10, "zone_max_per_10min": 20,
                                  "zone_feelings": {"upper_chest": "",
-                                                   "lower_waist": ""}}
+                                                   "lower_waist": ""},
+                                 "zone_names": {"upper_chest": "",
+                                                "lower_waist": ""}}
+    assert r.json()["touch_source"]["zone_names"] == {"upper_chest": "default",
+                                                      "lower_waist": "default"}
 
 
 def test_touch_settings_validation(client):

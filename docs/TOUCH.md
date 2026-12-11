@@ -791,3 +791,47 @@ seam while the page checks a fresh computeParts() at press time; the two
 rect sets can disagree by about a frame at band edges (a press right at a
 band boundary may pass the desk's test and resolve to a different zone, or
 vice versa, when she moves between the post and the press).
+
+### R7 zone names (round R7, 2026-12-11)
+
+**Editable display names for the two touch zones.** The internal ids
+`upper_chest` / `lower_waist` stay the contract everywhere — the page
+posts them, the desk arbitrates them, the logs and history store them —
+only the NAME the model is told (and the hub page shows) is editable.
+
+**Settings shape.** `touch.zone_names` is an object with exactly the two
+zone keys, each a string (default `""` = the built-in name). PUT
+`/api/settings` validates exactly like `zone_feelings`: object of known
+zones only (unknown key 422), strings only, cleaned with
+`_touch.clean_zone_name` (each control-char run becomes a single space,
+whitespace collapses, trim), length checked AFTER cleaning — more than
+`ZONE_NAME_MAX` (40) chars is a 422, never truncated; partial updates
+merge per key; `""` clears that zone back to the built-in name.
+`GET /api/settings` re-cleans on read and reports per-zone
+`touch_source.zone_names` (`saved`/`default`); `{"touch": true}` reset
+restores the blanks. The hub page's Touch card carries the two name
+inputs (`tchnup` / `tchnlow`, maxlength 40, placeholder = the built-in
+name) above the feeling inputs; the feeling labels (`tchlup` / `tchllow`)
+read '<Name> feeling' (capitalised, built-in fallback) and follow the
+name input live via textContent.
+
+**Where the name goes.** `/api/touch` computes
+`part_label = _touch.zone_label(part, cfg['zone_names'])` ONLY when the
+part is in `ZONE_PARTS`, for EVERY kind that reaches the LLM — including
+a chatty-mode hold/release on a zone — and passes it to
+`reaction_prompt(..., part_label=...)`, which re-cleans it and renders
+`(the <label> specifically)` in the per-turn touch USER line, unquoted,
+keeping 'the'. `part_label=None` (non-zone parts, or no name) keeps the
+prompt byte-identical to the pre-R7 form. The label never rides the
+system prompt: the touch system message is byte-identical with and
+without a custom name.
+
+**Meta rule.** Both the note row and the assistant row record
+`meta.touch.part_label` = the CLEANED custom name, only when a custom
+name was applied (gated rows — cooldown, silent — included); absent when
+the name is blank. The name text otherwise never leaves the settings.
+
+**Unchanged by design.** The grey history note (`note_text`) never
+mentioned the part and still does not. `hub_event` payloads are
+client-configured (character_config.yaml zone fields) and may carry the
+old wording — out of scope for this round.
