@@ -654,8 +654,10 @@ come back silent (`llm_error`) instead of always answering.
 list** (deliberate behaviour change): the touch system message is
 persona prompt + `_emotion.PROMPT_RULE` (when the persona has emotes on) +
 the touch system line, and with a connected body client ONE system message
-after the history carries `_body.body_prompt(...)` with the same custom
-animation list `parse_actions` receives — mirroring chat's volatile block.
+after the history carries `_body.body_prompt(...)` with kept moves as
+`custom_actions` and drafts as `draft_actions` — the same split chat's
+volatile block makes — while `parse_actions` still receives every playable
+name.
 The touch prefix guarantee is "touch prefix identical across touch turns
 with/without a feeling" (the touch system message never shared chat's
 prompt cache, so bytes only need to be stable across touch turns).

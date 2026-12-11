@@ -4773,10 +4773,17 @@ def create_app(data_dir, api_key: str | None = None,
                               "hub_event": hub_event}
                 if zone_feel_flag:
                     touch_meta["zone_feeling"] = True
-                # the SAME custom list feeds the body prompt below and
-                # parse_actions further down (docs/TOUCH.md R4)
-                custom_names = [r["name"] for r in store.list_animations(
-                    pid, anim_sha(pid))]
+                # custom animations split EXACTLY like chat's
+                # run_chat_turn: every name stays playable for
+                # parse_actions, but the body prompt offers only kept
+                # moves (custom_actions) and lists drafts separately
+                # (draft_actions) — docs/TOUCH.md R4
+                custom_rows = store.list_animations(pid, anim_sha(pid))
+                custom_playable = [r["name"] for r in custom_rows]
+                custom_moves = sorted(r["name"] for r in custom_rows
+                                      if r["status"] == "kept")
+                custom_drafts = sorted(r["name"] for r in custom_rows
+                                       if r["status"] != "kept")
                 body_actions = (clients_hub.body_actions()
                                 if persona.get("embodied", True) else [])
                 try:
@@ -4797,11 +4804,13 @@ def create_app(data_dir, api_key: str | None = None,
                     if body_actions:
                         # R4: the action list rides ONE system message
                         # AFTER the history, mirroring chat's volatile
-                        # body block (run_chat_turn)
+                        # body block (run_chat_turn) — kept moves as
+                        # custom_actions, drafts as draft_actions
                         messages.append({"role": "system",
                                          "content": _body.body_prompt(
                                              body_actions,
-                                             custom_actions=custom_names)})
+                                             custom_actions=custom_moves,
+                                             draft_actions=custom_drafts)})
                     messages.append({"role": "user",
                                      "content": _touch.reaction_prompt(
                                          kind_, held_ms, part, hub_event,
@@ -4814,7 +4823,7 @@ def create_app(data_dir, api_key: str | None = None,
                         "llm_error", note_row("llm_error"), mode=mode))
                 emotion, answer = _emotion.parse_emotion(raw)
                 answer, actions, ignored = _body.parse_actions(
-                    answer, body_actions, custom_actions=custom_names)
+                    answer, body_actions, custom_actions=custom_playable)
                 if ignored:
                     log.info("[touch] ignored_actions persona=%s names=%s",
                              pid, ",".join(ignored))

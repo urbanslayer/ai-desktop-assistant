@@ -13,6 +13,8 @@ import json
 
 import pytest
 
+from hub import body as _body
+from hub.animations import MODEL_DEFAULT
 from hub.emotion import PROMPT_RULE
 from hub.touch import ZONE_FEELING_MAX, gate, reaction_prompt
 from test_hub_brain import FakeHubLLM
@@ -400,6 +402,38 @@ def test_no_body_block_without_a_body_client(client, fake_llm):
     msgs = fake_llm.chat_requests[-1]["messages"]
     assert msgs[-2]["role"] == "system"              # history is empty here:
     assert "3D body" not in msgs[-2]["content"]     # the only system msg is msgs[0]
+
+
+def _anim_doc(name):
+    return {"name": name, "description": "a small wiggle",
+            "duration_s": 1.0, "loop": False, "ease": "smooth",
+            "keyframes": [{"t": 0.0, "bones": {}, "expression": {}},
+                          {"t": 1.0, "bones": {}, "expression": {}}]}
+
+
+def test_body_block_splits_custom_like_chat(client, fake_llm):
+    # kept moves ride custom_actions, drafts ride draft_actions — the same
+    # split chat's run_chat_turn makes (docs/SELF_ANIMATION.md) — while
+    # parse_actions still resolves EVERY playable name
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0}})
+    assert register_body(client).status_code == 200
+    store = client.app.state.store
+    assert store.add_animation("riko", MODEL_DEFAULT,
+                              _anim_doc("kept_move"), status="kept")
+    assert store.add_animation("riko", MODEL_DEFAULT,
+                              _anim_doc("draft_move"), status="draft")
+    fake_llm.reply = "[happy] Mrrp! [act:draft_move]"
+    r = touch(client, "pat", part="upper_chest").json()
+    msgs = fake_llm.chat_requests[-1]["messages"]
+    body_msg = msgs[-2]["content"]
+    assert body_msg == _body.body_prompt(["wave"],
+                                         custom_actions=["kept_move"],
+                                         draft_actions=["draft_move"])
+    # the draft is advertised as not-kept, yet tagging it still plays
+    assert "Drafts you made, not kept yet: draft_move" in body_msg
+    assert [a["name"] for a in r["actions"]] == ["draft_move"]
+    assert r["actions"][0]["custom"] is True
 
 
 def test_touch_prefix_identical_with_and_without_feeling(client, fake_llm):
