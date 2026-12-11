@@ -153,7 +153,7 @@ bubble and voice always start together; `begin()` pre-opens the sink. Measure he
 Her replies carry roleplay stage directions (`*fidgets, tucking a braid behind
 her ear*`). The **displayed** text keeps them (bubble personality); the **audio**
 must not read them. `speech_text` (hub/speech.py and the riko/speech.py mirror,
-`SPEECH_RULES_VERSION` 8) removes a span from the spoken text when it is:
+`SPEECH_RULES_VERSION` 9) removes a span from the spoken text when it is:
 
 - a `*...*` / `_..._` span with **several words** (`*glances up through her
   bangs*`) or whose **first word is a narration verb** (`*sighs*`, `*blushes*`,
@@ -165,7 +165,10 @@ must not read them. `speech_text` (hub/speech.py and the riko/speech.py mirror,
 Everything else keeps speaking: single-word in-sentence **emphasis**
 (`*everything*`, `*really*`) is spoken without the marks, normal parentheses
 (`(the big one)`) and mid-sentence brackets (`I typed [wave]`) are untouched,
-`**bold**` / `__bold__` are emphasis. Seams left by removals are tidied
+`**bold**` / `__bold__` are emphasis. An interruption dash that **ends** a
+paragraph or the spoken text (`not a handle—`) is spoken `...` so Breeze
+finishes the word and trails off (closing quotes stay after it; mid-sentence
+dashes are unchanged). Seams left by removals are tidied
 (`out... *sighs*...I` → `out... I`; no doubled or squeezed ellipses). A reply
 that is **only** a stage direction is **silent**: `speech_text` returns `''`
 (`emote_only()`), `/api/chat` keeps `speech: ""` + `audio_url: null` (no

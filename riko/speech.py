@@ -9,14 +9,18 @@ The hub deploys standalone (its own Docker image), so this is a copy, not an
 import — tests/data/speech_cases.json pins both halves to the same behaviour
 and a parity test fails if they drift. Stage directions (*fidgets...*,
 (sighs), clause-start [looks away]) are never spoken; one-word emphasis
-keeps its word; an emote-only reply is silent (docs/VOICE.md).
+keeps its word; an emote-only reply is silent (docs/VOICE.md). A dash that
+ENDS a paragraph or the spoken text (an in-character interruption, "not a
+handle—") is spoken "..." so Breeze finishes the word and trails off;
+closing quotes stay after it, an existing ellipsis is not doubled, and
+mid-sentence dashes are unchanged.
 
 If you edit these rules: edit hub/speech.py the same way AND bump
 SPEECH_RULES_VERSION there (the hub's audio cache keys on it).
 """
 import re
 
-SPEECH_RULES_VERSION = 8
+SPEECH_RULES_VERSION = 9
 
 # Upper bound on what one reply says out loud; text past it is cut at the
 # last sentence end inside the cap (then at a word boundary). Documented in
@@ -492,6 +496,30 @@ def _strip_blocks(text: str) -> str:
     return text
 
 
+# An interruption dash at the END of a paragraph/reply ("not a handle—",
+# "not a handle —", "not a handle—\"", "not a handle—)") is spoken as a
+# trailing-off "...": Breeze clips the last word before a bare dash. The
+# closing quotes/brackets stay after it; an ellipsis already there is kept
+# as-is (never "...."). Only a dash that directly follows a word (or that
+# ellipsis) converts — a lone/stranded dash keeps whatever tidy-up ran
+# before this (a link removal strands it as "." above).
+_TRAIL_DASH = re.compile(
+    r"(?:(?P<ell>\.{3}|\u2026))?[ \t]*[\u2013\u2014][ \t]*"
+    r"(?P<tail>[\"'\u2019\u201d)\]]*)[ \t]*$", re.M)
+
+
+def _trail_off_dash(text: str) -> str:
+    def rep(m):
+        if m.group("ell"):
+            return m.group("ell") + m.group("tail")
+        i = m.start()
+        prev = text[i - 1] if i else ""
+        if prev and (prev.isalnum() or prev in "\"'\u2019\u201d)]"):
+            return "..." + m.group("tail")
+        return m.group(0)
+    return _TRAIL_DASH.sub(rep, text)
+
+
 def clean_prose(text: str) -> str:
     """All inline removal/replacement rules over one block of text."""
     text = str(text or "")
@@ -567,8 +595,12 @@ def clean_prose(text: str) -> str:
         # ("...I") — one ellipsis, one clean pause before the next words.
         text = _ELLIPSIS_RUN.sub(
             lambda m: "..." if "." in m.group(0) else "\u2026", text)
-        text = re.sub(r"((?:\.{3}|\u2026))(?=[^\s.,;:!?)\]}–\u2026])",
+        text = re.sub(r"((?:\.{3}|\u2026))(?=[^\s.,;:!?)\]}\u2013\u2026])",
                       "\\1 ", text)
+    # last: an interruption dash ending the paragraph becomes a trailing-off
+    # "..." (after stage-direction removal and the link-seam tidy-up above,
+    # so it sees exactly what would otherwise be spoken)
+    text = _trail_off_dash(text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     return text
 

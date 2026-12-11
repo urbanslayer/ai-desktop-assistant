@@ -710,5 +710,50 @@
     "name": "spin stage direction not spoken (round M3 live line)",
     "input": "*does the little spin — full hip-driven twirl* There we go, all turned around!",
     "expect": "There we go, all turned around!"
+  },
+  {
+    "name": "trailing em dash becomes trailing-off ellipsis",
+    "input": "\"...Hey! The head? I'm the one with the cat-ear hat, that's clearly a bonus feature, not a handle—\"",
+    "expect": "\"...Hey! The head? I'm the one with the cat-ear hat, that's clearly a bonus feature, not a handle...\""
+  },
+  {
+    "name": "plain trailing em dash without quotes",
+    "input": "Well, I thought it was fine—",
+    "expect": "Well, I thought it was fine..."
+  },
+  {
+    "name": "trailing en dash",
+    "input": "Maybe it's –",
+    "expect": "Maybe it's..."
+  },
+  {
+    "name": "space before trailing dash",
+    "input": "It was fine —",
+    "expect": "It was fine..."
+  },
+  {
+    "name": "trailing dash ends first of two paragraphs",
+    "input": "First one—\n\nSecond one.",
+    "expect": "First one... Second one."
+  },
+  {
+    "name": "mid-sentence dash unchanged",
+    "input": "I was going to say—never mind, it's fine.",
+    "expect": "I was going to say—never mind, it's fine."
+  },
+  {
+    "name": "ellipsis before trailing dash not doubled",
+    "input": "handle...—",
+    "expect": "handle..."
+  },
+  {
+    "name": "trailing dash before closing paren",
+    "input": "not a handle—)",
+    "expect": "not a handle...)"
+  },
+  {
+    "name": "stage direction after trailing dash still ends in ellipsis",
+    "input": "not a handle— *gets patted*",
+    "expect": "not a handle..."
   }
 ]
