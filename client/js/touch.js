@@ -230,14 +230,54 @@ export function zonePostExtras(zr, hubDue, kind, reversals = 0) {
   return extras;
 }
 
+// R6: the zone rects in the deterministic order inZoneRect checks them —
+// upper_chest first, matching ZONE_PARTS/PART_PRIORITY, so a point inside
+// BOTH overlapping zone rects always resolves to upper_chest.
+const ZONE_RECT_ORDER = ['upper_chest', 'lower_waist'];
+
+/**
+ * R6: which zone rect contains (x, y) — 'upper_chest' | 'lower_waist' |
+ * null. Inclusive containment [x, x+w] x [y, y+h], exactly like hitTest
+ * and the desk's zone_at (riko/touch_desk.py): the desk arbitrates the
+ * press on the POSTED rects, so the page must agree with it. Only the two
+ * zone rects are checked (PART_PRIORITY is ignored — a hand rect over the
+ * groin must not shadow the zone); zero-size/junk rects are skipped, not
+ * hittable. If BOTH rects contain the point, upper_chest wins — the
+ * deterministic ZONE_RECT_ORDER matches ZONE_PARTS/PART_PRIORITY.
+ * parts null/missing -> null. Pure.
+ */
+export function inZoneRect(parts, x, y) {
+  if (!parts) return null;
+  for (const name of ZONE_RECT_ORDER) {
+    const r = parts[name];
+    if (!Array.isArray(r) || r.length < 4) continue;
+    const [rx, ry, rw, rh] = r;
+    if (!(rw > 0) || !(rh > 0)) continue;
+    if (x >= rx && x <= rx + rw && y >= ry && y <= ry + rh) return name;
+  }
+  return null;
+}
+
 /**
  * Resolve the part id for a press from a raycast hit OR the 2D rects:
- * a torso ray hit carries its axial `band` (TZ1), which IS the part the
- * page should act on (upper_chest/lower_waist zones); any other ray hit
- * passes through; with no ray hit, fall back to the 2D hitTest. Pure.
+ * - a limb ray (part in GRABBABLE: head/hands/arms/feet) passes through
+ *   unchanged — the capsule decides;
+ * - a 'torso' or 'hips' ray hit INSIDE a zone rect acts on that zone (R6):
+ *   the desk arbiter lets the press through on the posted rects, so the
+ *   page must agree — without this the pelvis/upper-leg capsules ('hips')
+ *   shadow the lower_waist zone and the groin tap never fires;
+ * - otherwise today's behaviour: a torso ray hit keeps its axial `band`
+ *   (TZ1 — a band outside every zone rect stays that band), any other ray
+ *   hit passes through; with no ray hit, fall back to the 2D hitTest.
+ * Pure.
  */
 export function resolvePickPart(rayHit, parts, x, y) {
   if (rayHit) {
+    if (GRABBABLE.has(rayHit.part)) return rayHit.part;
+    if (rayHit.part === 'torso' || rayHit.part === 'hips') {
+      const zone = inZoneRect(parts, x, y);
+      if (zone) return zone;
+    }
     return rayHit.part === 'torso' && rayHit.band ? rayHit.band : rayHit.part;
   }
   return hitTest(parts, x, y);

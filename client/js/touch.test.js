@@ -9,7 +9,7 @@ import {
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
   torsoBandAt, hoverCursorFor, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
   ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart, zoneHubDue,
-  zonePostExtras,
+  zonePostExtras, inZoneRect,
   UPPER_CHEST_START, LOWER_WAIST_END,
 } from './touch.js';
 
@@ -569,4 +569,115 @@ test('R3: index.html posts via zonePostExtras — no speak gate left', () => {
     'the speak gate must no longer decide whether a zone posts');
   // the cooldown stamp restore survives the refactor
   assert.match(src, /zoneHubRestore\(_zoneHubLast, ev\.part, prevHub\)/);
+});
+
+// ── R6: the page's pick must agree with the desk's zone rects ────────────
+// The desk arbiter (riko/touch_desk.py interactive_at/zone_at) lets a
+// groin press through on the posted lower_waist rect; the page used to
+// resolve it to 'hips' (the pelvis/upper-leg capsules win the raycast),
+// so the zone never fired. inZoneRect + the resolvePickPart zone override
+// make both sides agree.
+
+test('inZoneRect: inclusive containment on the two zone rects only', () => {
+  assert.equal(inZoneRect(PARTS, 200, 286), 'lower_waist');   // inside
+  assert.equal(inZoneRect(PARTS, 200, 153), 'upper_chest');   // inside
+  assert.equal(inZoneRect(PARTS, 200, 220), null);            // torso band: no zone
+  assert.equal(inZoneRect(PARTS, 200, 350), null);            // hips rect: not a zone
+  assert.equal(inZoneRect(PARTS, 5, 5), null);                // empty space
+  assert.equal(inZoneRect(null, 200, 286), null);             // no parts
+  assert.equal(inZoneRect(undefined, 200, 286), null);
+  assert.equal(inZoneRect({}, 200, 286), null);               // no rects
+  // zero-size rect is not hittable (same rule as hitTest)
+  assert.equal(inZoneRect({ lower_waist: [0, 0, 0, 0] }, 0, 0), null);
+  // junk rect shapes are skipped, never thrown
+  assert.equal(inZoneRect({ lower_waist: [1, 2] }, 1, 2), null);
+});
+
+test('inZoneRect: inclusive edges — right/bottom edge counts', () => {
+  const [rx, ry, rw, rh] = PARTS.lower_waist;   // [140, 260, 120, 60]
+  assert.equal(inZoneRect(PARTS, rx, ry), 'lower_waist');             // corner
+  assert.equal(inZoneRect(PARTS, rx + rw, ry + rh / 2), 'lower_waist'); // right edge
+  assert.equal(inZoneRect(PARTS, rx + rw / 2, ry + rh), 'lower_waist'); // bottom edge
+  assert.equal(inZoneRect(PARTS, rx + rw + 1, ry + rh / 2), null);    // 1 px past
+  assert.equal(inZoneRect(PARTS, rx + rw / 2, ry + rh + 1), null);
+});
+
+test('inZoneRect: both rects contain the point -> upper_chest (documented order)', () => {
+  const overlap = {
+    upper_chest: [100, 100, 80, 80],
+    lower_waist: [140, 140, 80, 80],   // overlaps upper_chest at 140..180
+  };
+  assert.equal(inZoneRect(overlap, 150, 150), 'upper_chest');
+});
+
+test('R6: hips ray inside the lower_waist rect resolves to lower_waist', () => {
+  // the live bug: the pelvis/upper-leg capsules ('hips') won over the rects
+  assert.equal(resolvePickPart({ part: 'hips' }, PARTS, 200, 286), 'lower_waist');
+  // a band on the hips hit changes nothing — the zone test is band-free
+  assert.equal(resolvePickPart({ part: 'hips', band: 'torso' }, PARTS, 200, 286),
+    'lower_waist');
+});
+
+test('R6: hips ray outside every zone rect stays hips (thigh below the rect)', () => {
+  assert.equal(resolvePickPart({ part: 'hips' }, PARTS, 200, 350), 'hips');
+});
+
+test('R6: hips ray inside lower_waist AND an overlapping hand_l rect -> lower_waist', () => {
+  // regression for using hitTest here: hand_l [236,300,28,28] overlaps the
+  // lower_waist rect and would win hitTest (PART_PRIORITY), but the zone
+  // rects are what the desk arbitrates on
+  assert.equal(hitTest(PARTS, 240, 310), 'hand_l');
+  assert.equal(resolvePickPart({ part: 'hips' }, PARTS, 240, 310), 'lower_waist');
+});
+
+test('R6: torso ray band inside a zone rect acts on the zone', () => {
+  assert.equal(resolvePickPart({ part: 'torso', band: 'torso' }, PARTS, 200, 286),
+    'lower_waist');
+  assert.equal(resolvePickPart({ part: 'torso', band: 'torso' }, PARTS, 200, 153),
+    'upper_chest');
+});
+
+test('R6: torso band outside every zone rect keeps the band (unchanged)', () => {
+  // (200, 350) is inside the hips rect, outside both zone rects
+  assert.equal(resolvePickPart({ part: 'torso', band: 'lower_waist' }, PARTS, 200, 350),
+    'lower_waist');
+  assert.equal(resolvePickPart({ part: 'torso', band: 'upper_chest' }, PARTS, 200, 350),
+    'upper_chest');
+});
+
+test('R6: hips ray with parts null / lacking lower_waist stays hips', () => {
+  assert.equal(resolvePickPart({ part: 'hips' }, null, 200, 286), 'hips');
+  const noZone = { hips: [150, 320, 100, 60], torso: [140, 120, 120, 200] };
+  assert.equal(resolvePickPart({ part: 'hips' }, noZone, 200, 286), 'hips');
+});
+
+test('R6: limb rays are untouched by the zone rects', () => {
+  assert.equal(resolvePickPart({ part: 'head' }, PARTS, 200, 153), 'head');
+  assert.equal(resolvePickPart({ part: 'hand_l' }, PARTS, 240, 310), 'hand_l');
+  assert.equal(resolvePickPart({ part: 'foot_r' }, PARTS, 160, 610), 'foot_r');
+});
+
+test('R6: no ray -> hitTest unchanged (zones still answer via PART_PRIORITY)', () => {
+  assert.equal(resolvePickPart(null, PARTS, 200, 286), 'lower_waist');
+  assert.equal(resolvePickPart(null, PARTS, 200, 153), 'upper_chest');
+  assert.equal(resolvePickPart(null, PARTS, 200, 350), 'hips');
+});
+
+test('R6: index.html resolves picks via resolvePickPart — no ad-hoc hips remap', () => {
+  const src = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  // both pick call sites go through the pure helper ...
+  assert.match(src, /resolvePickPart\(_hitRay, _hp, e\.clientX, e\.clientY\)/,
+    'pointerdown must resolve via resolvePickPart');
+  assert.match(src, /resolvePickPart\(ray, computeParts\(\), x, y\)/,
+    'window.rikoPick must resolve via resolvePickPart');
+  // ... and neither site remaps 'hips' ad hoc around it
+  assert.equal(src.match(/_hit\s*===\s*'hips'|'hips'\s*===\s*_hit/), null,
+    'no ad-hoc _hit === hips remap');
+  assert.equal(src.match(/rayPart\s*===\s*'hips'|ray\.part\s*===\s*'hips'/), null,
+    'no ad-hoc ray-part hips remap');
+  // rikoPick exposes the raw capsule part and the ray+rect via
+  assert.match(src, /rayPart: ray\?\.part \?\? null/);
+  assert.match(src, /'ray\+rect'/);
+  // the pointerdown CAPTURE log carries the raw ray part
+  assert.match(src, /ray=\$\{_hitRay\?\.part \?\? '-'\}/);
 });
