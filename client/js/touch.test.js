@@ -2,12 +2,16 @@
 // pat/poke/tickle recogniser (docs/TOUCH.md). Pure module, no three needed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   hitTest, PressTracker, TouchRecogniser, TouchPostGate, PART_PRIORITY,
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
+  torsoBandAt, hoverCursorFor, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
+  ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart,
 } from './touch.js';
 
-// a plausible parts map (window CSS px), non-overlapping except hand inside arm
+// a plausible parts map (window CSS px), non-overlapping except hand inside
+// arm; the three torso bands tile the torso rect's span (TZ1)
 const PARTS = {
   head:  [180, 40, 60, 70],
   hand_l: [236, 300, 28, 28],
@@ -17,6 +21,8 @@ const PARTS = {
   foot_l: [216, 600, 34, 30],
   foot_r: [150, 600, 34, 30],
   torso: [140, 120, 120, 200],
+  upper_chest: [140, 120, 120, 67],   // top third of the torso span
+  lower_waist: [140, 253, 120, 67],   // bottom third of the torso span
   hips:  [150, 320, 100, 60],
 };
 
@@ -211,4 +217,195 @@ test('SeamPostPolicy: first post always; then only >=2 px moves or 1 s beats', (
   assert.equal(p.shouldPost(seamPayload({ hips_y: 300 }), 2.01), true);  // 1 s heartbeat
   p.reset();
   assert.equal(p.shouldPost(seamPayload(), 5.0), true);        // persona swap re-posts
+});
+
+// ── TZ1 torso bands (docs/TOUCH.md round TZ1) ────────────────────────────
+
+test('PART_PRIORITY: lower_waist beats the padded hips rect; bands precede torso', () => {
+  const at = (n) => PART_PRIORITY.indexOf(n);
+  assert.ok(at('lower_waist') < at('hips'),
+    'the waist band must not be shadowed by the padded hips rect on hover');
+  assert.ok(at('upper_chest') < at('torso'));
+  assert.ok(at('lower_waist') < at('torso'));
+  assert.ok(at('hips') < at('torso'));
+  // the bands are disjoint, so their order among themselves is free
+  assert.ok(at('upper_chest') >= 0 && at('lower_waist') >= 0);
+});
+
+test('hitTest: a padded hips rect overlapping the waist band loses to lower_waist', () => {
+  const overlap = {
+    hips: [100, 250, 100, 100],          // padded rect reaching into the band
+    lower_waist: [120, 260, 60, 40],
+  };
+  assert.equal(hitTest(overlap, 130, 270), 'lower_waist');
+  // outside the band rect the hips rect still answers
+  assert.equal(hitTest(overlap, 110, 340), 'hips');
+});
+
+test('hitTest: the three torso bands resolve inside the torso span', () => {
+  assert.equal(hitTest(PARTS, 200, 153), 'upper_chest');   // top third
+  assert.equal(hitTest(PARTS, 200, 220), 'torso');         // middle third
+  assert.equal(hitTest(PARTS, 200, 286), 'lower_waist');   // bottom third
+  // the pelvis point below the band span still reads hips (only hips covers it)
+  assert.equal(hitTest(PARTS, 200, 350), 'hips');
+});
+
+test('torsoBandAt: 1/3 and 2/3 boundaries, clamping, non-finite', () => {
+  assert.equal(torsoBandAt(0), 'lower_waist');
+  assert.equal(torsoBandAt(0.32), 'lower_waist');
+  assert.equal(torsoBandAt(1 / 3), 'torso');               // boundary: not <
+  assert.equal(torsoBandAt(0.5), 'torso');
+  assert.equal(torsoBandAt(2 / 3), 'torso');               // boundary: not >
+  assert.equal(torsoBandAt(0.68), 'upper_chest');
+  assert.equal(torsoBandAt(1), 'upper_chest');
+  assert.equal(torsoBandAt(-3), 'lower_waist');            // clamped low
+  assert.equal(torsoBandAt(7), 'upper_chest');             // clamped high
+  assert.equal(torsoBandAt(NaN), 'lower_waist');           // clamped to 0
+  assert.equal(torsoBandAt(Infinity), 'upper_chest');      // clamped to 1
+});
+
+test('cursor constants (TZ1 chunk 4)', () => {
+  assert.equal(CURSOR_HAND, 'pointer');   // distinct from the drag 'move'
+  assert.equal(CURSOR_DRAG, 'move');
+  assert.equal(CURSOR_GRAB, 'grabbing');
+});
+
+test('hoverCursorFor: part classes, grabbing override, null reset (TZ1 chunk 4)', () => {
+  // hand cursor over the grabbable zones
+  assert.equal(hoverCursorFor('head', false), CURSOR_HAND);
+  assert.equal(hoverCursorFor('upper_chest', false), CURSOR_HAND);
+  assert.equal(hoverCursorFor('lower_waist', false), CURSOR_HAND);
+  // move cursor over the middle-torso drag band
+  assert.equal(hoverCursorFor('torso', false), CURSOR_DRAG);
+  assert.equal(hoverCursorFor('hips', false), CURSOR_DRAG);
+  // everything else (and null) resets to the browser default
+  assert.equal(hoverCursorFor('hand_l', false), '');
+  assert.equal(hoverCursorFor('arm_r', false), '');
+  assert.equal(hoverCursorFor('foot_l', false), '');
+  assert.equal(hoverCursorFor(null, false), '');
+  assert.equal(hoverCursorFor(undefined, false), '');
+  // a drag in progress wins over every part class
+  assert.equal(hoverCursorFor('head', true), CURSOR_GRAB);
+  assert.equal(hoverCursorFor('torso', true), CURSOR_GRAB);
+  assert.equal(hoverCursorFor(null, true), CURSOR_GRAB);
+  assert.equal(hoverCursorFor('hips', 'yes'), CURSOR_GRAB);  // truthy counts
+});
+
+// ── page wiring (source scan, docs/TOUCH.md TZ1): the cursor words must
+// come from the touch.js constants — no inline 'grab'/'move'/'grabbing'
+// string at any style.cursor call site in index.html.
+test('TZ1: index.html drives the cursor only via hoverCursorFor / CURSOR_* constants', () => {
+  const src = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const inline = src.match(/style\.cursor\s*=\s*[^;\n]*(['"])(?:grab|move|grabbing)\1/);
+  assert.equal(inline, null, `inline cursor literal found: ${inline?.[0]}`);
+  // the hover path and the grab path are wired through the constants
+  assert.match(src, /hoverCursorFor\(hitTest\(computeParts\(\), e\.clientX, e\.clientY\), false\)/,
+    'pointermove/pointerup must compute the hover cursor via hoverCursorFor');
+  assert.match(src, /style\.cursor = CURSOR_GRAB/,
+    'the grab branch must set CURSOR_GRAB, not an inline string');
+  assert.match(src, /import \{[^}]*hoverCursorFor[^}]*\} from '\.\/js\/touch\.js'/,
+    'index.html must import hoverCursorFor from touch.js');
+});
+
+// ── TZ1 pure helpers: isZonePart / zoneReaction / resolvePickPart ────────
+
+test('isZonePart: only upper_chest and lower_waist are reaction zones', () => {
+  assert.deepEqual([...ZONE_PARTS].sort(), ['lower_waist', 'upper_chest']);
+  assert.equal(isZonePart('upper_chest'), true);
+  assert.equal(isZonePart('lower_waist'), true);
+  for (const p of ['head', 'torso', 'hips', 'hand_l', 'hand_r', 'arm_l',
+                   'arm_r', 'foot_l', 'foot_r', '', 'Torso', null, undefined]) {
+    assert.equal(isZonePart(p), false, `${JSON.stringify(p)} must not be a zone`);
+  }
+});
+
+test('zoneReaction: inert defaults (missing/empty/None/off/false/null) -> null', () => {
+  const inert = { expression: null, animation: null, prompt: null, speak: false };
+  // no config at all for the part / no zonesCfg object
+  assert.deepEqual(zoneReaction({}, 'upper_chest', 'poke'), inert);
+  assert.deepEqual(zoneReaction(null, 'lower_waist', 'poke'), inert);
+  assert.deepEqual(zoneReaction(undefined, 'upper_chest', 'tickle'), inert);
+  // every inert spelling normalises to null, for every field
+  const inertValues = ['', '   ', 'None', 'NONE', 'none', 'Off', 'OFF',
+    'false', 'FALSE', 'null', 'NULL', false, null, undefined];
+  for (const v of inertValues) {
+    const r = zoneReaction(
+      { upper_chest: { expression: v, animation: v, prompt: v } },
+      'upper_chest', 'poke');
+    assert.equal(r.expression, null, `expression ${JSON.stringify(v)}`);
+    assert.equal(r.animation, null, `animation ${JSON.stringify(v)}`);
+    assert.equal(r.prompt, null, `prompt ${JSON.stringify(v)}`);
+    assert.equal(r.speak, false);
+  }
+});
+
+test('zoneReaction: valid strings keep their original casing (trimmed)', () => {
+  const r = zoneReaction({
+    lower_waist: {
+      expression: 'Blush_Wide',
+      animation: 'ShySway',
+      prompt: '  Oh! r-really?  ',
+    },
+  }, 'lower_waist', 'tickle');
+  assert.equal(r.expression, 'Blush_Wide');
+  assert.equal(r.animation, 'ShySway');
+  assert.equal(r.prompt, 'Oh! r-really?');   // trimmed, casing kept
+  assert.equal(r.speak, false);
+});
+
+test('zoneReaction: speak is a bool — true plus true/on/yes strings', () => {
+  const sp = (v) => zoneReaction({ upper_chest: { speak: v } },
+    'upper_chest', 'poke').speak;
+  assert.equal(sp(true), true);
+  for (const t of ['true', 'on', 'yes', 'True', 'ON', 'YES', ' true ', 'On']) {
+    assert.equal(sp(t), true, `speak ${JSON.stringify(t)} must be true`);
+  }
+  for (const f of [false, 'false', 'off', 'no', '', '   ', null, undefined, 0, 1]) {
+    assert.equal(sp(f), false, `speak ${JSON.stringify(f)} must be false`);
+  }
+});
+
+test('zoneReaction: non-zone parts return null; kind is irrelevant today', () => {
+  const cfg = {
+    upper_chest: { expression: 'A', animation: 'B', prompt: 'C', speak: true },
+    lower_waist: { expression: 'D', animation: 'E', prompt: 'F', speak: false },
+  };
+  for (const kind of ['poke', 'pat', 'tickle']) {
+    assert.equal(zoneReaction(cfg, 'torso', kind), null);
+    assert.equal(zoneReaction(cfg, 'hips', kind), null);
+    assert.equal(zoneReaction(cfg, 'head', kind), null);
+    assert.equal(zoneReaction(cfg, null, kind), null);
+    assert.equal(zoneReaction(cfg, undefined, kind), null);
+    // zone parts resolve the same config for every kind
+    assert.deepEqual(zoneReaction(cfg, 'upper_chest', kind),
+      { expression: 'A', animation: 'B', prompt: 'C', speak: true });
+    assert.deepEqual(zoneReaction(cfg, 'lower_waist', kind),
+      { expression: 'D', animation: 'E', prompt: 'F', speak: false });
+  }
+});
+
+test('resolvePickPart: torso+band remaps to the band; other hits pass through', () => {
+  // torso ray hits carry the axial band — that IS the part to act on
+  assert.equal(resolvePickPart({ part: 'torso', band: 'upper_chest' }, null, 0, 0),
+    'upper_chest');
+  assert.equal(resolvePickPart({ part: 'torso', band: 'lower_waist' }, null, 0, 0),
+    'lower_waist');
+  assert.equal(resolvePickPart({ part: 'torso', band: 'torso' }, null, 0, 0),
+    'torso');
+  // a torso hit without a band (defensive) stays 'torso'
+  assert.equal(resolvePickPart({ part: 'torso' }, null, 0, 0), 'torso');
+  // non-torso ray hits pass through untouched, band or no band
+  assert.equal(resolvePickPart({ part: 'head' }, null, 0, 0), 'head');
+  assert.equal(resolvePickPart({ part: 'hand_l', band: undefined }, null, 0, 0),
+    'hand_l');
+  assert.equal(resolvePickPart({ part: 'hips', band: 'torso' }, null, 0, 0),
+    'hips');   // band only remaps torso hits
+});
+
+test('resolvePickPart: no ray hit falls back to the 2D hitTest', () => {
+  assert.equal(resolvePickPart(null, PARTS, 210, 70), 'head');
+  assert.equal(resolvePickPart(undefined, PARTS, 200, 153), 'upper_chest');
+  assert.equal(resolvePickPart(null, PARTS, 200, 286), 'lower_waist');
+  assert.equal(resolvePickPart(null, PARTS, 5, 5), null);   // empty space
+  assert.equal(resolvePickPart(null, null, 5, 5), null);    // no rects either
 });

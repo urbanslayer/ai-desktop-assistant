@@ -172,7 +172,8 @@ import { solveHopLegs } from './js/legs.js';
     import { AvatarMotion } from './js/motion.js';
     import {
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
-      SeamPostPolicy,
+      SeamPostPolicy, hoverCursorFor, CURSOR_GRAB,
+      isZonePart, zoneReaction, resolvePickPart,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
     import { headCorners } from './js/touch_parts.js';
@@ -1038,6 +1039,9 @@ import { solveHopLegs } from './js/legs.js';
     // hand against the CURSOR (not the already-clamped IK target).
     const _grabQA = new Map();   // id -> {cursorPx, restPx, rawWorld, restWorld}
     const _lastPt = { x: 0, y: 0 };
+    // TZ1: hover-cursor throttle state — latest pointer coords + one
+    // pending requestAnimationFrame (pointermove never computes parts).
+    const _hover = { x: 0, y: 0, over: false, raf: null };
     const _tp = new THREE.Vector3();
     // ── Raycast limb picking (docs/IK_CCD.md "Raycast picking") ─────────
     // Invisible capsule colliders on the NORMALIZED limb bones, built at
@@ -1138,6 +1142,7 @@ import { solveHopLegs } from './js/legs.js';
       if (hangState.phase === 'idle') return;
       hangEnd(hangState);
       hangState.pointerUp = true;
+      renderer.domElement.style.cursor = '';   // TZ1: the drag cursor is over
       fetch('/control/hang', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ state: 'end' }),
@@ -1315,13 +1320,26 @@ import { solveHopLegs } from './js/legs.js';
           _boxAround(elb, 0.05).concat(_boxAround(hand, 0.05)), 6);
         if (foot) parts[`foot_${S}`] = _rectOf(_boxAround(foot, 0.07, 0.05), 6);
       }
-      const hips = bone('hips'), chest = bone('chest') || bone('upperChest')
-        || bone('neck') || bone('spine');   // same endpoint chain as pick.js
-      const hipsW = wp(hips), chestW = wp(chest);
+      const hips = bone('hips');
+      // TZ1: the three torso bands share the SAME spine->chest axis as
+      // pick.js' torso capsule (hips fallback when the rig has no spine),
+      // so the hover rects and the press capsule agree on the band edges.
+      const torsoA = bone('spine') || hips;
+      const chest = bone('chest') || bone('upperChest') || bone('neck');
+      const hipsW = wp(hips), torsoAW = wp(torsoA), chestW = wp(chest);
       const half = (rig.shoulderWidth || 0.3) * 0.5;
-      if (hipsW && chestW) parts.torso = _rectOf(
-        _boxAround({ x: hipsW.x, y: (hipsW.y + chestW.y) / 2, z: hipsW.z },
-                   half * 0.85, (chestW.y - hipsW.y) / 2 + 0.05), 6);
+      if (torsoAW && chestW) {
+        const tr = _rectOf(
+          _boxAround({ x: torsoAW.x, y: (torsoAW.y + chestW.y) / 2, z: torsoAW.z },
+                     half * 0.85, (chestW.y - torsoAW.y) / 2 + 0.05), 6);
+        // TZ1: split the torso rect into three stacked bands sharing its
+        // x-span, each 1/3 of the (already 6 px-padded, as today) height.
+        const [tx, ty, tw, th] = tr;
+        const y1 = ty + Math.round(th / 3), y2 = ty + Math.round((2 * th) / 3);
+        parts.upper_chest = [tx, ty, tw, y1 - ty];
+        parts.torso = [tx, y1, tw, y2 - y1];
+        parts.lower_waist = [tx, y2, tw, ty + th - y2];
+      }
       if (hipsW) parts.hips = _rectOf(_boxAround(hipsW, half * 0.8, 0.09), 6);
       for (const k of Object.keys(parts)) if (!parts[k]) delete parts[k];
       return parts;
@@ -1463,6 +1481,7 @@ import { solveHopLegs } from './js/legs.js';
       });
       grabDepth = camera.position.distanceTo(w0);
       grabId = part; grabDownAt = performance.now();
+      renderer.domElement.style.cursor = CURSOR_GRAB;  // TZ1: drag in progress
       postTouch(part, 'grab', x, y);
     }
     function endGrab(x, y) {
@@ -1473,6 +1492,7 @@ import { solveHopLegs } from './js/legs.js';
       postTouch(grabId, 'release', x, y, { hold_ms: holdMs });
       grabId = null; grabDepth = null;
       _grabAnchor = null;
+      renderer.domElement.style.cursor = '';   // TZ1: drag over
     }
     const part2arm = (id) => id.startsWith('hand') || id.startsWith('arm');
 
@@ -1579,8 +1599,21 @@ import { solveHopLegs } from './js/legs.js';
         else motion.applyEmotion(null, 0);
       }, 2600);
     }
-    function reactTo(ev) {
+    function reactTo(ev, x, y) {
       if (touchMode === 'off') return;
+      // TZ1: zone parts are handled FIRST and return — never falling
+      // through to the generic poke flinch. Everything comes from the
+      // zone config (settings.touch.zones); inert zones fire nothing.
+      if (isZonePart(ev.part)) {
+        const zr = zoneReaction(settings?.touch?.zones, ev.part, ev.kind);
+        if (zr?.expression) flashEmotion(zr.expression, 0.7);
+        if (zr?.animation) pose.react(zr.animation);
+        if (zr?.prompt) fetch('/say', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: zr.prompt }),
+        }).catch(() => {});
+        return;
+      }
       const parts = computeParts();
       const hx = parts?.head ? parts.head[0] + parts.head[2] / 2 : innerWidth / 2;
       const side = Math.sign(_lastPt.x - hx) || 1;   // +1: touched right of her face
@@ -1629,7 +1662,11 @@ import { solveHopLegs } from './js/legs.js';
                  innerWidth, innerHeight)
         : null;
       const _hp = computeParts();
-      const _hit = _hitRay ? _hitRay.part : hitTest(_hp, e.clientX, e.clientY);
+      // TZ1: resolvePickPart applies the torso-band remap (a torso capsule
+      // hit carries its axial band -> upper_chest/lower_waist) and falls
+      // back to the 2D rects when no capsule is hit. The 2D hitTest already
+      // returns band names via PART_PRIORITY.
+      const _hit = resolvePickPart(_hitRay, _hp, e.clientX, e.clientY);
       _grabAnchor = _hitRay && _hitRay.part === _hit
         ? { part: _hit, bone: _hitRay.bone, local: _hitRay.local } : null;
       const gs = _touchPress.setPart(_hit);
@@ -1645,6 +1682,7 @@ import { solveHopLegs } from './js/legs.js';
       _lastPt.x = e.clientX; _lastPt.y = e.clientY;
       const ms = e.timeStamp || performance.now();
       if (grabId) {                       // drive the IK in the grab plane
+        renderer.domElement.style.cursor = CURSOR_GRAB;  // TZ1: drag in progress
         const w = _grabWorldPoint(e.clientX, e.clientY, grabDepth ?? 2);
         const solved = _grabIKTarget(grabId, w);
         // fix2: while hanging the grab IK target is owned by hangFrame
@@ -1671,6 +1709,32 @@ import { solveHopLegs } from './js/legs.js';
         if (qa) { qa.cursorPx = [e.clientX, e.clientY]; qa.rawWorld = w.toArray(); }
         return;
       }
+      // TZ1 hover cursor (docs/TOUCH.md TZ1 item 3): hand over
+      // head/upper_chest/lower_waist, move over the middle torso/hips drag
+      // band, '' (default) when the pointer is off her. Same target guard
+      // as pointerdown; ANDROID and the ROAM strip own their pointers.
+      // touch-mode 'off' clears the cursor and skips computeParts(); the
+      // update is throttled to ONE requestAnimationFrame (latest coords
+      // win, parts are computed in the rAF, not per pointermove).
+      if (!ANDROID && !ROAM) {
+        if (touchMode === 'off') {
+          renderer.domElement.style.cursor = '';
+        } else {
+          const _ht = e.target;
+          _hover.x = e.clientX; _hover.y = e.clientY;
+          _hover.over = _ht === renderer.domElement ||
+            (_ht instanceof Element && _ht.closest('#bubble'));
+          if (_hover.raf == null) {
+            _hover.raf = requestAnimationFrame(() => {
+              _hover.raf = null;
+              renderer.domElement.style.cursor = _hover.over
+                ? hoverCursorFor(hitTest(computeParts(), _hover.x, _hover.y),
+                                 grabId != null)
+                : '';
+            });
+          }
+        }
+      }
       const ev = _touchPress.move(e.clientX, e.clientY, ms);
       if (CAPTURE && _touchPress.active) console.log(`[touch] move -> ${ev ? ev.type : 'null'}`);
       if (ev?.type === 'grab-start') startGrab(ev.part, e.clientX, e.clientY);
@@ -1678,7 +1742,15 @@ import { solveHopLegs } from './js/legs.js';
     addEventListener('pointerup', (e) => {
       const ms = e.timeStamp || performance.now();
       const end = _touchPress.up(ms);
-      if (grabId) { hangRelease(); endGrab(e.clientX, e.clientY); return; }
+      if (grabId) {
+        hangRelease(); endGrab(e.clientX, e.clientY);
+        // TZ1: the drag ended — the cursor follows the hover state under
+        // the pointer again ('' when the pointer is off her or touch is off).
+        if (!ANDROID && !ROAM && touchMode !== 'off')
+          renderer.domElement.style.cursor =
+            hoverCursorFor(hitTest(computeParts(), e.clientX, e.clientY), false);
+        return;
+      }
       _grabAnchor = null;             // press ended without a grab: drop it
       if (!end) return;
       _touchRec.expire(ms);
@@ -1695,14 +1767,31 @@ import { solveHopLegs } from './js/legs.js';
         : end.kind === 'stroke' ? _touchRec.stroke(end.part, end.holdMs, end.reversals)
         : null;
       if (!ev) return;
-      postTouch(ev.part, ev.kind, e.clientX, e.clientY,
-                end.kind === 'stroke' ? { strokes: end.reversals } : {});
+      // TZ1: zone parts post /control/touch ONLY when their zone config
+      // says speak; non-zone parts keep the unconditional post. (reactTo
+      // no longer posts — no double-post.)
+      if (!isZonePart(ev.part)
+          || zoneReaction(settings?.touch?.zones, ev.part, ev.kind)?.speak) {
+        postTouch(ev.part, ev.kind, e.clientX, e.clientY,
+                  end.kind === 'stroke' ? { strokes: end.reversals } : {});
+      }
       // QA evidence (TOUCH_SPEC runs only): ring the recognised press spot
       // for a moment so ?capture frames show WHERE the touch landed even
       // for instant gestures (pat/tickle) that leave no persistent pose.
       if (TOUCH_SPEC) _qaMark = { x: e.clientX, y: e.clientY,
                                   until: performance.now() / 1000 + 1.5 };
-      reactTo(ev);
+      reactTo(ev, e.clientX, e.clientY);
+    }, true);
+
+    // TZ1: the grabbing cursor never sticks — a cancelled press, a lost
+    // window focus or the pointer leaving the window all end the drag
+    // visually (the press tracker state itself is untouched).
+    addEventListener('pointercancel', () => {
+      renderer.domElement.style.cursor = '';
+    }, true);
+    addEventListener('blur', () => { renderer.domElement.style.cursor = ''; });
+    addEventListener('pointerleave', () => {
+      renderer.domElement.style.cursor = '';
     }, true);
 
     // QA seam (docs/IK_CCD.md): window.rikoPick(x, y) runs the SAME decision
@@ -1713,13 +1802,13 @@ import { solveHopLegs } from './js/legs.js';
       const ray = _picker
         ? pickAt(THREE, _picker, camera, x, y, innerWidth, innerHeight)
         : null;
-      if (ray) {
-        return { part: ray.part, via: 'ray', bone: ray.bone,
-                 local: ray.local, dist: ray.dist, point: ray.point };
-      }
-      const part = hitTest(computeParts(), x, y);
-      return { part, via: part ? 'rect' : null, bone: null, local: null,
-               dist: null, point: null };
+      // TZ1: same band remap as pointerdown (resolvePickPart), plus the
+      // raw axial band of a torso capsule hit for QA.
+      const part = resolvePickPart(ray, computeParts(), x, y);
+      return { part, via: ray ? 'ray' : part ? 'rect' : null,
+               bone: ray?.bone ?? null, local: ray?.local ?? null,
+               dist: ray?.dist ?? null, point: ray?.point ?? null,
+               band: ray?.band ?? null };
     };
 
     // every frame: still-hold deadline, walk freeze, sit-state seam
