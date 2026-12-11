@@ -711,3 +711,75 @@ def test_silent_zone_rows_never_evict_the_general_cooldown(client, fake_llm):
     r = touch(client, "pat").json()
     assert r["reason"] == "cooldown" and r["spoke"] is False
     assert len(fake_llm.chat_requests) == 1
+
+
+def test_long_cooldown_does_not_overcount_the_window(client, fake_llm):
+    # R5 fix: the scan is bounded by max(window, lane cooldown) so the
+    # cooldown check fits, but the 10-min LIMIT must only count rows
+    # INSIDE the window — a row older than RATE_WINDOW_S yet inside a
+    # long cooldown scan must not push the lane over max_per_10min.
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "max_per_10min": 1}})
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "pat").json()["reason"] == "llm"
+    row_id = next(m["id"] for m in
+                  client.get("/api/history?persona=riko").json()["messages"]
+                  if m["role"] == "assistant")
+    _age_message(client, row_id, 900)     # 15 min: outside the window,
+    # but inside a 1200 s cooldown's scan bound
+    client.put("/api/settings", json={"touch": {"cooldown_s": 1200}})
+    store = client.app.state.store
+    scan = (datetime.now(timezone.utc) - timedelta(seconds=1200)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert store.spoken_touch_times("riko", since_iso=scan)  # row IS scanned
+    r = touch(client, "pat").json()
+    assert r["reason"] == "cooldown" and r["spoke"] is False
+    # cooldown 0: the old row is outside the window -> the limit stays clear
+    client.put("/api/settings", json={"touch": {"cooldown_s": 0}})
+    r = touch(client, "pat").json()
+    assert r["reason"] == "llm" and r["spoke"] is True
+    # boundary: at exactly the cooldown age the rows leave the cooldown but
+    # would still sit in the scan — pre-fix the limit counted them and
+    # returned "limit"; the window count must stay zero.
+    for m in client.get("/api/history?persona=riko").json()["messages"]:
+        if m["role"] == "assistant":
+            _age_message(client, m["id"], 1200)
+    client.put("/api/settings", json={"touch": {"cooldown_s": 1200}})
+    r = touch(client, "pat").json()
+    assert r["reason"] == "llm" and r["spoke"] is True
+
+
+def test_zone_long_cooldown_does_not_overcount_the_window(client, fake_llm):
+    # same contract on the zone lane: zone_cooldown_s=1200 with
+    # zone_max_per_10min=1 and a 15-min-old spoken zone row.
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "zone_cooldown_s": 0,
+                                                "zone_max_per_10min": 1}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "poke", part="upper_chest").json()["reason"] == "llm"
+    row_id = next(m["id"] for m in
+                  client.get("/api/history?persona=riko").json()["messages"]
+                  if m["role"] == "assistant")
+    _age_message(client, row_id, 900)
+    client.put("/api/settings", json={"touch": {"zone_cooldown_s": 1200}})
+    store = client.app.state.store
+    scan = (datetime.now(timezone.utc) - timedelta(seconds=1200)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert store.spoken_touch_times("riko", lane="zone",
+                                    since_iso=scan)     # row IS scanned
+    r = touch(client, "poke", part="upper_chest").json()
+    assert r["reason"] == "cooldown" and r["spoke"] is False
+    client.put("/api/settings", json={"touch": {"zone_cooldown_s": 0}})
+    r = touch(client, "poke", part="upper_chest").json()
+    assert r["reason"] == "llm" and r["spoke"] is True
+    # boundary: at exactly the cooldown age the rows leave the cooldown but
+    # would still sit in the zone scan — the window count must stay zero.
+    for m in client.get("/api/history?persona=riko").json()["messages"]:
+        if m["role"] == "assistant":
+            _age_message(client, m["id"], 1200)
+    client.put("/api/settings", json={"touch": {"zone_cooldown_s": 1200}})
+    r = touch(client, "poke", part="upper_chest").json()
+    assert r["reason"] == "llm" and r["spoke"] is True

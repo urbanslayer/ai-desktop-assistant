@@ -4754,6 +4754,14 @@ def create_app(data_dir, api_key: str | None = None,
                 since_iso = (now - timedelta(
                     seconds=max(_touch.RATE_WINDOW_S, lane_cool))
                 ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                # The scan bound follows the cooldown, but the rate LIMIT
+                # only ever counts rows inside the 10-min window — with a
+                # long cooldown the scan reaches back further than the
+                # window and would otherwise overcount (base 3c7d60b cut
+                # at now - RATE_WINDOW_S).
+                window_cutoff = (now - timedelta(
+                    seconds=_touch.RATE_WINDOW_S)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
                 spoken = store.spoken_touch_times(pid, lane=lane,
                                                   since_iso=since_iso)
                 reason = _touch.gate(
@@ -4761,7 +4769,8 @@ def create_app(data_dir, api_key: str | None = None,
                     cooldown_s=lane_cool,
                     last_spoken_iso=spoken[0] if spoken else None,
                     now_epoch=time.time(),
-                    spoken_in_window=len(spoken),
+                    spoken_in_window=sum(1 for iso in spoken
+                                         if iso >= window_cutoff),
                     max_per_10min=cfg.get("zone_max_per_10min"
                                           if lane == "zone"
                                           else "max_per_10min"),
