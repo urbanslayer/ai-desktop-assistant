@@ -202,3 +202,14 @@ don't align word for word), are rejected.
   a bigger change to the "one Breeze request per reply" rule; revisit after VS1/VS2 are measured.
 - Q6_K / Q4_K model and cfg_scale changes (owner kept them as they are). `--parallel` went
   from 1 to 2 later (2026-12-10, see the update under "Why").
+
+#### VS3-A notes (2026-12-11)
+
+Pure-logic half of VS3 landed in `hub/cutoff.py` (no server/voice_stream wiring yet):
+`is_suspect` (CUTOFF_RATIO 0.70, MIN_CHARS 40, reuses `voice_stream.SPOKEN_CHARS_PER_S`),
+`align_remainder` (difflib fuzzy word alignment from the END of the ASR transcript;
+tolerates 1-2 garbled words at the cut; None = complete or too weak to trust),
+`AsrClient` (RIKO_ASR_URL / RIKO_ASR_KEY bearer, never raises), `pcm_to_wav`, and
+`check_and_plan` (outcome dict + the item-6 `[voice] cut-off` log lines). The remainder
+starts right after the last matched word — a sentence restart is allowed by the contract
+but not required. Tests: `tests/test_hub_cutoff.py` with the reply-1123 fixture.
