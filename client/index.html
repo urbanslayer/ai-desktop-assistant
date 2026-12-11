@@ -1704,7 +1704,7 @@ import { solveHopLegs } from './js/legs.js';
       // the canvas) sees it, or the grab drag would pan/orbit the view.
       // Roam strip keeps its own left-drag semantics (drag HER, not the view).
       if (!ROAM && GRABBABLE.has(_hit)) e.stopPropagation();
-      if (CAPTURE) console.log(`[touch] down ${e.clientX},${e.clientY} part=${gs?.part ?? _hit ?? 'pending'} via=${_hitRay ? 'ray' : _hit ? 'rect' : 'none'} rects=${JSON.stringify(_hp)}`);
+      if (CAPTURE) console.log(`[touch] down ${e.clientX},${e.clientY} part=${gs?.part ?? _hit ?? 'pending'} ray=${_hitRay?.part ?? '-'} via=${_hitRay ? 'ray' : _hit ? 'rect' : 'none'} rects=${JSON.stringify(_hp)}`);
       if (gs) startGrab(gs.part, e.clientX, e.clientY);
     }, true);
     addEventListener('pointermove', (e) => {
@@ -1842,7 +1842,10 @@ import { solveHopLegs } from './js/legs.js';
     // QA seam (docs/IK_CCD.md): window.rikoPick(x, y) runs the SAME decision
     // the pointerdown handler makes — capsule raycast first, 2D rects as
     // fallback — without pressing anything. Returns
-    // {part, via:'ray'|'rect'|null, bone, local, dist, point}.
+    // {part, via:'ray'|'ray+rect'|'rect'|null, rayPart, bone, local, dist,
+    // point, band}. R6: rayPart is the raw capsule part; via is 'ray+rect'
+    // when the zone rects overrode the ray (part differs from both
+    // ray.part and ray.band).
     window.rikoPick = (x, y) => {
       const ray = _picker
         ? pickAt(THREE, _picker, camera, x, y, innerWidth, innerHeight)
@@ -1850,7 +1853,10 @@ import { solveHopLegs } from './js/legs.js';
       // TZ1: same band remap as pointerdown (resolvePickPart), plus the
       // raw axial band of a torso capsule hit for QA.
       const part = resolvePickPart(ray, computeParts(), x, y);
-      return { part, via: ray ? 'ray' : part ? 'rect' : null,
+      const via = ray
+        ? (part !== (ray?.part ?? null) && part !== ray.band ? 'ray+rect' : 'ray')
+        : part ? 'rect' : null;
+      return { part, via, rayPart: ray?.part ?? null,
                bone: ray?.bone ?? null, local: ray?.local ?? null,
                dist: ray?.dist ?? null, point: ray?.point ?? null,
                band: ray?.band ?? null };

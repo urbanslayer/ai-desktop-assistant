@@ -750,3 +750,44 @@ on `speak || hub_event`, so default zones never posted either.
    puts it in the /api/touch body only when not None. Whether she answers
    is the hub's call: its Settings → Touch zone feeling or
    speak:true — speak no longer gates the post itself.
+
+### R6 lower waist pick (round R6, 2026-12-11)
+
+**A groin tap now resolves to lower_waist on the page, agreeing with the
+desk arbiter.** Owner report: clicking the groin let the desk press through
+(riko/touch_desk.py interactive_at/zone_at accepted the posted lower_waist
+rect) but the hub logged 'poke hips' — on the page the capsule raycast won
+over the rects and the nearest collider there is the pelvis sphere /
+upper-leg capsules (part 'hips' in client/js/pick.js), so resolvePickPart
+returned 'hips' and the lower_waist zone never fired.
+
+**The rule (resolvePickPart in client/js/touch.js):**
+
+- a limb ray (part in GRABBABLE: head/hands/arms/feet) passes through
+  unchanged — the capsule decides;
+- a 'torso' or 'hips' ray hit whose point lies inside a zone rect
+  (inZoneRect — inclusive [x, x+w] x [y, y+h] containment on the posted
+  upper_chest/lower_waist rects, the same test the desk's zone_at runs)
+  acts on that zone;
+- otherwise today's behaviour: the torso axial band remap (TZ1/TZ2 — a
+  band outside every zone rect stays that band), else the ray part; no
+  ray -> the 2D hitTest.
+
+When both zone rects contain the point, upper_chest wins (the
+deterministic order matches ZONE_PARTS/PART_PRIORITY). _grabAnchor still
+anchors only when the ray part equals the resolved part, so a
+zone-overridden press carries no grab anchor.
+
+**Why:** the desk arbitrates the press on the POSTED rects (zone_at), so
+the page's pick must agree with them; otherwise the capsules shadow the
+zones at the groin and the two sides disagree about the same press.
+
+**Hover stays rect-based:** the hover cursor still comes from hitTest +
+hoverCursorFor (unchanged) — only the press resolution gained the zone
+override.
+
+**Caveat — not an exact guarantee:** the desk checks the LAST POSTED bbox
+seam while the page checks a fresh computeParts() at press time; the two
+rect sets can disagree by about a frame at band edges (a press right at a
+band boundary may pass the desk's test and resolve to a different zone, or
+vice versa, when she moves between the post and the press).
