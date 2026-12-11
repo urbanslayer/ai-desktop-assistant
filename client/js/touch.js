@@ -56,16 +56,23 @@ export const CURSOR_HAND = 'pointer';   // head / upper_chest / lower_waist
 export const CURSOR_DRAG = 'move';      // middle torso / hips
 export const CURSOR_GRAB = 'grabbing';  // during a limb/torso drag
 
+// TZ2 band boundaries as fractions of the torso capsule axis (t=0 at the
+// HIP end, t=1 at the CHEST end): 0.3/0.7 puts `lower_waist` at the groin
+// and `upper_chest` at the bust (TZ1 used the implicit 1/3 and 2/3).
+export const UPPER_CHEST_START = 0.7;  // was 2/3
+export const LOWER_WAIST_END = 0.3;    // was 1/3
+
 /**
- * Which torso band an axial position falls in (docs/TOUCH.md TZ1): t is the
- * position along the torso capsule from the HIP end (t=0) to the CHEST end
- * (t=1). t < 1/3 -> 'lower_waist', t > 2/3 -> 'upper_chest', else 'torso'.
+ * Which torso band an axial position falls in (docs/TOUCH.md TZ1/TZ2): t is
+ * the position along the torso capsule from the HIP end (t=0) to the CHEST
+ * end (t=1). t < LOWER_WAIST_END (0.3) -> 'lower_waist' (groin), t >
+ * UPPER_CHEST_START (0.7) -> 'upper_chest' (bust), else 'torso'.
  * Out-of-range t is clamped. Pure.
  */
 export function torsoBandAt(t) {
   const x = Number.isNaN(t) ? 0 : Math.min(1, Math.max(0, t));
-  if (x < 1 / 3) return 'lower_waist';
-  if (x > 2 / 3) return 'upper_chest';
+  if (x < LOWER_WAIST_END) return 'lower_waist';
+  if (x > UPPER_CHEST_START) return 'upper_chest';
   return 'torso';
 }
 

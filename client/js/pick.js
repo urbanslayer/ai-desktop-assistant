@@ -60,7 +60,8 @@ const RADII = {
  * (arms[].l1/l2, legs, shoulderWidth, headLen) — all optional, measured
  * proportions fall back to defaults. Returns a plain array of colliders
  * {part, boneName, bone, boneB, boneBName, a, b, r} — NOT scene objects.
- * A two-bone collider (torso: hips -> chest) carries boneB.
+ * A two-bone collider (torso: spine -> bust, hip-side end extended 0.06 m
+ * below the bone origin via `aExt`) carries boneB.
  */
 export function buildColliders(THREE, vrm, rig = null) {
   if (!vrm || !vrm.humanoid) return [];
@@ -137,24 +138,29 @@ export function buildColliders(THREE, vrm, rig = null) {
     }
   }
 
-  // torso: two-bone capsule spine -> chest (upperChest, then neck as the
-  // endpoint fallback; hips only when the rig has no spine), so it follows
-  // spine bend. It must NOT start at the hips: a hips->chest capsule would
-  // swallow the hips sphere whole (nearest hit = torso everywhere) and
-  // `hips` could never win. Radius matches the hips sphere (0.3*shW); the
-  // 2D torso box is wider and stays the rect fallback for the sides. The
-  // neck endpoint keeps a torso capsule on rigs that export no chest at
-  // all (VRM 0.x / sparse PMX conversions): endpoint = the neck bone's
-  // world position, i.e. the neck base.
+  // torso: two-bone capsule spine -> bust (upperChest preferred, then
+  // chest, then neck as the endpoint fallback; hips only when the rig has
+  // no spine), so it follows spine bend. TZ2: the hip-side end is extended
+  // ~0.06 m below the bone origin (aExt, world -Y — the SAME extension
+  // computeParts() applies to its rect axis) so the capsule reaches the
+  // groin and the 0.3/0.7 bands land on waist and bust. It must NOT start
+  // at the hips: a hips->chest capsule would swallow the hips sphere whole
+  // (nearest hit = torso everywhere) and `hips` could never win. Radius
+  // matches the hips sphere (0.3*shW); the 2D torso box is wider and stays
+  // the rect fallback for the sides. The neck endpoint keeps a torso
+  // capsule on rigs that export no chest at all (VRM 0.x / sparse PMX
+  // conversions): endpoint = the neck bone's world position, i.e. the neck
+  // base.
   {
     const aName = nb('spine') ? 'spine' : 'hips';
-    const bName = nb('chest') ? 'chest'
-      : nb('upperChest') ? 'upperChest' : 'neck';
+    const bName = nb('upperChest') ? 'upperChest'
+      : nb('chest') ? 'chest' : 'neck';
     const a = nb(aName), b = nb(bName);
     if (a && b && a !== b) {
       push({ part: 'torso', boneName: aName, bone: a, boneB: b,
              boneBName: bName,
              a: new THREE.Vector3(), b: new THREE.Vector3(),
+             aExt: new THREE.Vector3(0, -0.06, 0),
              r: 0.3 * shW });
     }
   }
@@ -232,6 +238,10 @@ export function pickRay(THREE, colliders, origin, direction) {
       c.boneB.updateWorldMatrix(true, false);
       w0 = bone.getWorldPosition(new THREE.Vector3());
       w1 = c.boneB.getWorldPosition(new THREE.Vector3());
+      // TZ2: the torso capsule's hip-side end is extended ~0.06 m below the
+      // bone origin (world -Y) so the capsule reaches the groin; the SAME
+      // extension computeParts() applies to its rect axis.
+      if (c.aExt) w0.add(c.aExt);
     } else {
       w0 = bone.localToWorld(c.a.clone());
       w1 = bone.localToWorld(c.b.clone());
@@ -242,10 +252,11 @@ export function pickRay(THREE, colliders, origin, direction) {
       best = { part: c.part, bone: c.boneName,
                local: bone.worldToLocal(point.clone()).toArray(),
                dist: t, point: point.toArray() };
-      // TZ1: the two-bone torso capsule (spine end w0 — hips fallback when
-      // the rig has no spine — to the chest end w1) also classifies the hit
-      // by axial position: `band` = lower_waist/torso/upper_chest via
-      // torsoBandAt. `part` stays 'torso'; the page remaps via
+      // TZ2: the two-bone torso capsule (extended hip-side end w0 — spine
+      // bone origin minus 0.06 m, hips fallback when the rig has no spine —
+      // to the bust end w1) also classifies the hit by axial position:
+      // `band` = lower_waist/torso/upper_chest via torsoBandAt at the
+      // 0.3/0.7 boundaries. `part` stays 'torso'; the page remaps via
       // resolvePickPart. The axis matches computeParts()' three torso rects.
       if (c.boneB) {
         const axis = w1.clone().sub(w0);

@@ -174,6 +174,7 @@ import { solveHopLegs } from './js/legs.js';
       hitTest, PressTracker, TouchRecogniser, TouchPostGate, GRABBABLE,
       SeamPostPolicy, hoverCursorFor, CURSOR_GRAB,
       isZonePart, zoneReaction, resolvePickPart,
+      UPPER_CHEST_START, LOWER_WAIST_END,
     } from './js/touch.js';
     import { buildColliders, pickAt } from './js/pick.js';
     import { headCorners } from './js/touch_parts.js';
@@ -1321,21 +1322,30 @@ import { solveHopLegs } from './js/legs.js';
         if (foot) parts[`foot_${S}`] = _rectOf(_boxAround(foot, 0.07, 0.05), 6);
       }
       const hips = bone('hips');
-      // TZ1: the three torso bands share the SAME spine->chest axis as
-      // pick.js' torso capsule (hips fallback when the rig has no spine),
-      // so the hover rects and the press capsule agree on the band edges.
+      // TZ2: the three torso bands share the SAME extended axis as
+      // pick.js' torso capsule: top endpoint upperChest (chest/neck
+      // fallbacks), bottom endpoint spine (hips fallback) extended ~0.06 m
+      // below so the axis reaches the bust AND the groin, and the hover
+      // rects and the press capsule agree on the band edges.
       const torsoA = bone('spine') || hips;
-      const chest = bone('chest') || bone('upperChest') || bone('neck');
+      const chest = bone('upperChest') || bone('chest') || bone('neck');
       const hipsW = wp(hips), torsoAW = wp(torsoA), chestW = wp(chest);
       const half = (rig.shoulderWidth || 0.3) * 0.5;
       if (torsoAW && chestW) {
+        // TZ2: extend the axis bottom ~0.06 m below the spine/hips base
+        // (groin reach); the rect spans the extended axis.
+        const baseY = torsoAW.y - 0.06;
         const tr = _rectOf(
-          _boxAround({ x: torsoAW.x, y: (torsoAW.y + chestW.y) / 2, z: torsoAW.z },
-                     half * 0.85, (chestW.y - torsoAW.y) / 2 + 0.05), 6);
-        // TZ1: split the torso rect into three stacked bands sharing its
-        // x-span, each 1/3 of the (already 6 px-padded, as today) height.
+          _boxAround({ x: torsoAW.x, y: (baseY + chestW.y) / 2, z: torsoAW.z },
+                     half * 0.85, (chestW.y - baseY) / 2 + 0.05), 6);
+        // TZ2: split the torso rect into three stacked bands sharing its
+        // x-span at the 0.3/0.7 boundaries (UPPER_CHEST_START/LOWER_WAIST_END
+        // from touch.js). Screen y grows DOWNWARD, so axial t=1 (chest end)
+        // is the TOP of the rect: upper_chest is the top (1-0.7) fraction,
+        // lower_waist the bottom 0.3 fraction, torso the middle.
         const [tx, ty, tw, th] = tr;
-        const y1 = ty + Math.round(th / 3), y2 = ty + Math.round((2 * th) / 3);
+        const y1 = ty + Math.round((1 - UPPER_CHEST_START) * th);
+        const y2 = ty + Math.round((1 - LOWER_WAIST_END) * th);
         parts.upper_chest = [tx, ty, tw, y1 - ty];
         parts.torso = [tx, y1, tw, y2 - y1];
         parts.lower_waist = [tx, y2, tw, ty + th - y2];
