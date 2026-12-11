@@ -70,16 +70,18 @@ def test_band_mask_covers_tall_head():
     assert min(r[1] for r in rects) <= 20            # head rect top covered
 
 
-def test_band_mask_edge_padding_applied_and_clamped():
-    # R2 chunk 2 (Wayland hover audit): band-mask rects grow by BAND_SIDE_PAD
-    # left/right and BAND_BOTTOM_PAD down, clamped to the window bounds.
-    bbox = dict(BBOX, hit_extras=[[92, 10, 60, 40]])   # island inside the band
-    rects = td.band_mask_rects(bbox, 40, 300, 600)
-    assert [92 - td.BAND_SIDE_PAD, 10,
-            60 + 2 * td.BAND_SIDE_PAD, 40 + td.BAND_BOTTOM_PAD] in [list(r) for r in rects]
-    edge = dict(BBOX, hit_extras=[[0, 10, 40, 700]])   # flush left, past bottom
-    rects = td.band_mask_rects(edge, 40, 300, 600)
-    assert [0, 10, 40 + td.BAND_SIDE_PAD, 600 - 10] in [list(r) for r in rects]
+def test_interactive_at_padded_island_ring():
+    # R2 chunk 2: interactive_at is aligned with the padded island rects —
+    # a press in the 8 px slack ring around a bubble island is interactive
+    # (page), not an off-limb window drag.
+    bbox = dict(BBOX, hit_extras=[[92, 10, 60, 40]])   # island: x 92..152, y 10..50
+    assert td.interactive_at(bbox, 120, 30) is True               # inside the island
+    assert td.interactive_at(bbox, 92 - 4, 30) is True            # left ring
+    assert td.interactive_at(bbox, 92 + 60 + 4, 30) is True       # right ring
+    assert td.interactive_at(bbox, 120, 10 - 4) is True           # top ring
+    assert td.interactive_at(bbox, 120, 10 + 40 + 4) is True      # bottom ring
+    assert td.interactive_at(bbox, 92 - 12, 30) is False          # past the ring
+    assert td.interactive_at(bbox, 120, 10 + 40 + 12) is False    # past the ring
 
 
 # ── arbitration: press elsewhere = instant move (the old feel) ────────────

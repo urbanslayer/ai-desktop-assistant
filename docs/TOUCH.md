@@ -582,13 +582,18 @@ same commit: `hub_event` is now plumbed end-to-end — `HubClient.touch(hub_even
 POST body → `/api/touch` → reaction prompt + note meta. `forward_touch` keeps the
 signature shim so an older hub client still drops the payload silently instead of raising.
 
-**Chunk 2 — Wayland QRegion mask side/bottom padding (round R2, 2026-12-11).** The band
-mask's input region padded only its TOP edge (`BAND_TOP_PAD = 16`); the sides and bottom
-ran flush to the silhouette, so on Hyprland the `wl_surface.set_input_region` hand-cursor
-hover could register with 1-frame clipping at her edges between the ~10 Hz bbox rebuilds.
-`riko/touch_desk.band_mask_rects` now grows every rect it returns by `BAND_SIDE_PAD = 8`
-px left/right and `BAND_BOTTOM_PAD = 8` px down, clamped to the window bounds — the
-full-width main band rect already touches all three edges and is unchanged; only the
-bubble/island rects grow. `desktop.py:rebuild_band_mask` needs no change: it unions
+**Chunk 2 — Wayland QRegion mask edge padding (round R2, 2026-12-11).** The band
+mask's input region padded only its TOP edge (`BAND_TOP_PAD = 16`); on Hyprland the
+`wl_surface.set_input_region` hand-cursor hover could register with 1-frame clipping
+at the mask edge between the ~10 Hz bbox rebuilds. The fix grows the `hit_extras`
+islands (speech bubble, ticker button) by `BAND_SIDE_PAD = 8` px left/right,
+`BAND_ISLAND_TOP_PAD = 8` px up and `BAND_BOTTOM_PAD = 8` px down, clamped to the
+window bounds. The main band rect needs no slack: it is full-width and
+bottom-flush, so her sides and bottom are never mask edges, and its top — the one
+edge that tracks her silhouette — already carries `BAND_TOP_PAD`.
+`interactive_at` is aligned with the padded island rects (same three pads), so a
+press in the 8 px ring around the bubble is treated as interactive (page), not as
+an off-limb window drag. `desktop.py:rebuild_band_mask` needs no change: it unions
 whatever rects the pure helper returns into the QWindow mask. Tests:
-`tests/test_bubble_band.py` + `tests/test_touch_desk.py` (padding applied, clamped).
+`tests/test_bubble_band.py` (padding applied, clamped) + `tests/test_touch_desk.py`
+(`interactive_at` ring).

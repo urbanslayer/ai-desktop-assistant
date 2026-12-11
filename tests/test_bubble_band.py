@@ -223,20 +223,23 @@ def test_band_mask_adds_the_bubble_island():
     with_bubble = dict(BBOX, hit_extras=[[40, 20, 340, 150]])
     rects = td.band_mask_rects(with_bubble, HR, 420, 840)
     assert rects[0] == (0, 184 - td.BAND_TOP_PAD, 420, 840 - (184 - td.BAND_TOP_PAD))
-    # R2 chunk 2: the island carries side/bottom slack, clamped to the window
-    assert (40 - td.BAND_SIDE_PAD, 20,
-            340 + 2 * td.BAND_SIDE_PAD, 150 + td.BAND_BOTTOM_PAD) in rects[1:]
+    # R2 chunk 2: the island carries side/top/bottom slack, clamped to the window
+    assert (40 - td.BAND_SIDE_PAD, 20 - td.BAND_ISLAND_TOP_PAD,
+            340 + 2 * td.BAND_SIDE_PAD,
+            150 + td.BAND_ISLAND_TOP_PAD + td.BAND_BOTTOM_PAD) in rects[1:]
 
 
 def test_band_mask_edge_padding_applied_and_clamped():
-    # R2 chunk 2 (Wayland hover audit): every band-mask rect grows by
-    # BAND_SIDE_PAD left/right and BAND_BOTTOM_PAD down, clamped to the
-    # window bounds — an island flush with an edge must not grow past it.
+    # R2 chunk 2 (Wayland hover audit): the island rects grow by
+    # BAND_SIDE_PAD left/right, BAND_ISLAND_TOP_PAD up and BAND_BOTTOM_PAD
+    # down, clamped to the window bounds — an island flush with an edge must
+    # not grow past it. The full-width main band rect is untouched (its
+    # sides/bottom are never mask edges; its top carries BAND_TOP_PAD).
     island = dict(BBOX, hit_extras=[[0, 20, 60, 900]])   # flush left, past bottom
     rects = td.band_mask_rects(island, HR, 420, 840)
-    grown = [r for r in rects if r[1] == 20]
-    assert grown == [(0, 20, 60 + td.BAND_SIDE_PAD, 840 - 20)]
-    # the full-width main band rect is untouched by the edge padding
+    grown = [r for r in rects if r[1] == 20 - td.BAND_ISLAND_TOP_PAD]
+    assert grown == [(0, 20 - td.BAND_ISLAND_TOP_PAD,
+                      60 + td.BAND_SIDE_PAD, 840 - (20 - td.BAND_ISLAND_TOP_PAD))]
     assert rects[0] == (0, 184 - td.BAND_TOP_PAD, 420, 840 - (184 - td.BAND_TOP_PAD))
 
 
