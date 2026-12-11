@@ -134,8 +134,11 @@ viewer local route /stream/<token> ◄── page <audio src> (progressive, anal
 
 ### VS3 — cut-off recovery (owner: hub-side child; files `hub/**`, `tests/test_hub_*`, `docs/API.md`, this doc's VS3 notes)
 
-Status: **agreed 2026-12-10, queued**. Dispatch after the desktop-avatar work running in the
-other session has merged (owner decision).
+Status: **done and deployed 2026-12-11** (VS3-A detection module, VS3-B wiring). Live check on
+reply 1123, streamed route: first byte 0.01 s; suspect 13.12 s of 22.97 s expected; remainder
++187 chars recovered in 3.4 s while the first part was still playing; joined clip 23.84 s, cached;
+ASR transcript of the cached clip contains every sentence. The hub needs `RIKO_ASR_URL` /
+`RIKO_ASR_KEY` in its `.env` (blank = recovery off).
 
 **Problem (measured 2026-12-10).** Breeze sometimes ends a clip early (an early end-of-speech),
 and the hub treats that as a clean end. Reply 1123 (Jahoda, 381 spoken chars, emotion `thinking`

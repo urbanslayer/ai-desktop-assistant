@@ -9,10 +9,10 @@
   Polish backlog (not blocking): search may list the same chat twice (title hit + message hits) —
   dedupe per chat if the owner finds it noisy; the config page's Chat link needs
   `RIKO_CHAT_PUBLIC_PORT` in eve's `riko-hub/.env` if the host chat port is ever moved off 8005.
-- **Voice cut-off recovery (docs/VOICE_STREAM.md VS3, agreed 2026-12-10, queued):** Breeze can
+- **Voice cut-off recovery (docs/VOICE_STREAM.md VS3) — done, deployed 2026-12-11:** Breeze can
   end a clip early (reply 1123 stopped halfway with the `thinking` hint). The hub detects a short
   clip, confirms with ASR, and appends the unspoken remainder (no emotion hint) to the same stream;
-  it caches only complete clips. Dispatch after the desktop-avatar work in progress has merged.
+  verified live on reply 1123 (13.1 s cut -> 23.8 s complete).
 
 Agreed with the owner on 2026-11-04. The order is the suggested order; the owner decides what goes next.
 
