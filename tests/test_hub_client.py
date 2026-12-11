@@ -190,3 +190,53 @@ def test_check_local_busy_port_exits_with_hint(monkeypatch):
         assert "busy" in str(e.value)
     finally:
         blocker.stop()
+
+
+# ── R3: the zone speak flag rides the /api/touch body only when set ──────
+def _touch_body_server():
+    """A throwaway hub recording every POST body: (srv, url, bodies)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    bodies = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            bodies.append(json.loads(self.rfile.read(n) or b"{}"))
+            payload = json.dumps({"ok": True, "spoke": False}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}", bodies
+
+
+def test_touch_speak_rides_the_body_only_when_not_none():
+    """R3: HubClient.touch(speak=...) puts speak in the /api/touch body
+    only when not None — True AND False both ride; absent keeps the pre-R3
+    body; hub_event still rides alongside."""
+    srv, url, bodies = _touch_body_server()
+    try:
+        client = hub_client.HubClient(url, "k")
+        client.touch("poke", part="upper_chest", speak=True)
+        assert bodies[-1]["speak"] is True
+        client.touch("poke", part="lower_waist", speak=False)
+        assert bodies[-1]["speak"] is False     # explicit false rides too
+        client.touch("poke", part="upper_chest")
+        assert "speak" not in bodies[-1]        # absent = pre-R3 body
+        client.touch("poke", part="upper_chest", speak=True,
+                     hub_event="Chest_Patted")
+        assert bodies[-1]["speak"] is True
+        assert bodies[-1]["hub_event"] == "Chest_Patted"
+        assert bodies[-1]["kind"] == "poke"
+        assert bodies[-1]["part"] == "upper_chest"
+    finally:
+        srv.shutdown()
+        srv.server_close()
