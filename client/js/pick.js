@@ -242,9 +242,11 @@ export function pickRay(THREE, colliders, origin, direction) {
       best = { part: c.part, bone: c.boneName,
                local: bone.worldToLocal(point.clone()).toArray(),
                dist: t, point: point.toArray() };
-      // TZ1: the two-bone torso capsule (hips end w0 -> chest end w1) also
-      // classifies the hit by axial position: `band` = lower_waist/torso/
-      // upper_chest via torsoBandAt. `part` stays 'torso'; the page remaps.
+      // TZ1: the two-bone torso capsule (spine end w0 — hips fallback when
+      // the rig has no spine — to the chest end w1) also classifies the hit
+      // by axial position: `band` = lower_waist/torso/upper_chest via
+      // torsoBandAt. `part` stays 'torso'; the page remaps via
+      // resolvePickPart. The axis matches computeParts()' three torso rects.
       if (c.boneB) {
         const axis = w1.clone().sub(w0);
         const len2 = axis.lengthSq();
