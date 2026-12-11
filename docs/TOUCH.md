@@ -429,8 +429,8 @@ the same window after standing/slipping/re-dragging, and today's monitor-edge be
 
 ## Upper chest & lower waist touch zones + hover cursor (round TZ1 — 2026-12-11)
 
-Status: **in progress on `feat/touch-zones-cursor` (addressing Opus 5.5 review feedback)** —
-do not merge to `main` until Opus 5.5 (`claude-opus-5-5` via Anthropic) signs off.
+Status: **approved by Opus 5.5 (`claude-opus-5-5` via Anthropic) 2026-12-11 — ready to merge to
+`main`** (gates: pytest full run green, node js 499/499, browser-ext 59/59).
 
 ### What the owner gets
 
