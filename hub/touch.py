@@ -29,12 +29,18 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # settings defaults (merged_settings / PUT /api/settings / web card).
 # docs/TOUCH.md: quiet (and off) default to a 45 s cooldown / 4 per 10 min;
 # chatty to 15 s / 12. A saved value always wins over the mode default.
+# R5 (docs/TOUCH.md "R5 zone cooldown"): the zone lane (zone-part taps with
+# a feeling) carries its OWN shorter cooldown set — 10 s / 20 per 10 min,
+# the SAME in every mode — so a chest/waist tap is never held back by the
+# general touch cooldown.
 def defaults_for(mode: str) -> dict:
     if mode == "chatty":
         return {"mode": "chatty", "cooldown_s": 15.0, "max_per_10min": 12,
+                "zone_cooldown_s": 10.0, "zone_max_per_10min": 20,
                 "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
     return {"mode": mode if mode in MODES else "quiet",
             "cooldown_s": 45.0, "max_per_10min": 4,
+            "zone_cooldown_s": 10.0, "zone_max_per_10min": 20,
             "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
 
 

@@ -2,14 +2,20 @@
 (docs/TOUCH.md "R4 zone feelings"), plus the R4 rule that every touch LLM
 turn gets the emotion-tag rule and the body action list.
 
+R5 (docs/TOUCH.md "R5 zone cooldown"): the zone lane — zone-part taps with
+a saved feeling — carries its OWN cooldown set (zone_cooldown_s /
+zone_max_per_10min); this file covers the lane split, the lane-aware
+store.spoken_touch_times and the time-bounded scan.
+
 Covers the pure gate(force_speak) seam, the reaction_prompt(feeling) seam
 (including the byte-identical no-feeling form), the zone_feelings settings
 validation/merge, the R3 zone_replies replacement error, the LLM zone path
 (feeling quoted into the user turn, reply parsed through the normal
 emotion/action pipeline), the speak-flag fallback when no feeling is set,
-and the shared cooldown / mode-off / busy precedence.
+and the mode-off / busy precedence in both lanes.
 """
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -291,9 +297,12 @@ def test_mode_off_wins_over_feeling(client, fake_llm):
     assert fake_llm.chat_requests == []
 
 
-def test_cooldown_wins_over_feeling(client, fake_llm):
+def test_zone_cooldown_wins(client, fake_llm):
+    # R5: the zone lane runs on zone_cooldown_s — the general cooldown is
+    # 0 here, so only the zone value can block the second tap
     client.put("/api/settings", json={"touch": {"mode": "chatty",
-                                                "cooldown_s": 60}})
+                                                "cooldown_s": 0,
+                                                "zone_cooldown_s": 60}})
     assert set_feeling(client, "upper_chest", "shy").status_code == 200
     fake_llm.reply = "[happy] Hey!"
     assert touch(client, "pat", part="upper_chest").json()["reason"] == "llm"
@@ -317,15 +326,18 @@ def test_busy_wins_over_feeling(client, fake_llm):
     assert fake_llm.chat_requests == []
 
 
-def test_zone_feeling_counts_toward_cooldown(client, fake_llm):
-    # the LLM zone reaction rides the same spoken-touch window as before
+def test_a_zone_reply_counts_toward_the_zone_lane_only(client, fake_llm):
+    # R5: a zone reply lands in the zone lane ONLY — the general lane's
+    # spoken list stays empty, so the lanes never feed each other
     client.put("/api/settings", json={"touch": {"mode": "chatty",
-                                                "cooldown_s": 60}})
+                                                "cooldown_s": 60,
+                                                "zone_cooldown_s": 60}})
     assert set_feeling(client, "upper_chest", "shy").status_code == 200
     store = client.app.state.store
     fake_llm.reply = "[happy] Mrrp!"
     assert touch(client, "tickle", part="upper_chest").json()["spoke"] is True
-    assert len(store.spoken_touch_times("riko")) == 1
+    assert store.spoken_touch_times("riko") == []          # general: empty
+    assert len(store.spoken_touch_times("riko", lane="zone")) == 1
     r = touch(client, "tickle", part="upper_chest").json()
     assert r["reason"] == "cooldown" and r["spoke"] is False
 
@@ -484,3 +496,218 @@ def test_zone_feeling_meta_on_both_rows_and_text_not_stored(client, fake_llm):
     assert row["meta"]["touch"]["note_id"] == note["id"]
     # the feeling TEXT never rides into meta — only the boolean flag
     assert "shy and flustered" not in json.dumps([note["meta"], row["meta"]])
+
+# ── R5 (docs/TOUCH.md "R5 zone cooldown"): the zone lane ────────────────────
+
+def _age_message(client, message_id, seconds):
+    """Move a stored row's created_at `seconds` into the past."""
+    store = client.app.state.store
+    iso = (datetime.now(timezone.utc)
+           - timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with store._lock:
+        store.db.execute("UPDATE messages SET created_at=? WHERE id=?",
+                         (iso, message_id))
+        store.db.commit()
+
+
+def _silent_row(client, *, kind="poke", zone=True, part="upper_chest"):
+    store = client.app.state.store
+    return store.add_message("riko", "assistant", "(says nothing)", "touch",
+                             meta={"touch": {"kind": kind, "silent": True,
+                                             "part": part,
+                                             "lane": "zone" if zone else "general",
+                                             **({"zone_feeling": True} if zone else {})}})
+
+
+def test_zone_tap_speaks_while_general_cooldown_active(client, fake_llm):
+    # the live R4 complaint: a pat just spoke, the chest tap was held back
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 60,
+                                                "zone_cooldown_s": 0}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "pat").json()["reason"] == "llm"        # general spoke
+    r = touch(client, "tickle", part="upper_chest").json()
+    assert r["reason"] == "llm" and r["spoke"] is True           # zone still speaks
+    assert len(fake_llm.chat_requests) == 2
+
+
+def test_pat_speaks_right_after_a_zone_reply(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 60,
+                                                "zone_cooldown_s": 0}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "tickle", part="upper_chest").json()["spoke"] is True
+    r = touch(client, "pat").json()
+    assert r["reason"] == "llm" and r["spoke"] is True           # general lane clean
+    assert len(fake_llm.chat_requests) == 2
+
+
+def test_second_zone_tap_within_zone_cooldown_then_after(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "zone_cooldown_s": 60}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    r = touch(client, "poke", part="upper_chest").json()
+    assert r["reason"] == "llm" and r["spoke"] is True
+    row_id = next(m["id"] for m in
+                  client.get("/api/history?persona=riko").json()["messages"]
+                  if m["role"] == "assistant")
+    assert touch(client, "poke", part="upper_chest").json()["reason"] == "cooldown"
+    _age_message(client, row_id, 61)
+    r = touch(client, "poke", part="upper_chest").json()
+    assert r["reason"] == "llm" and r["spoke"] is True           # past zone cooldown
+    assert len(fake_llm.chat_requests) == 2
+
+
+def test_both_zones_share_the_lane(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "zone_cooldown_s": 60}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    assert set_feeling(client, "lower_waist", "bashful").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "poke", part="upper_chest").json()["spoke"] is True
+    r = touch(client, "poke", part="lower_waist").json()
+    assert r["reason"] == "cooldown" and r["spoke"] is False     # same lane
+    assert len(fake_llm.chat_requests) == 1
+
+
+def test_general_limit_exhausted_zone_still_speaks(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "max_per_10min": 1,
+                                                "zone_max_per_10min": 20}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "pat").json()["reason"] == "llm"
+    assert touch(client, "pat").json()["reason"] == "limit"      # general capped
+    r = touch(client, "poke", part="upper_chest").json()
+    assert r["reason"] == "llm" and r["spoke"] is True           # zone lane fresh
+    assert len(fake_llm.chat_requests) == 2
+
+
+def test_zone_limit_exhausted_pat_still_speaks(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "max_per_10min": 20,
+                                                "zone_max_per_10min": 0}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    # zone max 0 = the zone lane never speaks (docs/TOUCH.md R5)
+    r = touch(client, "poke", part="upper_chest").json()
+    assert r["reason"] == "limit" and r["spoke"] is False
+    r = touch(client, "pat").json()
+    assert r["reason"] == "llm" and r["spoke"] is True           # general unaffected
+    assert len(fake_llm.chat_requests) == 1
+
+
+def test_blank_feeling_zone_tap_uses_general_lane(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 60,
+                                                "zone_cooldown_s": 0}})
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "pat").json()["reason"] == "llm"
+    # zone part, no feeling, speak:true -> still the GENERAL lane
+    r = touch(client, "poke", part="upper_chest", speak=True).json()
+    assert r["reason"] == "cooldown" and r["spoke"] is False
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    silent = next(m for m in hist if m["role"] == "assistant"
+                  and m["meta"]["touch"].get("silent"))
+    assert silent["meta"]["touch"]["lane"] == "general"
+    assert "zone_feeling" not in silent["meta"]["touch"]
+    assert len(fake_llm.chat_requests) == 1
+
+
+def test_hold_on_zone_with_feeling_uses_general_lane(client, fake_llm):
+    # hold is not a ZONE_KINDS kind: even on a zone part with a feeling it
+    # stays in the general lane
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 60,
+                                                "zone_cooldown_s": 0}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "pat").json()["reason"] == "llm"
+    r = touch(client, "hold", part="upper_chest", held_ms=4000).json()
+    assert r["reason"] == "cooldown" and r["spoke"] is False
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    note = next(m for m in hist if m["role"] == "system")
+    assert note["meta"]["touch"]["lane"] == "general"
+    assert len(fake_llm.chat_requests) == 1
+
+
+def test_mode_off_and_busy_win_in_both_lanes(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "off"}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    assert touch(client, "pat", part="upper_chest").json()["detail"] == "mode_off"
+    assert touch(client, "pat").json()["detail"] == "mode_off"
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "zone_cooldown_s": 0}})
+    lock = client.app.state.persona_lock_for("riko")
+    assert lock.acquire(blocking=False)
+    try:
+        assert touch(client, "pat", part="upper_chest").json()["detail"] == "busy"
+        assert touch(client, "pat").json()["detail"] == "busy"
+    finally:
+        lock.release()
+    assert fake_llm.chat_requests == []
+
+
+def test_meta_touch_lane_recorded(client, fake_llm):
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 0,
+                                                "zone_cooldown_s": 0}})
+    assert set_feeling(client, "upper_chest", "shy").status_code == 200
+    fake_llm.reply = "[happy] Hey!"
+    touch(client, "poke", part="upper_chest")
+    touch(client, "pat")
+    hist = client.get("/api/history?persona=riko").json()["messages"]
+    lanes = [m["meta"]["touch"]["lane"] for m in hist if "meta" in m]
+    assert lanes == ["zone", "zone", "general", "general"]      # note+reply per touch
+
+
+def test_store_spoken_touch_times_lane_filter(client):
+    store = client.app.state.store
+    general_id = store.add_message("riko", "assistant", "a", "touch",
+                                   meta={"touch": {"kind": "pat"}})
+    zone_id = store.add_message("riko", "assistant", "b", "touch",
+                                meta={"touch": {"kind": "poke",
+                                                "zone_feeling": True}})
+    store.add_message("riko", "assistant", "c", "touch",
+                      meta={"touch": {"kind": "pat", "silent": True,
+                                      "zone_feeling": True}})
+    store.add_message("riko", "assistant", "d", "touch",
+                      meta={"touch": {"kind": "action"}})
+    assert store.spoken_touch_times("riko") == [store.get_message(general_id)["created_at"]]
+    assert store.spoken_touch_times("riko", lane="zone") == \
+        [store.get_message(zone_id)["created_at"]]
+    # since_iso bounds the scan in SQL
+    _age_message(client, general_id, 120)
+    _age_message(client, zone_id, 120)
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert store.spoken_touch_times("riko", since_iso=cutoff) == []
+    assert store.spoken_touch_times("riko", lane="zone",
+                                    since_iso=cutoff) == []
+    # no bound: still correct, just unbounded
+    assert len(store.spoken_touch_times("riko")) == 1
+    assert len(store.spoken_touch_times("riko", lane="zone")) == 1
+
+
+def test_silent_zone_rows_never_evict_the_general_cooldown(client, fake_llm):
+    # the pre-R5 scan read the newest 60 touch rows INCLUDING silent ones,
+    # so 70 silent zone rows pushed the spoken general row out of view and
+    # the cooldown silently expired. The time-bounded scan fixes that.
+    client.put("/api/settings", json={"touch": {"mode": "chatty",
+                                                "cooldown_s": 60,
+                                                "zone_cooldown_s": 0}})
+    fake_llm.reply = "[happy] Hey!"
+    assert touch(client, "pat").json()["reason"] == "llm"
+    for _ in range(70):
+        _silent_row(client)
+    r = touch(client, "pat").json()
+    assert r["reason"] == "cooldown" and r["spoke"] is False
+    assert len(fake_llm.chat_requests) == 1

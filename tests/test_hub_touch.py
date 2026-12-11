@@ -60,8 +60,9 @@ def test_bad_body_400(client):
 def test_touch_settings_defaults_and_round_trip(client):
     st = client.get("/api/settings").json()
     # docs/TOUCH.md defaults: quiet -> 45 s / 4 per 10 min; R4 zone
-    # feelings default to blank (= off)
+    # feelings default to blank (= off); R5 zone lane -> 10 s / 20
     assert st["touch"] == {"mode": "quiet", "cooldown_s": 45, "max_per_10min": 4,
+                           "zone_cooldown_s": 10, "zone_max_per_10min": 20,
                            "zone_feelings": {"upper_chest": "", "lower_waist": ""}}
     assert all(v == "default" for k, v in st["touch_source"].items()
                if k != "zone_feelings")
@@ -69,10 +70,12 @@ def test_touch_settings_defaults_and_round_trip(client):
                                                    "lower_waist": "default"}
     assert st["defaults"]["touch"] == st["touch"]
 
-    # chatty with NO saved numbers gets the chatty defaults (15 s / 12)
+    # chatty with NO saved numbers gets the chatty defaults (15 s / 12);
+    # the zone lane defaults are the SAME in every mode (R5)
     r = client.put("/api/settings", json={"touch": {"mode": "chatty"}})
     assert r.json()["touch"] == {"mode": "chatty", "cooldown_s": 15,
                                  "max_per_10min": 12,
+                                 "zone_cooldown_s": 10, "zone_max_per_10min": 20,
                                  "zone_feelings": {"upper_chest": "",
                                                    "lower_waist": ""}}
     assert r.json()["touch_source"]["mode"] == "saved"
@@ -83,14 +86,20 @@ def test_touch_settings_defaults_and_round_trip(client):
     assert r.status_code == 200
     assert r.json()["touch"] == {"mode": "chatty", "cooldown_s": 2.5,
                                  "max_per_10min": 2,
+                                 "zone_cooldown_s": 10, "zone_max_per_10min": 20,
                                  "zone_feelings": {"upper_chest": "",
                                                    "lower_waist": ""}}
     assert all(v == "saved" for k, v in r.json()["touch_source"].items()
-               if k != "zone_feelings")
+               if k not in ("zone_feelings", "zone_cooldown_s",
+                            "zone_max_per_10min"))
+    # the zone lane keys were not sent, so they stay "default" (R5)
+    assert r.json()["touch_source"]["zone_cooldown_s"] == "default"
+    assert r.json()["touch_source"]["zone_max_per_10min"] == "default"
     # reset returns to defaults
     r = client.post("/api/settings/reset", json={"touch": True})
     assert r.json()["touch"] == {"mode": "quiet", "cooldown_s": 45,
                                  "max_per_10min": 4,
+                                 "zone_cooldown_s": 10, "zone_max_per_10min": 20,
                                  "zone_feelings": {"upper_chest": "",
                                                    "lower_waist": ""}}
 
@@ -100,6 +109,31 @@ def test_touch_settings_validation(client):
     assert client.put("/api/settings", json={"touch": {"cooldown_s": -1}}).status_code == 422
     assert client.put("/api/settings", json={"touch": {"max_per_10min": "6"}}).status_code == 422
     assert client.put("/api/settings", json={"touch": 7}).status_code == 422
+    # R5: the zone lane pair validates exactly like the general pair
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_cooldown_s": True}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_cooldown_s": -1}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_cooldown_s": 3601}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_cooldown_s": "10"}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_max_per_10min": True}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_max_per_10min": -1}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_max_per_10min": 101}}).status_code == 422
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_max_per_10min": "20"}}).status_code == 422
+    # a 422 leaves the stored touch settings untouched
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_cooldown_s": 7}}).status_code == 200
+    assert client.put("/api/settings",
+                      json={"touch": {"zone_cooldown_s": 3601,
+                                      "zone_max_per_10min": 3}}).status_code == 422
+    st = client.get("/api/settings").json()["touch"]
+    assert st["zone_cooldown_s"] == 7 and st["zone_max_per_10min"] == 20
 
 
 # ── fast paths: NO LLM call is made ────────────────────────────────────────

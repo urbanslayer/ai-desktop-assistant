@@ -751,7 +751,8 @@ def create_app(data_dir, api_key: str | None = None,
         saved = stored_touch()
         mode = saved.get("mode") if saved.get("mode") in _touch.MODES else "quiet"
         merged = default_touch(mode)          # per-mode defaults (docs/TOUCH.md)
-        for key in ("cooldown_s", "max_per_10min"):
+        for key in ("cooldown_s", "max_per_10min",
+                    "zone_cooldown_s", "zone_max_per_10min"):
             raw = saved.get(key)
             if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
                 merged[key] = raw
@@ -4713,8 +4714,14 @@ def create_app(data_dir, api_key: str | None = None,
             zone_feeling = (str((cfg.get("zone_feelings") or {}).get(part)
                                 or "") if zone_hit else "")
             zone_feel_flag = bool(zone_hit and zone_feeling)
+            # R5 (docs/TOUCH.md "R5 zone cooldown"): the zone lane is the
+            # zone-part taps WITH a saved feeling; both zones share it and
+            # it carries its own cooldown_s / max_per_10min values. Every
+            # other touch (blank-feeling zone taps, speak:true taps, hold/
+            # grab/release, non-zone parts) stays in the general lane.
+            lane = "zone" if zone_feel_flag else "general"
             note_meta = {"kind": kind_, "mode": mode, "held_ms": held_ms,
-                         "part": part}
+                         "part": part, "lane": lane}
             if zone_feel_flag:
                 note_meta["zone_feeling"] = True
 
@@ -4737,17 +4744,27 @@ def create_app(data_dir, api_key: str | None = None,
             lock = persona_lock_for(pid)
             have_lock = lock.acquire(blocking=False)
             try:
-                spoken = store.spoken_touch_times(pid)
                 now = datetime.now(timezone.utc)
-                cutoff = (now - timedelta(seconds=_touch.RATE_WINDOW_S)).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ")
+                # R5: the gate runs on THIS lane's values only — the zone
+                # lane never reads the general cooldown/limit and vice
+                # versa. The scan is bounded by max(window, lane cooldown)
+                # so the 10-min count and the cooldown check both fit.
+                lane_cool = float(cfg.get("zone_cooldown_s" if lane == "zone"
+                                          else "cooldown_s") or 0)
+                since_iso = (now - timedelta(
+                    seconds=max(_touch.RATE_WINDOW_S, lane_cool))
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                spoken = store.spoken_touch_times(pid, lane=lane,
+                                                  since_iso=since_iso)
                 reason = _touch.gate(
                     mode, kind_, held_ms,
-                    cooldown_s=cfg.get("cooldown_s"),
+                    cooldown_s=lane_cool,
                     last_spoken_iso=spoken[0] if spoken else None,
                     now_epoch=time.time(),
-                    spoken_in_window=sum(1 for iso in spoken if iso >= cutoff),
-                    max_per_10min=cfg.get("max_per_10min"),
+                    spoken_in_window=len(spoken),
+                    max_per_10min=cfg.get("zone_max_per_10min"
+                                          if lane == "zone"
+                                          else "max_per_10min"),
                     busy=not have_lock,
                     # R3/R4: a zone feeling (or an explicit speak:true)
                     # skips ONLY the speech_allowed check; mode_off /
@@ -4770,7 +4787,7 @@ def create_app(data_dir, api_key: str | None = None,
                 settings = llm_settings()
                 touch_meta = {"kind": kind_, "mode": mode,
                               "held_ms": held_ms, "part": part,
-                              "hub_event": hub_event}
+                              "hub_event": hub_event, "lane": lane}
                 if zone_feel_flag:
                     touch_meta["zone_feeling"] = True
                 # custom animations split EXACTLY like chat's
@@ -5389,6 +5406,22 @@ def create_app(data_dir, api_key: str | None = None,
                     return err(422, "touch.max_per_10min must be an integer "
                                     "between 0 and 100")
                 saved_tch["max_per_10min"] = int(raw)
+            # R5 (docs/TOUCH.md "R5 zone cooldown"): the zone lane's own
+            # cooldown set — validated exactly like the general pair.
+            if "zone_cooldown_s" in tch:
+                raw = tch["zone_cooldown_s"]
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)) \
+                        or not 0 <= float(raw) <= 3600:
+                    return err(422, "touch.zone_cooldown_s must be a number "
+                                    "between 0 and 3600")
+                saved_tch["zone_cooldown_s"] = float(raw)
+            if "zone_max_per_10min" in tch:
+                raw = tch["zone_max_per_10min"]
+                if isinstance(raw, bool) or not isinstance(raw, (int, float)) \
+                        or not 0 <= int(raw) <= 100:
+                    return err(422, "touch.zone_max_per_10min must be an "
+                                    "integer between 0 and 100")
+                saved_tch["zone_max_per_10min"] = int(raw)
             if "zone_feelings" in tch:
                 # R4 (docs/TOUCH.md "R4 zone feelings"): per-zone feelings
                 # the model reacts from. Same validation R3 gave
