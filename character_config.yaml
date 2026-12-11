@@ -204,6 +204,24 @@ desktop:
     # sit_window_min_overlap: 40  # her hips centre must sit at least this
                          # many px inside both the window's left and right
                          # edges for its top to count as a surface
+    # Touch-zone reactions (docs/TOUCH.md round TZ1): configurable, inert
+    # by default. upper_chest/lower_waist are the two new torso bands; the
+    # middle torso keeps its drag/hold/tickle behaviour and is not here.
+    # expression: blendshape/expression name flashed on touch (none = off)
+    # animation:  pose.react() name played on touch (none = off)
+    # sound:      TTS/sound prompt text spoken on touch (none = off)
+    # speak:      true = also post the hub for an in-character line
+    zones:
+      upper_chest:
+        expression: none
+        animation: none
+        sound: none
+        speak: false
+      lower_waist:
+        expression: none
+        animation: none
+        sound: none
+        speak: false
 
   # Spotify playback on this PC (docs/SPOTIFY_NOTES.md + docs/SOLOIST.md).
   # The hub only steers Spotify Connect (Web API); the sound here comes
