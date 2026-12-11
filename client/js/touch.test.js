@@ -8,10 +8,11 @@ import {
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
   torsoBandAt, hoverCursorFor, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
   ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart,
+  UPPER_CHEST_START, LOWER_WAIST_END,
 } from './touch.js';
 
 // a plausible parts map (window CSS px), non-overlapping except hand inside
-// arm; the three torso bands tile the torso rect's span (TZ1)
+// arm; the three torso bands tile the torso rect's span (TZ2: 0.3/0.7)
 const PARTS = {
   head:  [180, 40, 60, 70],
   hand_l: [236, 300, 28, 28],
@@ -21,8 +22,8 @@ const PARTS = {
   foot_l: [216, 600, 34, 30],
   foot_r: [150, 600, 34, 30],
   torso: [140, 120, 120, 200],
-  upper_chest: [140, 120, 120, 67],   // top third of the torso span
-  lower_waist: [140, 253, 120, 67],   // bottom third of the torso span
+  upper_chest: [140, 120, 120, 60],   // top 30% of the torso span (bust)
+  lower_waist: [140, 260, 120, 60],   // bottom 30% of the torso span (groin)
   hips:  [150, 320, 100, 60],
 };
 
@@ -243,20 +244,25 @@ test('hitTest: a padded hips rect overlapping the waist band loses to lower_wais
 });
 
 test('hitTest: the three torso bands resolve inside the torso span', () => {
-  assert.equal(hitTest(PARTS, 200, 153), 'upper_chest');   // top third
-  assert.equal(hitTest(PARTS, 200, 220), 'torso');         // middle third
-  assert.equal(hitTest(PARTS, 200, 286), 'lower_waist');   // bottom third
+  assert.equal(hitTest(PARTS, 200, 153), 'upper_chest');   // top 30% (bust)
+  assert.equal(hitTest(PARTS, 200, 220), 'torso');         // middle 40%
+  assert.equal(hitTest(PARTS, 200, 286), 'lower_waist');   // bottom 30% (groin)
   // the pelvis point below the band span still reads hips (only hips covers it)
   assert.equal(hitTest(PARTS, 200, 350), 'hips');
 });
 
-test('torsoBandAt: 1/3 and 2/3 boundaries, clamping, non-finite', () => {
+test('torsoBandAt: 0.3 and 0.7 boundaries, clamping, non-finite', () => {
+  // the exported constants ARE the boundaries (TZ2)
+  assert.equal(LOWER_WAIST_END, 0.3);
+  assert.equal(UPPER_CHEST_START, 0.7);
   assert.equal(torsoBandAt(0), 'lower_waist');
-  assert.equal(torsoBandAt(0.32), 'lower_waist');
-  assert.equal(torsoBandAt(1 / 3), 'torso');               // boundary: not <
+  assert.equal(torsoBandAt(0.29), 'lower_waist');
+  assert.equal(torsoBandAt(0.3), 'torso');                 // boundary: not <
+  assert.equal(torsoBandAt(0.31), 'torso');
   assert.equal(torsoBandAt(0.5), 'torso');
-  assert.equal(torsoBandAt(2 / 3), 'torso');               // boundary: not >
-  assert.equal(torsoBandAt(0.68), 'upper_chest');
+  assert.equal(torsoBandAt(0.69), 'torso');
+  assert.equal(torsoBandAt(0.7), 'torso');                 // boundary: not >
+  assert.equal(torsoBandAt(0.71), 'upper_chest');
   assert.equal(torsoBandAt(1), 'upper_chest');
   assert.equal(torsoBandAt(-3), 'lower_waist');            // clamped low
   assert.equal(torsoBandAt(7), 'upper_chest');             // clamped high

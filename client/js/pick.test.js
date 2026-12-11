@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { buildColliders, pickRay, pickAt, rayCapsule, PICK_BONES } from './pick.js';
-import { hitTest } from './touch.js';
+import { hitTest, UPPER_CHEST_START, LOWER_WAIST_END } from './touch.js';
 
 // ── fake rig: T-pose humanoid, known lengths ─────────────────────────
 // hips(0,1,0) -> spine -> chest -> neck -> head; arms along +x/-x,
@@ -128,7 +128,7 @@ test('torso and hips presses pick torso / hips', () => {
   assert.equal(rh.part, 'hips');
 });
 
-test('TZ1: torso capsule hits carry the axial band; limb hits carry none', () => {
+test('TZ2: torso capsule hits carry the axial band; limb hits carry none', () => {
   const { vrm, bones, rig } = makeRig();
   const cols = buildColliders(THREE, vrm, rig);
   const cam = makeCamera();
@@ -138,16 +138,19 @@ test('TZ1: torso capsule hits carry the axial band; limb hits carry none', () =>
     assert.ok(r, 'press must hit');
     return r;
   };
-  // the capsule axis runs spine (HIP end, t=0) -> chest (t=1)
+  // TZ2: the capsule axis runs from the EXTENDED hip-side end (spine origin
+  // - 0.06 m, t=0) to the chest end (t=1); bands split at 0.3/0.7
   const spine = bones.spine.getWorldPosition(new THREE.Vector3());
   const chest = bones.chest.getWorldPosition(new THREE.Vector3());
+  const bottom = spine.clone().add(new THREE.Vector3(0, -0.06, 0));
+  const at = (t) => bottom.clone().add(chest.clone().sub(bottom).multiplyScalar(t));
+  const rLow = press(at(0.1));
+  assert.equal(rLow.part, 'torso');             // part stays 'torso'
+  assert.equal(rLow.band, 'lower_waist');
   const rChest = press(chest);
-  assert.equal(rChest.part, 'torso');            // part stays 'torso'
+  assert.equal(rChest.part, 'torso');
   assert.equal(rChest.band, 'upper_chest');
-  const rSpine = press(spine);
-  assert.equal(rSpine.part, 'torso');
-  assert.equal(rSpine.band, 'lower_waist');
-  const rMid = press(spine.clone().add(chest).multiplyScalar(0.5));
+  const rMid = press(at(0.5));
   assert.equal(rMid.part, 'torso');
   assert.equal(rMid.band, 'torso');
   // limb/head hits carry no band field at all
@@ -164,18 +167,20 @@ test('TZ1: torso capsule hits carry the axial band; limb hits carry none', () =>
   assert.equal(rHip.band, undefined);
 });
 
-test('TZ1: the 2D band rects agree with the ray band along spine->chest', () => {
+test('TZ2: the 2D band rects agree with the ray band along the extended axis', () => {
   // The page falls back to 2D rects when the ray misses; both paths must
   // classify the SAME axial position into the SAME band, or a hover would
-  // flicker between zone and drag cursor. Stack three 1/3 rects over the
-  // projected spine->chest axis and compare band-for-band at low/mid/high.
+  // flicker between zone and drag cursor. Stack three rects over the
+  // projected EXTENDED axis (spine - 0.06 m -> chest) at the 0.3/0.7
+  // boundaries and compare band-for-band at low/mid/high.
   const { vrm, bones, rig } = makeRig();
   const cols = buildColliders(THREE, vrm, rig);
   const cam = makeCamera();
   const spine = bones.spine.getWorldPosition(new THREE.Vector3());
   const chest = bones.chest.getWorldPosition(new THREE.Vector3());
+  const bottom = spine.clone().add(new THREE.Vector3(0, -0.06, 0));
   // project the capsule axis endpoints to viewport px
-  const [sx, sy] = pxOf(cam, W, H, spine);
+  const [sx, sy] = pxOf(cam, W, H, bottom);
   const [cx, cy] = pxOf(cam, W, H, chest);
   const at = (t) => [sx + (cx - sx) * t, sy + (cy - sy) * t];
   const bandRect = (t0, t1) => {
@@ -185,13 +190,13 @@ test('TZ1: the 2D band rects agree with the ray band along spine->chest', () => 
             Math.abs(x1 - x0) + 2 * pad, Math.abs(y1 - y0)];
   };
   const rects = {
-    upper_chest: bandRect(2 / 3, 1),
-    torso: bandRect(1 / 3, 2 / 3),
-    lower_waist: bandRect(0, 1 / 3),
+    upper_chest: bandRect(UPPER_CHEST_START, 1),
+    torso: bandRect(LOWER_WAIST_END, UPPER_CHEST_START),
+    lower_waist: bandRect(0, LOWER_WAIST_END),
   };
   const cases = [[0.15, 'lower_waist'], [0.5, 'torso'], [0.85, 'upper_chest']];
   for (const [t, band] of cases) {
-    const p = spine.clone().add(chest.clone().sub(spine).multiplyScalar(t))
+    const p = bottom.clone().add(chest.clone().sub(bottom).multiplyScalar(t))
       .add(new THREE.Vector3(0, 0, 0.05));   // push toward the camera
     const [x, y] = pxOf(cam, W, H, p);
     const r = pickAt(THREE, cols, cam, x, y, W, H);
