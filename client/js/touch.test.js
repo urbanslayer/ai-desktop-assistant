@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   hitTest, PressTracker, TouchRecogniser, TouchPostGate, PART_PRIORITY,
+  GRABBABLE,
   HOLD_MS, MOVE_SLOP, RAPID_MS, bboxSeamChanged, SeamPostPolicy,
   torsoBandAt, hoverCursorFor, CURSOR_HAND, CURSOR_DRAG, CURSOR_GRAB,
   ZONE_PARTS, isZonePart, zoneReaction, resolvePickPart, zoneHubDue,
+  zonePostExtras,
   UPPER_CHEST_START, LOWER_WAIST_END,
 } from './touch.js';
 
@@ -490,4 +492,81 @@ test('resolvePickPart: no ray hit falls back to the 2D hitTest', () => {
   assert.equal(resolvePickPart(null, PARTS, 200, 286), 'lower_waist');
   assert.equal(resolvePickPart(null, PARTS, 5, 5), null);   // empty space
   assert.equal(resolvePickPart(null, null, 5, 5), null);    // no rects either
+});
+
+// ── R3 post rule: enabled zones always post with speak; disabled never ────
+
+test('zonePostExtras: non-zone parts post unconditionally, no speak key', () => {
+  // zr null = a non-zone part: the pre-R3 unconditional post (TZ1)
+  assert.deepEqual(zonePostExtras(null, false, 'tap'), {});
+  assert.deepEqual(zonePostExtras(null, false, 'stroke', 3), { strokes: 3 });
+  // ...and speak never rides them, however hubDue looks
+  assert.deepEqual(zonePostExtras(null, true, 'tap'), {});
+});
+
+test('zonePostExtras: an ENABLED zone ALWAYS posts, carrying speak', () => {
+  const zr = (over = {}) => zoneReaction({ upper_chest: over },
+    'upper_chest', 'poke');
+  // speak false: still posts — speak no longer gates the post (R3)
+  assert.deepEqual(zonePostExtras(zr({ speak: false }), false, 'tap'),
+    { speak: false });
+  // speak true rides too
+  assert.deepEqual(zonePostExtras(zr({ speak: true }), false, 'tap'),
+    { speak: true });
+  // hub_event folds in ONLY when the cooldown is due
+  const withEvent = zr({ speak: false, hub_event: 'Chest_Patted' });
+  assert.deepEqual(zonePostExtras(withEvent, false, 'tap'), { speak: false });
+  assert.deepEqual(zonePostExtras(withEvent, true, 'tap'),
+    { speak: false, hub_event: 'Chest_Patted' });
+  // strokes ride a zone stroke too (defensive: the recogniser never strokes
+  // a zone today, but the rule must not drop the count if it ever does)
+  assert.deepEqual(zonePostExtras(zr(), false, 'stroke', 2),
+    { speak: false, strokes: 2 });
+});
+
+test('zonePostExtras: a DISABLED zone never posts -> null', () => {
+  const zr = zoneReaction({ upper_chest: { enabled: false,
+                                           hub_event: 'Chest_Patted' } },
+    'upper_chest', 'poke');
+  assert.equal(zr.enabled, false);
+  assert.equal(zonePostExtras(zr, false, 'tap'), null);
+  assert.equal(zonePostExtras(zr, true, 'tap'), null);      // even when due
+  assert.equal(zonePostExtras(zr, true, 'stroke', 2), null);
+});
+
+test('R3: a still hold >= 250 ms on a zone ends as press-end kind hold', () => {
+  // zones are NOT in GRABBABLE (touch.js): the hold never grabs, and the
+  // press ends as a plain 'hold' — no recogniser event, no post.
+  assert.equal(GRABBABLE.has('upper_chest'), false);
+  assert.equal(GRABBABLE.has('lower_waist'), false);
+  const t = new PressTracker();
+  t.down(200, 150, 0);
+  t.setPart('upper_chest');
+  assert.equal(t.move(201, 150, 100), null);     // tiny jitter: still deciding
+  assert.equal(t.move(200, 150, 260), null);     // still past HOLD_MS: no grab
+  const end = t.up(300);
+  assert.equal(end.type, 'press-end');
+  assert.equal(end.kind, 'hold');
+  assert.equal(end.part, 'upper_chest');
+  // a quick zone tap IS a tap -> the recogniser reads it as a poke
+  const t2 = new PressTracker();
+  t2.down(200, 290, 0);
+  t2.setPart('lower_waist');
+  const tapEnd = t2.up(120);
+  assert.equal(tapEnd.kind, 'tap');
+  const ev = new TouchRecogniser().tap(tapEnd.part, 120);
+  assert.deepEqual(ev, { kind: 'poke', part: 'lower_waist' });
+});
+
+test('R3: index.html posts via zonePostExtras — no speak gate left', () => {
+  const src = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  // the pure helper drives the post decision ...
+  assert.match(src, /zonePostExtras\(zr, hubDue, end\.kind, end\.reversals\)/);
+  assert.match(src, /import \{[^}]*zonePostExtras[^}]*\} from '\.\/js\/touch\.js'/,
+    'index.html must import zonePostExtras from touch.js');
+  // ... and the old R2 gate (enabled && (speak || hubDue)) is gone
+  assert.equal(src.match(/zr\.enabled && \(zr\.speak \|\| hubDue\)/), null,
+    'the speak gate must no longer decide whether a zone posts');
+  // the cooldown stamp restore survives the refactor
+  assert.match(src, /zoneHubRestore\(_zoneHubLast, ev\.part, prevHub\)/);
 });

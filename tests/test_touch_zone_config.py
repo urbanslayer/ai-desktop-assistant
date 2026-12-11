@@ -153,6 +153,19 @@ def test_local_example_parses_and_shows_override():
 
 
 # ── runtime seams accept the new part names ───────────────────
+def test_zone_comments_document_r3_speak_rule():
+    """R3: the zone field docs must say speak no longer gates the post —
+    the hub's Settings → Touch zone reply (verbatim line) or speak:true
+    decides whether she answers."""
+    text = (REPO / "character_config.yaml").read_text(encoding="utf-8")
+    assert "no longer gates" in text
+    assert "Touch zone reply" in text
+    example = (REPO / "character_config.local.example.yaml").read_text(
+        encoding="utf-8")
+    assert "no longer gates" in example
+    assert "Touch zone reply" in example
+
+
 def test_touch_control_cmd_accepts_zone_parts():
     """desktop's /control/touch branch has no part whitelist: the two new
     zone parts forward untouched with kind=poke."""

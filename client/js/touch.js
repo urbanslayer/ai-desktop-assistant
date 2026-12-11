@@ -124,7 +124,10 @@ export function isZonePart(part) { return ZONE_PARTS.has(part); }
  * 'false', 'null', false, null, missing) all normalise to null; real
  * strings keep their ORIGINAL casing (the hub decides case-sensitivity).
  * `speak` is a bool: true, or the strings 'true'/'on'/'yes'
- * (case-insensitive). `enabled` is the master switch: true when absent
+ * (case-insensitive). R3: speak no longer gates the /control/touch post —
+ * an ENABLED zone always posts, carrying speak (see zonePostExtras); the
+ * hub decides whether she answers (its Settings → Touch zone reply
+ * verbatim line, or speak:true). `enabled` is the master switch: true when absent
  * (zones ship enabled-but-inert), false only for false/'false'/'off'/'no'
  * or the inert spellings. `hub_event` normalises like expression.
  * `cooldown_ms` is the per-zone hub debounce in ms: 2000 when absent or
@@ -201,6 +204,30 @@ export function zoneHubDue(lastMap, part, now, cooldownMs) {
 export function zoneHubRestore(lastMap, part, prev) {
   if (prev == null) delete lastMap[part];
   else lastMap[part] = prev;
+}
+
+/**
+ * R3 post rule (docs/TOUCH.md "R3 client notes"): the extra /control/touch
+ * payload for a recognised press — or null when the press must NOT post.
+ * - Non-zone parts (zr null): post unconditionally as today (TZ1) — only
+ *   strokes carry the reversal count; no speak key ever rides them.
+ * - An ENABLED zone ALWAYS posts, carrying speak (the zone's bool) so the
+ *   desktop forwards it and the hub decides whether she answers (its
+ *   Settings → Touch zone reply verbatim line, or speak:true). hub_event
+ *   folds in only when the per-zone cooldown is due (hubDue — the caller
+ *   gates it on zr.hub_event too).
+ * - A DISABLED zone never posts -> null (the caller skips postTouch, so
+ *   the zoneHubDue stamp it already took is restored by zoneHubRestore).
+ * Pure. The kind is the recogniser's ev.kind (a zone tap reads 'poke');
+ * nothing forces it.
+ */
+export function zonePostExtras(zr, hubDue, kind, reversals = 0) {
+  if (!zr) return kind === 'stroke' ? { strokes: reversals } : {};
+  if (!zr.enabled) return null;
+  const extras = { speak: !!zr.speak };
+  if (hubDue && zr.hub_event) extras.hub_event = zr.hub_event;
+  if (kind === 'stroke') extras.strokes = reversals;
+  return extras;
 }
 
 /**
